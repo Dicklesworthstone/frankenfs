@@ -1911,15 +1911,17 @@ fn build_six_format_console_observation(
         && transport.requests.iter().any(|&reqs| reqs > 0)
     {
         transport
-            .cpus
+            .requests
             .iter()
-            .zip(transport.requests.iter())
-            .map(|(&cpu, &requests)| crate::mount_console::MountConsoleCore {
-                core_id: u32::try_from(cpu).unwrap_or(u32::MAX),
-                requests,
-                cache_hits: 0,
-                cache_misses: 0,
-            })
+            .enumerate()
+            .map(
+                |(lane_idx, &requests)| crate::mount_console::MountConsoleCore {
+                    core_id: u32::try_from(lane_idx).unwrap_or(u32::MAX),
+                    requests,
+                    cache_hits: 0,
+                    cache_misses: 0,
+                },
+            )
             .collect()
     } else {
         Vec::new()
@@ -4096,7 +4098,7 @@ mod tests {
         assert_eq!(obs.per_core.len(), 2);
         assert_eq!(obs.per_core[0].core_id, 0);
         assert_eq!(obs.per_core[0].requests, 7);
-        assert_eq!(obs.per_core[1].core_id, 2);
+        assert_eq!(obs.per_core[1].core_id, 1);
         assert_eq!(obs.per_core[1].requests, 5);
         assert_eq!(
             obs.dashboard_snapshot.as_ref().map(|s| s.fs_type.as_str()),
@@ -4106,6 +4108,15 @@ mod tests {
             .expect("emit six-format runtime console report");
         let report_json = fs::read_to_string(&json_out).expect("read emitted console json");
         assert!(report_json.contains("six-format-mount-zfs"));
+        let parsed_report: ffs_harness::runtime_console_report::RuntimeConsoleReport =
+            serde_json::from_str(&report_json).expect("parse emitted runtime console report JSON");
+        let validation =
+            ffs_harness::runtime_console_report::validate_runtime_console_report(&parsed_report);
+        assert!(
+            validation.valid,
+            "emitted six-format per-core console report must pass schema validation: {:?}",
+            validation.issues
+        );
         assert!(
             fs::read_to_string(&md_out)
                 .expect("read emitted console md")

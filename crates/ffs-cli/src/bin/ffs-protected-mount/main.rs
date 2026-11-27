@@ -640,7 +640,7 @@ fn compute_live_native_binding(
                             _ => None,
                         })
                         .unwrap_or(1);
-                    if (vdev_children > 1 && storage_set.members().len() == 1)
+                    if u64::try_from(storage_set.members().len()).unwrap_or(0) < vdev_children
                         || required_children > storage_set.members().len()
                     {
                         return Err(FfsError::UnsupportedFeature(
@@ -703,17 +703,24 @@ fn verify_manifest_native_binding(
             NativeCommitBinding::Ext4 {
                 uuid: eu,
                 blocks_count: eb,
+                journal_uuid: expected_journal_uuid,
                 journal_inum: ej,
                 ..
             },
             NativeCommitBinding::Ext4 {
                 uuid: au,
                 blocks_count: ab,
+                journal_uuid: actual_journal_uuid,
                 journal_inum: aj,
                 ..
             },
         ) => {
-            if eu != au || eb != ab || ej != aj {
+            if eu != au
+                || eb != ab
+                || ej != aj
+                || (*expected_journal_uuid != [0_u8; 16]
+                    && expected_journal_uuid != actual_journal_uuid)
+            {
                 bail!("storage-set manifest Ext4 identity disagrees with on-disk superblock");
             }
             Ok(())
@@ -723,16 +730,25 @@ fn verify_manifest_native_binding(
                 fsid: ef,
                 generation: eg,
                 root_bytenr: er,
+                chunk_root_bytenr: expected_chunk_root,
+                num_devices: expected_num_devices,
                 ..
             },
             NativeCommitBinding::Btrfs {
                 fsid: af,
                 generation: ag,
                 root_bytenr: ar,
+                chunk_root_bytenr: actual_chunk_root,
+                num_devices: actual_num_devices,
                 ..
             },
         ) => {
-            if ef != af || eg != ag || er != ar {
+            if ef != af
+                || eg != ag
+                || er != ar
+                || (*expected_chunk_root != 0 && expected_chunk_root != actual_chunk_root)
+                || (*expected_num_devices != 0 && expected_num_devices != actual_num_devices)
+            {
                 bail!(
                     "storage-set manifest Btrfs generation/fsid disagrees with on-disk superblock"
                 );

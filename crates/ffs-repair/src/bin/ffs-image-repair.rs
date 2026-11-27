@@ -244,6 +244,9 @@ fn extract_zfs_native_binding(
         };
         let mut leaf_guid: Option<u64> = None;
         let mut leaf_pool_guid: Option<u64> = None;
+        let mut leaf_slot_bytes: Option<usize> = None;
+        // Pass 1: discover a checksum-valid label config (copies 0..4) to get
+        // member identity and ashift/slot geometry.
         for label_offset in offsets {
             let config_offset = label_offset + LABEL_CONFIG_OFFSET;
             file.seek(SeekFrom::Start(config_offset))?;
@@ -268,35 +271,55 @@ fn extract_zfs_native_binding(
             let Ok(slot_bytes) = uberblock_bytes(ashift) else {
                 continue;
             };
-            if leaf_guid.is_none() {
-                let member_guid = config.unsigned("guid").unwrap_or(0);
-                let label_pool_guid = config.unsigned("pool_guid").unwrap_or(0);
-                leaf_guid = Some(member_guid);
-                leaf_pool_guid = Some(label_pool_guid);
-                if first_cfg.is_none() {
-                    let top_guid = config.unsigned("top_guid").unwrap_or(0);
-                    let version = config.unsigned("version").unwrap_or(0);
-                    let label_txg = config.unsigned("txg").unwrap_or(0);
-                    let vdev_children = config.unsigned("vdev_children").unwrap_or(1);
-                    let required_children = match tree.fields.get("children") {
-                        Some(ffs_ondisk::zfs::nvlist::Value::Lists(items)) => items.len(),
-                        _ => 1,
-                    };
-                    let vdev_type = tree.text("type").map(str::to_owned);
-                    let asize = tree.unsigned("asize").unwrap_or(0);
-                    first_cfg = Some(ZfsPoolLabelMeta {
-                        pool_guid: label_pool_guid,
-                        top_guid,
-                        version,
-                        label_txg,
-                        ashift,
-                        asize,
-                        vdev_children,
-                        required_children,
-                        vdev_type,
-                    });
-                }
+            let member_guid = config.unsigned("guid").unwrap_or(0);
+            let label_pool_guid = config.unsigned("pool_guid").unwrap_or(0);
+            leaf_guid = Some(member_guid);
+            leaf_pool_guid = Some(label_pool_guid);
+            leaf_slot_bytes = Some(slot_bytes);
+            if first_cfg.is_none() {
+                let top_guid = config.unsigned("top_guid").unwrap_or(0);
+                let version = config.unsigned("version").unwrap_or(0);
+                let label_txg = config.unsigned("txg").unwrap_or(0);
+                let vdev_children = config.unsigned("vdev_children").unwrap_or(1);
+                let required_children = match tree.fields.get("children") {
+                    Some(ffs_ondisk::zfs::nvlist::Value::Lists(items)) => items.len(),
+                    _ => 1,
+                };
+                let vdev_type = tree.text("type").map(str::to_owned);
+                let asize = tree.unsigned("asize").unwrap_or(0);
+                first_cfg = Some(ZfsPoolLabelMeta {
+                    pool_guid: label_pool_guid,
+                    top_guid,
+                    version,
+                    label_txg,
+                    ashift,
+                    asize,
+                    vdev_children,
+                    required_children,
+                    vdev_type,
+                });
             }
+            break;
+        }
+        let (Some(m_guid), Some(slot_bytes)) = (leaf_guid, leaf_slot_bytes) else {
+            return Ok(None);
+        };
+        if let (Some(expected), Some(actual_pool_guid)) = (&first_cfg, leaf_pool_guid)
+            && expected.pool_guid != actual_pool_guid
+        {
+            return Err(FfsError::Format(format!(
+                "ZFS member {idx} belongs to pool_guid {actual_pool_guid:#x}, expected {:#x}",
+                expected.pool_guid
+            )));
+        }
+        if m_guid != 0 && !seen_guids.insert(m_guid) {
+            return Err(FfsError::Format(format!(
+                "duplicate ZFS member GUID {m_guid:#x} in storage set"
+            )));
+        }
+        // Pass 2: scan ALL 4 uberblock rings using the verified slot geometry;
+        // an uberblock ring stays readable even when its adjacent config copy is torn.
+        for label_offset in offsets {
             let ring_offset = label_offset + UBERBLOCK_RING_OFFSET;
             file.seek(SeekFrom::Start(ring_offset))?;
             if file.read_exact(&mut ring_buf).is_err() {
@@ -319,22 +342,6 @@ fn extract_zfs_native_binding(
                     }
                 }
             }
-        }
-        let Some(m_guid) = leaf_guid else {
-            return Ok(None);
-        };
-        if let (Some(expected), Some(actual_pool_guid)) = (&first_cfg, leaf_pool_guid)
-            && expected.pool_guid != actual_pool_guid
-        {
-            return Err(FfsError::Format(format!(
-                "ZFS member {idx} belongs to pool_guid {actual_pool_guid:#x}, expected {:#x}",
-                expected.pool_guid
-            )));
-        }
-        if m_guid != 0 && !seen_guids.insert(m_guid) {
-            return Err(FfsError::Format(format!(
-                "duplicate ZFS member GUID {m_guid:#x} in storage set"
-            )));
         }
         pending_member_guids.push((idx, m_guid));
     }
@@ -414,6 +421,81 @@ fn extract_zfs_native_binding(
     }))
 }
 
+fn extract_btrfs_native_binding(
+    specs: &mut [StorageSetMemberSpec],
+) -> Result<Option<ExtractedNativeSet>> {
+    const BTRFS_SB_DEV_ITEM_OFFSET: usize = 0xC9;
+    let mut region = vec![0_u8; BTRFS_SUPER_INFO_SIZE];
+    let sb_offset = u64::try_from(BTRFS_SUPER_INFO_OFFSET).unwrap_or(65_536);
+    let mut primary_sb: Option<BtrfsSuperblock> = None;
+    let mut seen_dev_uuids: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let mut pending_dev_uuids: Vec<(usize, [u8; 16])> = Vec::new();
+
+    for (idx, spec) in specs.iter().enumerate() {
+        if spec.role != MemberRole::Data {
+            continue;
+        }
+        if read_exact_range(&spec.image_path, sb_offset, &mut region).is_err() {
+            return Ok(None);
+        }
+        if ffs_ondisk::btrfs::verify_superblock_checksum(&region).is_err() {
+            return Ok(None);
+        }
+        let Ok(sb) = BtrfsSuperblock::parse_superblock_region(&region) else {
+            return Ok(None);
+        };
+        if let Some(first) = &primary_sb {
+            if first.fsid != sb.fsid {
+                return Err(FfsError::Format(format!(
+                    "Btrfs member {idx} belongs to a different fsid than member 0"
+                )));
+            }
+        } else {
+            primary_sb = Some(sb);
+        }
+        let dev_uuid = region
+            .get(
+                BTRFS_SB_DEV_ITEM_OFFSET
+                    ..BTRFS_SB_DEV_ITEM_OFFSET + ffs_ondisk::btrfs::BTRFS_DEV_ITEM_SIZE,
+            )
+            .and_then(|slice| ffs_ondisk::btrfs::parse_dev_item(slice).ok())
+            .map_or([0_u8; 16], |item| item.uuid);
+        if dev_uuid != [0_u8; 16] && !seen_dev_uuids.insert(dev_uuid) {
+            return Err(FfsError::Format(format!(
+                "duplicate Btrfs device UUID in storage set at member {idx}"
+            )));
+        }
+        pending_dev_uuids.push((idx, dev_uuid));
+    }
+
+    let Some(sb) = primary_sb else {
+        return Ok(None);
+    };
+    for (idx, dev_uuid) in pending_dev_uuids {
+        if dev_uuid != [0_u8; 16] {
+            specs[idx].native_member_id = dev_uuid;
+        }
+    }
+    let topology_hint = if specs.len() > 1 {
+        Some(StorageSetTopology::BtrfsDevices {
+            num_devices: u32::try_from(specs.len()).unwrap_or(u32::MAX),
+        })
+    } else {
+        None
+    };
+    Ok(Some(ExtractedNativeSet {
+        binding: NativeCommitBinding::Btrfs {
+            fsid: sb.fsid,
+            generation: sb.generation,
+            root_bytenr: sb.root,
+            chunk_root_bytenr: sb.chunk_root,
+            log_root: sb.log_root,
+            num_devices: sb.num_devices,
+        },
+        topology_hint,
+    }))
+}
+
 #[allow(clippy::too_many_lines)]
 fn extract_native_binding_for_set(
     filesystem: &str,
@@ -438,6 +520,9 @@ fn extract_native_binding_for_set(
             let Ok(sb) = Ext4Superblock::parse_superblock_region(&region) else {
                 return Ok(None);
             };
+            if sb.validate_checksum(&region).is_err() {
+                return Ok(None);
+            }
             Ok(Some(ExtractedNativeSet {
                 binding: NativeCommitBinding::Ext4 {
                     uuid: sb.uuid,
@@ -449,32 +534,7 @@ fn extract_native_binding_for_set(
                 topology_hint: None,
             }))
         }
-        "btrfs" => {
-            let mut region = vec![0_u8; BTRFS_SUPER_INFO_SIZE];
-            if read_exact_range(
-                &primary_path,
-                u64::try_from(BTRFS_SUPER_INFO_OFFSET).unwrap_or(65_536),
-                &mut region,
-            )
-            .is_err()
-            {
-                return Ok(None);
-            }
-            let Ok(sb) = BtrfsSuperblock::parse_superblock_region(&region) else {
-                return Ok(None);
-            };
-            Ok(Some(ExtractedNativeSet {
-                binding: NativeCommitBinding::Btrfs {
-                    fsid: sb.fsid,
-                    generation: sb.generation,
-                    root_bytenr: sb.root,
-                    chunk_root_bytenr: sb.chunk_root,
-                    log_root: sb.log_root,
-                    num_devices: sb.num_devices,
-                },
-                topology_hint: None,
-            }))
-        }
+        "btrfs" => extract_btrfs_native_binding(specs),
         "fat16" | "fat32" => {
             let mut boot = [0_u8; 512];
             let Ok(len) = read_exact_range(&primary_path, 0, &mut boot) else {
@@ -1081,5 +1141,169 @@ mod tests {
             .is_err()
         );
         assert!(!bad_manifest.exists() && !bad_rq.exists());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn protect_set_validates_btrfs_checksum_multi_device_fsid_and_dev_uuid() {
+        fn build_btrfs_member_image(
+            path: &Path,
+            fsid: [u8; 16],
+            devid: u64,
+            dev_uuid: [u8; 16],
+            corrupt_csum: bool,
+        ) {
+            let mut img = vec![0_u8; BTRFS_SUPER_INFO_OFFSET + BTRFS_SUPER_INFO_SIZE];
+            let sb = &mut img[BTRFS_SUPER_INFO_OFFSET..];
+            sb[0x20..0x30].copy_from_slice(&fsid);
+            sb[0x30..0x38].copy_from_slice(&(BTRFS_SUPER_INFO_OFFSET as u64).to_le_bytes());
+            sb[0x40..0x48].copy_from_slice(&ffs_types::BTRFS_MAGIC.to_le_bytes());
+            sb[0x48..0x50].copy_from_slice(&7_u64.to_le_bytes()); // generation
+            sb[0x50..0x58].copy_from_slice(&0x0010_0000_u64.to_le_bytes()); // root
+            sb[0x58..0x60].copy_from_slice(&0x0020_0000_u64.to_le_bytes()); // chunk_root
+            sb[0x70..0x78].copy_from_slice(&(16 * 1024 * 1024_u64).to_le_bytes()); // total_bytes
+            sb[0x78..0x80].copy_from_slice(&(4096_u64).to_le_bytes()); // bytes_used
+            sb[0x88..0x90].copy_from_slice(&2_u64.to_le_bytes()); // num_devices
+            sb[0x90..0x94].copy_from_slice(&4096_u32.to_le_bytes()); // sectorsize
+            sb[0x94..0x98].copy_from_slice(&16_384_u32.to_le_bytes()); // nodesize
+            sb[0x9C..0xA0].copy_from_slice(&4096_u32.to_le_bytes()); // stripesize
+            sb[0xC4..0xC6].copy_from_slice(&ffs_types::BTRFS_CSUM_TYPE_CRC32C.to_le_bytes());
+            // Embedded DEV_ITEM at 0xC9 (98 bytes).
+            let dev_item = &mut sb[0xC9..0xC9 + ffs_ondisk::btrfs::BTRFS_DEV_ITEM_SIZE];
+            dev_item[0..8].copy_from_slice(&devid.to_le_bytes());
+            dev_item[8..16].copy_from_slice(&(16 * 1024 * 1024_u64).to_le_bytes());
+            dev_item[16..24].copy_from_slice(&4096_u64.to_le_bytes());
+            dev_item[66..82].copy_from_slice(&dev_uuid);
+            dev_item[82..98].copy_from_slice(&fsid);
+            let mut csum = ffs_ondisk::btrfs::btrfs_csum(
+                ffs_types::BTRFS_CSUM_TYPE_CRC32C,
+                &sb[0x20..BTRFS_SUPER_INFO_SIZE],
+            )
+            .expect("crc32c btrfs csum");
+            if corrupt_csum {
+                csum[0] ^= 0xFF;
+            }
+            sb[0..32].copy_from_slice(&csum);
+            std::fs::write(path, img).unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let primary_fsid = [0xA1_u8; 16];
+        let foreign_fsid = [0xB2_u8; 16];
+        let first_dev_uuid = [0x11_u8; 16];
+        let second_dev_uuid = [0x22_u8; 16];
+
+        let first_img = dir.path().join("btrfs_dev1.img");
+        let second_img = dir.path().join("btrfs_dev2.img");
+        let foreign_img = dir.path().join("btrfs_other_fs.img");
+        let dup_uuid_img = dir.path().join("btrfs_dup_uuid.img");
+        let bad_csum_img = dir.path().join("btrfs_bad_csum.img");
+
+        build_btrfs_member_image(&first_img, primary_fsid, 1, first_dev_uuid, false);
+        build_btrfs_member_image(&second_img, primary_fsid, 2, second_dev_uuid, false);
+        build_btrfs_member_image(&foreign_img, foreign_fsid, 2, second_dev_uuid, false);
+        build_btrfs_member_image(&dup_uuid_img, primary_fsid, 2, first_dev_uuid, false);
+        build_btrfs_member_image(&bad_csum_img, primary_fsid, 1, first_dev_uuid, true);
+
+        // 1. Valid 2-device Btrfs set binds fsid, topology, and both device UUIDs atomically.
+        let mut good_specs = vec![
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: first_img.clone(),
+                sidecar_path: dir.path().join("d1.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: second_img,
+                sidecar_path: dir.path().join("d2.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+        ];
+        let extracted = extract_native_binding_for_set("btrfs", &mut good_specs)
+            .unwrap()
+            .expect("valid 2-device Btrfs set must bind");
+        assert_eq!(good_specs[0].native_member_id, first_dev_uuid);
+        assert_eq!(good_specs[1].native_member_id, second_dev_uuid);
+        assert_eq!(
+            extracted.topology_hint,
+            Some(StorageSetTopology::BtrfsDevices { num_devices: 2 })
+        );
+        match extracted.binding {
+            NativeCommitBinding::Btrfs {
+                fsid,
+                generation,
+                num_devices,
+                ..
+            } => {
+                assert_eq!(fsid, primary_fsid);
+                assert_eq!(generation, 7);
+                assert_eq!(num_devices, 2);
+            }
+            other => panic!("expected NativeCommitBinding::Btrfs, got {other:?}"),
+        }
+
+        // 2. Cross-fsid member is rejected with an error without mutating specs.
+        let mut cross_fs_specs = vec![
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: first_img.clone(),
+                sidecar_path: dir.path().join("c1.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: foreign_img,
+                sidecar_path: dir.path().join("c2.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+        ];
+        assert!(extract_native_binding_for_set("btrfs", &mut cross_fs_specs).is_err());
+        assert_eq!(cross_fs_specs[0].native_member_id, [0_u8; 16]);
+
+        // 3. Duplicate device UUID is rejected with an error without mutating specs.
+        let mut dup_uuid_specs = vec![
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: first_img,
+                sidecar_path: dir.path().join("u1.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: dup_uuid_img,
+                sidecar_path: dir.path().join("u2.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+        ];
+        assert!(extract_native_binding_for_set("btrfs", &mut dup_uuid_specs).is_err());
+        assert_eq!(dup_uuid_specs[0].native_member_id, [0_u8; 16]);
+
+        // 4. Corrupted Btrfs superblock checksum refuses native binding (Ok(None)).
+        let mut bad_csum_specs = vec![StorageSetMemberSpec {
+            role: MemberRole::Data,
+            image_path: bad_csum_img,
+            sidecar_path: dir.path().join("bad.ffsrq"),
+            native_member_id: [0_u8; 16],
+            offset: 0,
+            length: None,
+        }];
+        assert!(
+            extract_native_binding_for_set("btrfs", &mut bad_csum_specs)
+                .unwrap()
+                .is_none()
+        );
     }
 }

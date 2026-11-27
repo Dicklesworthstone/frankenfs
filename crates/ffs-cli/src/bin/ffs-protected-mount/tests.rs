@@ -4962,5 +4962,48 @@ mod bd_tqrnc {
         let fallback = first_valid_zfs_label(&cx, &leaf)
             .expect("first_valid_zfs_label must fall back to healthy label 1..3");
         assert_eq!(fallback.config.unsigned("pool_guid"), Some(pool_guid));
+
+        // 4. Tampered Ext4 journal_uuid and Btrfs chunk_root_bytenr / num_devices fail closed.
+        let ext4_good = NativeCommitBinding::Ext4 {
+            uuid: [0x11; 16],
+            blocks_count: 4096,
+            journal_uuid: [0x22; 16],
+            journal_inum: 8,
+            state: 1,
+        };
+        let mut ext4_bad_journal = ext4_good.clone();
+        if let NativeCommitBinding::Ext4 { journal_uuid, .. } = &mut ext4_bad_journal {
+            *journal_uuid = [0x33; 16];
+        }
+        verify_manifest_native_binding("ext4", &ext4_good, "ext4", &ext4_good)
+            .expect("matching Ext4 binding must pass");
+        verify_manifest_native_binding("ext4", &ext4_good, "ext4", &ext4_bad_journal)
+            .expect_err("tampered Ext4 journal_uuid must fail closed");
+
+        let btrfs_good = NativeCommitBinding::Btrfs {
+            fsid: [0x44; 16],
+            generation: 7,
+            root_bytenr: 0x0010_0000,
+            chunk_root_bytenr: 0x0020_0000,
+            log_root: 0,
+            num_devices: 2,
+        };
+        let mut btrfs_bad_chunk = btrfs_good.clone();
+        if let NativeCommitBinding::Btrfs {
+            chunk_root_bytenr, ..
+        } = &mut btrfs_bad_chunk
+        {
+            *chunk_root_bytenr = 0x0030_0000;
+        }
+        let mut btrfs_bad_devs = btrfs_good.clone();
+        if let NativeCommitBinding::Btrfs { num_devices, .. } = &mut btrfs_bad_devs {
+            *num_devices = 1;
+        }
+        verify_manifest_native_binding("btrfs", &btrfs_good, "btrfs", &btrfs_good)
+            .expect("matching Btrfs binding must pass");
+        verify_manifest_native_binding("btrfs", &btrfs_good, "btrfs", &btrfs_bad_chunk)
+            .expect_err("tampered Btrfs chunk_root_bytenr must fail closed");
+        verify_manifest_native_binding("btrfs", &btrfs_good, "btrfs", &btrfs_bad_devs)
+            .expect_err("tampered Btrfs num_devices must fail closed");
     }
 }
