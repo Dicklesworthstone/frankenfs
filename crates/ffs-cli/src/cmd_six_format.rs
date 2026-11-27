@@ -1718,7 +1718,7 @@ pub fn maybe_route_mount_cmd(
     }
     let uid = nix::unistd::Uid::current().as_raw();
     let gid = nix::unistd::Gid::current().as_raw();
-    let rw_opts = if options.read_write {
+    let write_opts = if options.read_write {
         Some(six.build_read_write_options(
             kind,
             Some(options.btrfs_mount_selection.clone()),
@@ -1775,17 +1775,17 @@ pub fn maybe_route_mount_cmd(
         .then(|| sha256_regular_file(image_path))
         .flatten();
 
-    let fs_ops: Box<dyn ffs_core::FsOps> = if let Some(rw_opts) = rw_opts {
-        open_read_write(&cx, image_path, &rw_opts)?.filesystem
+    let fs_ops: Box<dyn ffs_core::FsOps> = if let Some(write_opts) = write_opts {
+        open_read_write(&cx, image_path, &write_opts)?.filesystem
     } else {
-        let ro_opts = six.build_read_only_options(
+        let read_opts = six.build_read_only_options(
             kind,
             Some(options.btrfs_mount_selection.clone()),
             &options.btrfs_device_paths,
             uid,
             gid,
         )?;
-        open_read_only(&cx, image_path, &ro_opts)?.filesystem
+        open_read_only(&cx, image_path, &read_opts)?.filesystem
     };
 
     let commit_interval = options.commit_interval_secs.map(Duration::from_secs);
@@ -4308,10 +4308,11 @@ mod tests {
             offline_image: true,
             ..SixFormatCliArgs::default()
         };
-        let rw_opts = rw_six
+        let write_opts = rw_six
             .build_read_write_options(FsFormatKind::Fat16, None, &[], 1000, 1000)
             .expect("build partitioned rw options");
-        let opened = open_read_write(&cx, &gpt_path, &rw_opts).expect("open partitioned rw fat16");
+        let opened =
+            open_read_write(&cx, &gpt_path, &write_opts).expect("open partitioned rw fat16");
         assert_eq!(opened.format, FsFormatKind::Fat16);
         let mut scope = RequestScope::empty();
         let payload = b"partitioned-rw-facade-bytes";
@@ -4352,10 +4353,10 @@ mod tests {
             "bytes after partition 1 (sentinel partition + backup GPT) must stay bit-for-bit identical"
         );
 
-        let ro_opts = rw_six
+        let read_opts = rw_six
             .build_read_only_options(FsFormatKind::Fat16, None, &[], 1000, 1000)
             .expect("build partitioned ro options");
-        let reopened = open_read_only(&cx, &gpt_path, &ro_opts).expect("reopen partitioned ro");
+        let reopened = open_read_only(&cx, &gpt_path, &read_opts).expect("reopen partitioned ro");
         let entry = reopened
             .filesystem
             .lookup(&cx, &mut scope, InodeNumber(1), OsStr::new("HELLO.TXT"))

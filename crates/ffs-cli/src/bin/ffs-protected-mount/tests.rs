@@ -5053,10 +5053,6 @@ mod bd_tqrnc {
         first: (&Path, &Path, [u8; 16]),
         second: (&Path, &Path, [u8; 16]),
     ) -> ProtectedStorageSet {
-        use ffs_repair::sidecar::{
-            StorageSetMemberSpec, StorageSetProtectRequest, StorageSetTopology, protect_storage_set,
-        };
-
         protect_storage_set(
             cx,
             &StorageSetProtectRequest {
