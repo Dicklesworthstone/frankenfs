@@ -17,8 +17,9 @@ use asupersync::Cx;
 use clap::{Args, Subcommand};
 use ffs::{
     ImageSource, PartitionByteDevice, ReadOnlyBackend, ReadOnlyFs, ReadOnlyOpenOptions,
-    ZfsMissingMembers, ZfsReadOptions, ZfsRootSelection, discover_partitions,
-    open_partition_read_only, open_read_only,
+    ReadWriteBackend, ReadWriteOpenOptions, ZfsMissingMembers, ZfsReadOptions, ZfsRootSelection,
+    ZfsWriteSelection, discover_partitions, open_partition_read_only, open_read_only,
+    open_read_write,
 };
 use ffs_block::io_engine::VolumeAccess;
 use ffs_block::{ByteBlockDevice, ByteDevice};
@@ -252,6 +253,102 @@ impl SixFormatCliArgs {
             gid,
             backend,
             budget: ffs::ResourceBudget::default(),
+        })
+    }
+
+    pub fn build_read_write_options(
+        &self,
+        kind: FsFormatKind,
+        btrfs_root: Option<BtrfsMountSelection>,
+        btrfs_devices: &[PathBuf],
+        uid: u32,
+        gid: u32,
+    ) -> Result<ReadWriteOpenOptions> {
+        self.validate_format_compatibility(kind)?;
+        if !self.offline_image {
+            bail!(
+                "--offline-image is required when mounting {} images read-write",
+                kind.as_str()
+            );
+        }
+        let partition = self.partition_selector()?;
+        let backend = match kind {
+            FsFormatKind::Ext4 => ReadWriteBackend::Ext4,
+            FsFormatKind::Btrfs => {
+                if !btrfs_devices.is_empty() {
+                    bail!(
+                        "--rw mount via six-format/partition facade only supports single-device Btrfs images (additional --btrfs-device paths require read-only mount)"
+                    );
+                }
+                ReadWriteBackend::Btrfs {
+                    root: btrfs_root.unwrap_or(BtrfsMountSelection::DefaultRoot),
+                }
+            }
+            FsFormatKind::Fat16 | FsFormatKind::Fat32 => ReadWriteBackend::Fat {
+                oem_code_page: FatOemCodePage::Ascii,
+            },
+            FsFormatKind::Ntfs => {
+                if self.recover_logfile {
+                    bail!(
+                        "--recover-logfile is a read-only volatile overlay flag; recover an offline NTFS image first before --rw mount"
+                    );
+                }
+                ReadWriteBackend::Ntfs {
+                    recover_dirty: false,
+                    security_policy: None,
+                }
+            }
+            FsFormatKind::Zfs => {
+                if self.zfs_auto_import
+                    || self.zfs_replay_zil
+                    || self.zfs_snapshot.is_some()
+                    || !self.missing_mirror_members.is_empty()
+                    || !self.missing_raidz_members.is_empty()
+                {
+                    bail!(
+                        "--rw ZFS mount refuses --zfs-auto-import, --zfs-replay-zil, --zfs-snapshot, and degraded missing-member modes"
+                    );
+                }
+                let (Some(pool_guid), Some(label), Some(slot)) =
+                    (self.pool_guid, self.zfs_label, self.zfs_slot)
+                else {
+                    bail!(
+                        "--rw ZFS mount requires explicit --pool-guid, --zfs-label, and --zfs-slot admission"
+                    );
+                };
+                let dataset =
+                    parse_zfs_dataset_components(self.zfs_dataset.as_deref().unwrap_or(""))?;
+                let additional_images = self
+                    .zfs_members
+                    .iter()
+                    .map(|member| ImageSource {
+                        path: member.clone(),
+                        offset: 0,
+                        length: None,
+                    })
+                    .collect();
+                ReadWriteBackend::Zfs(ZfsWriteSelection {
+                    pool_guid,
+                    label,
+                    slot,
+                    dataset,
+                    additional_images,
+                    mount_options: ffs_zfs::ZfsMountWriteOptions {
+                        allow_mode_and_owner_setattr: true,
+                    },
+                })
+            }
+        };
+        Ok(ReadWriteOpenOptions {
+            offline_image: true,
+            allow_write: true,
+            offset: 0,
+            length: None,
+            partition,
+            allow_backup_gpt: self.allow_backup_gpt,
+            uid,
+            gid,
+            backend,
         })
     }
 }
@@ -1606,39 +1703,32 @@ pub fn maybe_route_mount_cmd(
     }
     options.runtime.validate()?;
 
-    if !six.offline_image && !matches!(kind, FsFormatKind::Ext4 | FsFormatKind::Btrfs) {
+    if !six.offline_image
+        && (!matches!(kind, FsFormatKind::Ext4 | FsFormatKind::Btrfs) || options.read_write)
+    {
         bail!(
-            "--offline-image is required when mounting {} images",
-            kind.as_str()
+            "--offline-image is required when mounting {} images{}",
+            kind.as_str(),
+            if options.read_write {
+                " read-write"
+            } else {
+                ""
+            }
         );
     }
-    if options.read_write {
-        if part_entry.is_some() {
-            bail!("--rw mount on a --partition slice is refused; mount read-only or extract slice");
-        }
-        if matches!(kind, FsFormatKind::Zfs) {
-            if six.zfs_auto_import
-                || six.zfs_replay_zil
-                || six.zfs_snapshot.is_some()
-                || !six.missing_mirror_members.is_empty()
-                || !six.missing_raidz_members.is_empty()
-            {
-                bail!(
-                    "--rw ZFS mount refuses --zfs-auto-import, --zfs-replay-zil, --zfs-snapshot, and degraded missing-member modes"
-                );
-            }
-            if six.pool_guid.is_none() || six.zfs_label.is_none() || six.zfs_slot.is_none() {
-                bail!(
-                    "--rw ZFS mount requires explicit --pool-guid, --zfs-label, and --zfs-slot admission"
-                );
-            }
-        }
-        if matches!(kind, FsFormatKind::Ntfs) && six.recover_logfile {
-            bail!(
-                "--recover-logfile is a read-only volatile overlay flag; recover an offline NTFS image first before --rw mount"
-            );
-        }
-    }
+    let uid = nix::unistd::Uid::current().as_raw();
+    let gid = nix::unistd::Gid::current().as_raw();
+    let rw_opts = if options.read_write {
+        Some(six.build_read_write_options(
+            kind,
+            Some(options.btrfs_mount_selection.clone()),
+            &options.btrfs_device_paths,
+            uid,
+            gid,
+        )?)
+    } else {
+        None
+    };
 
     let mountpoint_canon = mountpoint
         .canonicalize()
@@ -1656,6 +1746,16 @@ pub fn maybe_route_mount_cmd(
     }
     if image_path.canonicalize()?.starts_with(&mountpoint_canon) {
         bail!("mountpoint would hide the backing image");
+    }
+    for member in &six.zfs_members {
+        if member.canonicalize()?.starts_with(&mountpoint_canon) {
+            bail!("mountpoint would hide a ZFS member image");
+        }
+    }
+    for extra_dev in &options.btrfs_device_paths {
+        if extra_dev.canonicalize()?.starts_with(&mountpoint_canon) {
+            bail!("mountpoint would hide a Btrfs device image");
+        }
     }
 
     let fuse_opts = ffs_fuse::MountOptions {
@@ -1675,81 +1775,8 @@ pub fn maybe_route_mount_cmd(
         .then(|| sha256_regular_file(image_path))
         .flatten();
 
-    let uid = nix::unistd::Uid::current().as_raw();
-    let gid = nix::unistd::Gid::current().as_raw();
-    let fs_ops: Box<dyn ffs_core::FsOps> = if options.read_write {
-        match kind {
-            FsFormatKind::Fat16 | FsFormatKind::Fat32 => {
-                // Unpartitioned writable FAT16/FAT32 mount.
-                let img = ffs_fat::ImageArgs {
-                    image: image_path.to_path_buf(),
-                    offset: 0,
-                    length: None,
-                    oem_code_page: FatOemCodePage::Ascii,
-                    sidecar: None,
-                };
-                let volume = ffs_fat::reader::replacement::open_volume(&cx, &img, true)?;
-                let fat_fs = ffs_fat::FatFs::new_with_mode(&cx, volume, uid, gid, true)?;
-                Box::new(fat_fs)
-            }
-            FsFormatKind::Ntfs => {
-                let engine = ffs_ntfs::NtfsTransactionEngine::open(
-                    &cx,
-                    image_path,
-                    0,
-                    None,
-                    ffs_ntfs::NtfsWriteOptions {
-                        offline_image: six.offline_image,
-                        allow_write: true,
-                        recover_dirty: false,
-                    },
-                )?;
-                let ntfs_fs = ffs_ntfs::NtfsFs::from_engine(&cx, engine, uid, gid)?;
-                Box::new(ntfs_fs)
-            }
-            FsFormatKind::Zfs => {
-                let pool_guid = six.pool_guid.context("missing --pool-guid")?;
-                let label = six.zfs_label.context("missing --zfs-label")?;
-                let slot = six.zfs_slot.context("missing --zfs-slot")?;
-                let components =
-                    parse_zfs_dataset_components(six.zfs_dataset.as_deref().unwrap_or(""))?;
-                let mut all_paths: Vec<&Path> = Vec::with_capacity(1 + six.zfs_members.len());
-                all_paths.push(image_path);
-                for member in &six.zfs_members {
-                    if member.canonicalize()?.starts_with(&mountpoint_canon) {
-                        bail!("mountpoint would hide a ZFS member image");
-                    }
-                    all_paths.push(member.as_path());
-                }
-                let engine = ffs_zfs::ZfsTransactionEngine::open_files_at(
-                    &cx,
-                    &all_paths,
-                    0,
-                    None,
-                    ffs_zfs::ZfsWriteOptions {
-                        offline_image: six.offline_image,
-                        allow_write: true,
-                        pool_guid,
-                        label,
-                        slot,
-                        reconcile_torn_uberblocks: false,
-                    },
-                )?;
-                let zfs_fs = ffs_zfs::ZfsFs::with_writer_options(
-                    &cx,
-                    engine,
-                    components,
-                    ffs_zfs::ZfsMountWriteOptions {
-                        allow_mode_and_owner_setattr: true,
-                    },
-                )?;
-                Box::new(zfs_fs)
-            }
-            _ => bail!(
-                "--rw mount is not supported for {} (read-only extraction mount only)",
-                kind.as_str()
-            ),
-        }
+    let fs_ops: Box<dyn ffs_core::FsOps> = if let Some(rw_opts) = rw_opts {
+        open_read_write(&cx, image_path, &rw_opts)?.filesystem
     } else {
         let ro_opts = six.build_read_only_options(
             kind,
@@ -1758,8 +1785,7 @@ pub fn maybe_route_mount_cmd(
             uid,
             gid,
         )?;
-        let opened = open_read_only(&cx, image_path, &ro_opts)?;
-        opened.filesystem
+        open_read_only(&cx, image_path, &ro_opts)?.filesystem
     };
 
     let commit_interval = options.commit_interval_secs.map(Duration::from_secs);
@@ -4142,5 +4168,208 @@ mod tests {
             shutdown_at,
         });
         assert_eq!(idle_obs.per_core, Vec::new());
+    }
+
+    #[test]
+    fn build_read_write_options_refuses_unsafe_flag_combinations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let no_offline = SixFormatCliArgs {
+            partition: Some("1".to_owned()),
+            ..SixFormatCliArgs::default()
+        };
+        assert!(
+            no_offline
+                .build_read_write_options(FsFormatKind::Fat16, None, &[], 1000, 1000)
+                .is_err()
+        );
+        assert!(
+            no_offline
+                .build_read_write_options(FsFormatKind::Ext4, None, &[], 1000, 1000)
+                .is_err()
+        );
+
+        let ntfs_recover = SixFormatCliArgs {
+            offline_image: true,
+            recover_logfile: true,
+            ..SixFormatCliArgs::default()
+        };
+        assert!(
+            ntfs_recover
+                .build_read_write_options(FsFormatKind::Ntfs, None, &[], 1000, 1000)
+                .is_err()
+        );
+
+        let zfs_auto = SixFormatCliArgs {
+            offline_image: true,
+            zfs_auto_import: true,
+            pool_guid: Some(42),
+            zfs_label: Some(0),
+            zfs_slot: Some(0),
+            ..SixFormatCliArgs::default()
+        };
+        assert!(
+            zfs_auto
+                .build_read_write_options(FsFormatKind::Zfs, None, &[], 1000, 1000)
+                .is_err()
+        );
+
+        let zfs_missing_root = SixFormatCliArgs {
+            offline_image: true,
+            pool_guid: Some(42),
+            ..SixFormatCliArgs::default()
+        };
+        assert!(
+            zfs_missing_root
+                .build_read_write_options(FsFormatKind::Zfs, None, &[], 1000, 1000)
+                .is_err()
+        );
+
+        let offline_only = SixFormatCliArgs {
+            offline_image: true,
+            ..SixFormatCliArgs::default()
+        };
+        assert!(
+            offline_only
+                .build_read_write_options(
+                    FsFormatKind::Btrfs,
+                    None,
+                    &[dir.path().join("extra.btrfs")],
+                    1000,
+                    1000,
+                )
+                .is_err()
+        );
+    }
+
+    fn build_gpt_with_fat16_and_sentinel(cx: &Cx, dir: &Path) -> (PathBuf, Vec<u8>, usize, usize) {
+        let fat_src = dir.join("part1.fat16");
+        ffs_fat::formatter::create(
+            cx,
+            &ffs_fat::formatter::FormatArgs {
+                image: fat_src.clone(),
+                kind: ffs_fat::formatter::FormatKind::Fat16,
+                size_mib: 8,
+                sectors_per_cluster: None,
+                label: Some("RWPART".to_owned()),
+                serial: Some(0x1234_5678),
+                source_dir: None,
+                sidecar: None,
+            },
+        )
+        .expect("format fat16 partition image");
+        let fat_bytes = fs::read(&fat_src).expect("read fat16 bytes");
+        let first_start_lba = 64_u64;
+        let first_sector_count = u64::try_from(fat_bytes.len() / 512).unwrap();
+        let sentinel_start_lba = first_start_lba + first_sector_count + 8;
+        let sentinel_sector_count = 64_u64;
+        let total_lbas = sentinel_start_lba + sentinel_sector_count + 64;
+        let mut disk = vec![0xA5_u8; usize::try_from(total_lbas * 512).unwrap()];
+        let disk_guid = PartUuid::from_str("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let basic_type = PartUuid::from_str("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7").unwrap();
+        let specs = [
+            SyntheticGptPartitionSpec {
+                type_guid: basic_type,
+                part_uuid: PartUuid::from_str("11111111-2222-3333-4444-555555555501").unwrap(),
+                start_lba: first_start_lba,
+                end_lba_inclusive: first_start_lba + first_sector_count - 1,
+                attributes: 0,
+                label: "RW-FAT16".to_owned(),
+            },
+            SyntheticGptPartitionSpec {
+                type_guid: basic_type,
+                part_uuid: PartUuid::from_str("11111111-2222-3333-4444-555555555502").unwrap(),
+                start_lba: sentinel_start_lba,
+                end_lba_inclusive: sentinel_start_lba + sentinel_sector_count - 1,
+                attributes: 0,
+                label: "SENTINEL".to_owned(),
+            },
+        ];
+        write_gpt_partition_table(&mut disk, disk_guid, &specs).expect("write GPT");
+        let slice_start = usize::try_from(first_start_lba * 512).unwrap();
+        let slice_end = slice_start + fat_bytes.len();
+        disk[slice_start..slice_end].copy_from_slice(&fat_bytes);
+        let gpt_path = dir.join("gpt_rw.img");
+        fs::write(&gpt_path, &disk).expect("write gpt disk");
+        (gpt_path, disk, slice_start, slice_end)
+    }
+
+    #[test]
+    fn partitioned_rw_mount_options_and_gpt_slice_isolation() {
+        let cx = Cx::for_testing();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (gpt_path, raw_before, slice_start, slice_end) =
+            build_gpt_with_fat16_and_sentinel(&cx, dir.path());
+
+        // Open partition 1 read-write via `build_read_write_options` + `open_read_write`,
+        // create + sync a file, and prove every byte outside partition 1 is untouched.
+        let rw_six = SixFormatCliArgs {
+            partition: Some("1".to_owned()),
+            offline_image: true,
+            ..SixFormatCliArgs::default()
+        };
+        let rw_opts = rw_six
+            .build_read_write_options(FsFormatKind::Fat16, None, &[], 1000, 1000)
+            .expect("build partitioned rw options");
+        let opened = open_read_write(&cx, &gpt_path, &rw_opts).expect("open partitioned rw fat16");
+        assert_eq!(opened.format, FsFormatKind::Fat16);
+        let mut scope = RequestScope::empty();
+        let payload = b"partitioned-rw-facade-bytes";
+        let created = opened
+            .filesystem
+            .create(
+                &cx,
+                &mut scope,
+                InodeNumber(1),
+                OsStr::new("HELLO.TXT"),
+                0o644,
+                1000,
+                1000,
+            )
+            .expect("create file in GPT partition 1");
+        let written = opened
+            .filesystem
+            .write(&cx, &mut scope, created.ino, 0, payload)
+            .expect("write payload");
+        assert_eq!(usize::try_from(written).unwrap(), payload.len());
+        opened.sync(&cx).expect("sync partitioned rw fat16");
+        drop(opened);
+
+        let raw_after = fs::read(&gpt_path).expect("read gpt disk after rw");
+        assert_ne!(
+            &raw_after[slice_start..slice_end],
+            &raw_before[slice_start..slice_end],
+            "writes must reach partition 1 on disk"
+        );
+        assert_eq!(
+            &raw_after[..slice_start],
+            &raw_before[..slice_start],
+            "bytes before partition 1 (GPT header/table/gap) must stay bit-for-bit identical"
+        );
+        assert_eq!(
+            &raw_after[slice_end..],
+            &raw_before[slice_end..],
+            "bytes after partition 1 (sentinel partition + backup GPT) must stay bit-for-bit identical"
+        );
+
+        let ro_opts = rw_six
+            .build_read_only_options(FsFormatKind::Fat16, None, &[], 1000, 1000)
+            .expect("build partitioned ro options");
+        let reopened = open_read_only(&cx, &gpt_path, &ro_opts).expect("reopen partitioned ro");
+        let entry = reopened
+            .filesystem
+            .lookup(&cx, &mut scope, InodeNumber(1), OsStr::new("HELLO.TXT"))
+            .expect("lookup written file");
+        let readback = reopened
+            .filesystem
+            .read(
+                &cx,
+                &mut scope,
+                entry.ino,
+                0,
+                u32::try_from(payload.len()).unwrap(),
+            )
+            .expect("readback written file");
+        assert_eq!(readback, payload);
     }
 }

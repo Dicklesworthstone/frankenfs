@@ -847,6 +847,64 @@ fn verify_manifest_native_binding(
     }
 }
 
+fn verify_manifest_member_identities(
+    cx: &Cx,
+    storage_set: &ProtectedStorageSet,
+    filesystem: &str,
+    live_binding: &NativeCommitBinding,
+) -> Result<()> {
+    for (idx, member) in storage_set.members().iter().enumerate() {
+        if member.native_member_id == [0_u8; 16] {
+            continue;
+        }
+        match (filesystem, live_binding) {
+            ("zfs", NativeCommitBinding::Zfs { member_guids, .. }) => {
+                let Some(&actual_guid) = member_guids.get(idx) else {
+                    bail!(
+                        "storage-set manifest member {idx} is missing from live ZFS member GUID list"
+                    );
+                };
+                let mut expected_guid_bytes = [0_u8; 8];
+                expected_guid_bytes.copy_from_slice(&member.native_member_id[..8]);
+                if u64::from_le_bytes(expected_guid_bytes) != actual_guid {
+                    bail!(
+                        "storage-set manifest member {idx} native GUID disagrees with physical ZFS label"
+                    );
+                }
+            }
+            ("btrfs", NativeCommitBinding::Btrfs { fsid, .. }) => {
+                let dev = member
+                    .open_bounded_device(false)
+                    .with_context(|| format!("open bounded btrfs member {idx} slice"))?;
+                let mut sb_bytes = [0_u8; ffs_types::BTRFS_SUPER_INFO_SIZE];
+                let sb_offset = u64::try_from(ffs_types::BTRFS_SUPER_INFO_OFFSET).unwrap_or(65_536);
+                dev.read_exact_at(cx, ByteOffset(sb_offset), &mut sb_bytes)
+                    .with_context(|| format!("read btrfs superblock for member {idx}"))?;
+                ffs_ondisk::btrfs::verify_superblock_checksum(&sb_bytes)
+                    .map_err(|err| anyhow::anyhow!("member {idx} btrfs checksum invalid: {err}"))?;
+                let sb = ffs_ondisk::BtrfsSuperblock::parse_superblock_region(&sb_bytes).map_err(
+                    |err| anyhow::anyhow!("member {idx} btrfs superblock invalid: {err}"),
+                )?;
+                if sb.fsid != *fsid {
+                    bail!(
+                        "storage-set manifest member {idx} btrfs fsid disagrees with primary superblock"
+                    );
+                }
+                let dev_item_end = 0xC9 + ffs_ondisk::btrfs::BTRFS_DEV_ITEM_SIZE;
+                let dev_item = ffs_ondisk::btrfs::parse_dev_item(&sb_bytes[0xC9..dev_item_end])
+                    .map_err(|err| anyhow::anyhow!("member {idx} btrfs dev_item invalid: {err}"))?;
+                if dev_item.uuid != member.native_member_id {
+                    bail!(
+                        "storage-set manifest member {idx} btrfs dev_item UUID disagrees with physical superblock"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 type NativeBindingExtractor =
     Arc<dyn Fn(&Cx) -> ffs_error::Result<NativeCommitBinding> + Send + Sync>;
 
@@ -924,20 +982,7 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
             filesystem,
             &live_binding,
         )?;
-        for (idx, m) in storage_set.members().iter().enumerate() {
-            if m.native_member_id != [0_u8; 16]
-                && let NativeCommitBinding::Zfs { member_guids, .. } = &live_binding
-                && let Some(&actual_guid) = member_guids.get(idx)
-            {
-                let mut expected_guid_bytes = [0_u8; 8];
-                expected_guid_bytes.copy_from_slice(&m.native_member_id[..8]);
-                if u64::from_le_bytes(expected_guid_bytes) != actual_guid {
-                    bail!(
-                        "storage-set manifest member {idx} native GUID disagrees with physical ZFS label"
-                    );
-                }
-            }
-        }
+        verify_manifest_member_identities(cx, &storage_set, filesystem, &live_binding)?;
     }
     storage_set.record_native_commit(&live_binding);
 

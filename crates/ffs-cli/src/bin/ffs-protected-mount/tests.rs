@@ -5006,4 +5006,150 @@ mod bd_tqrnc {
         verify_manifest_native_binding("btrfs", &btrfs_good, "btrfs", &btrfs_bad_devs)
             .expect_err("tampered Btrfs num_devices must fail closed");
     }
+
+    fn write_synthetic_btrfs_member_image(
+        path: &Path,
+        fsid: [u8; 16],
+        devid: u64,
+        dev_uuid: [u8; 16],
+        num_devices: u64,
+    ) {
+        let mut img =
+            vec![0_u8; ffs_types::BTRFS_SUPER_INFO_OFFSET + ffs_types::BTRFS_SUPER_INFO_SIZE];
+        let sb = &mut img[ffs_types::BTRFS_SUPER_INFO_OFFSET..];
+        let sb_offset = u64::try_from(ffs_types::BTRFS_SUPER_INFO_OFFSET).unwrap();
+        sb[0x20..0x30].copy_from_slice(&fsid);
+        sb[0x30..0x38].copy_from_slice(&sb_offset.to_le_bytes());
+        sb[0x40..0x48].copy_from_slice(&ffs_types::BTRFS_MAGIC.to_le_bytes());
+        sb[0x48..0x50].copy_from_slice(&7_u64.to_le_bytes());
+        sb[0x50..0x58].copy_from_slice(&0x0010_0000_u64.to_le_bytes());
+        sb[0x58..0x60].copy_from_slice(&0x0020_0000_u64.to_le_bytes());
+        sb[0x70..0x78].copy_from_slice(&(16 * 1024 * 1024_u64).to_le_bytes());
+        sb[0x78..0x80].copy_from_slice(&4096_u64.to_le_bytes());
+        sb[0x88..0x90].copy_from_slice(&num_devices.to_le_bytes());
+        sb[0x90..0x94].copy_from_slice(&4096_u32.to_le_bytes());
+        sb[0x94..0x98].copy_from_slice(&16_384_u32.to_le_bytes());
+        sb[0x9C..0xA0].copy_from_slice(&4096_u32.to_le_bytes());
+        sb[0xC4..0xC6].copy_from_slice(&ffs_types::BTRFS_CSUM_TYPE_CRC32C.to_le_bytes());
+        let dev_item = &mut sb[0xC9..0xC9 + ffs_ondisk::btrfs::BTRFS_DEV_ITEM_SIZE];
+        dev_item[0..8].copy_from_slice(&devid.to_le_bytes());
+        dev_item[8..16].copy_from_slice(&(16 * 1024 * 1024_u64).to_le_bytes());
+        dev_item[16..24].copy_from_slice(&4096_u64.to_le_bytes());
+        dev_item[66..82].copy_from_slice(&dev_uuid);
+        dev_item[82..98].copy_from_slice(&fsid);
+        let csum = ffs_ondisk::btrfs::btrfs_csum(
+            ffs_types::BTRFS_CSUM_TYPE_CRC32C,
+            &sb[0x20..ffs_types::BTRFS_SUPER_INFO_SIZE],
+        )
+        .expect("crc32c btrfs csum");
+        sb[0..32].copy_from_slice(&csum);
+        std::fs::write(path, img).unwrap();
+    }
+
+    fn open_protected_two_btrfs_members(
+        cx: &Cx,
+        manifest: &Path,
+        live_binding: &NativeCommitBinding,
+        first: (&Path, &Path, [u8; 16]),
+        second: (&Path, &Path, [u8; 16]),
+    ) -> ProtectedStorageSet {
+        use ffs_repair::sidecar::{
+            StorageSetMemberSpec, StorageSetProtectRequest, StorageSetTopology, protect_storage_set,
+        };
+
+        protect_storage_set(
+            cx,
+            &StorageSetProtectRequest {
+                manifest_path: manifest.to_path_buf(),
+                filesystem: "btrfs".to_owned(),
+                topology: StorageSetTopology::BtrfsDevices { num_devices: 2 },
+                view: ProtectedViewIdentity::default(),
+                native_binding: live_binding.clone(),
+                members: vec![
+                    StorageSetMemberSpec {
+                        role: MemberRole::Data,
+                        image_path: first.0.to_path_buf(),
+                        sidecar_path: first.1.to_path_buf(),
+                        native_member_id: first.2,
+                        offset: 0,
+                        length: None,
+                    },
+                    StorageSetMemberSpec {
+                        role: MemberRole::Data,
+                        image_path: second.0.to_path_buf(),
+                        sidecar_path: second.1.to_path_buf(),
+                        native_member_id: second.2,
+                        offset: 0,
+                        length: None,
+                    },
+                ],
+                options: SidecarOptions::default(),
+                signing_key: None,
+            },
+        )
+        .expect("protect 2-device btrfs storage set");
+
+        let paths = vec![
+            (first.0.to_path_buf(), first.1.to_path_buf()),
+            (second.0.to_path_buf(), second.1.to_path_buf()),
+        ];
+        ProtectedStorageSet::open_manifest(cx, manifest, &paths, &StorageSetOpenOptions::default())
+            .expect("open protected 2-device btrfs set")
+    }
+
+    #[test]
+    fn bd_tqrnc_btrfs_member_uuid_verification_accepts_match_and_rejects_mismatch() {
+        let cx = Cx::for_testing();
+        let dir = TempDir::new().unwrap();
+        let primary_fsid = [0x44_u8; 16];
+        let first_uuid = [0x11_u8; 16];
+        let second_uuid = [0x22_u8; 16];
+        let wrong_uuid = [0x99_u8; 16];
+        let first_img = dir.path().join("dev_first.btrfs");
+        let second_img = dir.path().join("dev_second.btrfs");
+        write_synthetic_btrfs_member_image(&first_img, primary_fsid, 1, first_uuid, 2);
+        write_synthetic_btrfs_member_image(&second_img, primary_fsid, 2, second_uuid, 2);
+
+        let live_binding = NativeCommitBinding::Btrfs {
+            fsid: primary_fsid,
+            generation: 7,
+            root_bytenr: 0x0010_0000,
+            chunk_root_bytenr: 0x0020_0000,
+            log_root: 0,
+            num_devices: 2,
+        };
+        let good_set = open_protected_two_btrfs_members(
+            &cx,
+            &dir.path().join("good.ffsrqset"),
+            &live_binding,
+            (&first_img, &dir.path().join("dev_first.ffsrq"), first_uuid),
+            (
+                &second_img,
+                &dir.path().join("dev_second.ffsrq"),
+                second_uuid,
+            ),
+        );
+        verify_manifest_member_identities(&cx, &good_set, "btrfs", &live_binding)
+            .expect("matching Btrfs dev_item UUIDs must pass");
+        drop(good_set);
+
+        let bad_set = open_protected_two_btrfs_members(
+            &cx,
+            &dir.path().join("bad.ffsrqset"),
+            &live_binding,
+            (
+                &first_img,
+                &dir.path().join("dev_first_bad.ffsrq"),
+                first_uuid,
+            ),
+            (
+                &second_img,
+                &dir.path().join("dev_second_bad.ffsrq"),
+                wrong_uuid,
+            ),
+        );
+        let err = verify_manifest_member_identities(&cx, &bad_set, "btrfs", &live_binding)
+            .expect_err("mismatched Btrfs dev_item UUID must fail closed");
+        assert!(err.to_string().contains("dev_item UUID disagrees"));
+    }
 }
