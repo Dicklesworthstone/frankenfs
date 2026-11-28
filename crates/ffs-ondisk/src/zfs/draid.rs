@@ -59,7 +59,10 @@ impl DraidConfig {
         if groupwidth > ndisks {
             return Err(invalid("dRAID groupwidth exceeds non-spare disk count"));
         }
-        if !(groupwidth * ngroups).is_multiple_of(ndisks) {
+        if groupwidth
+            .checked_mul(ngroups)
+            .is_none_or(|columns| !columns.is_multiple_of(ndisks))
+        {
             return Err(invalid(
                 "dRAID groupwidth * ngroups must be divisible by ndisks",
             ));

@@ -1,13 +1,12 @@
 //! Offline image protection without writing parity into filesystem space.
 
+#[path = "ffs-image-repair/zfs.rs"]
+mod zfs;
+
 use clap::{Parser, Subcommand};
 use ffs_error::{FfsError, Result};
 use ffs_ondisk::fat::{FatGeometry, FatKind};
 use ffs_ondisk::ntfs::NtfsGeometry;
-use ffs_ondisk::zfs::{
-    LABEL_CONFIG_BYTES, LABEL_CONFIG_OFFSET, UBERBLOCK_RING_BYTES, UBERBLOCK_RING_OFFSET,
-    Uberblock, label_offsets, nvlist::NvList, uberblock_bytes, verify_label_checksum,
-};
 use ffs_ondisk::{BtrfsSuperblock, Ext4Superblock};
 use ffs_repair::por::PorKey;
 use ffs_repair::sidecar::live::{
@@ -200,18 +199,6 @@ struct ExtractedNativeSet {
     topology_hint: Option<StorageSetTopology>,
 }
 
-struct ZfsPoolLabelMeta {
-    pool_guid: u64,
-    top_guid: u64,
-    version: u64,
-    label_txg: u64,
-    ashift: u8,
-    asize: u64,
-    vdev_children: u64,
-    required_children: usize,
-    vdev_type: Option<String>,
-}
-
 fn checked_slice_len(file_len: u64, offset: u64, length: Option<u64>) -> Result<u64> {
     let available = file_len
         .checked_sub(offset)
@@ -244,229 +231,6 @@ fn read_spec_range(spec: &StorageSetMemberSpec, rel_offset: u64, out: &mut [u8])
     file.seek(SeekFrom::Start(abs_offset))?;
     file.read_exact(out)?;
     Ok(slice_len)
-}
-
-#[allow(clippy::too_many_lines)]
-fn extract_zfs_native_binding(
-    specs: &mut [StorageSetMemberSpec],
-) -> Result<Option<ExtractedNativeSet>> {
-    let mut pending_member_guids: Vec<(usize, u64)> = Vec::new();
-    let mut seen_guids = BTreeSet::new();
-    let mut first_cfg: Option<ZfsPoolLabelMeta> = None;
-    let mut best_ub: Option<(usize, Uberblock)> = None;
-    let mut config_buf = vec![0_u8; LABEL_CONFIG_BYTES];
-    let mut ring_buf = vec![0_u8; UBERBLOCK_RING_BYTES];
-
-    for (idx, spec) in specs.iter().enumerate() {
-        if spec.role != MemberRole::Data {
-            continue;
-        }
-        let mut file = File::open(&spec.image_path)?;
-        let file_len = file.metadata()?.len();
-        let slice_len = match checked_slice_len(file_len, spec.offset, spec.length) {
-            Ok(len) => len,
-            Err(err) if first_cfg.is_some() => return Err(err),
-            Err(_) => return Ok(None),
-        };
-        let Ok(offsets) = label_offsets(slice_len) else {
-            if first_cfg.is_some() {
-                return Err(FfsError::Format(format!(
-                    "ZFS member {idx} slice ({slice_len} bytes) is too small for vdev labels"
-                )));
-            }
-            return Ok(None);
-        };
-        let mut leaf_guid: Option<u64> = None;
-        let mut leaf_pool_guid: Option<u64> = None;
-        let mut leaf_slot_bytes: Option<usize> = None;
-        // Pass 1: discover a checksum-valid label config (copies 0..4) to get
-        // member identity and ashift/slot geometry.
-        for label_offset in offsets {
-            let config_offset = label_offset + LABEL_CONFIG_OFFSET;
-            let Some(abs_config_offset) = spec.offset.checked_add(config_offset) else {
-                continue;
-            };
-            file.seek(SeekFrom::Start(abs_config_offset))?;
-            if file.read_exact(&mut config_buf).is_err() {
-                continue;
-            }
-            if verify_label_checksum(&config_buf, config_offset).is_err() {
-                continue;
-            }
-            let Ok(config) = NvList::parse(&config_buf[..config_buf.len() - 40]) else {
-                continue;
-            };
-            let Some(tree) = config.list("vdev_tree") else {
-                continue;
-            };
-            let Some(ashift_u64) = tree.unsigned("ashift") else {
-                continue;
-            };
-            let Ok(ashift) = u8::try_from(ashift_u64) else {
-                continue;
-            };
-            let Ok(slot_bytes) = uberblock_bytes(ashift) else {
-                continue;
-            };
-            let member_guid = config.unsigned("guid").unwrap_or(0);
-            let label_pool_guid = config.unsigned("pool_guid").unwrap_or(0);
-            if label_pool_guid == 0 {
-                continue;
-            }
-            leaf_guid = Some(member_guid);
-            leaf_pool_guid = Some(label_pool_guid);
-            leaf_slot_bytes = Some(slot_bytes);
-            if first_cfg.is_none() {
-                let top_guid = config.unsigned("top_guid").unwrap_or(0);
-                let version = config.unsigned("version").unwrap_or(0);
-                let label_txg = config.unsigned("txg").unwrap_or(0);
-                let vdev_children = config.unsigned("vdev_children").unwrap_or(1);
-                let required_children = match tree.fields.get("children") {
-                    Some(ffs_ondisk::zfs::nvlist::Value::Lists(items)) => items.len(),
-                    _ => 1,
-                };
-                let vdev_type = tree.text("type").map(str::to_owned);
-                let asize = tree.unsigned("asize").unwrap_or(0);
-                first_cfg = Some(ZfsPoolLabelMeta {
-                    pool_guid: label_pool_guid,
-                    top_guid,
-                    version,
-                    label_txg,
-                    ashift,
-                    asize,
-                    vdev_children,
-                    required_children,
-                    vdev_type,
-                });
-            }
-            break;
-        }
-        let (Some(m_guid), Some(slot_bytes)) = (leaf_guid, leaf_slot_bytes) else {
-            if first_cfg.is_some() {
-                return Err(FfsError::Format(format!(
-                    "ZFS member {idx} has no checksum-valid vdev label"
-                )));
-            }
-            return Ok(None);
-        };
-        if let (Some(expected), Some(actual_pool_guid)) = (&first_cfg, leaf_pool_guid)
-            && expected.pool_guid != actual_pool_guid
-        {
-            return Err(FfsError::Format(format!(
-                "ZFS member {idx} belongs to pool_guid {actual_pool_guid:#x}, expected {:#x}",
-                expected.pool_guid
-            )));
-        }
-        if m_guid != 0 && !seen_guids.insert(m_guid) {
-            return Err(FfsError::Format(format!(
-                "duplicate ZFS member GUID {m_guid:#x} in storage set"
-            )));
-        }
-        // Pass 2: scan ALL 4 uberblock rings using the verified slot geometry;
-        // an uberblock ring stays readable even when its adjacent config copy is torn.
-        for label_offset in offsets {
-            let ring_offset = label_offset + UBERBLOCK_RING_OFFSET;
-            let Some(abs_ring_offset) = spec.offset.checked_add(ring_offset) else {
-                continue;
-            };
-            file.seek(SeekFrom::Start(abs_ring_offset))?;
-            if file.read_exact(&mut ring_buf).is_err() {
-                continue;
-            }
-            let slots = UBERBLOCK_RING_BYTES / slot_bytes;
-            for slot in 0..slots {
-                let start = slot * slot_bytes;
-                let slot_offset = ring_offset + u64::try_from(start).unwrap_or(u64::MAX);
-                if let Ok(ub) = Uberblock::parse(&ring_buf[start..start + slot_bytes], slot_offset)
-                {
-                    if ub.txg == 0 {
-                        continue;
-                    }
-                    let better = best_ub
-                        .as_ref()
-                        .is_none_or(|(_, cur)| (ub.txg, ub.timestamp) > (cur.txg, cur.timestamp));
-                    if better {
-                        best_ub = Some((slot, ub));
-                    }
-                }
-            }
-        }
-        pending_member_guids.push((idx, m_guid));
-    }
-
-    let (
-        Some(ZfsPoolLabelMeta {
-            pool_guid,
-            top_guid,
-            version,
-            label_txg,
-            ashift,
-            asize,
-            vdev_children,
-            required_children,
-            vdev_type,
-        }),
-        Some((slot, ub)),
-    ) = (first_cfg, best_ub)
-    else {
-        return Ok(None);
-    };
-
-    // Commit per-member native GUIDs only after the entire storage set validates.
-    let mut member_guids = Vec::with_capacity(pending_member_guids.len());
-    for (idx, m_guid) in pending_member_guids {
-        if m_guid != 0 {
-            specs[idx].native_member_id[..8].copy_from_slice(&m_guid.to_le_bytes());
-        }
-        member_guids.push(m_guid);
-    }
-
-    let data_count = member_guids.len();
-    let has_non_data = specs.len() != data_count;
-    let is_group_vdev = matches!(vdev_type.as_deref(), Some("mirror" | "raidz" | "draid"));
-    let topology_hint = if !has_non_data
-        && data_count == 1
-        && vdev_children <= 1
-        && required_children <= 1
-        && !is_group_vdev
-    {
-        Some(StorageSetTopology::ZfsSingleLeaf)
-    } else if !has_non_data
-        && vdev_children <= 1
-        && vdev_type.as_deref() == Some("mirror")
-        && data_count >= 2
-        && data_count >= required_children
-    {
-        u8::try_from(data_count)
-            .ok()
-            .map(|width| StorageSetTopology::ZfsMirror { width })
-    } else {
-        Some(StorageSetTopology::ZfsMultiMemberReadOnly {
-            vdev_children: u32::try_from(vdev_children).unwrap_or(u32::MAX),
-            member_count: u32::try_from(specs.len()).unwrap_or(u32::MAX),
-        })
-    };
-
-    let root_bp_blake3 = *blake3::hash(format!("{:?}", ub.root).as_bytes()).as_bytes();
-    let published_slot = u32::try_from(slot).unwrap_or(u32::MAX);
-    Ok(Some(ExtractedNativeSet {
-        binding: NativeCommitBinding::Zfs {
-            pool_guid,
-            top_guid,
-            member_guids,
-            guid_sum: ub.guid_sum,
-            version,
-            ashift,
-            asize,
-            label_txg,
-            committed_txg: ub.txg,
-            published_slot,
-            root_bp_blake3,
-            generation: ub.txg,
-            operation_digest: [0_u8; 32],
-        },
-        topology_hint,
-    }))
 }
 
 fn extract_btrfs_native_binding(
@@ -756,7 +520,7 @@ fn extract_native_binding_for_set(
                 topology_hint: None,
             }))
         }
-        "zfs" => extract_zfs_native_binding(specs),
+        "zfs" => zfs::extract(specs),
         _ => Ok(None),
     }
 }
