@@ -33,9 +33,10 @@ use ffs_ondisk::zfs_zap::{
 
 use crate::crypto::ZfsNonceGenerator;
 use crate::reader::dmu::Objects;
+use crate::reader::dmu::properties::PropertyValue;
 use crate::reader::pool::vdev::{PoolTopology, VdevHealth};
 
-use super::{checkpoint, corrupt, parse_err, unsupported};
+use super::{ZfsDataChecksum, checkpoint, corrupt, parse_err, unsupported};
 
 pub(super) const DMU_OT_OBJECT_ARRAY: u8 = 2;
 pub(super) const DMU_OT_PACKED_NVLIST: u8 = 3;
@@ -55,6 +56,85 @@ pub(super) const SPACE_MAP_BLOCK_BYTES: usize = 4096;
 pub(super) const BPOBJ_MAX_BLOCK_BYTES: usize = 131_072;
 pub(super) const FATZAP_BLOCK_BYTES: usize = 16_384;
 const MAX_RANGES_PER_METASLAB: usize = 262_144;
+
+/// Resolve the already inherited/received DSL property to an admitted data
+/// checksum. The property reader owns source precedence for both ZPL and ZVOL.
+pub(super) fn dataset_checksum(value: Option<&PropertyValue>) -> Result<u8> {
+    match value {
+        Some(PropertyValue::Number(1 | 7)) => Ok(7),
+        Some(PropertyValue::Number(value @ (6 | 8 | 11))) => Ok(*value as u8),
+        Some(PropertyValue::Number(value)) => Err(unsupported(format!(
+            "effective ZFS checksum selector {value} is outside the native writer profile"
+        ))),
+        _ => Err(corrupt(
+            "missing or invalid effective ZFS checksum property",
+        )),
+    }
+}
+
+/// Apply native per-object overrides without pinning an inherited choice in the
+/// dnode. Existing SHA256 overrides remain an integrity requirement even when
+/// the caller requests a different algorithm.
+pub(super) fn data_checksum(
+    dataset: u8,
+    requested: ZfsDataChecksum,
+    node: Option<&Dnode>,
+) -> Result<u8> {
+    let native = node.map_or(0, Dnode::checksum_type);
+    let inherited = match native {
+        0 => dataset,
+        1 => ZfsDataChecksum::Fletcher4.code(),
+        6 | 7 => native,
+        // Native dnode overrides contain only legacy checksum selectors;
+        // SHA512/256 is selected through the dataset property instead.
+        8 => return Ok(native),
+        _ => {
+            return Err(unsupported(format!(
+                "native dnode checksum selector {native} is outside the writer profile"
+            )));
+        }
+    };
+    Ok(if requested == ZfsDataChecksum::Inherit {
+        inherited
+    } else {
+        requested.code()
+    })
+}
+
+/// Check SHA512 capability and existing dataset ownership before staging any
+/// writes. Actual new block births acquire ownership during TXG finalization.
+pub(super) fn admit_sha512_feature(
+    cx: &Cx,
+    mos: &mut Objects,
+    head_object: u64,
+    head: &Dnode,
+    existing_use: bool,
+) -> Result<()> {
+    let owner = if head.object_type() == super::dsl_ops::DMU_OTN_ZAP_METADATA {
+        zap_optional_u64(&mos.zap_values(cx, head_object)?, b"org.illumos:sha512")?
+    } else {
+        None
+    };
+    if owner.is_some_and(|value| value != 0) || (existing_use && owner.is_none()) {
+        return Err(unsupported(
+            "existing native SHA512 blocks require valid dataset feature ownership",
+        ));
+    }
+    let directory = mos.zap_values(cx, 1)?;
+    let features_object = zap_required_u64(&directory, b"features_for_read")?;
+    let features = mos.zap_values(cx, features_object)?;
+    for feature in [
+        b"org.illumos:sha512".as_slice(),
+        b"com.delphix:extensible_dataset".as_slice(),
+    ] {
+        if zap_optional_u64(&features, feature)?.is_none_or(|count| owner.is_some() && count == 0) {
+            return Err(unsupported(
+                "native SHA512 writes require enabled features and valid existing ownership counts",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Persistence barrier bucket for a physical block write inside a TXG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

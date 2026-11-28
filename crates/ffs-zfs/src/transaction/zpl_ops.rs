@@ -28,12 +28,12 @@ use super::dmu_cow::{
     DMU_OT_DIRECTORY_CONTENTS, DMU_OT_PLAIN_FILE_CONTENTS, DMU_OT_SA, DMU_OT_ZNODE,
     DatasetCompression, DatasetFeatureUsage, DatasetWriteCrypto, DnodeCowOutput, DnodeCowSpec,
     MosFeatureState, OwnerQuotaLimits, PoolSpaceAllocator, QuotaDelta, SpaceDelta,
-    StagedBlockWrite, WriteBucket, allocate_object_id, allocated_leaf_blocks_in_range,
-    apply_objectset_quota_deltas, collect_non_hole_bps_from, cow_update_dnode_with_crypto,
-    encode_zap_blocks_for_dnode, enqueue_into_dataset_deadlist, load_owner_quota_limits,
-    objectset_user_accounting_flags, put_dnode_in_table, read_staged_or_committed_dnode,
-    remove_dnode_from_table, write_dataset_block, write_dataset_objset_block, zap_optional_u64,
-    zap_required_u64,
+    StagedBlockWrite, WriteBucket, admit_sha512_feature, allocate_object_id,
+    allocated_leaf_blocks_in_range, apply_objectset_quota_deltas, collect_non_hole_bps_from,
+    cow_update_dnode_with_crypto, data_checksum, dataset_checksum, encode_zap_blocks_for_dnode,
+    enqueue_into_dataset_deadlist, load_owner_quota_limits, objectset_user_accounting_flags,
+    put_dnode_in_table, read_staged_or_committed_dnode, remove_dnode_from_table,
+    write_dataset_block, write_dataset_objset_block, zap_optional_u64, zap_required_u64,
 };
 use super::dsl_ops::{DMU_OTN_ZAP_METADATA, stage_activate_dataset_features};
 use super::{checkpoint, corrupt, parse_err, unsupported};
@@ -202,7 +202,7 @@ fn clear_setid_bits_for_nonroot(mode: u64) -> u64 {
 /// Checksum selection for newly written DMU data blocks (`ZIO_CHECKSUM_*`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub enum ZfsDataChecksum {
-    /// Resolve the native dnode override and effective dataset property for ZPL writes.
+    /// Resolve the native dnode override and effective dataset property for ZPL/ZVOL writes.
     Inherit,
     #[default]
     Fletcher4,
@@ -472,26 +472,7 @@ struct DatasetContext {
 
 impl DatasetContext {
     fn data_checksum(&self, requested: ZfsDataChecksum, node: Option<&Dnode>) -> Result<u8> {
-        let native = node.map_or(0, Dnode::checksum_type);
-        let inherited = match native {
-            0 => self.checksum,
-            1 => ZfsDataChecksum::Fletcher4.code(),
-            6 | 7 => native,
-            // Explicit SHA256 retains its integrity policy on every data rewrite.
-            // Native dnode overrides contain only legacy checksum selectors;
-            // SHA512/256 is selected through the dataset property instead.
-            8 => return Ok(native),
-            _ => {
-                return Err(unsupported(format!(
-                    "native ZPL dnode checksum selector {native} is outside the writer profile"
-                )));
-            }
-        };
-        Ok(if requested == ZfsDataChecksum::Inherit {
-            inherited
-        } else {
-            requested.code()
-        })
+        data_checksum(self.checksum, requested, node)
     }
 }
 
@@ -509,39 +490,6 @@ fn validate_component(name: &[u8], utf8_only: bool) -> Result<()> {
         return Err(FfsError::Format(
             "non-UTF8 directory entry name on utf8only ZPL dataset".into(),
         ));
-    }
-    Ok(())
-}
-
-fn admit_sha512_feature(
-    cx: &Cx,
-    mos: &mut Objects,
-    head_object: u64,
-    head: &Dnode,
-    existing_use: bool,
-) -> Result<()> {
-    let owner = if head.object_type() == DMU_OTN_ZAP_METADATA {
-        zap_optional_u64(&mos.zap_values(cx, head_object)?, b"org.illumos:sha512")?
-    } else {
-        None
-    };
-    if owner.is_some_and(|value| value != 0) || (existing_use && owner.is_none()) {
-        return Err(unsupported(
-            "existing native SHA512 blocks require valid dataset feature ownership",
-        ));
-    }
-    let directory = mos.zap_values(cx, 1)?;
-    let features_object = zap_required_u64(&directory, b"features_for_read")?;
-    let features = mos.zap_values(cx, features_object)?;
-    for feature in [
-        b"org.illumos:sha512".as_slice(),
-        b"com.delphix:extensible_dataset".as_slice(),
-    ] {
-        if zap_optional_u64(&features, feature)?.is_none_or(|count| owner.is_some() && count == 0) {
-            return Err(unsupported(
-                "native SHA512 writes require enabled features and valid existing ownership counts",
-            ));
-        }
     }
     Ok(())
 }
@@ -686,24 +634,12 @@ fn open_head_dataset_context(
             ));
         }
     };
-    let checksum = match properties
-        .values
-        .get(3)
-        .and_then(|property| property.value.as_ref())
-    {
-        Some(PropertyValue::Number(1 | 7)) => 7,
-        Some(PropertyValue::Number(value @ (6 | 8 | 11))) => *value as u8,
-        Some(PropertyValue::Number(value)) => {
-            return Err(unsupported(format!(
-                "effective ZFS checksum selector {value} is outside the native writer profile"
-            )));
-        }
-        _ => {
-            return Err(corrupt(
-                "missing or invalid effective ZFS checksum property",
-            ));
-        }
-    };
+    let checksum = dataset_checksum(
+        properties
+            .values
+            .get(3)
+            .and_then(|property| property.value.as_ref()),
+    )?;
     if checksum == 11 || old_os_bp.checksum_type() == 11 {
         // Finalization also rewrites the object-set root with its old algorithm,
         // even when a caller requests Fletcher4 or changes only metadata.
