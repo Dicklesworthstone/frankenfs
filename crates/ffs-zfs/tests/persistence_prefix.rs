@@ -583,6 +583,7 @@ fn make_dnode(
     .expect("encode dnode")
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn build_sa_registry_objects(
     arena: &mut RawArena,
     birth: u64,

@@ -734,8 +734,8 @@ fn pool_trim_routes_only_to_the_allocators_vdev_when_devices_are_shuffled() {
     let (report, _) = engine.trim_pool(&cx, 256, true).into_result().unwrap();
     assert!(report.completed);
     assert_eq!(report.supported_members, 1);
-    assert!(!devices[0].discarded_ranges().is_empty());
-    assert!(devices[1].discarded_ranges().is_empty());
+    assert_ne!(devices[0].discarded_ranges(), [] as [(u64, u64); 0]);
+    assert_eq!(devices[1].discarded_ranges(), [] as [(u64, u64); 0]);
     let mut observed = vec![0; canary.len()];
     devices[1]
         .read_exact_at(&cx, ByteOffset(canary_at), &mut observed)
@@ -770,7 +770,7 @@ fn pool_trim_refuses_draid_and_uncertain_writers_before_discard() {
         .collect();
     assert!(engine.trim_pool(&cx, 256, true).is_not_committed());
     for (index, device) in devices.iter().enumerate() {
-        assert!(device.discarded_ranges().is_empty());
+        assert_eq!(device.discarded_ranges(), [] as [(u64, u64); 0]);
         assert_eq!(device.inner.durable_snapshot(), before[index]);
         assert_eq!(device.inner.write_calls(), writes[index]);
     }
@@ -822,7 +822,7 @@ fn pool_trim_refuses_draid_and_uncertain_writers_before_discard() {
     let durable = plain[0].inner.durable_snapshot();
     let writes = plain[0].inner.write_calls();
     assert!(engine.trim_pool(&cx, 256, true).is_not_committed());
-    assert!(plain[0].discarded_ranges().is_empty());
+    assert_eq!(plain[0].discarded_ranges(), [] as [(u64, u64); 0]);
     assert_eq!(plain[0].inner.write_calls(), writes);
     assert_eq!(plain[0].inner.durable_snapshot(), durable);
 }
@@ -905,7 +905,7 @@ fn pool_trim_cancellation_retry_preserves_checkpoint_owned_data() {
     cancelled.cancel_with(asupersync::types::CancelKind::User, Some("before TRIM"));
     assert!(engine.trim_pool(&cancelled, 256, true).is_not_committed());
     assert!(engine.trim_pool(&cx, 0, true).is_not_committed());
-    assert!(devices[0].discarded_ranges().is_empty());
+    assert_eq!(devices[0].discarded_ranges(), [] as [(u64, u64); 0]);
 
     engine.with_fault_hook(|event| {
         if matches!(event.stage, ZfsPersistenceStage::MosSpaceMapWrite { .. }) {
@@ -917,7 +917,7 @@ fn pool_trim_cancellation_retry_preserves_checkpoint_owned_data() {
         engine.trim_pool(&cx, 256, true),
         ZfsTxOutcome::NotCommitted(FfsError::Cancelled)
     ));
-    assert!(!devices[0].discarded_ranges().is_empty());
+    assert_ne!(devices[0].discarded_ranges(), [] as [(u64, u64); 0]);
     assert_eq!(engine.committed_slot(), before_slot);
     assert_eq!(devices[0].inner.state.lock().unwrap().protection_depth, 0);
     engine.clear_fault_hook();
@@ -2256,7 +2256,7 @@ fn scan_inventory_heals_snapshot_only_payloads_after_live_rewrite() {
             .unwrap();
         let node = native_zpl_file_slot(&cx, &engine, &devices[0], &dataset, file).unwrap();
         let historical = native_plain_leaf_pointers(&devices[0], &node);
-        assert!(!historical.is_empty());
+        assert_ne!(historical, [] as [ffs_ondisk::zfs::BlockPointer; 0]);
         engine
             .create_snapshot(&cx, &dataset, b"retained", timestamp)
             .into_result()
@@ -2643,8 +2643,8 @@ fn scan_inventory_metadata_io_cancel_and_corruption_never_publish_partial_comple
                 engine.scrub_start(&cx, ZfsScanLimits::default())
             };
             match (failure, outcome) {
-                (1, ZfsTxOutcome::NotCommitted(FfsError::Cancelled)) => {}
-                (0 | 2, ZfsTxOutcome::NotCommitted(_)) => {}
+                (1, ZfsTxOutcome::NotCommitted(FfsError::Cancelled))
+                | (0 | 2, ZfsTxOutcome::NotCommitted(_)) => {}
                 (_, outcome) => panic!(
                     "incomplete metadata inventory must fail before scan publication: {outcome:?}"
                 ),

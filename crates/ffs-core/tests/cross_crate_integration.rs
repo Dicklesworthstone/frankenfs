@@ -993,16 +993,15 @@ mod native_repair_crash_cuts_and_healing {
             }
             let rejected =
                 FaultInjectingMemDevice::new(changed.clone(), block_size as u32, &storage);
-            let error = match OpenFs::from_devices(
+            let Err(error) = OpenFs::from_devices(
                 cx,
                 Box::new(rejected.clone()),
                 &native_active_options(false),
                 VolumeAccess::ReadWrite,
                 None,
                 Vec::new(),
-            ) {
-                Ok(_) => panic!("{cut_name} {case} intent admitted native recovery"),
-                Err(error) => error,
+            ) else {
+                panic!("{cut_name} {case} intent admitted native recovery");
             };
             assert!(
                 matches!(
