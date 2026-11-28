@@ -2711,15 +2711,14 @@ fn admit_dirty_recovery_state(
             source_roots.push(native_source_group_root(id, tail, &observed)?);
             let (_, _, used) = validation_sizes(id, tail)?;
             for (offset, (old, new)) in table[VALIDATION_HEADER_BYTES..used]
-                .chunks_exact(32)
-                .zip(observed[VALIDATION_HEADER_BYTES..used].chunks_exact(32))
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(observed[VALIDATION_HEADER_BYTES..used].as_chunks::<32>().0)
                 .enumerate()
             {
                 if old != new {
-                    intended.insert(
-                        BlockNumber(tail.group_start.0 + offset as u64),
-                        new.try_into().expect("digest chunk"),
-                    );
+                    intended.insert(BlockNumber(tail.group_start.0 + offset as u64), *new);
                     dirty_groups[index] = true;
                 }
             }
