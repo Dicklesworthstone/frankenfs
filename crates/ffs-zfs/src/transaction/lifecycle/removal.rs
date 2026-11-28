@@ -3,7 +3,12 @@
 use std::collections::BTreeSet;
 
 use super::super::ZfsStorageIdentity;
-use super::*;
+use super::{
+    AllocClass, BlockPointer, Cx, DATA_OFFSET, DMU_OT_BPOBJ, DMU_OT_BPOBJ_HDR, DMU_OT_DSL_DATASET,
+    DNODE_BLOCK_BYTES, DNODE_BYTES, Dnode, Endian, LABEL_CONFIG_BYTES, NvList, ObjectSet, Result,
+    Value, ZfsTopologyKind, ZfsTransactionEngine, checkpoint, corrupt, label_offsets, parse_err,
+    unsupported, zap_optional_u64,
+};
 use crate::reader::dmu::Objects;
 use crate::reader::pool::vdev::{PoolTopology, TopVdevKind, VdevHealth};
 use ffs_ondisk::zfs_dmu::{
@@ -106,12 +111,11 @@ impl EmptyRemovalPlan {
                 "empty-vdev removal requires a pool without auxiliary devices",
             ));
         }
-        let tops = match config
+        let Some(Value::Lists(tops)) = config
             .list("vdev_tree")
             .and_then(|root| root.fields.get("children"))
-        {
-            Some(Value::Lists(tops)) => tops,
-            _ => return Err(corrupt("vdev removal requires native top-level children")),
+        else {
+            return Err(corrupt("vdev removal requires native top-level children"));
         };
         let source_index =
             usize::try_from(source).map_err(|_| corrupt("source vdev ID overflow"))?;

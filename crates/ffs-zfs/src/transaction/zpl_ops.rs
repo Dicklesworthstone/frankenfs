@@ -3246,13 +3246,7 @@ pub(super) fn stage_zpl_mutation(
             if (rebuild_trivial_acl && ds_ctx.acl_mode != AclMode::Discard)
                 || (owner_changed && !rebuild_trivial_acl)
             {
-                if loaded.dnode.bonus_type() != DMU_OT_SA {
-                    if rebuild_trivial_acl {
-                        return Err(unsupported(
-                            "non-discard native ACL chmod requires an SA object",
-                        ));
-                    }
-                } else {
+                if loaded.dnode.bonus_type() == DMU_OT_SA {
                     let registry = ds_ctx
                         .sa_registry
                         .as_ref()
@@ -3301,6 +3295,10 @@ pub(super) fn stage_zpl_mutation(
                             "native ACL update requires complete SA ACL attributes",
                         ));
                     }
+                } else if rebuild_trivial_acl {
+                    return Err(unsupported(
+                        "non-discard native ACL chmod requires an SA object",
+                    ));
                 }
             }
             if let Some(atime) = attrs.atime {

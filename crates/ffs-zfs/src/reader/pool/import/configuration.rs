@@ -267,7 +267,7 @@ impl Pool {
                 .filter_map(|(index, guid)| group.member_guids.contains(guid).then_some(index))
                 .collect();
             let supplied_guids: Vec<_> = indices.iter().map(|&index| identities[index]).collect();
-            let mut owner = Pool::from_wide_leaves(
+            let mut owner = Self::from_wide_leaves(
                 indices
                     .iter()
                     .map(|&index| self.members[index].clone())

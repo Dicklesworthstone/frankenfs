@@ -731,12 +731,10 @@ impl ZfsTransactionEngine {
         let mut selected_ub_from_scan: Option<(usize, usize, Uberblock, Endian, Option<u64>)> =
             None;
         for (m_idx, member) in members.iter().enumerate() {
-            for l_idx in 0..4 {
+            for (l_idx, &label_offset) in label_offsets_per_member[m_idx].iter().enumerate() {
                 checkpoint(cx)?;
                 for s_idx in 0..slots_per_label {
-                    let off = label_offsets_per_member[m_idx][l_idx]
-                        + UBERBLOCK_RING_OFFSET
-                        + (s_idx * slot_bytes) as u64;
+                    let off = label_offset + UBERBLOCK_RING_OFFSET + (s_idx * slot_bytes) as u64;
                     let raw = member.read_raw(cx, off, slot_bytes)?;
                     let Ok(ub) = Uberblock::parse(&raw, off) else {
                         continue;
@@ -1050,8 +1048,16 @@ impl ZfsTransactionEngine {
             // Pre-encode the selected UB at every destination as well, so all
             // deterministic encoding errors precede the first physical write.
             let default_sw = if version == 5000 { 5000 } else { version };
-            let mut recovery_uberblock = current_uberblock.clone();
-            recovery_uberblock.order = *expected_order;
+            let recovery_uberblock = Uberblock {
+                order: *expected_order,
+                version: current_uberblock.version,
+                txg: current_uberblock.txg,
+                guid_sum: current_uberblock.guid_sum,
+                timestamp: current_uberblock.timestamp,
+                root: current_uberblock.root.clone(),
+                checkpoint_txg: current_uberblock.checkpoint_txg,
+                raidz_reflow_info: current_uberblock.raidz_reflow_info,
+            };
             let mut encoded_uberblocks = Vec::with_capacity(members.len());
             for offsets in &label_offsets_per_member {
                 checkpoint(cx)?;
@@ -1074,7 +1080,7 @@ impl ZfsTransactionEngine {
             }
 
             let mut protection = pool.defer_protection(cx)?;
-            for wave in 0..2 {
+            for wave in [0_usize, 1] {
                 for (m_idx, member) in members.iter().enumerate() {
                     for l_idx in recovery_waves[m_idx][wave] {
                         checkpoint(cx)?;

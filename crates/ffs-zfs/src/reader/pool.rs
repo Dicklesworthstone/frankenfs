@@ -27,9 +27,9 @@ const MAX_MEMBERS: usize = 8;
 const MAX_WIDE_MEMBERS: usize = 255;
 
 #[derive(Clone)]
-pub(crate) struct ImportedConfiguration {
-    pub(crate) labels: Vec<Label>,
-    pub(crate) source_indices: Vec<usize>,
+pub struct ImportedConfiguration {
+    pub labels: Vec<Label>,
+    pub source_indices: Vec<usize>,
 }
 
 #[derive(Clone)]

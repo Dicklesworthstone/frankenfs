@@ -363,11 +363,12 @@ impl ZfsTransactionEngine {
         }
         let state = RaidzReflowInfo::decode(self.current_uberblock.raidz_reflow_info)
             .map_err(|error| parse_err(&error))?;
-        if (!active && state.state != RaidzReflowScratchState::NotInUse)
-            || (state.state == RaidzReflowScratchState::NotInUse && state.offset != 0)
-            || (active
-                && state.state != RaidzReflowScratchState::NotInUse
-                && state.offset != prefix_end)
+        let expected_offset = match state.state {
+            RaidzReflowScratchState::NotInUse => Some(0),
+            _ if active => Some(prefix_end),
+            _ => None,
+        };
+        if expected_offset != Some(state.offset)
             || self.allocator.raidz_reflow_cursor > prefix_end
             || !self.allocator.raidz_reflow_cursor.is_multiple_of(sector)
         {
