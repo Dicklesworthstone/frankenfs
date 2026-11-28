@@ -397,22 +397,39 @@ impl FsMvccStore {
         snapshot: Snapshot,
         read_base: impl FnOnce() -> FfsResult<T>,
     ) -> FfsResult<T> {
+        self.read_unversioned_bases_at_snapshot(std::slice::from_ref(&block), snapshot, read_base)
+    }
+
+    /// Fence one physical read covering several MVCC blocks. Scrub nodes can
+    /// span multiple filesystem sectors; every raw sector must still belong to
+    /// the pinned snapshot, even when other sectors come from visible versions.
+    pub(super) fn read_unversioned_bases_at_snapshot<T>(
+        &self,
+        blocks: &[BlockNumber],
+        snapshot: Snapshot,
+        read_base: impl FnOnce() -> FfsResult<T>,
+    ) -> FfsResult<T> {
         let check = || {
-            if self.latest_commit_seq(block) > snapshot.high {
-                Err(FfsError::MvccConflict {
-                    tx: 0,
-                    block: block.0,
-                })
-            } else {
-                Ok(())
+            for block in blocks {
+                if self.latest_commit_seq(*block) > snapshot.high {
+                    return Err(FfsError::MvccConflict {
+                        tx: 0,
+                        block: block.0,
+                    });
+                }
             }
+            Ok(())
         };
         check()?;
-        let base = read_base()?;
+        let base = read_base();
+        if matches!(base, Err(FfsError::Cancelled)) {
+            return base;
+        }
         // The device read can yield while another writer commits and flushes.
         // A check only before I/O could then accept post-snapshot disk content.
+        // Even a failed read must not diagnose corruption from an expired view.
         check()?;
-        Ok(base)
+        base
     }
 
     pub(super) fn prune_safe(&self) -> CommitSeq {
