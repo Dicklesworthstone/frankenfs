@@ -1478,7 +1478,7 @@ mod tests {
         std::io::Write::write_all(&mut disk, &boot).unwrap();
         drop(disk);
 
-        let args = [
+        let cli = Cli::try_parse_from([
             "ffs-image-repair",
             "protect-set",
             manifest.to_str().unwrap(),
@@ -1493,8 +1493,9 @@ mod tests {
             &slice_len.to_string(),
             "--offline",
             "--require-native-binding",
-        ];
-        assert_eq!(run(Cli::try_parse_from(args).unwrap()).unwrap(), 0);
+        ])
+        .unwrap();
+        assert_eq!(run(cli).unwrap(), 0);
         let decoded = ffs_repair::sidecar::StorageSetManifest::decode(
             &std::fs::read(&manifest).unwrap(),
             TrustPolicy::AllowUnauthenticated,
@@ -1519,7 +1520,7 @@ mod tests {
         // Negative control: --offset is rejected on multi-member sets.
         let other_img = dir.path().join("second.img");
         std::fs::write(&other_img, vec![0_u8; 8192]).unwrap();
-        let multi_args = [
+        let multi_cli = Cli::try_parse_from([
             "ffs-image-repair",
             "protect-set",
             dir.path().join("multi_off.ffsrqsm").to_str().unwrap(),
@@ -1534,7 +1535,8 @@ mod tests {
             "--offset",
             "4096",
             "--offline",
-        ];
-        assert!(run(Cli::try_parse_from(multi_args).unwrap()).is_err());
+        ])
+        .unwrap();
+        assert!(run(multi_cli).is_err());
     }
 }
