@@ -1097,3 +1097,83 @@ fn format_and_resize_withhold_primary_vbr_on_every_pre_publication_cut_and_sourc
     // Keep ByteDevice import active cleanly.
     let _ = std::any::type_name::<dyn ByteDevice>();
 }
+
+#[test]
+fn format_refuses_a_replaced_output_at_publication_and_handoff() {
+    let dir = tempdir().unwrap();
+    let cx = Cx::for_testing();
+    for cut in [NtfsFormatStage::PrePublishVerified, NtfsFormatStage::Synced] {
+        let path = dir.path().join(format!("format-{cut:?}.img"));
+        let saved = path.with_extension("original");
+        let hook_path = path.clone();
+        let hook_saved = saved.clone();
+        let hook: NtfsFormatStageHook = Box::new(move |stage| {
+            if stage == cut {
+                fs::rename(&hook_path, &hook_saved)?;
+                fs::write(&hook_path, b"replacement")?;
+            }
+            Ok(())
+        });
+
+        let err = format_image_file(
+            &cx,
+            &NtfsFormatOptions::new_image(path.clone(), 8),
+            Some(&hook),
+        )
+        .expect_err("a report must describe the named output");
+        assert!(matches!(err, FfsError::Corruption { .. }));
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+
+        let mut boot = [0_u8; 512];
+        fs::File::open(saved)
+            .unwrap()
+            .read_exact_at(&mut boot, 0)
+            .unwrap();
+        if cut == NtfsFormatStage::Synced {
+            assert_eq!(&boot[3..11], b"NTFS    ");
+        } else {
+            assert_eq!(boot, [0_u8; 512]);
+        }
+    }
+}
+
+#[test]
+fn resize_refuses_output_content_drift_after_verified_readback() {
+    let dir = tempdir().unwrap();
+    let cx = Cx::for_testing();
+    let source = dir.path().join("source.img");
+    format_image_file(&cx, &NtfsFormatOptions::new_image(source.clone(), 8), None).unwrap();
+    let source_hash = file_blake3(&source);
+    let output = dir.path().join("grown.img");
+    let hook_path = output.clone();
+    let hook: NtfsResizeStageHook = Box::new(move |stage| {
+        if stage == NtfsResizeStage::PrePublishVerified {
+            let file = OpenOptions::new().write(true).open(&hook_path)?;
+            file.write_all_at(b"changed after readback", 4096)?;
+            // Make the metadata change visible even on a coarse-resolution test filesystem.
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        }
+        Ok(())
+    });
+    let opts = NtfsResizeOptions {
+        source_image: source.clone(),
+        source_offset: 0,
+        source_length: None,
+        output: output.clone(),
+        size_bytes: None,
+        size_mib: Some(12),
+        relocate: false,
+        offline_image: true,
+        dry_run: false,
+    };
+    let err =
+        run_resize(&cx, &opts, Some(&hook)).expect_err("a stale digest cannot authorize boot");
+    assert!(matches!(err, FfsError::Corruption { .. }));
+    let mut boot = [0_u8; 512];
+    fs::File::open(output)
+        .unwrap()
+        .read_exact_at(&mut boot, 0)
+        .unwrap();
+    assert_eq!(boot, [0_u8; 512]);
+    assert_eq!(file_blake3(&source), source_hash);
+}

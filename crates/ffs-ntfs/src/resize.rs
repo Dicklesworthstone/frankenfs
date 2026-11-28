@@ -17,8 +17,8 @@
 mod planner;
 mod relocator;
 
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::fs::{self, File, Metadata};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ use ffs_error::{FfsError, Result};
 use ffs_types::ByteOffset;
 use serde::Serialize;
 
-use crate::formatter::{CandidateBootOverlayDevice, compute_device_blake3, sync_parent_dir};
+use crate::formatter::{CandidateBootOverlayDevice, ImageOutput, compute_device_blake3};
 use crate::reader::check::{NtfsCheckLimits, NtfsCheckStatus, check_volume_device};
 use crate::reader::checkpoint;
 
@@ -192,35 +192,6 @@ impl ByteDevice for ReadOnlySliceSource {
     }
 }
 
-struct OutputFileDevice {
-    file: File,
-    length: u64,
-}
-
-impl ByteDevice for OutputFileDevice {
-    fn len_bytes(&self) -> u64 {
-        self.length
-    }
-
-    fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, data: &mut [u8]) -> Result<()> {
-        checkpoint(cx)?;
-        self.file.read_exact_at(data, offset.0)?;
-        checkpoint(cx)
-    }
-
-    fn write_all_at(&self, cx: &Cx, offset: ByteOffset, data: &[u8]) -> Result<()> {
-        checkpoint(cx)?;
-        self.file.write_all_at(data, offset.0)?;
-        checkpoint(cx)
-    }
-
-    fn sync(&self, cx: &Cx) -> Result<()> {
-        checkpoint(cx)?;
-        self.file.sync_all()?;
-        checkpoint(cx)
-    }
-}
-
 fn source_header_digest(file: &File, base: u64, slice_len: u64) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     let sample_len = usize::try_from(slice_len.min(65_536))
@@ -379,20 +350,12 @@ pub fn run_resize(
     }
 
     // Create brand-new standalone output file (0600, O_CREAT | O_EXCL, exclusive flock).
-    let out_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&opts.output)?;
-    out_file
-        .try_lock()
-        .map_err(|e| FfsError::Io(std::io::Error::other(e)))?;
-    out_file.set_len(plan.public.new_backing_bytes)?;
-    let out_dev: Arc<dyn ByteDevice> = Arc::new(OutputFileDevice {
-        file: out_file,
-        length: plan.public.new_backing_bytes,
-    });
+    let output = Arc::new(ImageOutput::open(
+        &opts.output,
+        plan.public.new_backing_bytes,
+        None,
+    )?);
+    let out_dev: Arc<dyn ByteDevice> = output.clone();
     invoke_hook(hook, NtfsResizeStage::OutputCreated)?;
 
     // Explicitly zero offset 0..sector_bytes (withheld primary VBR).
@@ -445,6 +408,7 @@ pub fn run_resize(
     )?;
 
     // Pre-publication verification over candidate VBR overlay + full output readback BLAKE3.
+    let checked_output = output.observe()?;
     let overlay: Arc<dyn ByteDevice> = Arc::new(CandidateBootOverlayDevice::new(
         Arc::clone(&out_dev),
         plan.new_vbr.clone(),
@@ -478,12 +442,16 @@ pub fn run_resize(
         &header_digest,
     )?;
 
+    checked_output.verify()?;
+
     // Publish primary VBR at offset 0 and sync durably!
     out_dev.write_all_at(cx, ByteOffset(0), &plan.new_vbr)?;
+    let published_output = output.observe()?;
     invoke_hook(hook, NtfsResizeStage::PrimaryBootPublished)?;
     out_dev.sync(cx)?;
-    sync_parent_dir(&opts.output);
+    output.sync_directory()?;
     invoke_hook(hook, NtfsResizeStage::Synced)?;
+    published_output.verify()?;
 
     Ok(NtfsResizeReport {
         format: "NTFS",

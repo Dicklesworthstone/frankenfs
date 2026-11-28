@@ -9,11 +9,12 @@
 //! readback verification and [`crate::reader::check::check_volume_device`] pass.
 
 pub mod system_files;
+mod target;
 pub mod upcase;
 
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+pub(crate) use target::ImageOutput;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use asupersync::Cx;
@@ -516,6 +517,16 @@ pub fn format_device(
     opts: &NtfsFormatOptions,
     hook: Option<&NtfsFormatStageHook>,
 ) -> Result<NtfsFormatReport> {
+    format_device_inner(cx, device, opts, hook, None)
+}
+
+fn format_device_inner(
+    cx: &Cx,
+    device: &Arc<dyn ByteDevice>,
+    opts: &NtfsFormatOptions,
+    hook: Option<&NtfsFormatStageHook>,
+    output: Option<&ImageOutput>,
+) -> Result<NtfsFormatReport> {
     checkpoint(cx)?;
     let layout = plan_format(opts)?;
     if device.len_bytes() < layout.backing_bytes {
@@ -588,6 +599,7 @@ pub fn format_device(
     invoke_hook(hook, NtfsFormatStage::BackupBootWritten)?;
 
     // Stage 4: Pre-publication verification via read-only VBR overlay + full readback hash.
+    let checked_output = output.map(ImageOutput::observe).transpose()?;
     let overlay: Arc<dyn ByteDevice> = Arc::new(CandidateBootOverlayDevice::new(
         Arc::clone(device),
         built.vbr_sector.clone(),
@@ -611,11 +623,22 @@ pub fn format_device(
     let readback_blake3 = compute_device_blake3(cx, &overlay, layout.backing_bytes)?;
     invoke_hook(hook, NtfsFormatStage::PrePublishVerified)?;
 
+    if let Some(checked) = checked_output {
+        checked.verify()?;
+    }
+
     // Stage 5: Publish primary VBR at offset 0 and sync durably!
     device.write_all_at(cx, ByteOffset(0), &built.vbr_sector)?;
+    let published_output = output.map(ImageOutput::observe).transpose()?;
     invoke_hook(hook, NtfsFormatStage::PrimaryBootPublished)?;
     device.sync(cx)?;
+    if let Some(output) = output {
+        output.sync_directory()?;
+    }
     invoke_hook(hook, NtfsFormatStage::Synced)?;
+    if let Some(published) = published_output {
+        published.verify()?;
+    }
     protection.complete();
 
     Ok(NtfsFormatReport {
@@ -656,48 +679,6 @@ pub(crate) fn compute_device_blake3(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-struct WritableTargetFile {
-    file: File,
-    len: u64,
-}
-
-impl ByteDevice for WritableTargetFile {
-    fn len_bytes(&self) -> u64 {
-        self.len
-    }
-
-    fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, data: &mut [u8]) -> Result<()> {
-        checkpoint(cx)?;
-        self.file.read_exact_at(data, offset.0)?;
-        checkpoint(cx)
-    }
-
-    fn write_all_at(&self, cx: &Cx, offset: ByteOffset, data: &[u8]) -> Result<()> {
-        checkpoint(cx)?;
-        self.file.write_all_at(data, offset.0)?;
-        checkpoint(cx)
-    }
-
-    fn sync(&self, cx: &Cx) -> Result<()> {
-        checkpoint(cx)?;
-        self.file.sync_all()?;
-        checkpoint(cx)
-    }
-}
-
-pub(crate) fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        let dir_path = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(dir) = File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
-    }
-}
-
 /// Format a new (or explicitly authorized existing offline) regular image file
 /// with a native NTFS 3.1 or 3.0 filesystem.
 ///
@@ -712,46 +693,22 @@ pub fn format_image_file(
     checkpoint(cx)?;
     let layout = plan_format(opts)?;
 
-    let file = if opts.allow_existing_target {
+    let existing = if opts.allow_existing_target {
         if !opts.offline_image {
             return Err(FfsError::UnsupportedFeature(
                 "overwriting an existing target requires both --offline-image and --allow-overwrite"
                     .into(),
             ));
         }
-        let meta = std::fs::symlink_metadata(&opts.image)?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(FfsError::UnsupportedFeature(
-                "NTFS formatter refuses symlinks, directories, and special devices".into(),
-            ));
-        }
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&opts.image)?;
-        f.try_lock()
-            .map_err(|e| FfsError::Io(std::io::Error::other(e)))?;
-        f.set_len(0)?;
-        f.set_len(layout.backing_bytes)?;
-        f
+        Some(std::fs::symlink_metadata(&opts.image)?)
     } else {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&opts.image)?;
-        f.try_lock()
-            .map_err(|e| FfsError::Io(std::io::Error::other(e)))?;
-        f.set_len(layout.backing_bytes)?;
-        f
+        None
     };
-
-    let dev: Arc<dyn ByteDevice> = Arc::new(WritableTargetFile {
-        file,
-        len: layout.backing_bytes,
-    });
-    let report = format_device(cx, &dev, opts, hook)?;
-    sync_parent_dir(&opts.image);
-    Ok(report)
+    let output = Arc::new(ImageOutput::open(
+        &opts.image,
+        layout.backing_bytes,
+        existing.as_ref(),
+    )?);
+    let device: Arc<dyn ByteDevice> = output.clone();
+    format_device_inner(cx, &device, opts, hook, Some(&output))
 }
