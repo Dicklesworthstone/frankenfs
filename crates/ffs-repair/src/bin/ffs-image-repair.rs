@@ -473,9 +473,11 @@ fn extract_btrfs_native_binding(
     specs: &mut [StorageSetMemberSpec],
 ) -> Result<Option<ExtractedNativeSet>> {
     const BTRFS_SB_DEV_ITEM_OFFSET: usize = 0xC9;
+    const BTRFS_SB_METADATA_UUID_OFFSET: usize = 0x23B;
     let mut region = vec![0_u8; BTRFS_SUPER_INFO_SIZE];
     let sb_offset = u64::try_from(BTRFS_SUPER_INFO_OFFSET).unwrap_or(65_536);
     let mut binding: Option<NativeCommitBinding> = None;
+    let mut first_geometry = None;
     let mut seen_devids = BTreeSet::new();
     let mut seen_uuids = BTreeSet::new();
     let mut member_uuids = Vec::with_capacity(specs.len());
@@ -488,12 +490,11 @@ fn extract_btrfs_native_binding(
         }
         // A single unrecognized image may use raw protection. For an explicitly
         // requested multi-device filesystem, every member must be identifiable.
-        if let Err(err) = read_spec_range(spec, sb_offset, &mut region) {
-            if specs.len() == 1 {
-                return Ok(None);
-            }
-            return Err(err);
-        }
+        let slice_len = match read_spec_range(spec, sb_offset, &mut region) {
+            Ok(len) => len,
+            Err(_) if specs.len() == 1 => return Ok(None),
+            Err(err) => return Err(err),
+        };
         if let Err(err) = ffs_ondisk::btrfs::verify_superblock_checksum(&region) {
             if specs.len() == 1 {
                 return Ok(None);
@@ -527,6 +528,41 @@ fn extract_btrfs_native_binding(
         binding = Some(candidate);
         let item = ffs_ondisk::btrfs::parse_dev_item(&region[BTRFS_SB_DEV_ITEM_OFFSET..])
             .map_err(|err| FfsError::Format(format!("Btrfs member {idx} device item: {err}")))?;
+        if sb.bytenr != sb_offset || item.total_bytes > slice_len {
+            return Err(FfsError::Format(format!(
+                "Btrfs member {idx} superblock location or declared device size disagrees with its slice"
+            )));
+        }
+        // DEV_ITEM retains the metadata UUID when the public FSID changes.
+        let metadata_uuid = if sb
+            .incompat_features()
+            .contains(ffs_ondisk::btrfs::BtrfsIncompatFeatures::METADATA_UUID)
+        {
+            &region[BTRFS_SB_METADATA_UUID_OFFSET..BTRFS_SB_METADATA_UUID_OFFSET + 16]
+        } else {
+            sb.fsid.as_slice()
+        };
+        if item.fsid == [0; 16] || item.fsid != metadata_uuid {
+            return Err(FfsError::Format(format!(
+                "Btrfs member {idx} DEV_ITEM belongs to another filesystem"
+            )));
+        }
+        let geometry = (
+            item.fsid,
+            sb.sectorsize,
+            sb.nodesize,
+            sb.csum_type,
+            sb.chunk_root_generation,
+            sb.incompat_flags,
+        );
+        if first_geometry
+            .replace(geometry)
+            .is_some_and(|first| first != geometry)
+        {
+            return Err(FfsError::Format(format!(
+                "Btrfs member {idx} disagrees with member 0's committed geometry"
+            )));
+        }
         if !seen_devids.insert(item.devid) {
             return Err(FfsError::Format(format!(
                 "duplicate Btrfs device ID {} in storage set",
@@ -1392,6 +1428,12 @@ mod tests {
             }
             sb[0..32].copy_from_slice(&csum);
             std::fs::write(path, img).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(16 * 1024 * 1024)
+                .unwrap();
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -1569,19 +1611,27 @@ mod tests {
         // Even with a valid checksum and fsid, a stale or ambiguous final
         // member cannot establish a shared recovery point.
         let image = dir.path().join("btrfs_dev2.img");
-        let original = std::fs::read(&image).unwrap();
+        let mut file = File::options().read(true).write(true).open(&image).unwrap();
+        let sb_offset = BTRFS_SUPER_INFO_OFFSET as u64;
+        file.seek(SeekFrom::Start(sb_offset)).unwrap();
+        let mut original = [0; BTRFS_SUPER_INFO_SIZE];
+        file.read_exact(&mut original).unwrap();
         let mut candidates = good_specs;
         for (offset, value) in [
-            (0x48, 6_u64),       // older generation
-            (0x50, 0x0030_0000), // divergent tree root
-            (0x58, 0x0040_0000), // divergent chunk root
-            (0x60, 0x0050_0000), // outstanding tree log
-            (0x88, 1),           // divergent device count
-            (0xC9, 1),           // same devid, different device UUID
-            (0xC9, 0),           // unparseable device item
+            (0x48, 6_u64),                // older generation
+            (0x50, 0x0030_0000),          // divergent tree root
+            (0x58, 0x0040_0000),          // divergent chunk root
+            (0x60, 0x0050_0000),          // outstanding tree log
+            (0x88, 1),                    // divergent device count
+            (0xC9, 1),                    // same devid, different device UUID
+            (0xC9, 0),                    // unparseable device item
+            (0xC9 + 8, 32 * 1024 * 1024), // missing part of the claimed device
+            (0xC9 + 82, 0),               // foreign embedded FSID
+            (0xBC, 1 << 10),              // metadata UUID feature with missing native identity
+            (0xA4, 9),                    // divergent chunk root generation
+            (0x30, 0),                    // superblock copied from another address
         ] {
-            let mut bytes = original.clone();
-            let sb = &mut bytes[BTRFS_SUPER_INFO_OFFSET..];
+            let mut sb = original;
             sb[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
             let checksum = ffs_ondisk::btrfs::btrfs_csum(
                 ffs_types::BTRFS_CSUM_TYPE_CRC32C,
@@ -1589,15 +1639,19 @@ mod tests {
             )
             .unwrap();
             sb[..32].copy_from_slice(&checksum);
-            std::fs::write(&image, bytes).unwrap();
+            file.seek(SeekFrom::Start(sb_offset)).unwrap();
+            std::io::Write::write_all(&mut file, &sb).unwrap();
             for spec in &mut candidates {
                 spec.native_member_id = [0; 16];
             }
-            assert!(
-                extract_native_binding_for_set("btrfs", &mut candidates).is_err(),
-                "accepted inconsistent member at {offset:#x}"
-            );
-            assert!(candidates.iter().all(|s| s.native_member_id == [0; 16]));
+            for _ in 0..2 {
+                assert!(
+                    extract_native_binding_for_set("btrfs", &mut candidates).is_err(),
+                    "accepted inconsistent member at {offset:#x}"
+                );
+                assert!(candidates.iter().all(|s| s.native_member_id == [0; 16]));
+                candidates.swap(0, 1);
+            }
         }
         mixed_csum_specs.swap(0, 1);
         assert!(extract_native_binding_for_set("btrfs", &mut mixed_csum_specs).is_err());

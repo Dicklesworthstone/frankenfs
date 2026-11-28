@@ -5111,6 +5111,12 @@ mod bd_tqrnc {
         {
             *chunk_root_bytenr = 0x0030_0000;
         }
+        let mut replay_pending = btrfs_good.clone();
+        if let NativeCommitBinding::Btrfs { log_root, .. } = &mut replay_pending {
+            *log_root = 0x0040_0000;
+        }
+        verify_manifest_native_binding("btrfs", &replay_pending, "btrfs", &btrfs_good)
+            .expect_err("a manifest with a different log root must be refused");
         let mut btrfs_bad_devs = btrfs_good.clone();
         if let NativeCommitBinding::Btrfs { num_devices, .. } = &mut btrfs_bad_devs {
             *num_devices = 1;
