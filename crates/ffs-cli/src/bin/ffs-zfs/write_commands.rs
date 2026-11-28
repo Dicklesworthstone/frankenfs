@@ -48,6 +48,20 @@ impl NewKeyArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ShiftRangeArgs {
+    #[command(flatten)]
+    pool: WritePoolArgs,
+    /// Regular-file path inside the selected head dataset.
+    path: PathBuf,
+    /// Native record-aligned byte offset before EOF.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
+    range_offset: u64,
+    /// Nonzero number of bytes to insert or collapse, in whole native records.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
+    range_length: u64,
+}
+
+#[derive(Debug, Args)]
 pub struct AdmitArgs {
     /// Offline ZFS regular file image (primary leaf or first mirror member).
     pub image: PathBuf,
@@ -265,6 +279,10 @@ pub enum WriteCommand {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
         range_length: u64,
     },
+    /// Insert a record-aligned sparse range and move the existing suffix right.
+    TxInsertRange(ShiftRangeArgs),
+    /// Remove a record-aligned range and move the surviving suffix left.
+    TxCollapseRange(ShiftRangeArgs),
     /// Zero a file range using native holes and COW edge blocks; reserves no space.
     TxZeroRange {
         #[command(flatten)]
@@ -1110,6 +1128,22 @@ impl WriteCommand {
                 range_length,
                 ZfsFileRangeOperation::PunchHole,
             ),
+            Self::TxInsertRange(args) => edit_file_range(
+                cx,
+                &args.pool,
+                &args.path,
+                args.range_offset,
+                args.range_length,
+                ZfsFileRangeOperation::InsertRange,
+            ),
+            Self::TxCollapseRange(args) => edit_file_range(
+                cx,
+                &args.pool,
+                &args.path,
+                args.range_offset,
+                args.range_length,
+                ZfsFileRangeOperation::CollapseRange,
+            ),
             Self::TxZeroRange {
                 pool,
                 path,
@@ -1905,6 +1939,8 @@ fn edit_file_range(
     );
     let command = match operation {
         ZfsFileRangeOperation::PunchHole => "tx_punch_hole",
+        ZfsFileRangeOperation::InsertRange => "tx_insert_range",
+        ZfsFileRangeOperation::CollapseRange => "tx_collapse_range",
         ZfsFileRangeOperation::ZeroRange { .. } => "tx_zero_range",
     };
     emit_tx_outcome(command, &pool.dataset, &engine, outcome)
@@ -2524,7 +2560,12 @@ mod tests {
 
     #[test]
     fn cli_file_range_edits_require_authority_and_keep_partition_ranges_separate() {
-        for command in ["tx-punch-hole", "tx-zero-range"] {
+        for command in [
+            "tx-punch-hole",
+            "tx-zero-range",
+            "tx-insert-range",
+            "tx-collapse-range",
+        ] {
             let base = [
                 "ffs-zfs",
                 command,
@@ -2573,6 +2614,14 @@ mod tests {
                     assert_eq!(command, "tx-zero-range");
                     assert!(!keep_size);
                     (pool, path, range_offset, range_length)
+                }
+                crate::Command::Write(WriteCommand::TxInsertRange(args)) => {
+                    assert_eq!(command, "tx-insert-range");
+                    (args.pool, args.path, args.range_offset, args.range_length)
+                }
+                crate::Command::Write(WriteCommand::TxCollapseRange(args)) => {
+                    assert_eq!(command, "tx-collapse-range");
+                    (args.pool, args.path, args.range_offset, args.range_length)
                 }
                 other => panic!("unexpected native range command: {other:?}"),
             };

@@ -229,20 +229,18 @@ pub enum ZfsXattrSetMode {
     Replace,
 }
 
-/// Native sparse range edits. Complete blocks become holes; partial blocks are
-/// zeroed without changing bytes outside the requested range. No space is reserved.
+/// Native sparse range edits. Shifts move the visible suffix in a single TXG;
+/// punching and zeroing preserve bytes outside the cleared range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ZfsFileRangeOperation {
     /// Punch a hole while preserving the logical file size.
     PunchHole,
     /// Zero a range, optionally extending EOF to its end.
     ZeroRange { keep_size: bool },
-}
-
-impl ZfsFileRangeOperation {
-    pub(crate) const fn keeps_size(self) -> bool {
-        matches!(self, Self::PunchHole | Self::ZeroRange { keep_size: true })
-    }
+    /// Insert a record-aligned hole before EOF, shifting the suffix right.
+    InsertRange,
+    /// Remove whole records strictly before EOF, shifting the suffix left.
+    CollapseRange,
 }
 
 /// Native size and timestamp updates published together in one head-dataset TXG.
@@ -423,6 +421,14 @@ impl ZplMutation {
                 operation: ZfsFileRangeOperation::PunchHole,
                 ..
             } => "punch_hole",
+            Self::EditRange {
+                operation: ZfsFileRangeOperation::InsertRange,
+                ..
+            } => "insert_range",
+            Self::EditRange {
+                operation: ZfsFileRangeOperation::CollapseRange,
+                ..
+            } => "collapse_range",
             Self::EditRange { .. } => "zero_range",
             Self::SetAttributes { .. } => "set_attributes",
             Self::SetXattr { .. } => "set_xattr",
@@ -870,6 +876,120 @@ fn zero_allocated_range(
         );
     }
     Ok(dirty)
+}
+
+struct FileRangeEdit {
+    size: u64,
+    max_block: u64,
+    leaves: BTreeMap<u64, Option<Vec<u8>>>,
+}
+
+/// Shifts operate on the file's existing DMU record boundaries. Read each moved
+/// block from the committed tree, including when its new position overlaps an
+/// old one. Re-encode it under the destination block ID during ordinary COW.
+fn prepare_file_range_edit(
+    cx: &Cx,
+    view: &mut Objects,
+    loaded: &LoadedZplNode,
+    offset: u64,
+    length: u64,
+    operation: ZfsFileRangeOperation,
+) -> Result<Option<FileRangeEdit>> {
+    use ZfsFileRangeOperation::{CollapseRange, InsertRange, PunchHole, ZeroRange};
+    // The common public entry point validated length and the signed range end.
+    let end = offset + length;
+    let size = loaded.metadata.size;
+    let max_block = loaded.dnode.max_block();
+    match operation {
+        PunchHole | ZeroRange { .. } => {
+            let end = if matches!(operation, ZeroRange { keep_size: false }) {
+                end
+            } else {
+                end.min(size)
+            };
+            if offset >= end {
+                return Ok(None);
+            }
+            // A growth gap can expose initialized physical bytes beyond old EOF.
+            let leaves = zero_allocated_range(cx, view, loaded, offset.min(size), end)?;
+            Ok(Some(FileRangeEdit {
+                size: size.max(end),
+                max_block,
+                leaves,
+            }))
+        }
+        InsertRange | CollapseRange => {
+            let block_bytes = loaded.dnode.data_bytes();
+            let bs = block_bytes as u64;
+            if !bs.is_power_of_two() {
+                return Err(unsupported("shifting native non-power-of-two file records"));
+            }
+            if !offset.is_multiple_of(bs)
+                || !length.is_multiple_of(bs)
+                || offset >= size
+                || (operation == CollapseRange && end >= size)
+            {
+                return Err(FfsError::RequestRejected {
+                    errno: libc::EINVAL,
+                    detail: "ZPL shift requires whole file records and a nonempty suffix".into(),
+                });
+            }
+            let insert = operation == InsertRange;
+            let new_size = if insert {
+                size.checked_add(length)
+                    .filter(|&n| i64::try_from(n).is_ok())
+                    .ok_or_else(|| FfsError::RequestRejected {
+                        errno: libc::EFBIG,
+                        detail: "shifted ZPL file exceeds i64::MAX".into(),
+                    })?
+            } else {
+                size - length
+            };
+            let first = offset / bs;
+            let allocated = allocated_leaf_blocks_in_range(
+                cx,
+                view,
+                &loaded.dnode,
+                loaded.ceiling,
+                first,
+                max_block,
+            )?;
+            let shift = length / bs;
+            let first_moved = if insert { first } else { first + shift };
+            let last_visible = (size - 1) / bs;
+            // Clear all old placements first. This includes allocated stale tails
+            // past EOF, and prevents a hole in the source from revealing old data.
+            let mut leaves: BTreeMap<_, _> = allocated.iter().map(|&id| (id, None)).collect();
+            let mut new_max = max_block.min(first.saturating_sub(1));
+            let mut remaining = MAX_WRITE_PAYLOAD_BYTES;
+            for id in allocated {
+                if !(first_moved..=last_visible).contains(&id) {
+                    continue;
+                }
+                checkpoint(cx)?;
+                remaining = remaining.checked_sub(block_bytes).ok_or_else(|| {
+                    unsupported("single ZPL shift exceeds 16 MiB of moved records")
+                })?;
+                let (payload, _, _) = view
+                    .object_data_block(cx, &loaded.dnode, loaded.ceiling, id)?
+                    .ok_or_else(|| corrupt("allocated ZPL shift source became a hole"))?;
+                let mut bytes = payload.as_ref().clone();
+                if bytes.len() != block_bytes {
+                    return Err(corrupt("ZPL shift source size disagrees with its dnode"));
+                }
+                let visible = (size - id * bs).min(bs) as usize;
+                bytes[visible..].fill(0);
+                let target = if insert { id + shift } else { id - shift };
+                new_max = new_max.max(target);
+                leaves.insert(target, Some(bytes));
+            }
+            Ok(Some(FileRangeEdit {
+                size: new_size,
+                max_block: new_max,
+                leaves,
+            }))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3038,15 +3158,10 @@ pub(super) fn stage_zpl_mutation(
                 ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY,
             )?;
             let old_size = loaded.metadata.size;
-            // The public entry point validates the signed range before staging.
-            let requested_end = offset + length;
-            let end = if operation.keeps_size() {
-                requested_end.min(old_size)
-            } else {
-                requested_end
-            };
-            let new_size = old_size.max(end);
-            if *offset < end {
+            let edit =
+                prepare_file_range_edit(cx, &mut os_view, &loaded, *offset, *length, *operation)?;
+            let new_size = edit.as_ref().map_or(old_size, |edit| edit.size);
+            if let Some(edit) = edit {
                 let inline_xattrs = if *clear_file_capabilities {
                     file_capability_xattr_update(
                         cx,
@@ -3070,15 +3185,6 @@ pub(super) fn stage_zpl_mutation(
                 } else {
                     None
                 };
-                // Extending EOF also exposes the gap before `offset`; zero any
-                // allocated tail there rather than trusting bytes beyond old EOF.
-                let start = if new_size > old_size {
-                    (*offset).min(old_size)
-                } else {
-                    *offset
-                };
-                let block_bytes = loaded.dnode.data_bytes();
-                let dirty_leaves = zero_allocated_range(cx, &mut os_view, &loaded, start, end)?;
                 let mut new_meta = loaded.metadata.clone();
                 if *clear_suid_sgid {
                     new_meta.mode = clear_setid_bits_for_nonroot(new_meta.mode);
@@ -3111,8 +3217,8 @@ pub(super) fn stage_zpl_mutation(
                         compress_type: loaded.dnode.compress_type(),
                         user_flags: acct_flags,
                         indirect_shift: loaded.dnode.indirect_shift(),
-                        data_bytes: block_bytes,
-                        max_block: loaded.dnode.max_block(),
+                        data_bytes: loaded.dnode.data_bytes(),
+                        max_block: edit.max_block,
                         slots: loaded.dnode.slots(),
                         nblkptr: loaded.dnode.pointers().len(),
                         bonus,
@@ -3122,7 +3228,7 @@ pub(super) fn stage_zpl_mutation(
                         leaf_bucket: WriteBucket::ChildBlocks,
                         indirect_bucket: WriteBucket::ChildBlocks,
                     },
-                    &dirty_leaves,
+                    &edit.leaves,
                     *file_obj,
                     ds_ctx.compression,
                     ds_ctx.write_crypto.as_mut(),

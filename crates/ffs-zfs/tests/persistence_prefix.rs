@@ -12643,7 +12643,7 @@ fn file_range_invalid_bounds_times_and_native_flags_refuse_before_writes() {
 
 #[test]
 fn file_range_persistence_cuts_keep_exact_old_or_new_bytes_and_snapshot_ownership() {
-    use ffs_zfs::ZfsFileRangeOperation::{PunchHole, ZeroRange};
+    use ffs_zfs::ZfsFileRangeOperation::{CollapseRange, InsertRange, PunchHole, ZeroRange};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let cx = Cx::for_testing();
@@ -12703,22 +12703,30 @@ fn file_range_persistence_cuts_keep_exact_old_or_new_bytes_and_snapshot_ownershi
     drop(seed);
     drop(seed_devices);
 
-    for operation in [PunchHole, ZeroRange { keep_size: false }] {
-        let length = if operation == PunchHole {
-            3 * 4096 + 400
-        } else {
-            payload.len() + 4096
-        };
+    for (operation, offset, length, released) in [
+        (PunchHole, 101, 3 * 4096 + 400, Some(2 * 4096)),
+        (
+            ZeroRange { keep_size: false },
+            101,
+            payload.len() + 4096,
+            Some(5 * 4096),
+        ),
+        (InsertRange, 4096, 2 * 4096, None),
+        (CollapseRange, 4096, 2 * 4096, None),
+    ] {
         let mut expected = payload.clone();
-        if operation != PunchHole {
-            expected.resize(101 + length, 0);
+        match operation {
+            InsertRange => {
+                drop(expected.splice(offset..offset, std::iter::repeat_n(0, length)));
+            }
+            CollapseRange => drop(expected.drain(offset..offset + length)),
+            PunchHole | ZeroRange { .. } => {
+                if operation != PunchHole {
+                    expected.resize(offset + length, 0);
+                }
+                expected[offset..offset + length].fill(0);
+            }
         }
-        expected[101..101 + length].fill(0);
-        let released = if operation == PunchHole {
-            2 * 4096
-        } else {
-            5 * 4096
-        };
         for stage in 0..7_u8 {
             let devices: Vec<_> = initial
                 .iter()
@@ -12752,7 +12760,7 @@ fn file_range_persistence_cuts_keep_exact_old_or_new_bytes_and_snapshot_ownershi
                 &cx,
                 &dataset,
                 4,
-                101,
+                offset as u64,
                 length as u64,
                 operation,
                 edited_time,
@@ -12816,7 +12824,11 @@ fn file_range_persistence_cuts_keep_exact_old_or_new_bytes_and_snapshot_ownershi
                 metadata.times[1],
                 if published { edited_time } else { timestamp }
             );
-            assert_eq!(used, old_used - if published { released } else { 0 });
+            if !published {
+                assert_eq!(used, old_used);
+            } else if let Some(released) = released {
+                assert_eq!(used, old_used - released);
+            }
             let mut snapshot = head.open_snapshot(&cx, b"range-cut").unwrap();
             assert_eq!(snapshot.read(&cx, 4, 0, payload.len()).unwrap(), payload);
             assert_eq!(snapshot.stat(&cx, 4).unwrap().1, old_used);

@@ -1772,9 +1772,13 @@ pub(super) fn cow_update_dnode_with_staged_leaves(
         7
     };
 
-    // 1. If shrinking max_block (or resetting to 0), retire all blocks past spec.max_block.
+    // A flatten to block zero retires every indirect ancestor, including the
+    // old path to the retained leaf. Collect those ancestors and the discarded
+    // leaves in one walk; two overlapping walks can retire a subtree twice.
+    let old_levels = spec.existing.map_or(1_u8, |(n, _)| n.levels());
+    let flatten = spec.max_block == 0 && old_levels > 1 && min_levels == 1;
     if let Some((old_node, old_ceiling)) = spec.existing
-        && spec.max_block < old_node.max_block()
+        && (flatten || spec.max_block < old_node.max_block())
     {
         collect_non_hole_bps_from(
             cx,
@@ -1782,7 +1786,7 @@ pub(super) fn cow_update_dnode_with_staged_leaves(
             old_node,
             old_ceiling,
             spec.max_block + 1,
-            false,
+            flatten,
             &mut retired_bps,
         )?;
     }
@@ -1792,26 +1796,17 @@ pub(super) fn cow_update_dnode_with_staged_leaves(
     let effective_nblkptr = spec.nblkptr.min(max_ptrs);
     let indirect_bytes = 1_usize << spec.indirect_shift;
     let fanout = (indirect_bytes / 128) as u64;
-    let old_levels = spec.existing.map_or(1_u8, |(n, _)| n.levels());
     let mut levels = old_levels.max(min_levels);
     let mut preserved_single_block0 = None;
-    if spec.max_block == 0 && levels > 1 && min_levels == 1 {
+    if flatten {
         // Shrinking back to single-block: retire all old indirect blocks (`level >= 1`)
         // and preserve existing level-0 block 0 when not rewritten in `dirty_leaves`.
-        if let Some((old_node, old_ceiling)) = spec.existing {
-            if !dirty_leaves.contains_key(&0)
-                && let Some((bp0, _)) =
-                    lookup_existing_bp_at_level(cx, view, old_node, old_ceiling, 0, 0)?
-            {
-                preserved_single_block0 = Some(bp0);
-            }
-            let mut all_old = Vec::new();
-            collect_non_hole_bps_from(cx, view, old_node, old_ceiling, 0, true, &mut all_old)?;
-            for bp in all_old {
-                if bp.level() > 0 {
-                    retired_bps.push(bp);
-                }
-            }
+        if let Some((old_node, old_ceiling)) = spec.existing
+            && !dirty_leaves.contains_key(&0)
+            && let Some((bp0, _)) =
+                lookup_existing_bp_at_level(cx, view, old_node, old_ceiling, 0, 0)?
+        {
+            preserved_single_block0 = Some(bp0);
         }
         levels = 1;
     } else {
@@ -4094,9 +4089,10 @@ impl<'a> FixedDvaReplay<'a> {
             }
         }
 
+        let flatten = levels == 1 && old_levels > 1;
         let mut retired_bps = Vec::new();
         if let Some((old_node, old_ceiling)) = spec.existing
-            && spec.max_block < old_node.max_block()
+            && (flatten || spec.max_block < old_node.max_block())
         {
             collect_non_hole_bps_from(
                 cx,
@@ -4104,25 +4100,21 @@ impl<'a> FixedDvaReplay<'a> {
                 old_node,
                 old_ceiling,
                 spec.max_block + 1,
-                false,
+                flatten,
                 &mut retired_bps,
             )?;
-        }
-        if spec.max_block == 0
-            && old_levels > 1
-            && let Some((old_node, old_ceiling)) = spec.existing
-        {
-            let mut all_old = Vec::new();
-            collect_non_hole_bps_from(cx, view, old_node, old_ceiling, 0, true, &mut all_old)?;
-            for bp in all_old {
-                if bp.level() > 0 {
-                    retired_bps.push(bp);
-                }
-            }
         }
 
         let mut born = SpaceDelta::default();
         let mut current_updates = BTreeMap::new();
+        if flatten
+            && !dirty_leaves.contains_key(&0)
+            && let Some((old_node, old_ceiling)) = spec.existing
+            && let Some((bp0, _)) =
+                lookup_existing_bp_at_level(cx, view, old_node, old_ceiling, 0, 0)?
+        {
+            current_updates.insert(0, bp0);
+        }
         for (&block_id, maybe_bytes) in dirty_leaves {
             if block_id > spec.max_block {
                 continue;

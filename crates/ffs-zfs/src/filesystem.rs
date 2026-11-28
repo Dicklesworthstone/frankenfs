@@ -980,9 +980,13 @@ impl FsOps for ZfsFs {
             crate::ZfsFileRangeOperation::ZeroRange { keep_size: false }
         } else if mode == (libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE) {
             crate::ZfsFileRangeOperation::ZeroRange { keep_size: true }
+        } else if mode == libc::FALLOC_FL_INSERT_RANGE {
+            crate::ZfsFileRangeOperation::InsertRange
+        } else if mode == libc::FALLOC_FL_COLLAPSE_RANGE {
+            crate::ZfsFileRangeOperation::CollapseRange
         } else {
             return Err(unsupported(
-                "ZPL fallocate supports only PUNCH_HOLE|KEEP_SIZE and ZERO_RANGE with optional KEEP_SIZE",
+                "unsupported ZPL fallocate mode or flag combination",
             ));
         };
         if metadata.kind == Kind::Directory {

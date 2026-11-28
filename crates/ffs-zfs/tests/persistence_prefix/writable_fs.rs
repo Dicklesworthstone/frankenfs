@@ -4153,7 +4153,9 @@ fn file_range_fsops_support_sparse_modes_and_keep_snapshots_read_only() {
     let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
     let mut scope = RequestScope::empty();
     let file = lookup(&fs, &cx, ROOT, "hello.txt");
-    let payload = vec![0x6B; 6 * 4096 + 17];
+    let payload: Vec<_> = (0..6 * 4096 + 17)
+        .map(|i| 0x60 + u8::try_from(i / 4096).unwrap())
+        .collect();
     fs.write(&cx, &mut scope, file.ino, 0, &payload).unwrap();
     fs.create_snapshot(&cx, b"range-view").unwrap();
     let control = lookup(&fs, &cx, ROOT, ".zfs");
@@ -4218,14 +4220,45 @@ fn file_range_fsops_support_sparse_modes_and_keep_snapshots_read_only() {
         expected.len() as u64
     );
 
+    // Right-shift overlapping records and holes; then collapse a different
+    // interval. The hard boundary at the original partial last block moves too.
+    fs.fallocate(
+        &cx,
+        &mut scope,
+        file.ino,
+        4096,
+        8192,
+        libc::FALLOC_FL_INSERT_RANGE,
+    )
+    .unwrap();
+    drop(expected.splice(4096..4096, std::iter::repeat_n(0, 8192)));
+    assert_eq!(read(&fs, &cx, file.ino), expected);
+    assert_eq!(
+        fs.lseek(&cx, &mut scope, file.ino, 4096, ffs_core::SeekWhence::Data)
+            .unwrap(),
+        5 * 4096
+    );
+    fs.fallocate(
+        &cx,
+        &mut scope,
+        file.ino,
+        2 * 4096,
+        4 * 4096,
+        libc::FALLOC_FL_COLLAPSE_RANGE,
+    )
+    .unwrap();
+    drop(expected.drain(2 * 4096..6 * 4096));
+    assert_eq!(read(&fs, &cx, file.ino), expected);
+    assert_eq!(read(&fs, &cx, historical.ino), payload);
+
     let writes = io_counts(&devices);
     let token = fs.last_durable_token().unwrap().unwrap();
     for unsupported_mode in [
         0,
         libc::FALLOC_FL_KEEP_SIZE,
         libc::FALLOC_FL_PUNCH_HOLE,
-        libc::FALLOC_FL_COLLAPSE_RANGE,
-        libc::FALLOC_FL_INSERT_RANGE,
+        libc::FALLOC_FL_COLLAPSE_RANGE | libc::FALLOC_FL_KEEP_SIZE,
+        libc::FALLOC_FL_INSERT_RANGE | libc::FALLOC_FL_ZERO_RANGE,
         libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE,
         1 << 30,
     ] {
@@ -4234,6 +4267,20 @@ fn file_range_fsops_support_sparse_modes_and_keep_snapshots_read_only() {
                 .unwrap_err()
                 .to_errno(),
             libc::EOPNOTSUPP
+        );
+    }
+    for (mode, offset, length) in [
+        (libc::FALLOC_FL_INSERT_RANGE, 1, 4096),
+        (libc::FALLOC_FL_INSERT_RANGE, 0, 4095),
+        (libc::FALLOC_FL_INSERT_RANGE, 32 * 4096, 4096),
+        (libc::FALLOC_FL_COLLAPSE_RANGE, 0, 32 * 4096),
+        (libc::FALLOC_FL_COLLAPSE_RANGE, 4095, 4096),
+    ] {
+        assert_eq!(
+            fs.fallocate(&cx, &mut scope, file.ino, offset, length, mode)
+                .unwrap_err()
+                .to_errno(),
+            libc::EINVAL
         );
     }
     for (offset, length) in [(0, 0), (u64::MAX, 1), (i64::MAX as u64, 1)] {
@@ -4303,6 +4350,72 @@ fn file_range_fsops_support_sparse_modes_and_keep_snapshots_read_only() {
     ));
     assert_eq!(io_counts(&devices), writes);
     assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, None);
+}
+
+#[test]
+fn whole_file_shifts_cross_sparse_indirect_levels_and_reopen() {
+    use ffs_zfs::ZfsFileRangeOperation::{CollapseRange, InsertRange};
+
+    let cx = Cx::for_testing();
+    let dataset = vec![b"data".to_vec()];
+    let (mut engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            ashift: 12,
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            data_properties: vec![(b"recordsize", 4096)],
+            image_bytes: 24 * 1024 * 1024,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let timestamp = Timestamp {
+        seconds: 1_729_000_000,
+        nanos: 0,
+    };
+    let hole = 64_u64 * 1024 * 1024;
+    let original = b"SNAPDATA".repeat(512);
+    for (operation, offset) in [(InsertRange, hole), (CollapseRange, 0)] {
+        let prev_txg = engine.committed_txg();
+        let (size, token) = engine
+            .edit_file_range(
+                &cx,
+                &dataset,
+                4,
+                0,
+                hole,
+                operation,
+                timestamp,
+                ZfsDataChecksum::Inherit,
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(token.committed_txg(), prev_txg + 1);
+        assert_eq!(size, offset + 4096);
+        let fresh: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let cold = open_engine_on_devices(
+            &cx,
+            &fresh,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        let mut head = file_range_head(&cx, &cold);
+        assert_eq!(
+            head.seek(&cx, 4, 0, ffs_core::SeekWhence::Data).unwrap(),
+            offset
+        );
+        assert_eq!(head.read(&cx, 4, offset, 4096).unwrap(), original);
+        let mut before = head.open_snapshot(&cx, b"before").unwrap();
+        assert_eq!(before.read(&cx, 4, 0, 4096).unwrap(), original);
+        assert_pool_scrub_and_allocation_clean(
+            &cx,
+            &fresh,
+            POOL_GUID,
+            Some(token.published_slot()),
+        );
+    }
 }
 
 #[test]

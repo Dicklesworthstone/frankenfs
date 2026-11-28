@@ -1546,10 +1546,11 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Punch or zero a regular-file byte range and publish its new size in one TXG.
-    /// Sparse intervals are skipped without allocation. At most 65536 allocated
-    /// leaves, 16 MiB of indirect metadata and 16 MiB of edge data are processed;
-    /// larger allocated edits must be split by the caller. No space is reserved.
+    /// Punch, zero, insert, or collapse a regular-file byte range in one native TXG.
+    /// Shifts require alignment to the existing file record size (a power of two)
+    /// and a nonempty surviving suffix. Sparse holes are skipped. A transaction
+    /// can traverse up to 65536 allocated records and 16 MiB of indirect metadata,
+    /// and can move up to 16 MiB of initialized record data.
     #[allow(clippy::too_many_arguments)]
     pub fn edit_file_range(
         &mut self,
