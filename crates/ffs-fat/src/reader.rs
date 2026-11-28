@@ -295,9 +295,9 @@ impl FatVolume {
             FatKind::Fat16 => 37,
             FatKind::Fat32 => 65,
         };
-        if boot[state_offset] & 1 != 0 {
+        if boot[state_offset] != 0 {
             return Err(FfsError::UnsupportedFeature(
-                "dirty FAT volume: use native recovery on a separate copy first".into(),
+                "dirty FAT volume or unsupported boot state: use native recovery on a separate copy first".into(),
             ));
         }
         for copy in self.copies() {
@@ -335,6 +335,11 @@ impl FatVolume {
             let offset = u64::from(sector) * u64::from(self.geometry.sector_bytes());
             let mut backup = [0_u8; 512];
             self.read_exact(cx, offset, &mut backup)?;
+            if backup[state_offset] != 0 {
+                return Err(FfsError::UnsupportedFeature(
+                    "FAT backup boot sector records dirty or unsupported state".into(),
+                ));
+            }
             let geometry = FatGeometry::parse(&backup, self.geometry.volume_bytes())
                 .map_err(|error| corrupt(offset, error.to_string()))?;
             if geometry != self.geometry || backup[21] != media {

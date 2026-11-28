@@ -769,6 +769,9 @@ pub enum NativeCommitBinding {
         kind: String,
         volume_id: u32,
         total_sectors: u64,
+        /// Native allocation geometry, including the BPB's own sector count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bpb_blake3: Option<[u8; 32]>,
         clean: bool,
     },
     Ntfs {
@@ -817,6 +820,40 @@ impl From<&ffs_ondisk::BtrfsSuperblock> for NativeCommitBinding {
 }
 
 impl NativeCommitBinding {
+    /// Bind the checked BPB of a bounded FAT image. Keep the historical
+    /// slice-sector count so older manifests can still be verified. The BPB
+    /// digest also identifies the native layout inside a padded slice.
+    #[must_use]
+    pub fn from_fat_boot(
+        geometry: &ffs_ondisk::fat::FatGeometry,
+        boot: &[u8; 512],
+        slice_len: u64,
+        clean: bool,
+    ) -> Self {
+        use ffs_ondisk::fat::FatKind;
+        let (kind, extended, bpb_end) = match geometry.kind() {
+            FatKind::Fat16 => ("fat16", 36, 36),
+            FatKind::Fat32 => ("fat32", 64, 52),
+        };
+        let volume_id = if matches!(boot[extended + 2], 0x28 | 0x29) {
+            u32::from_le_bytes([
+                boot[extended + 3],
+                boot[extended + 4],
+                boot[extended + 5],
+                boot[extended + 6],
+            ])
+        } else {
+            0
+        };
+        Self::Fat {
+            kind: kind.to_owned(),
+            volume_id,
+            total_sectors: slice_len / u64::from(geometry.sector_bytes()),
+            bpb_blake3: Some(*blake3::hash(&boot[11..bpb_end]).as_bytes()),
+            clean,
+        }
+    }
+
     /// Concise deterministic summary string for audit ledgers and operator status.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -844,6 +881,7 @@ impl NativeCommitBinding {
                 volume_id,
                 total_sectors,
                 clean,
+                ..
             } => format!("fat:{kind}:vol={volume_id:#010x}:sectors={total_sectors}:clean={clean}"),
             Self::Ntfs {
                 volume_serial,

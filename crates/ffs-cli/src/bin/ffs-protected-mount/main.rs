@@ -544,38 +544,16 @@ fn compute_live_native_binding(
             _ => Err(FfsError::Format("expected btrfs superblock".into())),
         },
         "fat16" | "fat32" => {
-            let (DetectedFilesystem::Fat16(summary) | DetectedFilesystem::Fat32(summary)) =
-                detect_all_filesystems_on_device(cx, primary.as_ref())
-                    .map_err(|err| FfsError::Format(err.to_string()))?
-            else {
-                return Err(FfsError::Format("expected FAT boot sector".into()));
-            };
             let mut boot = [0_u8; 512];
             primary.read_exact_at(cx, ByteOffset(0), &mut boot)?;
-            let ext_offset = if filesystem == "fat32" { 64 } else { 36 };
-            let volume_id = if matches!(boot[ext_offset + 2], 0x28 | 0x29) {
-                u32::from_le_bytes([
-                    boot[ext_offset + 3],
-                    boot[ext_offset + 4],
-                    boot[ext_offset + 5],
-                    boot[ext_offset + 6],
-                ])
-            } else {
-                0
-            };
             let volume = fat::reader::FatVolume::from_device(cx, primary, 0, len)?;
             let check = volume.check(cx)?;
-            let total_sectors = if summary.sector_bytes == 0 {
-                0
-            } else {
-                len / u64::from(summary.sector_bytes)
-            };
-            Ok(NativeCommitBinding::Fat {
-                kind: filesystem.to_owned(),
-                volume_id,
-                total_sectors,
-                clean: check.clean,
-            })
+            Ok(NativeCommitBinding::from_fat_boot(
+                &volume.geometry,
+                &boot,
+                len,
+                check.clean,
+            ))
         }
         "ntfs" => {
             let mut boot = [0_u8; 512];
@@ -763,19 +741,28 @@ fn verify_manifest_native_binding(
                 kind: ek,
                 volume_id: ev,
                 total_sectors: es,
-                ..
+                bpb_blake3: expected_bpb,
+                clean: expected_clean,
             },
             NativeCommitBinding::Fat {
                 kind: ak,
                 volume_id: av,
                 total_sectors: as_,
-                ..
+                bpb_blake3: actual_bpb,
+                clean: actual_clean,
             },
         ) => {
-            if ek != ak || es != as_ || ev != av {
+            if ek != ak
+                || es != as_
+                || ev != av
+                || (expected_bpb.is_some() && expected_bpb != actual_bpb)
+            {
                 bail!(
                     "storage-set manifest FAT geometry or volume serial disagrees with on-disk boot sector"
                 );
+            }
+            if expected_clean != actual_clean {
+                bail!("storage-set manifest FAT clean state disagrees with the admitted volume");
             }
             Ok(())
         }

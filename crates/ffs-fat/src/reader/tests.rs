@@ -480,6 +480,32 @@ fn actual_file_reads_leave_image_and_adjacent_partitions_unchanged() {
 }
 
 #[test]
+fn boot_state_flags_refuse_admission_on_each_authoritative_copy() {
+    let cx = Cx::for_testing();
+    for (kind, sector, state) in [
+        (FatKind::Fat16, 0, 37),
+        (FatKind::Fat32, 0, 65),
+        (FatKind::Fat32, 6, 65),
+    ] {
+        for flag in [1, 2, 0x80] {
+            let mut image = Image::new(kind);
+            image.bytes[image.base + sector * 512 + state] = flag;
+            let result = FatVolume::from_device(
+                &cx,
+                Box::new(Memory {
+                    bytes: Arc::new(image.bytes),
+                    reads: Arc::new(AtomicUsize::new(0)),
+                    fail_at: None,
+                }),
+                image.base as u64,
+                image.length as u64,
+            );
+            assert!(matches!(result, Err(FfsError::UnsupportedFeature(_))));
+        }
+    }
+}
+
+#[test]
 fn dirty_fat_and_conflicting_backup_refuse_admission_without_writes() {
     let cx = Cx::for_testing();
     for conflict in [false, true] {

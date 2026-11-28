@@ -4976,7 +4976,9 @@ mod bd_tqrnc {
                 volume_id,
                 total_sectors,
                 clean,
+                bpb_blake3,
             } => {
+                assert!(bpb_blake3.is_some());
                 assert_eq!(kind, "fat32");
                 assert_eq!(*volume_id, serial);
                 assert!(*total_sectors > 0);
@@ -4988,9 +4990,27 @@ mod bd_tqrnc {
         // Exact match passes; mismatched serial on same-size volume fails closed.
         verify_manifest_native_binding("fat32", &live, "fat32", &live)
             .expect("matching FAT32 serial must pass");
+        let mut changed_layout = live.clone();
+        if let NativeCommitBinding::Fat { bpb_blake3, .. } = &mut changed_layout {
+            *bpb_blake3 = Some([0; 32]);
+        }
+        verify_manifest_native_binding("fat32", &live, "fat32", &changed_layout)
+            .expect_err("same serial and slice size cannot vouch for a different native BPB");
+        let mut legacy = live.clone();
+        if let NativeCommitBinding::Fat { bpb_blake3, .. } = &mut legacy {
+            *bpb_blake3 = None;
+        }
+        verify_manifest_native_binding("fat32", &legacy, "fat32", &live)
+            .expect("an older manifest has no BPB digest");
+        if let NativeCommitBinding::Fat { clean, .. } = &mut legacy {
+            *clean = false;
+        }
+        verify_manifest_native_binding("fat32", &legacy, "fat32", &live)
+            .expect_err("a different native clean state must be reported");
         let wrong_serial = NativeCommitBinding::Fat {
             kind: "fat32".to_owned(),
             volume_id: serial ^ 0x0000_00FF,
+            bpb_blake3: None,
             total_sectors: match &live {
                 NativeCommitBinding::Fat { total_sectors, .. } => *total_sectors,
                 _ => unreachable!(),

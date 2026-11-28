@@ -718,29 +718,13 @@ fn extract_native_binding_for_set(
             if geom.kind() != expected_kind {
                 return Ok(None);
             }
-            let ext_offset = if filesystem == "fat32" { 64 } else { 36 };
-            let volume_id = if matches!(boot[ext_offset + 2], 0x28 | 0x29) {
-                u32::from_le_bytes([
-                    boot[ext_offset + 3],
-                    boot[ext_offset + 4],
-                    boot[ext_offset + 5],
-                    boot[ext_offset + 6],
-                ])
-            } else {
-                0
-            };
-            let total_sectors = if geom.sector_bytes() == 0 {
-                0
-            } else {
-                slice_len / u64::from(geom.sector_bytes())
-            };
             Ok(Some(ExtractedNativeSet {
-                binding: NativeCommitBinding::Fat {
-                    kind: filesystem.to_owned(),
-                    volume_id,
-                    total_sectors,
-                    clean: fat_native_clean(primary, &geom, &boot)?,
-                },
+                binding: NativeCommitBinding::from_fat_boot(
+                    &geom,
+                    &boot,
+                    slice_len,
+                    fat_native_clean(primary, &geom, &boot)?,
+                ),
                 topology_hint: None,
             }))
         }
@@ -1243,6 +1227,7 @@ mod tests {
                 volume_id,
                 total_sectors: bound_sectors,
                 clean,
+                ..
             } => {
                 assert!(!clean);
                 assert_eq!(kind, "fat16");
@@ -1303,6 +1288,7 @@ mod tests {
                 volume_id,
                 total_sectors: bound_sectors,
                 clean,
+                ..
             } => {
                 assert!(clean);
                 assert_eq!(kind, "fat32");
@@ -1717,6 +1703,13 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.members[0].geometry.offset, slice_offset);
         assert_eq!(decoded.members[0].geometry.length, slice_len);
+        // Shrink the native volume by a sector while retaining its backing,
+        // serial and FAT kind. A padded partition can fit either layout.
+        let mut smaller_boot = boot;
+        smaller_boot[19..21].copy_from_slice(&(fat_sectors - 1).to_le_bytes());
+        let smaller = FatGeometry::parse(&smaller_boot, slice_len).unwrap();
+        let changed = NativeCommitBinding::from_fat_boot(&smaller, &smaller_boot, slice_len, false);
+        assert_ne!(decoded.native_binding, changed);
         match decoded.native_binding {
             NativeCommitBinding::Fat {
                 kind,
