@@ -125,11 +125,19 @@ pub struct WritePoolArgs {
     /// Deterministic POSIX seconds timestamp recorded on modified ZPL nodes and published Uberblock.
     #[arg(long, default_value_t = 1_710_000_000)]
     pub timestamp: i64,
-    /// Select SHA-256 (default: dataset policy for files, Fletcher4 for ZVOLs).
+    /// Select SHA-256 (default: native dataset checksum policy for files and ZVOLs).
     #[arg(long)]
     pub sha256: bool,
     #[command(flatten)]
     pub key: KeyArgs,
+}
+
+const fn requested_checksum(sha256: bool) -> ZfsDataChecksum {
+    if sha256 {
+        ZfsDataChecksum::Sha256
+    } else {
+        ZfsDataChecksum::Inherit
+    }
 }
 
 impl WritePoolArgs {
@@ -167,20 +175,8 @@ impl WritePoolArgs {
         }
     }
 
-    const fn file_checksum(&self) -> ZfsDataChecksum {
-        if self.sha256 {
-            ZfsDataChecksum::Sha256
-        } else {
-            ZfsDataChecksum::Inherit
-        }
-    }
-
-    const fn volume_checksum(&self) -> ZfsDataChecksum {
-        if self.sha256 {
-            ZfsDataChecksum::Sha256
-        } else {
-            ZfsDataChecksum::Fletcher4
-        }
+    const fn checksum(&self) -> ZfsDataChecksum {
+        requested_checksum(self.sha256)
     }
 }
 
@@ -599,7 +595,7 @@ pub enum WriteCommand {
         /// Disable `NBD_CMD_TRIM` on writable exports.
         #[arg(long)]
         no_discard: bool,
-        /// Stamp newly written ZVOL data blocks with `ZIO_CHECKSUM_SHA256`.
+        /// Select SHA-256 instead of the native dataset checksum policy for ZVOL writes.
         #[arg(long)]
         sha256: bool,
         /// Exit cleanly after serving a single NBD client connection.
@@ -1047,7 +1043,7 @@ impl WriteCommand {
                     uid,
                     gid,
                     pool.zpl_timestamp(),
-                    pool.file_checksum(),
+                    pool.checksum(),
                 );
                 emit_tx_outcome("tx_create", &pool.dataset, &engine, outcome)
             }
@@ -1098,7 +1094,7 @@ impl WriteCommand {
                     write_offset,
                     &payload,
                     pool.zpl_timestamp(),
-                    pool.file_checksum(),
+                    pool.checksum(),
                 );
                 emit_tx_outcome("tx_write", &pool.dataset, &engine, outcome)
             }
@@ -1111,7 +1107,7 @@ impl WriteCommand {
                     file_obj,
                     size,
                     pool.zpl_timestamp(),
-                    pool.file_checksum(),
+                    pool.checksum(),
                 );
                 emit_tx_outcome("tx_truncate", &pool.dataset, &engine, outcome)
             }
@@ -1457,7 +1453,7 @@ impl WriteCommand {
                     target_obj,
                     &attrs,
                     pool.zpl_timestamp(),
-                    pool.file_checksum(),
+                    pool.checksum(),
                 );
                 emit_tx_outcome("tx_setattr", &pool.dataset, &engine, outcome)
             }
@@ -1584,13 +1580,8 @@ impl WriteCommand {
                     _ => bail!("specify exactly one of --data, --data-file, or --zero-bytes"),
                 };
                 let (mut engine, components) = pool.open_engine(cx)?;
-                match engine.zvol_write_at(
-                    cx,
-                    &components,
-                    write_offset,
-                    &payload,
-                    pool.volume_checksum(),
-                ) {
+                match engine.zvol_write_at(cx, &components, write_offset, &payload, pool.checksum())
+                {
                     ZfsTxOutcome::Committed { value, token } => {
                         engine
                             .verify_token(&token)
@@ -1628,13 +1619,7 @@ impl WriteCommand {
                 bytes,
             } => {
                 let (mut engine, components) = pool.open_engine(cx)?;
-                match engine.zvol_discard(
-                    cx,
-                    &components,
-                    discard_offset,
-                    bytes,
-                    pool.volume_checksum(),
-                ) {
+                match engine.zvol_discard(cx, &components, discard_offset, bytes, pool.checksum()) {
                     ZfsTxOutcome::Committed { value, token } => {
                         engine
                             .verify_token(&token)
@@ -1709,11 +1694,7 @@ impl WriteCommand {
                             bail!("invalid --sync-policy `{other}`: expected `always` or `flush`")
                         }
                     };
-                    let checksum = if sha256 {
-                        ZfsDataChecksum::Sha256
-                    } else {
-                        ZfsDataChecksum::Fletcher4
-                    };
+                    let checksum = requested_checksum(sha256);
                     let mut all_paths: Vec<&Path> = Vec::with_capacity(1 + target.members.len());
                     all_paths.push(target.image.as_path());
                     for m in &target.members {
@@ -1935,7 +1916,7 @@ fn edit_file_range(
         length,
         operation,
         pool.zpl_timestamp(),
-        pool.file_checksum(),
+        pool.checksum(),
     );
     let command = match operation {
         ZfsFileRangeOperation::PunchHole => "tx_punch_hole",
@@ -1951,6 +1932,63 @@ mod tests {
     use super::*;
     use crate::Cli;
     use clap::Parser;
+
+    #[test]
+    fn zvol_commands_default_to_native_checksum_policy_and_keep_sha256_override() {
+        for (command, operation_args) in [
+            (
+                "tx-zvol-write",
+                vec!["--write-offset", "0", "--zero-bytes", "512"],
+            ),
+            (
+                "tx-zvol-discard",
+                vec!["--discard-offset", "0", "--bytes", "512"],
+            ),
+            ("zvol-serve-nbd", vec!["--listen-unix", "zvol.sock"]),
+        ] {
+            for explicit_sha256 in [false, true] {
+                let mut args = vec![
+                    "ffs-zfs",
+                    command,
+                    "leaf.img",
+                    "--offline-image",
+                    "--allow-write",
+                    "--pool-guid",
+                    "123",
+                    "--label",
+                    "0",
+                    "--slot",
+                    "2",
+                    "--dataset",
+                    "data/disk",
+                ];
+                args.extend(operation_args.iter().copied());
+                if explicit_sha256 {
+                    args.push("--sha256");
+                }
+                let parsed = Cli::try_parse_from(args).unwrap();
+                let selected = match parsed.command {
+                    crate::Command::Write(
+                        WriteCommand::TxZvolWrite { pool, .. }
+                        | WriteCommand::TxZvolDiscard { pool, .. },
+                    ) => pool.checksum(),
+                    crate::Command::Write(WriteCommand::ZvolServeNbd { sha256, .. }) => {
+                        requested_checksum(sha256)
+                    }
+                    _ => panic!("expected native ZVOL command"),
+                };
+                assert_eq!(
+                    selected,
+                    if explicit_sha256 {
+                        ZfsDataChecksum::Sha256
+                    } else {
+                        ZfsDataChecksum::Inherit
+                    },
+                    "{command}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn writable_mount_requires_authority_and_keeps_explicit_pool_selection() {

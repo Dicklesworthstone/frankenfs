@@ -6452,13 +6452,14 @@ impl BlockDevice for RegisteredSnapshotBlockAdapter<'_> {
 pub struct PinnedMvccScrubDevice {
     open_fs: Arc<OpenFs>,
     disk_dev: Box<dyn BlockDevice>,
-    pinned_snapshot: Mutex<Snapshot>,
+    pinned_snapshot: RwLock<Snapshot>,
     on_mvcc_hit: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl PinnedMvccScrubDevice {
-    /// Register a callback invoked whenever `read_block` resolves a block from
-    /// the in-memory MVCC store at the pinned snapshot (`bd-jufod`).
+    /// Register a callback for each filesystem sector resolved from the MVCC
+    /// store at the pinned snapshot (`bd-jufod`). A larger scrub block, such as
+    /// a btrfs node, may produce several callbacks with filesystem-sector IDs.
     #[must_use]
     pub fn with_mvcc_hit_callback(mut self, cb: Arc<dyn Fn(u64) + Send + Sync>) -> Self {
         self.on_mvcc_hit = Some(cb);
@@ -6468,30 +6469,141 @@ impl PinnedMvccScrubDevice {
     /// Advance the pinned MVCC snapshot to `current_snapshot()`, releasing the
     /// previously pinned snapshot after registering the new one.
     pub fn rotate_snapshot(&self) {
-        let mut guard = self.pinned_snapshot.lock();
+        let mut guard = self.pinned_snapshot.write();
         let next = self.open_fs.mvcc_store.register_current_snapshot();
         let prev = std::mem::replace(&mut *guard, next);
         let _ = self.open_fs.mvcc_store.release_snapshot(prev);
+    }
+
+    /// Compose a scrub block spanning multiple MVCC sectors. The caller keeps
+    /// the snapshot read guard until the entire block has been resolved.
+    fn read_composite_block(
+        &self,
+        cx: &Cx,
+        block: BlockNumber,
+        snapshot: Snapshot,
+    ) -> Result<(BlockBuf, Vec<u64>), FfsError> {
+        let block_size = self.disk_dev.block_size();
+        let sector_size = self.open_fs.block_size();
+        if sector_size == 0 || block_size == 0 || !block_size.is_multiple_of(sector_size) {
+            return Err(FfsError::InvalidGeometry(format!(
+                "scrub block size {block_size} must be a positive multiple of MVCC sector size {sector_size}"
+            )));
+        }
+        let sectors_per_block = u64::from(block_size / sector_size);
+        let first_sector = block
+            .0
+            .checked_mul(sectors_per_block)
+            .ok_or_else(|| FfsError::InvalidGeometry("scrub sector offset overflow".to_owned()))?;
+        let end_sector = first_sector
+            .checked_add(sectors_per_block)
+            .ok_or_else(|| FfsError::InvalidGeometry("scrub sector range overflow".to_owned()))?;
+        if block.0 >= self.disk_dev.block_count() {
+            return Err(FfsError::Format(format!(
+                "scrub block {} outside device with {} blocks",
+                block.0,
+                self.disk_dev.block_count()
+            )));
+        }
+        let mut visible = Vec::new();
+        let mut missing = Vec::new();
+        for (slot, sector) in (first_sector..end_sector).enumerate() {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            let sector = BlockNumber(sector);
+            if let Some(buf) = self
+                .open_fs
+                .mvcc_store
+                .read_visible_block_buf(sector, snapshot)
+            {
+                if buf.len() != sector_size as usize {
+                    return Err(FfsError::Format(format!(
+                        "MVCC scrub sector {} has {} bytes, expected {sector_size}",
+                        sector.0,
+                        buf.len()
+                    )));
+                }
+                visible.push((slot, sector, buf));
+            } else {
+                missing.push(sector);
+            }
+        }
+        let mut result = if missing.is_empty() {
+            BlockBuf::zeroed(block_size as usize)
+        } else {
+            self.open_fs.mvcc_store.read_unversioned_bases_at_snapshot(
+                &missing,
+                snapshot,
+                || self.disk_dev.read_block(cx, block),
+            )?
+        };
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        if result.len() != block_size as usize {
+            return Err(FfsError::Format(format!(
+                "raw scrub block {} has {} bytes, expected {block_size}",
+                block.0,
+                result.len()
+            )));
+        }
+        let mut hits = Vec::with_capacity(visible.len());
+        for (slot, sector, buf) in visible {
+            let offset = slot * sector_size as usize;
+            result.make_mut()[offset..offset + sector_size as usize]
+                .copy_from_slice(buf.as_slice());
+            hits.push(sector.0);
+        }
+        Ok((result, hits))
     }
 }
 
 impl Drop for PinnedMvccScrubDevice {
     fn drop(&mut self) {
-        let snap = *self.pinned_snapshot.lock();
+        let snap = *self.pinned_snapshot.read();
         let _ = self.open_fs.mvcc_store.release_snapshot(snap);
     }
 }
 
 impl BlockDevice for PinnedMvccScrubDevice {
     fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<BlockBuf, FfsError> {
-        let snap = *self.pinned_snapshot.lock();
-        if let Some(buf) = self.open_fs.mvcc_store.read_visible_block_buf(block, snap) {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        // Rotation must not release this read's GC pin between selecting the
+        // snapshot and resolving its bytes. Keep the same lock order as
+        // rotate_snapshot (snapshot, then store), including across base I/O.
+        // A shared read guard preserves parallel scrub I/O while excluding
+        // rotation until every read using the prior pin has completed.
+        let snap = self.pinned_snapshot.read();
+        if self.disk_dev.block_size() != self.open_fs.block_size() {
+            let (buf, hits) = self.read_composite_block(cx, block, *snap)?;
+            drop(snap);
+            if let Some(ref cb) = self.on_mvcc_hit {
+                for sector in hits {
+                    cb(sector);
+                }
+            }
+            return Ok(buf);
+        }
+        if let Some(buf) = self.open_fs.mvcc_store.read_visible_block_buf(block, *snap) {
+            // Callbacks may rotate the scrub view or enter filesystem code.
+            // The owned buffer no longer depends on retaining the pin.
+            drop(snap);
             if let Some(ref cb) = self.on_mvcc_hit {
                 cb(block.0);
             }
             return Ok(buf);
         }
-        self.disk_dev.read_block(cx, block)
+        // A miss does not prove that the raw block still belongs to this
+        // snapshot. Its first MVCC write may have committed and checkpointed
+        // since pinning, including while the device read is in flight. Refuse
+        // that ambiguous ancestry rather than validate newer disk bytes using
+        // older allocation/checksum metadata. The fallback remains uncached so
+        // unchanged blocks still expose on-disk corruption to the scrubber.
+        let result =
+            self.open_fs
+                .mvcc_store
+                .read_unversioned_base_at_snapshot(block, *snap, || {
+                    self.disk_dev.read_block(cx, block)
+                });
+        drop(snap);
+        result
     }
 
     fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<(), FfsError> {
@@ -13385,7 +13497,7 @@ impl OpenFs {
         PinnedMvccScrubDevice {
             open_fs: Arc::clone(self),
             disk_dev,
-            pinned_snapshot: Mutex::new(snap),
+            pinned_snapshot: RwLock::new(snap),
             on_mvcc_hit: None,
         }
     }
@@ -118349,6 +118461,416 @@ pub(crate) mod scrub;\n";
     }
 
     // ── OpenFs MVCC wrapper method tests (bd-1k7g) ──────────────────
+
+    fn pinned_scrub_fixture(single_store: bool) -> (Arc<OpenFs>, TestDevice) {
+        let cx = Cx::for_testing();
+        let dev = TestDevice::from_vec(build_ext4_image(2));
+        let mut fs =
+            OpenFs::from_device(&cx, Box::new(dev.clone()), &OpenOptions::default()).unwrap();
+        fs.mvcc_store = Arc::new(if single_store {
+            FsMvccStore::single()
+        } else {
+            FsMvccStore::sharded()
+        });
+        (Arc::new(fs), dev)
+    }
+
+    #[test]
+    fn pinned_scrub_composes_large_blocks_from_mvcc_and_uncached_sectors() {
+        for single_store in [false, true] {
+            let cx = Cx::for_testing();
+            let (fs, dev) = pinned_scrub_fixture(single_store);
+            let sector_size = fs.block_size();
+            let node_size = sector_size * 4;
+            let node = BlockNumber(3);
+            let first_sector = node.0 * 4;
+            let mut expected = Vec::new();
+            for index in 0..4 {
+                let bytes = vec![0xA0 + index as u8; sector_size as usize];
+                dev.write_all_at(
+                    &cx,
+                    ByteOffset((first_sector + index) * u64::from(sector_size)),
+                    &bytes,
+                )
+                .unwrap();
+                expected.extend_from_slice(&bytes);
+            }
+            let mut tx = fs.begin_transaction();
+            // This unrelated MVCC sector has the same numeric ID as the
+            // larger scrub block. It must never replace that entire node.
+            tx.stage_write(node, vec![0xF3; sector_size as usize]);
+            for index in [1, 3] {
+                let bytes = vec![0xB0 + index as u8; sector_size as usize];
+                tx.stage_write(BlockNumber(first_sector + index), bytes.clone());
+                let offset = index as usize * sector_size as usize;
+                expected[offset..offset + sector_size as usize].copy_from_slice(&bytes);
+            }
+            fs.commit_transaction(&cx, tx).unwrap();
+            let counted =
+                CountingDevice::new(dev.clone(), ByteOffset(node.0 * u64::from(node_size)));
+            let hits = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let callback_hits = Arc::clone(&hits);
+            let scrub = fs
+                .pinned_scrub_device(Box::new(
+                    ffs_block::ByteBlockDevice::new(counted.clone(), node_size).unwrap(),
+                ))
+                .with_mvcc_hit_callback(Arc::new(move |sector| {
+                    callback_hits.lock().push(sector);
+                }));
+            let result = scrub.read_block(&cx, node).unwrap();
+            assert_eq!(result.len(), node_size as usize);
+            assert_eq!(result.as_slice(), expected);
+            assert_eq!(*hits.lock(), vec![first_sector + 1, first_sector + 3]);
+            assert_eq!(
+                counted.read_count(),
+                1,
+                "one raw node read, not one per sector"
+            );
+
+            let corruption = vec![0xEE; sector_size as usize];
+            dev.write_all_at(
+                &cx,
+                ByteOffset((first_sector + 2) * u64::from(sector_size)),
+                &corruption,
+            )
+            .unwrap();
+            expected[2 * sector_size as usize..3 * sector_size as usize]
+                .copy_from_slice(&corruption);
+            assert_eq!(scrub.read_block(&cx, node).unwrap().as_slice(), expected);
+            assert_eq!(counted.read_count(), 2, "raw sectors remain uncached");
+
+            let mut tx = fs.begin_transaction();
+            for index in 0..4 {
+                let bytes = vec![0xC0 + index as u8; sector_size as usize];
+                tx.stage_write(BlockNumber(first_sector + index), bytes.clone());
+                let offset = index as usize * sector_size as usize;
+                expected[offset..offset + sector_size as usize].copy_from_slice(&bytes);
+            }
+            fs.commit_transaction(&cx, tx).unwrap();
+            scrub.rotate_snapshot();
+            hits.lock().clear();
+            assert_eq!(scrub.read_block(&cx, node).unwrap().as_slice(), expected);
+            assert_eq!(
+                *hits.lock(),
+                (first_sector..first_sector + 4).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                counted.read_count(),
+                2,
+                "a fully versioned node skips raw I/O"
+            );
+            drop(scrub);
+            assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+        }
+    }
+
+    #[test]
+    fn pinned_scrub_large_block_rejects_a_racing_commit_to_any_raw_sector() {
+        struct CommitDuringNodeRead {
+            fs: Arc<OpenFs>,
+            base: ffs_block::ByteBlockDevice<TestDevice>,
+            target: BlockNumber,
+            reads: Arc<AtomicUsize>,
+            fail_io: bool,
+        }
+
+        impl BlockDevice for CommitDuringNodeRead {
+            fn read_block(&self, cx: &Cx, block: BlockNumber) -> ffs_error::Result<BlockBuf> {
+                if self.reads.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                    let mut tx = self.fs.begin_transaction();
+                    tx.stage_write(self.target, vec![0xEE; self.fs.block_size() as usize]);
+                    self.fs.commit_transaction(cx, tx).unwrap();
+                    self.fs.flush_mvcc_to_device(cx).unwrap();
+                    if self.fail_io {
+                        return Err(std::io::Error::other("I/O after snapshot expired").into());
+                    }
+                }
+                self.base.read_block(cx, block)
+            }
+
+            fn write_block(
+                &self,
+                cx: &Cx,
+                block: BlockNumber,
+                data: &[u8],
+            ) -> ffs_error::Result<()> {
+                self.base.write_block(cx, block, data)
+            }
+
+            fn block_size(&self) -> u32 {
+                self.base.block_size()
+            }
+
+            fn block_count(&self) -> u64 {
+                self.base.block_count()
+            }
+
+            fn sync(&self, cx: &Cx) -> ffs_error::Result<()> {
+                self.base.sync(cx)
+            }
+        }
+
+        for single_store in [false, true] {
+            for fail_io in [false, true] {
+                let cx = Cx::for_testing();
+                let (fs, dev) = pinned_scrub_fixture(single_store);
+                let sector_size = fs.block_size();
+                let node_size = sector_size * 4;
+                let node = BlockNumber(3);
+                let first_sector = node.0 * 4;
+                let target = BlockNumber(first_sector + 3);
+                let mut tx = fs.begin_transaction();
+                tx.stage_write(BlockNumber(first_sector), vec![0x31; sector_size as usize]);
+                fs.commit_transaction(&cx, tx).unwrap();
+                let reads = Arc::new(AtomicUsize::new(0));
+                let scrub = fs.pinned_scrub_device(Box::new(CommitDuringNodeRead {
+                    fs: Arc::clone(&fs),
+                    base: ffs_block::ByteBlockDevice::new(dev, node_size).unwrap(),
+                    target,
+                    reads: Arc::clone(&reads),
+                    fail_io,
+                }));
+                let error = scrub
+                    .read_block(&cx, node)
+                    .expect_err("a later constituent sector invalidates the entire raw read");
+                assert!(matches!(
+                    error,
+                    FfsError::MvccConflict { block, .. } if block == target.0
+                ));
+                assert_eq!(reads.load(AtomicOrdering::SeqCst), 1);
+                scrub.rotate_snapshot();
+                let result = scrub
+                    .read_block(&cx, node)
+                    .expect("retry at a fresh snapshot");
+                assert_eq!(result.len(), node_size as usize);
+                assert_eq!(
+                    &result.as_slice()[..sector_size as usize],
+                    vec![0x31; sector_size as usize]
+                );
+                assert_eq!(
+                    &result.as_slice()[3 * sector_size as usize..],
+                    vec![0xEE; sector_size as usize]
+                );
+                assert_eq!(reads.load(AtomicOrdering::SeqCst), 2);
+                drop(scrub);
+                assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_scrub_refuses_post_snapshot_checkpoint_before_raw_io() {
+        for single_store in [false, true] {
+            let cx = Cx::for_testing();
+            let (fs, dev) = pinned_scrub_fixture(single_store);
+            let block = BlockNumber(20);
+            let bs = fs.block_size();
+            let counted = CountingDevice::new(dev, ByteOffset(block.0 * u64::from(bs)));
+            let disk = ffs_block::ByteBlockDevice::new(counted.clone(), bs).unwrap();
+            let scrub = fs.pinned_scrub_device(Box::new(disk));
+            let snapshot = fs.current_snapshot();
+
+            let mut tx = fs.begin_transaction();
+            tx.stage_write(block, vec![0x72; bs as usize]);
+            fs.commit_transaction(&cx, tx).unwrap();
+            fs.flush_mvcc_to_device(&cx).unwrap();
+            fs.prune_mvcc_versions();
+            counted.reset_count();
+
+            let error = scrub
+                .read_block(&cx, block)
+                .expect_err("newer checkpoint bytes cannot stand in for the scrub snapshot");
+            assert!(matches!(error, FfsError::MvccConflict { block: 20, .. }));
+            assert_eq!(error.to_errno(), libc::EAGAIN);
+            assert_eq!(counted.read_count(), 0, "reject before raw device I/O");
+            assert_eq!(fs.mvcc_oldest_active_snapshot(), Some(snapshot.high));
+
+            scrub.rotate_snapshot();
+            assert_eq!(
+                scrub.read_block(&cx, block).unwrap().as_slice(),
+                vec![0x72; bs as usize]
+            );
+            assert_eq!(counted.read_count(), 0, "rotated view uses MVCC");
+            drop(scrub);
+            assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+        }
+    }
+
+    #[test]
+    fn pinned_scrub_refuses_commit_during_raw_device_read() {
+        struct CommitDuringRead {
+            fs: Arc<OpenFs>,
+            base: ffs_block::ByteBlockDevice<TestDevice>,
+        }
+        impl BlockDevice for CommitDuringRead {
+            fn read_block(&self, cx: &Cx, block: BlockNumber) -> ffs_error::Result<BlockBuf> {
+                // Deterministic interleaving: the scrubber has already missed
+                // the MVCC chain. Publish and checkpoint before returning the
+                // raw device bytes that otherwise look like a valid base.
+                let mut tx = self.fs.begin_transaction();
+                tx.stage_write(block, vec![0x91; self.block_size() as usize]);
+                self.fs.commit_transaction(cx, tx).unwrap();
+                self.fs.flush_mvcc_to_device(cx).unwrap();
+                self.base.read_block(cx, block)
+            }
+
+            fn write_block(
+                &self,
+                cx: &Cx,
+                block: BlockNumber,
+                data: &[u8],
+            ) -> ffs_error::Result<()> {
+                self.base.write_block(cx, block, data)
+            }
+
+            fn block_size(&self) -> u32 {
+                self.base.block_size()
+            }
+
+            fn block_count(&self) -> u64 {
+                self.base.block_count()
+            }
+
+            fn sync(&self, cx: &Cx) -> ffs_error::Result<()> {
+                self.base.sync(cx)
+            }
+        }
+
+        for single_store in [false, true] {
+            let cx = Cx::for_testing();
+            let (fs, dev) = pinned_scrub_fixture(single_store);
+            let block = BlockNumber(20);
+            let bs = fs.block_size();
+            let disk = CommitDuringRead {
+                fs: Arc::clone(&fs),
+                base: ffs_block::ByteBlockDevice::new(dev.clone(), bs).unwrap(),
+            };
+            let scrub = fs.pinned_scrub_device(Box::new(disk));
+            let before = fs.current_snapshot();
+            let error = scrub
+                .read_block(&cx, block)
+                .expect_err("a commit during raw I/O invalidates the base read");
+            assert!(matches!(error, FfsError::MvccConflict { block: 20, .. }));
+            assert_eq!(error.to_errno(), libc::EAGAIN);
+            assert_eq!(fs.current_snapshot().high.0, before.high.0 + 1);
+            let raw = ffs_block::ByteBlockDevice::new(dev, bs).unwrap();
+            assert_eq!(
+                raw.read_block(&cx, block).unwrap().as_slice(),
+                vec![0x91; bs as usize],
+                "the rejected bytes really reached the backing image"
+            );
+            drop(scrub);
+            assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+        }
+    }
+
+    #[test]
+    fn pinned_scrub_keeps_raw_corruption_visible_and_preserves_read_errors() {
+        for single_store in [false, true] {
+            let cx = Cx::for_testing();
+            let (fs, dev) = pinned_scrub_fixture(single_store);
+            let block = BlockNumber(20);
+            let bs = fs.block_size();
+            let original = fs.read_block_vec(&cx, block).unwrap();
+            let counted = CountingDevice::new(dev.clone(), ByteOffset(block.0 * u64::from(bs)));
+            let scrub = fs.pinned_scrub_device(Box::new(
+                ffs_block::ByteBlockDevice::new(counted.clone(), bs).unwrap(),
+            ));
+            assert_eq!(scrub.read_block(&cx, block).unwrap().as_slice(), original);
+
+            // Out-of-band corruption has no MVCC publication. Scrub must
+            // observe it despite a previously warmed filesystem cache.
+            let changed = vec![0xC3; bs as usize];
+            dev.write_all_at(&cx, ByteOffset(block.0 * u64::from(bs)), &changed)
+                .unwrap();
+            assert_eq!(scrub.read_block(&cx, block).unwrap().as_slice(), changed);
+            assert_eq!(counted.read_count(), 2);
+            assert_eq!(fs.current_snapshot().high, CommitSeq(0));
+
+            // Neither cancellation nor an underlying bounds error becomes a
+            // misleading corruption result or silently successful read.
+            let cancelled = Cx::for_testing();
+            cancelled.set_cancel_requested(true);
+            assert!(matches!(
+                scrub.read_block(&cancelled, block),
+                Err(FfsError::Cancelled)
+            ));
+            assert_eq!(counted.read_count(), 2);
+            assert!(matches!(
+                scrub.read_block(&cx, BlockNumber(scrub.block_count())),
+                Err(FfsError::Format(_))
+            ));
+            drop(scrub);
+            assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+        }
+    }
+
+    #[test]
+    fn pinned_scrub_retains_history_until_rotation_and_calls_back_without_its_lock() {
+        for single_store in [false, true] {
+            let cx = Cx::for_testing();
+            let (fs, dev) = pinned_scrub_fixture(single_store);
+            let block = BlockNumber(20);
+            let bs = fs.block_size();
+            let old = vec![0x31; bs as usize];
+            let newer = vec![0x62; bs as usize];
+            let mut tx = fs.begin_transaction();
+            tx.stage_write(block, old.clone());
+            fs.commit_transaction(&cx, tx).unwrap();
+            let before = fs.current_snapshot();
+
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let callback_count = Arc::clone(&callbacks);
+            let callback_fs = Arc::clone(&fs);
+            let callback_target =
+                Arc::new(std::sync::OnceLock::<std::sync::Weak<PinnedMvccScrubDevice>>::new());
+            let target = Arc::clone(&callback_target);
+            let scrub = Arc::new(
+                fs.pinned_scrub_device(Box::new(ffs_block::ByteBlockDevice::new(dev, bs).unwrap()))
+                    .with_mvcc_hit_callback(Arc::new(move |number| {
+                        assert_eq!(number, 20);
+                        let scrub = target.get().unwrap().upgrade().unwrap();
+                        assert!(
+                            scrub.pinned_snapshot.try_write().is_some(),
+                            "a callback must not run under the snapshot lock"
+                        );
+                        scrub.rotate_snapshot();
+                        callback_fs.prune_mvcc_versions();
+                        callback_count.fetch_add(1, AtomicOrdering::SeqCst);
+                    })),
+            );
+            assert!(callback_target.set(Arc::downgrade(&scrub)).is_ok());
+
+            let mut tx = fs.begin_transaction();
+            tx.stage_write(block, newer.clone());
+            fs.commit_transaction(&cx, tx).unwrap();
+            fs.flush_mvcc_to_device(&cx).unwrap();
+            assert_eq!(fs.prune_mvcc_versions(), before.high);
+
+            let cancelled = Cx::for_testing();
+            cancelled.set_cancel_requested(true);
+            assert!(matches!(
+                scrub.read_block(&cancelled, block),
+                Err(FfsError::Cancelled)
+            ));
+            assert_eq!(callbacks.load(AtomicOrdering::SeqCst), 0);
+            assert_eq!(fs.mvcc_oldest_active_snapshot(), Some(before.high));
+
+            // The callback rotates and prunes after resolving the old bytes.
+            // Its returned owned buffer must survive that concurrent change.
+            assert_eq!(scrub.read_block(&cx, block).unwrap().as_slice(), old);
+            assert_eq!(
+                fs.mvcc_oldest_active_snapshot(),
+                Some(fs.current_snapshot().high)
+            );
+            assert!(fs.mvcc_read_visible(block, before).is_none());
+            assert_eq!(scrub.read_block(&cx, block).unwrap().as_slice(), newer);
+            assert_eq!(callbacks.load(AtomicOrdering::SeqCst), 2);
+            assert_eq!(fs.mvcc_active_snapshot_count(), 1);
+            drop(scrub);
+            assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+        }
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]

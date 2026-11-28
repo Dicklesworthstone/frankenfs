@@ -233,8 +233,14 @@ impl<'a> Scrubber<'a> {
         blocks_corrupt: &mut u64,
         blocks_io_error: &mut u64,
         block: BlockNumber,
-        error: &FfsError,
-    ) {
+        error: FfsError,
+    ) -> Result<()> {
+        // A cancelled or expired snapshot is an incomplete observation, not
+        // evidence that a block is damaged. Discard the partial scan before
+        // any caller can use its findings to authorize recovery.
+        if matches!(error, FfsError::Cancelled | FfsError::MvccConflict { .. }) {
+            return Err(error);
+        }
         *blocks_corrupt += 1;
         *blocks_io_error += 1;
         findings.push(ScrubFinding {
@@ -243,6 +249,7 @@ impl<'a> Scrubber<'a> {
             severity: Severity::Error,
             detail: format!("read failed: {error}"),
         });
+        Ok(())
     }
 
     /// Scrub a range of blocks `[start, start + count)`.
@@ -385,8 +392,8 @@ impl<'a> Scrubber<'a> {
                         &mut blocks_corrupt,
                         &mut blocks_io_error,
                         block,
-                        &error,
-                    ),
+                        error,
+                    )?,
                 }
                 next_block += 1;
                 continue;
@@ -408,11 +415,16 @@ impl<'a> Scrubber<'a> {
                 bufs.resize_with(batch_len, || BlockBuf::new(Vec::new()));
             }
 
-            if self
-                .device
-                .read_contiguous_blocks(cx, batch_start, &mut bufs[..batch_len])
-                .is_ok()
+            let batch_result =
+                self.device
+                    .read_contiguous_blocks(cx, batch_start, &mut bufs[..batch_len]);
+            if let Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) = batch_result
             {
+                // Retrying individual blocks could mix views or hide a
+                // cancellation if the following scalar reads happened to work.
+                return Err(error);
+            }
+            if batch_result.is_ok() {
                 for (block, buf) in batch_blocks.iter().copied().zip(bufs[..batch_len].iter()) {
                     blocks_scanned += 1;
                     Self::record_verdict(
@@ -437,8 +449,8 @@ impl<'a> Scrubber<'a> {
                             &mut blocks_corrupt,
                             &mut blocks_io_error,
                             block,
-                            &error,
-                        ),
+                            error,
+                        )?,
                     }
                 }
             }
@@ -757,8 +769,12 @@ impl Ext4MetadataValidator {
             {
                 continue;
             }
-            let Ok(bitmap) = device.read_block(cx, BlockNumber(gd.inode_bitmap)) else {
-                continue;
+            let bitmap = match device.read_block(cx, BlockNumber(gd.inode_bitmap)) {
+                Ok(bitmap) => bitmap,
+                Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                    return Err(error);
+                }
+                Err(_) => continue,
             };
             let bitmap = std::sync::Arc::new(bitmap.as_slice().to_vec());
             for n in 0..table_blocks {
@@ -796,8 +812,12 @@ impl Ext4MetadataValidator {
                 if !has_relevant_inode {
                     continue;
                 }
-                let Ok(table_buf) = device.read_block(cx, BlockNumber(table_block)) else {
-                    continue;
+                let table_buf = match device.read_block(cx, BlockNumber(table_block)) {
+                    Ok(table_buf) => table_buf,
+                    Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                        return Err(error);
+                    }
+                    Err(_) => continue,
                 };
                 for (slot, raw) in table_buf
                     .as_slice()
@@ -863,7 +883,7 @@ impl Ext4MetadataValidator {
                             &inode.extent_bytes,
                             0,
                             &mut owned,
-                        );
+                        )?;
                     } else {
                         Self::collect_ext4_legacy_inode_owned(
                             cx, device, sb, &inode, ino, is_journal, &mut owned,
@@ -937,8 +957,12 @@ impl Ext4MetadataValidator {
                 continue;
             }
             let storage = crate::storage::RepairGroupStorage::new(device, layout);
-            let Ok(desc) = storage.read_group_desc_ext(cx) else {
-                continue;
+            let desc = match storage.read_group_desc_ext(cx) {
+                Ok(desc) => desc,
+                Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                    return Err(error);
+                }
+                Err(_) => continue,
             };
             if desc.repair_generation == 0 {
                 continue;
@@ -1066,7 +1090,9 @@ impl Ext4MetadataValidator {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
             let buf = match device.read_block(cx, BlockNumber(block)) {
                 Ok(buf) => buf,
-                Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+                Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                    return Err(error);
+                }
                 Err(_) => continue,
             };
             if blake3::hash(buf.as_slice()).as_bytes() != expected_digest
@@ -1130,7 +1156,9 @@ impl Ext4MetadataValidator {
         out.push((jb0, Ext4OwnedBlock::Jbd2Superblock));
         let jb0_buf = match device.read_block(cx, BlockNumber(jb0)) {
             Ok(buf) => buf,
-            Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+            Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                return Err(error);
+            }
             Err(_) => return Ok(()),
         };
         let jb = jb0_buf.as_slice();
@@ -1203,7 +1231,9 @@ impl Ext4MetadataValidator {
             };
             let raw = match device.read_block(cx, BlockNumber(phys)) {
                 Ok(buf) => buf,
-                Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+                Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                    return Err(error);
+                }
                 Err(_) => break,
             };
             scanned = scanned.saturating_add(1);
@@ -1331,7 +1361,9 @@ impl Ext4MetadataValidator {
                                 out,
                             )?;
                         }
-                        Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+                        Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                            return Err(error);
+                        }
                         Err(_) => {}
                     }
                 }
@@ -1383,7 +1415,9 @@ impl Ext4MetadataValidator {
             }
             let bytes = match device.read_block(cx, BlockNumber(block)) {
                 Ok(bytes) => bytes,
-                Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+                Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                    return Err(error);
+                }
                 Err(_) => continue,
             };
             let child_span = pointers_per_block.pow(depth - 1);
@@ -1601,7 +1635,9 @@ impl Ext4MetadataValidator {
             }
             let bytes = match device.read_block(cx, BlockNumber(block)) {
                 Ok(bytes) => bytes,
-                Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+                Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                    return Err(error);
+                }
                 Err(_) => continue, // The scrub scan reports unreadable blocks.
             };
             let child_span = pointers_per_block.pow(depth - 1);
@@ -1638,17 +1674,18 @@ impl Ext4MetadataValidator {
         node: &[u8],
         level: u32,
         out: &mut Vec<(u64, Ext4OwnedBlock)>,
-    ) {
+    ) -> Result<()> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         if level > 5 {
-            return;
+            return Ok(());
         }
         let Ok((header, tree)) = ffs_ondisk::ext4::parse_extent_tree(node) else {
-            return;
+            return Ok(());
         };
         match tree {
             ffs_ondisk::ext4::ExtentTree::Leaf(extents) => {
                 if !is_dir && !is_journal {
-                    return;
+                    return Ok(());
                 }
                 for extent in extents {
                     if extent.is_unwritten() {
@@ -1686,7 +1723,14 @@ impl Ext4MetadataValidator {
                         continue;
                     }
                     out.push((child, Ext4OwnedBlock::ExtentNode { ino, generation }));
-                    if need_child_read && let Ok(buf) = device.read_block(cx, BlockNumber(child)) {
+                    if need_child_read {
+                        let buf = match device.read_block(cx, BlockNumber(child)) {
+                            Ok(buf) => buf,
+                            Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                                return Err(error);
+                            }
+                            Err(_) => continue,
+                        };
                         Self::collect_ext4_inode_owned_from_tree(
                             cx,
                             device,
@@ -1699,11 +1743,12 @@ impl Ext4MetadataValidator {
                             buf.as_slice(),
                             level + 1,
                             out,
-                        );
+                        )?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Add inode-owned metadata blocks (from an inode walk of a static image).
@@ -2772,6 +2817,71 @@ mod tests {
         }
     }
 
+    struct InterruptedScrubDevice<'a> {
+        inner: &'a dyn BlockDevice,
+        block: BlockNumber,
+        cancelled: bool,
+        batch: bool,
+        batch_only: bool,
+        scalar_reads: AtomicUsize,
+    }
+
+    impl InterruptedScrubDevice<'_> {
+        fn error(&self) -> FfsError {
+            if self.cancelled {
+                FfsError::Cancelled
+            } else {
+                FfsError::MvccConflict {
+                    tx: 73,
+                    block: self.block.0,
+                }
+            }
+        }
+    }
+
+    impl BlockDevice for InterruptedScrubDevice<'_> {
+        fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<BlockBuf> {
+            self.scalar_reads.fetch_add(1, Ordering::Relaxed);
+            if block == self.block && !self.batch_only {
+                return Err(self.error());
+            }
+            self.inner.read_block(cx, block)
+        }
+
+        fn supports_contiguous_reads(&self) -> bool {
+            self.batch
+        }
+
+        fn read_contiguous_blocks(
+            &self,
+            _cx: &Cx,
+            _start: BlockNumber,
+            _bufs: &mut [BlockBuf],
+        ) -> Result<()> {
+            if self.batch_only {
+                Err(self.error())
+            } else {
+                Err(std::io::Error::other("use scalar fallback").into())
+            }
+        }
+
+        fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<()> {
+            self.inner.write_block(cx, block, data)
+        }
+
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+
+        fn sync(&self, cx: &Cx) -> Result<()> {
+            self.inner.sync(cx)
+        }
+    }
+
     #[derive(Debug)]
     struct BatchCountingBlockDevice {
         inner: MemBlockDevice,
@@ -3078,6 +3188,39 @@ mod tests {
         assert_eq!(io_findings.len(), 2);
         assert_eq!(io_findings[0].block, BlockNumber(5));
         assert_eq!(io_findings[1].block, BlockNumber(10));
+    }
+
+    #[test]
+    fn scrub_interruption_discards_partial_findings_in_all_read_paths() {
+        let cx = test_cx();
+        let inner = MemBlockDevice::new(4096, 8);
+        // Leave zeroed blocks that this validator regards as corrupt: even
+        // findings preceding the interruption must never authorize recovery.
+        for cancelled in [false, true] {
+            for (batch, batch_only) in [(false, false), (true, true), (true, false)] {
+                let device = InterruptedScrubDevice {
+                    inner: &inner,
+                    block: BlockNumber(3),
+                    cancelled,
+                    batch,
+                    batch_only,
+                    scalar_reads: AtomicUsize::new(0),
+                };
+                let error = Scrubber::new(&device, &Crc32cBlockValidator)
+                    .scrub_all(&cx)
+                    .expect_err("interruption is not block-corruption evidence");
+                if cancelled {
+                    assert!(matches!(error, FfsError::Cancelled));
+                } else {
+                    assert!(matches!(error, FfsError::MvccConflict { tx: 73, block: 3 }));
+                }
+                assert_eq!(
+                    device.scalar_reads.load(Ordering::Relaxed),
+                    if batch_only { 0 } else { 4 },
+                    "interrupted batches cannot fall through to a different scalar view"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4245,6 +4388,60 @@ mod tests {
                 "all valid blocks must scrub clean (legacy={legacy}): {:?}",
                 clean_report.findings
             );
+
+            // GDT, inode allocation, inode ownership and journal discovery
+            // must agree on a view. Skipping an expired read would construct
+            // a partial validator that could silently omit damaged children.
+            for block in [1, 3, 4, 7] {
+                for cancelled in [false, true] {
+                    let interrupted = InterruptedScrubDevice {
+                        inner: &dev,
+                        block: BlockNumber(block),
+                        cancelled,
+                        batch: false,
+                        batch_only: false,
+                        scalar_reads: AtomicUsize::new(0),
+                    };
+                    let error = Ext4MetadataValidator::from_device(&cx, &interrupted, &sb)
+                        .expect_err("incomplete metadata discovery must propagate");
+                    if cancelled {
+                        assert!(matches!(error, FfsError::Cancelled));
+                    } else {
+                        assert!(matches!(error, FfsError::MvccConflict { tx: 73, .. }));
+                    }
+                }
+            }
+
+            for cancelled in [false, true] {
+                let interrupted = InterruptedScrubDevice {
+                    inner: &dev,
+                    block: BlockNumber(8),
+                    cancelled,
+                    batch: false,
+                    batch_only: false,
+                    scalar_reads: AtomicUsize::new(0),
+                };
+                let root = &itab[10 * 256 + 0x28..10 * 256 + 0x64];
+                let error = Ext4MetadataValidator::collect_ext4_inode_owned_from_tree(
+                    &cx,
+                    &interrupted,
+                    &sb,
+                    11,
+                    9,
+                    true,
+                    false,
+                    false,
+                    root,
+                    0,
+                    &mut Vec::new(),
+                )
+                .expect_err("extent-child discovery cannot discard an expired read");
+                if cancelled {
+                    assert!(matches!(error, FfsError::Cancelled));
+                } else {
+                    assert!(matches!(error, FfsError::MvccConflict { tx: 73, block: 8 }));
+                }
+            }
 
             // Flip 1 byte in each discovered inode-owned / JBD2 block.
             for (blk_no, mut raw, flip_off, label) in [

@@ -34,6 +34,315 @@ fn assert_zvol_and_pool_clean(
     }
 }
 
+fn assert_zvol_data_checksum(
+    cx: &Cx,
+    engine: &ZfsTransactionEngine,
+    devices: &[FaultableMemberDevice],
+    dataset: &[Vec<u8>],
+    expected: u8,
+) {
+    // This fixture helper reads the native DMU object slot independently of
+    // the ZPL/ZVOL frontend; object 1 is the volume data dnode.
+    let node = native_zpl_file_dnode(cx, engine, &devices[0], dataset, 1);
+    assert_eq!(node.checksum_type(), 0, "inherited checksum was pinned");
+    let pointers = native_plain_leaf_pointers(&devices[0], &node);
+    assert!(!pointers.is_empty());
+    for pointer in pointers {
+        assert_eq!(pointer.checksum_type(), expected);
+    }
+}
+
+#[test]
+fn zvol_writes_resolve_native_checksum_property_sources() {
+    const CHECKSUM: &[u8] = b"checksum";
+    const RECEIVED: &[u8] = b"checksum$recvd";
+    const INHERIT: &[u8] = b"checksum$inherit";
+    const SHA512: &[u8] = b"org.illumos:sha512";
+    let cases = [
+        (vec![], vec![], 7_u8),
+        (vec![(CHECKSUM, 1)], vec![], 7),
+        (vec![(CHECKSUM, 8)], vec![], 8),
+        (vec![(CHECKSUM, 7)], vec![(CHECKSUM, 8)], 8),
+        (vec![(CHECKSUM, 8)], vec![(CHECKSUM, 7)], 7),
+        (vec![(CHECKSUM, 7)], vec![(RECEIVED, 8)], 8),
+        (vec![(CHECKSUM, 8)], vec![(RECEIVED, 7), (INHERIT, 1)], 8),
+        (vec![(CHECKSUM, 8)], vec![(CHECKSUM, 7), (RECEIVED, 8)], 7),
+        (vec![(CHECKSUM, 6)], vec![], 6),
+        (vec![(CHECKSUM, 11)], vec![], 11),
+    ];
+    let cx = Cx::for_testing();
+    let parent = [b"data".to_vec()];
+    let dataset = [b"data".to_vec(), b"checksummed".to_vec()];
+    for (root_properties, data_properties, expected_checksum) in cases {
+        let built = build_clean_zfs_pool(&PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            root_properties,
+            data_properties,
+            additional_read_features: if expected_checksum == 11 {
+                vec![(SHA512, 0)]
+            } else {
+                Vec::new()
+            },
+            ..PoolFixtureSpec::default()
+        });
+        let devices: Vec<_> = built
+            .members
+            .into_iter()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut engine = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(built.pool_guid, built.initial_slot),
+        )
+        .unwrap();
+        engine
+            .zvol_create(
+                &cx,
+                &parent,
+                b"checksummed",
+                &ZfsZvolCreateOptions {
+                    volsize: 32_768,
+                    volblocksize: 4096,
+                    ..ZfsZvolCreateOptions::default()
+                },
+            )
+            .into_result()
+            .unwrap();
+        if expected_checksum == 11 {
+            assert_native_dataset_feature(&cx, &engine, &dataset, SHA512, false, 0);
+        }
+        let mut expected = vec![0x63; 16_384];
+        engine
+            .zvol_write_at(&cx, &dataset, 0, &expected, ZfsDataChecksum::Inherit)
+            .into_result()
+            .unwrap();
+        assert_zvol_data_checksum(&cx, &engine, &devices, &dataset, expected_checksum);
+        // Sector RMW and partial-block TRIM must keep the inherited policy too.
+        engine
+            .zvol_write_at(&cx, &dataset, 512, &[0x92; 512], ZfsDataChecksum::Inherit)
+            .into_result()
+            .unwrap();
+        expected[512..1024].fill(0x92);
+        engine
+            .zvol_discard(&cx, &dataset, 1536, 512, ZfsDataChecksum::Inherit)
+            .into_result()
+            .unwrap();
+        expected[1536..2048].fill(0);
+        assert_zvol_data_checksum(&cx, &engine, &devices, &dataset, expected_checksum);
+        engine
+            .zvol_batch_apply(
+                &cx,
+                &dataset,
+                &BTreeMap::from([(1, Some(vec![0xa5; 4096])), (3, None)]),
+                ZfsDataChecksum::Inherit,
+            )
+            .into_result()
+            .unwrap();
+        expected[4096..8192].fill(0xa5);
+        expected[12288..].fill(0);
+        assert_zvol_data_checksum(&cx, &engine, &devices, &dataset, expected_checksum);
+        engine
+            .zvol_resize(&cx, &dataset, 8192)
+            .into_result()
+            .unwrap();
+        expected.truncate(8192);
+        let slot = engine.committed_slot();
+        drop(engine);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened =
+            open_engine_on_devices(&cx, &durable, default_write_opts(built.pool_guid, slot))
+                .unwrap();
+        let mut actual = vec![0; expected.len()];
+        reopened
+            .zvol_read_at(&cx, &dataset, None, 0, &mut actual)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_zvol_data_checksum(&cx, &reopened, &durable, &dataset, expected_checksum);
+        if expected_checksum == 11 {
+            assert_native_dataset_feature(&cx, &reopened, &dataset, SHA512, true, 1);
+        }
+        assert_zvol_and_pool_clean(&cx, &durable, built.pool_guid, slot, Some(&dataset));
+    }
+}
+
+#[test]
+fn zvol_checksum_inheritance_tracks_property_changes_and_session_flushes() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let built = build_clean_zfs_pool(&PoolFixtureSpec {
+        zvol_orders: Some((Endian::Little, Endian::Little)),
+        root_properties: vec![(b"checksum", 8)],
+        ..PoolFixtureSpec::default()
+    });
+    let devices: Vec<_> = built
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut engine = open_engine_on_devices(
+        &cx,
+        &devices,
+        default_write_opts(built.pool_guid, built.initial_slot),
+    )
+    .unwrap();
+    engine
+        .zvol_write_at(&cx, &dataset, 0, &[0x51; 512], ZfsDataChecksum::Inherit)
+        .into_result()
+        .unwrap();
+    assert_zvol_data_checksum(&cx, &engine, &devices, &dataset, 8);
+    engine
+        .set_property(&cx, &dataset, "checksum", ZfsPropertySetValue::Number(6))
+        .into_result()
+        .unwrap();
+    let manager = ZfsVolumeManager::new(engine);
+    let mut session = manager
+        .open_writable_session(
+            &cx,
+            &dataset,
+            ZvolSyncPolicy::FlushBarrier,
+            true,
+            ZfsDataChecksum::Inherit,
+        )
+        .unwrap();
+    let (ack, receipt) = session.write_at(&cx, 0, &[0x82; 1024], false).unwrap();
+    assert_eq!(ack, ZvolAckKind::StagedVolatile);
+    assert!(receipt.is_none());
+    let (ack, receipt) = session.flush(&cx).unwrap();
+    assert_eq!(ack, ZvolAckKind::DurableTxg);
+    assert!(receipt.tx_published);
+    drop(session);
+    engine = manager.into_engine().unwrap();
+    assert_zvol_data_checksum(&cx, &engine, &devices, &dataset, 6);
+    engine
+        .inherit_property(&cx, &dataset, "checksum")
+        .into_result()
+        .unwrap();
+    let manager = ZfsVolumeManager::new(engine);
+    let mut session = manager
+        .open_writable_session(
+            &cx,
+            &dataset,
+            ZvolSyncPolicy::Always,
+            true,
+            ZfsDataChecksum::Inherit,
+        )
+        .unwrap();
+    assert_eq!(
+        session.write_at(&cx, 0, &[0xb3; 1024], false).unwrap().0,
+        ZvolAckKind::DurableTxg
+    );
+    assert_eq!(
+        session.discard_with_fua(&cx, 512, 512, true).unwrap().0,
+        ZvolAckKind::DurableTxg
+    );
+    drop(session);
+    engine = manager.into_engine().unwrap();
+    assert_zvol_data_checksum(&cx, &engine, &devices, &dataset, 8);
+    let slot = engine.committed_slot();
+    drop(engine);
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let reopened =
+        open_engine_on_devices(&cx, &durable, default_write_opts(built.pool_guid, slot)).unwrap();
+    let mut actual = [0; 1024];
+    reopened
+        .zvol_read_at(&cx, &dataset, None, 0, &mut actual)
+        .unwrap();
+    assert_eq!(actual[..512], [0xb3; 512]);
+    assert_eq!(actual[512..], [0; 512]);
+    assert_zvol_data_checksum(&cx, &reopened, &durable, &dataset, 8);
+    assert_zvol_and_pool_clean(&cx, &durable, built.pool_guid, slot, Some(&dataset));
+}
+
+#[test]
+fn zvol_inherited_sha512_data_and_feature_ownership_publish_together() {
+    const SHA512: &[u8] = b"org.illumos:sha512";
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    for cut in 0..3 {
+        let built = build_clean_zfs_pool(&PoolFixtureSpec {
+            zvol_orders: Some((Endian::Little, Endian::Little)),
+            root_properties: vec![(b"checksum", 11)],
+            additional_read_features: vec![(SHA512, 0)],
+            ..PoolFixtureSpec::default()
+        });
+        let device = FaultableMemberDevice::new(built.members[0].clone());
+        let mut engine = open_engine_on_devices(
+            &cx,
+            std::slice::from_ref(&device),
+            default_write_opts(built.pool_guid, built.initial_slot),
+        )
+        .unwrap();
+        let tripped = Arc::new(AtomicBool::new(false));
+        let hook_tripped = Arc::clone(&tripped);
+        engine.with_fault_hook(move |event| {
+            let at_cut = match cut {
+                0 => matches!(event.stage, ZfsPersistenceStage::ChildBlocksBarrier { .. }),
+                1 => matches!(event.stage, ZfsPersistenceStage::MosRootBarrier { .. }),
+                _ => matches!(
+                    event.stage,
+                    ZfsPersistenceStage::UberblockWrite { label: 2, .. }
+                ),
+            };
+            if at_cut && !hook_tripped.swap(true, Ordering::SeqCst) {
+                return Err(FfsError::Io(std::io::Error::other(
+                    "checksum publication cut",
+                )));
+            }
+            Ok(())
+        });
+        let outcome =
+            engine.zvol_write_at(&cx, &dataset, 0, &[0x91; 512], ZfsDataChecksum::Inherit);
+        assert!(tripped.load(Ordering::SeqCst), "cut {cut} was not executed");
+        let published = cut == 2;
+        let slot = match outcome {
+            ZfsTxOutcome::NotCommitted(_) if !published => built.initial_slot,
+            ZfsTxOutcome::Uncertain { target_slot, .. } if published => target_slot,
+            other => panic!("unexpected outcome at cut {cut}: {other:?}"),
+        };
+        drop(engine);
+        let fresh = device.fresh_from_durable();
+        assert_eq!(
+            assert_pool_scrub_and_allocation_clean(
+                &cx,
+                std::slice::from_ref(&fresh),
+                built.pool_guid,
+                None,
+            ),
+            INITIAL_TXG + u64::from(published)
+        );
+        let mut opts = default_write_opts(built.pool_guid, slot);
+        opts.reconcile_torn_uberblocks = published;
+        let reopened = open_engine_on_devices(&cx, std::slice::from_ref(&fresh), opts).unwrap();
+        let mut actual = [0; 512];
+        reopened
+            .zvol_read_at(&cx, &dataset, None, 0, &mut actual)
+            .unwrap();
+        assert_eq!(actual, [if published { 0x91 } else { 0x6a }; 512]);
+        assert_zvol_data_checksum(
+            &cx,
+            &reopened,
+            std::slice::from_ref(&fresh),
+            &dataset,
+            if published { 11 } else { 7 },
+        );
+        assert_native_dataset_feature(
+            &cx,
+            &reopened,
+            &dataset,
+            SHA512,
+            published,
+            u64::from(published),
+        );
+    }
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn zvol_lifecycle_create_rmw_discard_shrink_snapshot_clone_destroy_and_properties() {

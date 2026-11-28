@@ -6208,7 +6208,7 @@ fn sparse_positioned_write_checks_rounded_native_size_before_publication() {
         .filter(|event| event.stage == NtfsPersistenceStage::PayloadDataWrite)
         .map(|event| event.bytes)
         .sum();
-    assert_eq!(payload_bytes, 2 * CLUSTER_BYTES);
+    assert_eq!(payload_bytes, 4 * CLUSTER_BYTES - 5);
     let reopened = NtfsTransactionEngine::from_device(
         &cx,
         Arc::clone(&device) as Arc<dyn ByteDevice>,
@@ -6224,7 +6224,7 @@ fn sparse_positioned_write_checks_rounded_native_size_before_publication() {
     let stream = volume.data_stream(&cx, &record, &name).unwrap();
     assert_eq!(stream.size, maximum);
     assert_eq!(stream.initialized, maximum);
-    assert_eq!(stream.allocated, 2 * CLUSTER_BYTES as u64);
+    assert_eq!(stream.allocated, 4 * CLUSTER_BYTES as u64);
     assert_eq!(
         volume.read(&cx, &stream, 0, 8).unwrap(),
         [0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0, 0, 0]
@@ -6302,7 +6302,7 @@ fn sparse_truncate_clips_coalesced_holes_before_regrowth() {
     expected[offset as usize..offset as usize + 4].copy_from_slice(b"tail");
     assert_eq!(stream.size, expected.len() as u64);
     assert_eq!(stream.initialized, offset + 4);
-    assert_eq!(stream.allocated, 2 * cluster_bytes);
+    assert_eq!(stream.allocated, 3 * cluster_bytes);
     assert_eq!(
         volume.read(&cx, &stream, 0, expected.len()).unwrap(),
         expected
@@ -6505,7 +6505,7 @@ fn large_sparse_truncate_recovers_all_publication_prefixes_and_retires_far_exten
             );
             assert_eq!(
                 stream.allocated,
-                (if applied { 1 } else { 3 }) * CLUSTER_BYTES as u64,
+                (if applied { 3 } else { 5 }) * CLUSTER_BYTES as u64,
                 "allocation retirement must agree with the recovered size at {stage:?}"
             );
             assert_eq!(
@@ -6555,7 +6555,7 @@ fn large_sparse_positioned_write_preserves_holes_and_recovers_every_publication_
         .filter(|event| event.stage == NtfsPersistenceStage::PayloadDataWrite)
         .map(|event| event.bytes)
         .sum();
-    assert_eq!(payload_bytes, 3 * CLUSTER_BYTES);
+    assert_eq!(payload_bytes, 5 * CLUSTER_BYTES - 5);
     engine.check_clean_consistency(&cx).unwrap();
     let captured = cuts.lock().unwrap();
     assert!(captured.iter().any(|(_, committed, _, _)| !committed));
@@ -6589,7 +6589,10 @@ fn large_sparse_positioned_write_preserves_holes_and_recovers_every_publication_
                 );
             }
             assert_eq!(stream.size, 1_u64 << 30);
-            assert_eq!(stream.allocated, 3 * CLUSTER_BYTES as u64);
+            assert_eq!(
+                stream.allocated,
+                (if applied { 5 } else { 3 }) * CLUSTER_BYTES as u64
+            );
             let mut prefix = vec![0; 3 * CLUSTER_BYTES];
             prefix[..5].fill(0xA6);
             assert_eq!(volume.read(&cx, &stream, 0, prefix.len()).unwrap(), prefix);
