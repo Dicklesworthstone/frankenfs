@@ -804,7 +804,7 @@ fn compressed_positioned_write_extends_partial_raw_final_unit_across_a_large_hol
     });
     assert_stream(&writer, file, &[], &payload, cb, cb);
     let before = used_clusters(&device);
-    let writes = device.write_bytes_total();
+    let written_bytes = device.write_bytes_total();
     let too_far = i64::MAX as u64 - cb;
     let NtfsTxOutcome::NotCommitted(error) =
         writer.write_stream_range(&cx, file, &[], too_far, b"!")
@@ -812,7 +812,7 @@ fn compressed_positioned_write_extends_partial_raw_final_unit_across_a_large_hol
         panic!("rounded compression-unit allocation over the signed limit must fail");
     };
     assert_eq!(error.to_errno(), libc::EFBIG);
-    assert_eq!(device.write_bytes_total(), writes);
+    assert_eq!(device.write_bytes_total(), written_bytes);
 
     let far = (1_u64 << 40) + 17;
     writer
