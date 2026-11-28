@@ -86957,9 +86957,10 @@ mod tests {
             let mut bytes = block.as_ref().clone();
             let uid = usize::try_from(item.data_offset).unwrap() + 44;
             bytes[uid..uid + 4].copy_from_slice(&forged_uid.to_le_bytes());
-            bytes[..32].fill(0);
-            let checksum = crc32c::crc32c(&bytes[32..]);
-            bytes[..4].copy_from_slice(&checksum.to_le_bytes());
+            let checksum =
+                ffs_ondisk::btrfs::btrfs_csum(ffs_types::BTRFS_CSUM_TYPE_CRC32C, &bytes[32..])
+                    .unwrap();
+            bytes[..32].copy_from_slice(&checksum);
             ffs_ondisk::btrfs::verify_tree_block_checksum(
                 &bytes,
                 ffs_types::BTRFS_CSUM_TYPE_CRC32C,
@@ -86984,8 +86985,12 @@ mod tests {
         let superblock = usize::try_from(ffs_types::BTRFS_SUPER_INFO_OFFSET).unwrap();
         damaged[superblock + 0x48..superblock + 0x50]
             .copy_from_slice(&forged_generation.to_le_bytes());
-        let checksum = crc32c::crc32c(&damaged[superblock + 0x20..superblock + 4096]);
-        damaged[superblock..superblock + 4].copy_from_slice(&checksum.to_le_bytes());
+        let checksum = ffs_ondisk::btrfs::btrfs_csum(
+            ffs_types::BTRFS_CSUM_TYPE_CRC32C,
+            &damaged[superblock + 0x20..superblock + 4096],
+        )
+        .unwrap();
+        damaged[superblock..superblock + 32].copy_from_slice(&checksum);
         drop(inspect);
 
         for prewarm_before_admission in [false, true] {
