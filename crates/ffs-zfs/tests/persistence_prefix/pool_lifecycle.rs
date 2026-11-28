@@ -16,6 +16,7 @@ use ffs_zfs::{
     AllocClass, ZfsCreateVdevKind, ZfsCreateVdevSpec, ZfsPoolCreateSpec, ZfsScanLimits,
     create_pool_on_devices, export_pool_leaves, import_pool_leaves,
 };
+use std::collections::BTreeSet;
 
 /// In-memory test `ByteDevice` that erases discarded bytes and records each
 /// range so preservation is checked against destructive device behavior.
