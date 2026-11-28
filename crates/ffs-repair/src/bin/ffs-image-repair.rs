@@ -560,6 +560,65 @@ fn extract_btrfs_native_binding(
     }))
 }
 
+/// Read the native clean-shutdown and hard-error markers for the selected slice.
+/// These markers describe the last writer's state, independent of an allocation scan.
+fn fat_native_clean(
+    spec: &StorageSetMemberSpec,
+    geom: &FatGeometry,
+    boot: &[u8; 512],
+) -> Result<bool> {
+    let (state, mask) = match geom.kind() {
+        FatKind::Fat16 => (37, 0xFFFF_u32),
+        FatKind::Fat32 => (65, 0x0FFF_FFFF_u32),
+    };
+    let media = boot[21];
+    if boot[state] != 0 || (media != 0xF0 && media < 0xF8) {
+        return Ok(false);
+    }
+    if let Some(sector) = geom.backup_boot_sector() {
+        let mut backup = [0_u8; 512];
+        let offset = u64::from(sector) * u64::from(geom.sector_bytes());
+        read_spec_range(spec, offset, &mut backup)?;
+        if backup[state] != 0
+            || backup[21] != media
+            || FatGeometry::parse(&backup, geom.volume_bytes())
+                .ok()
+                .as_ref()
+                != Some(geom)
+        {
+            return Ok(false);
+        }
+    }
+    let copies = if geom.mirrored() {
+        0..geom.fat_count()
+    } else {
+        geom.active_fat()..geom.active_fat() + 1
+    };
+    let width = geom.kind().entry_bytes();
+    for copy in copies {
+        let entry_two = geom
+            .entry_offset(copy, 2)
+            .map_err(|err| FfsError::Format(err.to_string()))?;
+        let start = entry_two - 2 * u64::from(width);
+        let mut header = [0_u8; 8];
+        read_spec_range(spec, start, &mut header[..2 * width as usize])?;
+        let (first, second) = match geom.kind() {
+            FatKind::Fat16 => (
+                u32::from(u16::from_le_bytes([header[0], header[1]])),
+                u32::from(u16::from_le_bytes([header[2], header[3]])),
+            ),
+            FatKind::Fat32 => (
+                u32::from_le_bytes([header[0], header[1], header[2], header[3]]) & mask,
+                u32::from_le_bytes([header[4], header[5], header[6], header[7]]) & mask,
+            ),
+        };
+        if first != ((mask & !0xFF) | u32::from(media)) || second != mask {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_lines)]
 fn extract_native_binding_for_set(
     filesystem: &str,
@@ -635,7 +694,7 @@ fn extract_native_binding_for_set(
                     kind: filesystem.to_owned(),
                     volume_id,
                     total_sectors,
-                    clean: true,
+                    clean: fat_native_clean(primary, &geom, &boot)?,
                 },
                 topology_hint: None,
             }))
@@ -1070,6 +1129,12 @@ mod tests {
         let mut fat16_file = File::create(&fat16_img).unwrap();
         fat16_file.set_len(u64::from(fat16_sectors) * 512).unwrap();
         std::io::Write::write_all(&mut fat16_file, &fat16_boot).unwrap();
+        // One clean primary copy cannot vouch for a dirty mirrored FAT.
+        for (sector, state) in [(1_u64, 0xFFFF_u16), (21, 0x7FFF)] {
+            fat16_file.seek(SeekFrom::Start(sector * 512)).unwrap();
+            std::io::Write::write_all(&mut fat16_file, &[0xF8, 0xFF]).unwrap();
+            std::io::Write::write_all(&mut fat16_file, &state.to_le_bytes()).unwrap();
+        }
         drop(fat16_file);
         assert_eq!(
             run(Cli::try_parse_from([
@@ -1098,8 +1163,9 @@ mod tests {
                 kind,
                 volume_id,
                 total_sectors: bound_sectors,
-                ..
+                clean,
             } => {
+                assert!(!clean);
                 assert_eq!(kind, "fat16");
                 assert_eq!(volume_id, fat16_serial);
                 assert_eq!(bound_sectors, u64::from(fat16_sectors));
@@ -1121,6 +1187,7 @@ mod tests {
         fat32_boot[21] = 0xF8;
         fat32_boot[32..36].copy_from_slice(&fat32_sectors.to_le_bytes());
         fat32_boot[36..40].copy_from_slice(&550_u32.to_le_bytes());
+        fat32_boot[40..42].copy_from_slice(&0x81_u16.to_le_bytes()); // only copy 1 is active
         fat32_boot[44..48].copy_from_slice(&2_u32.to_le_bytes());
         fat32_boot[48..50].copy_from_slice(&1_u16.to_le_bytes());
         fat32_boot[50..52].copy_from_slice(&6_u16.to_le_bytes());
@@ -1132,6 +1199,12 @@ mod tests {
         let mut fat32_file = File::create(&fat32_img).unwrap();
         fat32_file.set_len(u64::from(fat32_sectors) * 512).unwrap();
         std::io::Write::write_all(&mut fat32_file, &fat32_boot).unwrap();
+        fat32_file.seek(SeekFrom::Start(6 * 512)).unwrap();
+        std::io::Write::write_all(&mut fat32_file, &fat32_boot).unwrap();
+        // Inactive copy 0 stays zero. High FAT32 bits are reserved.
+        fat32_file.seek(SeekFrom::Start((32 + 550) * 512)).unwrap();
+        std::io::Write::write_all(&mut fat32_file, &0xFFFF_FFF8_u32.to_le_bytes()).unwrap();
+        std::io::Write::write_all(&mut fat32_file, &0xFFFF_FFFF_u32.to_le_bytes()).unwrap();
         drop(fat32_file);
         let mut fat32_specs = vec![StorageSetMemberSpec {
             role: MemberRole::Data,
@@ -1150,14 +1223,30 @@ mod tests {
                 kind,
                 volume_id,
                 total_sectors: bound_sectors,
-                ..
+                clean,
             } => {
+                assert!(clean);
                 assert_eq!(kind, "fat32");
                 assert_eq!(volume_id, fat32_serial);
                 assert_eq!(bound_sectors, u64::from(fat32_sectors));
             }
             other => panic!("expected NativeCommitBinding::Fat (fat32), got {other:?}"),
         }
+
+        let mut fat32_file = File::options()
+            .write(true)
+            .open(&fat32_specs[0].image_path)
+            .unwrap();
+        fat32_file.seek(SeekFrom::Start(6 * 512 + 65)).unwrap();
+        std::io::Write::write_all(&mut fat32_file, &[1]).unwrap();
+        drop(fat32_file);
+        assert!(matches!(
+            extract_native_binding_for_set("fat32", &mut fat32_specs)
+                .unwrap()
+                .unwrap()
+                .binding,
+            NativeCommitBinding::Fat { clean: false, .. }
+        ));
 
         // 4. Ext4 + `--log-member` classifies topology as Ext4WithExternalLog (not BtrfsDevices).
         let ext4_data = dir.path().join("ext4_data.img");
