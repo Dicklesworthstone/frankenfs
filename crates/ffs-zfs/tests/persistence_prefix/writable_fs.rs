@@ -1160,6 +1160,19 @@ fn native_symlink_targets_persist_inline_and_in_data_with_namespace_lifecycle() 
             );
             assert_eq!(io_counts(&devices), counts);
             assert_eq!(fs.last_durable_token().unwrap().unwrap(), token);
+            // link(2) aliases the symlink itself, even for dangling and relative
+            // targets. Both directory entries must retain the native symlink tag.
+            let alias_name = format!("alias-{index}");
+            let alias = fs
+                .link(&cx, &mut scope, link.ino, ROOT, OsStr::new(&alias_name))
+                .unwrap();
+            assert_eq!(
+                (alias.ino, alias.generation, alias.nlink),
+                (link.ino, link.generation, 2)
+            );
+            assert_eq!(alias.kind, FileType::Symlink);
+            assert_eq!(lookup(&fs, &cx, ROOT, &alias_name), alias);
+            assert_eq!(fs.readlink(&cx, &mut scope, alias.ino).unwrap(), target);
             let retained_name = format!("kept-{index}");
             fs.rename(
                 &cx,
@@ -1176,7 +1189,7 @@ fn native_symlink_targets_persist_inline_and_in_data_with_namespace_lifecycle() 
                 (link.ino, link.generation)
             );
             assert_eq!(fs.readlink(&cx, &mut scope, retained.ino).unwrap(), target);
-            created.push((retained_name, target, retained));
+            created.push((retained_name, alias_name, target, retained));
         }
         let control = lookup(&fs, &cx, ROOT, ".zfs");
         let snapshots = lookup(&fs, &cx, control.ino, "snapshot");
@@ -1222,8 +1235,11 @@ fn native_symlink_targets_persist_inline_and_in_data_with_namespace_lifecycle() 
         .unwrap();
         let reopened = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
         let directory = lookup(&reopened, &cx, ROOT, "links");
-        for (name, target, original) in created {
+        for (name, alias_name, target, original) in created {
             let link = lookup(&reopened, &cx, directory.ino, &name);
+            let alias = lookup(&reopened, &cx, ROOT, &alias_name);
+            assert_eq!(alias, link);
+            assert_eq!(alias.nlink, 2);
             assert_eq!(
                 (
                     link.kind,
@@ -1248,6 +1264,15 @@ fn native_symlink_targets_persist_inline_and_in_data_with_namespace_lifecycle() 
             );
             reopened
                 .unlink(&cx, &mut scope, directory.ino, OsStr::new(&name))
+                .unwrap();
+            let remaining = lookup(&reopened, &cx, ROOT, &alias_name);
+            assert_eq!((remaining.ino, remaining.nlink), (link.ino, 1));
+            assert_eq!(
+                reopened.readlink(&cx, &mut scope, remaining.ino).unwrap(),
+                target
+            );
+            reopened
+                .unlink(&cx, &mut scope, ROOT, OsStr::new(&alias_name))
                 .unwrap();
             assert!(reopened.getattr(&cx, &mut scope, link.ino).is_err());
         }

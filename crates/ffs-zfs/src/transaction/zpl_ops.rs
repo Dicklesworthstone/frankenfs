@@ -146,6 +146,44 @@ fn admit_project_entry(parent: &LoadedZplNode, target: &LoadedZplNode) -> Result
     Ok(())
 }
 
+/// Verify the references in the directory being edited before following one
+/// into rename or reclamation. Non-directory aliases may have a different
+/// parent hint, but every local alias must fit the native link count.
+fn validate_live_directory_target(
+    entries: &[RawZapEntry],
+    parent: u64,
+    object: u64,
+    root: u64,
+    metadata: &Metadata,
+) -> Result<()> {
+    if object == root || object == parent {
+        return Err(corrupt(
+            "ZPL directory references itself or the dataset root",
+        ));
+    }
+    let directory = metadata.kind == Kind::Directory;
+    if directory && metadata.parent != parent {
+        return Err(corrupt("ZPL directory entry has a foreign parent"));
+    }
+    let mut aliases = 0_u64;
+    for entry in entries {
+        let value = entry.scalar().map_err(|error| parse_err(&error))?;
+        let (target, kind) = directory_reference(value).map_err(|error| parse_err(&error))?;
+        if target == object {
+            if kind.is_some_and(|kind| kind != metadata.kind) {
+                return Err(corrupt("ZPL directory tag disagrees with target mode"));
+            }
+            aliases += 1;
+            if aliases > metadata.links || (directory && aliases > 1) {
+                return Err(corrupt(
+                    "ZPL directory contains excess aliases to its target",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn admit_directory_remove(parent: &Metadata, target: &Metadata) -> Result<()> {
     reject_flags(parent, ZFS_IMMUTABLE | ZFS_APPENDONLY)?;
     reject_flags(target, ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_NOUNLINK)
@@ -917,6 +955,9 @@ fn decode_zpl_node(
         }
         _ => return Err(unsupported("unsupported ZPL bonus representation")),
     };
+    if (metadata.kind == Kind::Directory) != (dnode.object_type() == DMU_OT_DIRECTORY_CONTENTS) {
+        return Err(corrupt("ZPL object type disagrees with its native mode"));
+    }
     Ok(LoadedZplNode {
         dnode,
         ceiling,
@@ -2513,9 +2554,9 @@ pub(super) fn stage_zpl_mutation(
                     detail: "ZPL directories cannot have user-created hard links".into(),
                 });
             }
-            if source.metadata.kind != Kind::Regular {
+            if !matches!(source.metadata.kind, Kind::Regular | Kind::Symlink) {
                 return Err(unsupported(
-                    "native hard links currently require a regular file",
+                    "native hard links require a regular file or symbolic link",
                 ));
             }
             if source.metadata.links == 0 {
@@ -2547,6 +2588,13 @@ pub(super) fn stage_zpl_mutation(
             admit_directory_add(&parent, &ds_ctx, &features.write_features)?;
             admit_project_entry(&parent, &source)?;
             let mut entries = read_dir_entries(cx, &mut os_view, *parent_dir, &staged_dirs)?;
+            validate_live_directory_target(
+                &entries,
+                *parent_dir,
+                *source_object,
+                ds_ctx.root_dir,
+                &source.metadata,
+            )?;
             if entries.iter().any(|entry| entry.name == *name) {
                 return Err(FfsError::Exists);
             }
@@ -2577,35 +2625,7 @@ pub(super) fn stage_zpl_mutation(
                 ds_ctx.write_crypto.as_mut(),
                 staged_writes,
             )?;
-            let source_out = cow_update_dnode_with_crypto(
-                cx,
-                &mut os_view,
-                alloc,
-                DnodeCowSpec {
-                    existing: Some((&source.dnode, source.ceiling)),
-                    object_type: source.dnode.object_type(),
-                    bonus_type: source.dnode.bonus_type(),
-                    checksum_type: source.dnode.checksum_type(),
-                    compress_type: source.dnode.compress_type(),
-                    user_flags: acct_flags,
-                    indirect_shift: source.dnode.indirect_shift(),
-                    data_bytes: source.dnode.data_bytes(),
-                    max_block: source.dnode.max_block(),
-                    slots: source.dnode.slots(),
-                    nblkptr: source.dnode.pointers().len(),
-                    bonus,
-                    spill,
-                    order,
-                    new_txg,
-                    leaf_bucket: WriteBucket::ChildBlocks,
-                    indirect_bucket: WriteBucket::ChildBlocks,
-                },
-                &BTreeMap::new(),
-                *source_object,
-                ds_ctx.compression,
-                ds_ctx.write_crypto.as_mut(),
-                staged_writes,
-            )?;
+            let source_out = update_metadata_only_dnode(&source, bonus, spill, order)?;
             ds_ctx.new_features.extend(source_out.feature_usage);
             zpl_born.add_assign(source_out.born)?;
             zpl_retired.extend(source_out.retired_bps);
@@ -2633,7 +2653,7 @@ pub(super) fn stage_zpl_mutation(
                 name: name.clone(),
                 integer_bytes: 8,
                 values: vec![
-                    encode_directory_reference(*source_object, Kind::Regular)
+                    encode_directory_reference(*source_object, source.metadata.kind)
                         .map_err(|error| parse_err(&error))?,
                 ],
                 collision: 0,
@@ -3547,6 +3567,13 @@ pub(super) fn stage_zpl_mutation(
                 source_obj,
                 order,
             )?;
+            validate_live_directory_target(
+                &src_entries,
+                *src_dir,
+                source_obj,
+                ds_ctx.root_dir,
+                &src_obj_loaded.metadata,
+            )?;
             let is_dir = src_obj_loaded.metadata.kind == Kind::Directory;
             admit_directory_remove(&src_parent.metadata, &src_obj_loaded.metadata)?;
             admit_directory_add(&dst_parent, &ds_ctx, &features.write_features)?;
@@ -3595,6 +3622,16 @@ pub(super) fn stage_zpl_mutation(
                 let dst_ref = dst_entries[dst_pos].scalar().map_err(|e| parse_err(&e))?;
                 let (target_obj, _) = directory_reference(dst_ref).map_err(|e| parse_err(&e))?;
                 if target_obj == source_obj {
+                    validate_live_directory_target(
+                        &dst_entries,
+                        *dst_dir,
+                        target_obj,
+                        ds_ctx.root_dir,
+                        &src_obj_loaded.metadata,
+                    )?;
+                    if src_obj_loaded.metadata.links < 2 {
+                        return Err(corrupt("distinct ZPL names exceed their native link count"));
+                    }
                     return Ok(source_obj);
                 }
                 let target_loaded = load_zpl_node(
@@ -3606,6 +3643,13 @@ pub(super) fn stage_zpl_mutation(
                     ds_ctx.sa_registry.as_ref(),
                     target_obj,
                     order,
+                )?;
+                validate_live_directory_target(
+                    &dst_entries,
+                    *dst_dir,
+                    target_obj,
+                    ds_ctx.root_dir,
+                    &target_loaded.metadata,
                 )?;
                 let target_is_dir = target_loaded.metadata.kind == Kind::Directory;
                 admit_directory_remove(&dst_parent.metadata, &target_loaded.metadata)?;
@@ -3939,7 +3983,7 @@ pub(super) fn stage_zpl_mutation(
                 let reference = entries[index][position]
                     .scalar()
                     .map_err(|e| parse_err(&e))?;
-                let (object, kind) = directory_reference(reference).map_err(|e| parse_err(&e))?;
+                let (object, _) = directory_reference(reference).map_err(|e| parse_err(&e))?;
                 if object != identity.object {
                     return Err(FfsError::Io(std::io::Error::from_raw_os_error(
                         libc::ESTALE,
@@ -3963,15 +4007,13 @@ pub(super) fn stage_zpl_mutation(
                         libc::ESTALE,
                     )));
                 }
-                if loaded.metadata.links == 0
-                    || kind.is_some_and(|kind| kind != loaded.metadata.kind)
-                    || (loaded.metadata.kind == Kind::Directory
-                        && loaded.metadata.parent != [*src_dir, *dst_dir][index])
-                {
-                    return Err(corrupt(
-                        "ZPL exchange entry disagrees with its native object",
-                    ));
-                }
+                validate_live_directory_target(
+                    &entries[index],
+                    [*src_dir, *dst_dir][index],
+                    object,
+                    ds_ctx.root_dir,
+                    &loaded.metadata,
+                )?;
                 // Both names are removed and replaced. In particular, an
                 // append-only parent cannot accept an exchange as an insertion.
                 admit_directory_remove(&parents[index].metadata, &loaded.metadata)?;
@@ -3984,6 +4026,9 @@ pub(super) fn stage_zpl_mutation(
                 nodes.push(loaded);
             }
             if source.object == target.object {
+                if (src_dir != dst_dir || src_name != dst_name) && nodes[0].metadata.links < 2 {
+                    return Err(corrupt("distinct ZPL names exceed their native link count"));
+                }
                 return Ok(source.object);
             }
 
@@ -4203,6 +4248,13 @@ pub(super) fn stage_zpl_mutation(
                 ds_ctx.sa_registry.as_ref(),
                 target_obj,
                 order,
+            )?;
+            validate_live_directory_target(
+                &entries,
+                *parent_dir,
+                target_obj,
+                ds_ctx.root_dir,
+                &target_loaded.metadata,
             )?;
             let target_is_dir = target_loaded.metadata.kind == Kind::Directory;
             admit_directory_remove(&parent_loaded.metadata, &target_loaded.metadata)?;

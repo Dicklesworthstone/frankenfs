@@ -1808,7 +1808,8 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Add a name for an existing regular file in the same head dataset.
+    /// Add a name for an existing regular file or symbolic link in the same head dataset.
+    /// A symlink alias shares the symlink object and its uninterpreted target bytes.
     /// The source object and destination directory are dataset-local object IDs;
     /// the link count and namespace entry publish together in one native TXG.
     pub fn link_entry(

@@ -165,6 +165,7 @@ struct PoolFixtureSpec {
     additional_write_features: Vec<(&'static [u8], u64)>,
     zpl_flags: BTreeMap<u64, u64>,
     hello_size: Option<u64>,
+    data_root_references: Vec<(&'static [u8], u64)>,
     hello_mode: u16,
     hello_compress_type: u8,
     lz4_feature: Option<u64>,
@@ -220,6 +221,7 @@ impl Default for PoolFixtureSpec {
             additional_write_features: Vec::new(),
             zpl_flags: BTreeMap::new(),
             hello_size: None,
+            data_root_references: Vec::new(),
             hello_mode: 0o644,
             hello_compress_type: 0,
             lz4_feature: Some(1),
@@ -1845,6 +1847,15 @@ fn build_zpl_objectset(
             (extra, leaf_order)
         });
 
+    if populate_snapshot_files {
+        for &(name, value) in &spec.data_root_references {
+            if let Some(entry) = root_entries.iter_mut().find(|entry| entry.0 == name) {
+                entry.1 = value;
+            } else {
+                root_entries.push((name, value));
+            }
+        }
+    }
     let root_raw = mzap(&root_entries, 0x88, order);
     let root_meta_algo = if spec.lz4_feature.is_some_and(|count| count != 0) {
         15_u8
@@ -7573,6 +7584,105 @@ fn final_reclamation_releases_private_xattrs_and_refuses_external_acls() {
             }
         }
     }
+}
+
+#[test]
+fn native_namespace_mutations_reject_inconsistent_edges_before_writing() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 42,
+        nanos: 0,
+    };
+    for (name, object, kind, rmdir) in [
+        (b"hello.txt".as_slice(), 4, Kind::Symlink, false),
+        (b"second-name".as_slice(), 4, Kind::Regular, false),
+        (b"second-dir".as_slice(), 6, Kind::Directory, true),
+        (b"root-alias".as_slice(), 2, Kind::Directory, true),
+    ] {
+        let built = build_clean_zfs_pool(&PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            data_root_references: vec![(name, encode_directory_reference(object, kind).unwrap())],
+            ..PoolFixtureSpec::default()
+        });
+        let devices: Vec<_> = built
+            .members
+            .into_iter()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut engine = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(built.pool_guid, built.initial_slot),
+        )
+        .unwrap();
+        let writes = devices[0].write_calls();
+        let txg = engine.committed_txg();
+        for result in [
+            engine.unlink_entry(&cx, &dataset, 2, name, rmdir, timestamp),
+            engine.rename_entry(&cx, &dataset, 2, name, 2, b"renamed", None, timestamp),
+            engine.rename_entry(&cx, &dataset, 2, b"keep.bin", 2, name, None, timestamp),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    ZfsTxOutcome::NotCommitted(
+                        FfsError::Corruption { .. } | FfsError::PermissionDenied
+                    )
+                ),
+                "invalid ZPL entry {name:?}: {result:?}"
+            );
+        }
+        if object == 4 {
+            assert!(matches!(
+                engine.link_entry(&cx, &dataset, object, 2, b"another", timestamp),
+                ZfsTxOutcome::NotCommitted(FfsError::Corruption { .. })
+            ));
+        }
+        assert_eq!(engine.committed_txg(), txg);
+        assert_eq!(devices[0].write_calls(), writes);
+    }
+
+    // Legacy untyped directory references are valid; their kind comes from the znode.
+    let built = build_clean_zfs_pool(&PoolFixtureSpec {
+        data_root_references: vec![(b"hello.txt", 4)],
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    });
+    let devices: Vec<_> = built
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut engine = open_engine_on_devices(
+        &cx,
+        &devices,
+        default_write_opts(built.pool_guid, built.initial_slot),
+    )
+    .unwrap();
+    engine
+        .rename_entry(
+            &cx,
+            &dataset,
+            2,
+            b"hello.txt",
+            6,
+            b"renamed",
+            Some(4),
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .unlink_entry(&cx, &dataset, 6, b"renamed", false, timestamp)
+        .into_result()
+        .unwrap();
+    assert_pool_scrub_and_allocation_clean(
+        &cx,
+        &devices,
+        built.pool_guid,
+        Some(engine.committed_slot()),
+    );
 }
 
 #[test]
