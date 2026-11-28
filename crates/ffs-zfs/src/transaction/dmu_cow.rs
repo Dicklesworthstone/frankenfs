@@ -33,6 +33,7 @@ use ffs_ondisk::zfs_zap::{
 
 use crate::crypto::ZfsNonceGenerator;
 use crate::reader::dmu::Objects;
+use crate::reader::pool::vdev::{PoolTopology, VdevHealth};
 
 use super::{checkpoint, corrupt, parse_err, unsupported};
 
@@ -277,6 +278,16 @@ pub(super) struct PoolSpaceAllocator {
     pub metaslab_shift: u8,
     pub metaslab_array_obj: u64,
     pub write_topology: AllocatorWriteTopology,
+    /// Physical child GUIDs in native vdev child order, independent of caller order.
+    pub write_member_guids: Vec<u64>,
+    /// Foreground COW transactions pause until native reflow publishes completion.
+    pub raidz_expanding: bool,
+    /// Harmless scratch/copy progress within the current authority phase. Reopen
+    /// restarts that phase from zero; only the uberblock selects physical reads.
+    pub raidz_reflow_cursor: u64,
+    /// A bootstrap TXG must fit entirely within the scratch-covered prefix.
+    pub allocation_ceiling: Option<u64>,
+    pub metaslab_array_dirty: bool,
     pub spacemap_v2_present: bool,
     pub spacemap_v2_active: bool,
     pub spacemap_histogram_present: bool,
@@ -289,12 +300,33 @@ pub(super) struct PoolSpaceAllocator {
     pub metaslabs: Vec<MetaslabState>,
 }
 
+fn admit_native_write_children(top: &NvList) -> Result<()> {
+    let Some(children) = top.fields.get("children") else {
+        return Ok(());
+    };
+    let Value::Lists(children) = children else {
+        return Err(corrupt(
+            "allocating ZFS vdev children are not a native array",
+        ));
+    };
+    if children.iter().any(|child| {
+        !matches!(child.text("type"), Some("file" | "disk"))
+            || !VdevHealth::from_vdev_tree(child).is_healthy()
+    }) {
+        return Err(unsupported(
+            "native ZFS writes require healthy direct physical children; replacement and spare wrappers need explicit write routing",
+        ));
+    }
+    Ok(())
+}
+
 impl PoolSpaceAllocator {
     pub fn load(
         cx: &Cx,
         mos: &mut Objects,
         write_features: &BTreeMap<String, u64>,
         read_features: &[String],
+        supplied_guids: &[u64],
     ) -> Result<Self> {
         checkpoint(cx)?;
         let directory = mos.zap_values(cx, 1)?;
@@ -316,6 +348,11 @@ impl PoolSpaceAllocator {
         }
         let cfg_bytes = read_dnode_prefix(cx, mos, &cfg_node, cfg_ceiling, cfg_len as usize)?;
         let cfg_nv = NvList::parse_exact(&cfg_bytes).map_err(|e| parse_err(&e))?;
+        let supplied_set: BTreeSet<_> = supplied_guids.iter().copied().collect();
+        if supplied_set.len() != supplied_guids.len() || supplied_set.contains(&0) {
+            return Err(corrupt("duplicate or zero supplied ZFS member GUID"));
+        }
+        let topology = PoolTopology::from_mos_config(&cfg_nv, supplied_guids)?;
         let root_tree = cfg_nv
             .list("vdev_tree")
             .ok_or_else(|| corrupt("MOS config missing vdev_tree"))?;
@@ -334,6 +371,23 @@ impl PoolSpaceAllocator {
             })
             .ok_or_else(|| unsupported("pool has no allocating top-level data vdev"))?;
         let vdev_id = u32::try_from(vdev_id).map_err(|_| corrupt("vdev ID overflow"))?;
+        let write_vdev = topology
+            .top_vdev(vdev_id)
+            .ok_or_else(|| corrupt("allocating ZFS vdev has no native topology"))?;
+        if !write_vdev.is_complete() || !write_vdev.health.is_healthy() {
+            return Err(unsupported(
+                "native ZFS writes require every allocating vdev child to be present and healthy",
+            ));
+        }
+        admit_native_write_children(top)?;
+        let write_member_guids = write_vdev.children_guids.clone();
+        let raidz_expanding = matches!(
+            &write_vdev.kind,
+            crate::reader::pool::vdev::TopVdevKind::Raidz {
+                expanded: Some(expanded),
+                ..
+            } if expanded.expanding
+        );
         let ashift = u8::try_from(
             top.unsigned("ashift")
                 .ok_or_else(|| corrupt("missing vdev ashift"))?,
@@ -491,6 +545,11 @@ impl PoolSpaceAllocator {
             metaslab_shift,
             metaslab_array_obj,
             write_topology,
+            write_member_guids,
+            raidz_expanding,
+            raidz_reflow_cursor: 0,
+            allocation_ceiling: None,
+            metaslab_array_dirty: false,
             spacemap_v2_present,
             spacemap_v2_active,
             spacemap_histogram_present,
@@ -516,6 +575,45 @@ impl PoolSpaceAllocator {
             .sum()
     }
 
+    /// Add empty native metaslab slots when a completed expansion grows asize.
+    /// The zero object IDs are persisted in the same COW fixed point as the
+    /// completed topology, before the newly available space can be allocated.
+    pub fn grow_to_asize(&mut self, asize: u64) -> Result<()> {
+        let count = usize::try_from(asize >> self.metaslab_shift)
+            .map_err(|_| unsupported("expanded metaslab count exceeds usize"))?;
+        if count < self.metaslabs.len() || count > 65_536 {
+            return Err(unsupported("expanded metaslab count outside writer bounds"));
+        }
+        let size = 1_u64 << self.metaslab_shift;
+        while self.metaslabs.len() < count {
+            let id = self.metaslabs.len();
+            let start = (id as u64)
+                .checked_mul(size)
+                .ok_or_else(|| corrupt("expanded metaslab start overflow"))?;
+            let map = AllocationMap::new(start, size, self.ashift, MAX_RANGES_PER_METASLAB)
+                .map_err(|error| parse_err(&error))?;
+            self.metaslabs.push(MetaslabState {
+                id,
+                object: 0,
+                start,
+                size,
+                allocatable_map: map.clone(),
+                final_map: map,
+                txg_allocs: Vec::new(),
+                txg_frees: Vec::new(),
+                bonus_len: if self.spacemap_histogram_present {
+                    320
+                } else {
+                    24
+                },
+                preserved_smp_object: 0,
+                base_stream: Vec::new(),
+            });
+            self.metaslab_array_dirty = true;
+        }
+        Ok(())
+    }
+
     /// Allocate one physical block extent of `physical_bytes` honoring the top-level
     /// vdev's exact native allocation size and alignment (Leaf/Mirror/RAIDZ/dRAID).
     pub fn allocate(&mut self, physical_bytes: usize) -> Result<Dva> {
@@ -531,6 +629,9 @@ impl PoolSpaceAllocator {
                     continue;
                 }
                 if let Some(range) = ms.allocatable_map.find_free_extent(asize, align) {
+                    if self.allocation_ceiling.is_some_and(|end| range.end > end) {
+                        continue;
+                    }
                     ms.allocatable_map
                         .apply(MapType::Allocate, range.clone())
                         .map_err(|e| parse_err(&e))?;
@@ -3355,7 +3456,7 @@ pub(super) fn finalize_mos_and_space_maps_to_convergence(
 
         // 1. Ensure every dirty metaslab in `planned_sm` has an allocated `sm_obj` ID
         // (and update `metaslab_array` + `spacemap_histogram` refcount if newly initialized).
-        let mut ms_array_modified = false;
+        let mut ms_array_modified = alloc.metaslab_array_dirty;
         let dirty_ms_ids: Vec<usize> = planned_sm.keys().copied().collect();
         for &ms_id in &dirty_ms_ids {
             if alloc.metaslabs[ms_id].object == 0 {
@@ -3682,6 +3783,7 @@ pub(super) fn finalize_mos_and_space_maps_to_convergence(
         }
         alloc.checkpoint_deferred_frees = checkpoint_frees;
         alloc.pending_mos_directory = None;
+        alloc.metaslab_array_dirty = false;
 
         // 5. CONVERGED! Replay exact byte encoding into the pre-allocated DVAs (`FixedDvaQueue`)!
         for (&ms_id, &(bsize, first_dirty, num_blocks)) in &planned_sm {
@@ -4255,6 +4357,75 @@ impl<'a> FixedDvaReplay<'a> {
 
 #[allow(dead_code)]
 fn _assert_btree_set_used(_: &BTreeSet<u64>) {}
+
+#[cfg(test)]
+mod write_topology_tests {
+    use super::*;
+
+    #[test]
+    fn writer_refuses_reader_collapsed_wrappers_and_unhealthy_children() {
+        let leaf = |id, guid| NvList {
+            fields: BTreeMap::from([
+                ("type".into(), Value::String("file".into())),
+                ("id".into(), Value::Unsigned(id)),
+                ("guid".into(), Value::Unsigned(guid)),
+            ]),
+        };
+        let top = |child| NvList {
+            fields: BTreeMap::from([
+                ("type".into(), Value::String("mirror".into())),
+                ("id".into(), Value::Unsigned(0)),
+                ("guid".into(), Value::Unsigned(2)),
+                ("ashift".into(), Value::Unsigned(12)),
+                ("asize".into(), Value::Unsigned(1 << 20)),
+                ("children".into(), Value::Lists(vec![child])),
+            ]),
+        };
+        admit_native_write_children(&top(leaf(0, 11))).unwrap();
+        for wrapper_type in ["replacing", "spare"] {
+            let wrapper = NvList {
+                fields: BTreeMap::from([
+                    ("type".into(), Value::String(wrapper_type.into())),
+                    ("id".into(), Value::Unsigned(0)),
+                    (
+                        "children".into(),
+                        Value::Lists(vec![leaf(0, 11), leaf(1, 12)]),
+                    ),
+                ]),
+            };
+            let owner = top(wrapper);
+            let root = NvList {
+                fields: BTreeMap::from([
+                    ("type".into(), Value::String("root".into())),
+                    ("guid".into(), Value::Unsigned(1)),
+                    ("children".into(), Value::Lists(vec![owner.clone()])),
+                ]),
+            };
+            let config = NvList {
+                fields: BTreeMap::from([
+                    ("pool_guid".into(), Value::Unsigned(1)),
+                    ("version".into(), Value::Unsigned(5000)),
+                    ("vdev_tree".into(), Value::List(root)),
+                ]),
+            };
+            // Read admission can choose one replica; a writer must not silently
+            // leave the other supplied child stale.
+            let readable = PoolTopology::from_mos_config(&config, &[11, 12]).unwrap();
+            assert_eq!(readable.top_vdev(0).unwrap().supplied_indices, [Some(0)]);
+            assert!(admit_native_write_children(&owner).is_err());
+        }
+        for flag in ["offline", "faulted", "removed", "not_present", "degraded"] {
+            let mut child = leaf(0, 11);
+            child.fields.insert(flag.into(), Value::Unsigned(1));
+            assert!(admit_native_write_children(&top(child)).is_err(), "{flag}");
+        }
+        let mut spare = leaf(0, 11);
+        spare
+            .fields
+            .insert("type".into(), Value::String("draid_spare".into()));
+        assert!(admit_native_write_children(&top(spare)).is_err());
+    }
+}
 
 #[cfg(test)]
 mod compression_policy_tests {

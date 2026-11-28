@@ -10,12 +10,13 @@
 //!   (`L0..L1 -> sync -> L2..L3 -> sync`).
 //! - `trim` checks `supports_discard_raw()`, reports `EOPNOTSUPP` cleanly per
 //!   device without weakening pool durability, and persists resumable progress.
-//! - `remove_vdev` evacuates blocks onto remaining top-level vdevs and writes
-//!   genuine OpenZFS `IndirectMappingPhys` + `IndirectMappingEntry` +
-//!   `IndirectBirthEntry` structures (`com.delphix:device_removal` +
-//!   `com.delphix:obsolete_counts`).
+//! - `remove_vdev` proves an empty trailing vdev is unreferenced and retires its
+//!   metadata atomically before publishing the surviving topology. Allocated
+//!   source evacuation refuses until its complete native lifecycle is supported.
 //! - `expand_raidz` reflows RAIDZ1/2/3 stripes onto `physical_width + 1` with
 //!   resumable `ub_raidz_reflow_info` progress and `org.openzfs:raidz_expansion`.
+
+mod expansion;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,14 +25,9 @@ use asupersync::Cx;
 use ffs_block::ByteDevice;
 use ffs_error::{FfsError, Result};
 use ffs_ondisk::zfs::draid::{DraidConfig, DraidMap};
-use ffs_ondisk::zfs::indirect::{
-    IndirectBirthEntry, IndirectBirthsPhys, IndirectMappingEntry, IndirectMappingPhys,
-};
 use ffs_ondisk::zfs::nvlist::{NvList, Value};
 use ffs_ondisk::zfs::raidz::Raidz1Map;
-use ffs_ondisk::zfs::raidz::expand::{
-    ExpandedRaidzConfig, ExpandedRaidzMap, RaidzReflowInfo, RaidzReflowScratchState,
-};
+use ffs_ondisk::zfs::raidz::expand::{RaidzReflowInfo, RaidzReflowScratchState};
 use ffs_ondisk::zfs::raidz::parity::RaidzParityMap;
 use ffs_ondisk::zfs::{
     BlockPointer, DATA_OFFSET, Dva, Endian, LABEL_BYTES, LABEL_CONFIG_BYTES, LABEL_CONFIG_OFFSET,
@@ -52,16 +48,18 @@ use serde::Serialize;
 use super::dmu_cow::{
     AllocatorWriteTopology, DMU_OT_OBJECT_ARRAY, DMU_OT_OBJSET, DMU_OT_PACKED_NVLIST,
     DMU_OT_SPACE_MAP, DMU_OT_SPACE_MAP_HEADER, DnodeCowSpec, PoolSpaceAllocator, SpaceDelta,
-    StagedBlockWrite, WriteBucket, allocate_object_id, cow_update_dnode, put_dnode_in_table,
-    zap_optional_u64, zap_required_u64,
+    StagedBlockWrite, WriteBucket, cow_update_dnode, put_dnode_in_table, zap_optional_u64,
+    zap_required_u64,
 };
-use super::dsl_ops::DD_FLAG_USED_BREAKDOWN;
+use super::dsl_ops::{DD_FLAG_USED_BREAKDOWN, free_mos_object_completely};
 use super::{
     ZfsPersistenceStage, ZfsTopologyKind, ZfsTransactionEngine, ZfsTxOutcome, checkpoint, corrupt,
     parse_err, unsupported,
 };
 use crate::Leaf;
 use crate::reader::AllocClass;
+
+mod removal;
 
 const INITIAL_TXG: u64 = 4;
 const SLAB_SHIFT: u64 = 20; // 1 MiB metaslabs for compact offline test & scratch images
@@ -79,9 +77,48 @@ const DMU_OT_BPOBJ_HDR: u8 = 6;
 const DMU_OT_SA_MASTER_NODE: u8 = 45;
 const DMU_OT_SA_ATTR_REGISTRATION: u8 = 46;
 const DMU_OT_SA_ATTR_LAYOUTS: u8 = 47;
-const DMU_OTN_UINT64_METADATA: u8 = 195;
 const DMU_OTN_ZAP_METADATA: u8 = 196;
 const DMU_POOL_TRIM_PROGRESS_KEY: &[u8] = b"vdev_trim_progress";
+
+/// Physical TRIM is admitted only for the allocator's own top-level vdev.
+/// Ordinary RAIDZ maps complete logical rows onto equal per-child spans. Partial
+/// rows are deliberately retained: allocation-only parity padding and the RAIDZ1
+/// parity/address swap must never turn a neighboring allocation into a discard.
+struct TrimGeometry {
+    members: Vec<usize>,
+    sector: u64,
+    row_bytes: u64,
+    divisor: u64,
+    asize: u64,
+    vdev_guid: u64,
+}
+
+impl TrimGeometry {
+    fn physical_range(&self, start: u64, end: u64) -> Result<Option<std::ops::Range<u64>>> {
+        if start > end
+            || end > self.asize
+            || !start.is_multiple_of(self.sector)
+            || !end.is_multiple_of(self.sector)
+        {
+            return Err(corrupt("invalid logical free extent for ZFS TRIM"));
+        }
+        let first = start
+            .div_ceil(self.row_bytes)
+            .checked_mul(self.row_bytes)
+            .ok_or_else(|| corrupt("ZFS TRIM row alignment overflow"))?;
+        let last = end / self.row_bytes * self.row_bytes;
+        if first >= last {
+            return Ok(None);
+        }
+        let physical_start = DATA_OFFSET
+            .checked_add(first / self.divisor)
+            .ok_or_else(|| corrupt("ZFS TRIM physical start overflow"))?;
+        let physical_end = DATA_OFFSET
+            .checked_add(last / self.divisor)
+            .ok_or_else(|| corrupt("ZFS TRIM physical end overflow"))?;
+        Ok(Some(physical_start..physical_end))
+    }
+}
 
 /// Kind of top-level vdev to create via [`create_pool_on_devices`] / [`create_pool_files`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -173,7 +210,9 @@ pub struct ZfsLifecycleReport {
 /// Summary returned by resumable [`ZfsTransactionEngine::trim_pool`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ZfsTrimReport {
+    /// Successful physical discard operations in this chunk, including replicas.
     pub ranges_trimmed: u64,
+    /// Bytes actually discarded in this chunk, summed across selected members.
     pub bytes_trimmed: u64,
     pub cursor_offset: u64,
     pub completed: bool,
@@ -182,14 +221,16 @@ pub struct ZfsTrimReport {
     pub txg: u64,
 }
 
-/// Summary returned by resumable [`ZfsTransactionEngine::remove_vdev`].
+/// Summary returned by [`ZfsTransactionEngine::remove_vdev`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ZfsRemoveVdevReport {
     pub removed_vdev_id: u32,
     pub target_vdev_id: u32,
     pub extents_evacuated: u64,
     pub bytes_evacuated: u64,
+    /// Zero when removing an empty vdev without indirect mappings.
     pub indirect_mapping_object: u64,
+    /// Zero when removing an empty vdev without indirect mappings.
     pub indirect_births_object: u64,
     pub completed: bool,
     pub txg: u64,
@@ -695,6 +736,7 @@ pub fn create_pool_on_leaves(
         flags: 0,
         uid: 0,
         gid: 0,
+        rdev: 0,
         times: [ffs_ondisk::zfs_zpl::Timestamp {
             seconds: 1_700_000_000,
             nanos: 0,
@@ -1734,6 +1776,10 @@ impl ZfsTransactionEngine {
             width: new_member_guids.len(),
         };
         self.storage_identity.member_dev_inos.push(None);
+        let old_write_member_guids = std::mem::replace(
+            &mut self.allocator.write_member_guids,
+            new_member_guids.clone(),
+        );
 
         let order = self.order;
         let tree_for_mos = new_top_tree;
@@ -1789,6 +1835,7 @@ impl ZfsTransactionEngine {
         self.pool = old_pool;
         self.label_offsets_per_member = old_label_offsets;
         self.storage_identity = old_identity;
+        self.allocator.write_member_guids = old_write_member_guids;
         outcome
     }
 
@@ -1802,6 +1849,19 @@ impl ZfsTransactionEngine {
         target_member_index: usize,
         replacement: Leaf,
     ) -> ZfsTxOutcome<ZfsLifecycleReport> {
+        if self.allocator.raidz_expanding {
+            return ZfsTxOutcome::NotCommitted(unsupported(
+                "member replacement requires completed RAIDZ expansion",
+            ));
+        }
+        if matches!(
+            self.storage_identity.topology,
+            ZfsTopologyKind::MultiVdev { .. }
+        ) {
+            return ZfsTxOutcome::NotCommitted(unsupported(
+                "multi-vdev member replacement requires target-specific topology publication",
+            ));
+        }
         if target_member_index >= self.pool.leaves().len() {
             return ZfsTxOutcome::NotCommitted(FfsError::NotFound(
                 "target member index out of bounds".into(),
@@ -1814,8 +1874,24 @@ impl ZfsTransactionEngine {
             ));
         }
 
-        // Copy full data area of target (or healthy mirror sibling if mirror) onto replacement!
-        let source_idx = if self.pool.leaves().len() > 1 {
+        let replaced_guid = self.storage_identity.member_guids[target_member_index];
+        let Some(native_child_index) = self
+            .allocator
+            .write_member_guids
+            .iter()
+            .position(|&guid| guid == replaced_guid)
+        else {
+            return ZfsTxOutcome::NotCommitted(corrupt(
+                "replacement target has no native allocator child",
+            ));
+        };
+
+        // Mirrors hold interchangeable replicas. Parity members hold distinct
+        // columns, so a complete healthy parity pool must copy the target itself.
+        let source_idx = if matches!(
+            self.storage_identity.topology,
+            ZfsTopologyKind::Mirror { .. }
+        ) {
             (0..self.pool.leaves().len())
                 .find(|&i| i != target_member_index)
                 .unwrap_or(target_member_index)
@@ -1852,6 +1928,8 @@ impl ZfsTransactionEngine {
             .wrapping_add(0x203);
         let mut new_guids = self.storage_identity.member_guids.clone();
         new_guids[target_member_index] = new_guid;
+        let mut new_write_member_guids = self.allocator.write_member_guids.clone();
+        new_write_member_guids[native_child_index] = new_guid;
         let new_top_guid = if self.pool.leaves().len() == 1 {
             new_guid
         } else {
@@ -1888,10 +1966,16 @@ impl ZfsTransactionEngine {
             None => return ZfsTxOutcome::NotCommitted(corrupt("missing vdev_tree")),
         };
         if let Some(Value::Lists(kids)) = updated_tree.fields.get_mut("children") {
-            if let Some(kid) = kids.get_mut(target_member_index) {
-                kid.fields
-                    .insert("guid".to_owned(), Value::Unsigned(new_guid));
-            }
+            let Some(kid) = kids
+                .iter_mut()
+                .find(|child| child.unsigned("guid") == Some(replaced_guid))
+            else {
+                return ZfsTxOutcome::NotCommitted(corrupt(
+                    "replacement target GUID is absent from native vdev children",
+                ));
+            };
+            kid.fields
+                .insert("guid".to_owned(), Value::Unsigned(new_guid));
         } else {
             updated_tree
                 .fields
@@ -1928,6 +2012,10 @@ impl ZfsTransactionEngine {
         self.storage_identity.top_guid = new_top_guid;
         self.storage_identity.member_guids = new_guids;
         self.storage_identity.guid_sum = new_guid_sum;
+        let old_write_member_guids = std::mem::replace(
+            &mut self.allocator.write_member_guids,
+            new_write_member_guids,
+        );
 
         let order = self.order;
         let pool_guid = self.storage_identity.pool_guid;
@@ -1980,6 +2068,7 @@ impl ZfsTransactionEngine {
         self.pool = old_pool;
         self.label_offsets_per_member = old_offs;
         self.storage_identity = old_id;
+        self.allocator.write_member_guids = old_write_member_guids;
         outcome
     }
 
@@ -2128,6 +2217,10 @@ impl ZfsTransactionEngine {
         self.storage_identity
             .member_dev_inos
             .remove(target_member_index);
+        let old_write_member_guids = std::mem::replace(
+            &mut self.allocator.write_member_guids,
+            remaining_guids.clone(),
+        );
 
         let order = self.order;
         let pool_guid = self.storage_identity.pool_guid;
@@ -2178,6 +2271,7 @@ impl ZfsTransactionEngine {
         self.pool = old_pool;
         self.label_offsets_per_member = old_offs;
         self.storage_identity = old_id;
+        self.allocator.write_member_guids = old_write_member_guids;
         outcome
     }
 
@@ -2354,13 +2448,136 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Resumable pool TRIM across free metaslab extents!
+    #[allow(clippy::too_many_lines)]
+    fn trim_geometry(
+        &self,
+        cx: &Cx,
+        mos: &mut crate::reader::dmu::Objects,
+    ) -> Result<TrimGeometry> {
+        use crate::reader::pool::vdev::{PoolTopology, TopVdevKind, VdevHealth};
+
+        if self.current_uberblock.raidz_reflow_info != 0 {
+            return Err(unsupported(
+                "ZFS TRIM requires a completed ordinary vdev layout",
+            ));
+        }
+        let config = mos.load_mos_config_nvlist(cx)?;
+        if self.storage_identity.member_guids.len() != self.pool.leaves().len() {
+            return Err(corrupt("ZFS TRIM admitted member count has changed"));
+        }
+        let mut supplied_guids = Vec::with_capacity(self.pool.leaves().len());
+        for (member_index, leaf) in self.pool.leaves().iter().enumerate() {
+            let label = leaf.label(cx, 0)?;
+            if label.config.unsigned("pool_guid") != Some(self.storage_identity.pool_guid) {
+                return Err(corrupt("ZFS TRIM member belongs to another pool"));
+            }
+            let guid = label
+                .config
+                .unsigned("guid")
+                .ok_or_else(|| corrupt("ZFS TRIM member has no native GUID"))?;
+            if guid == 0 || supplied_guids.contains(&guid) {
+                return Err(corrupt("ZFS TRIM member GUIDs are zero or duplicated"));
+            }
+            if guid != self.storage_identity.member_guids[member_index] {
+                return Err(corrupt("ZFS TRIM admitted member identity has changed"));
+            }
+            supplied_guids.push(guid);
+        }
+        let topology = PoolTopology::from_mos_config(&config, &supplied_guids)?;
+        if topology.pool_guid != self.storage_identity.pool_guid {
+            return Err(corrupt("ZFS TRIM MOS belongs to another pool"));
+        }
+        let top = topology
+            .top_vdev(self.allocator.vdev_id)
+            .ok_or_else(|| corrupt("ZFS TRIM allocator vdev is absent"))?;
+        if !top.is_complete()
+            || !top.health.is_healthy()
+            || top.nonallocating
+            || !matches!(
+                top.alloc_class,
+                AllocClass::Normal | AllocClass::Special | AllocClass::Dedup
+            )
+        {
+            return Err(unsupported(
+                "ZFS TRIM requires the complete healthy allocating vdev",
+            ));
+        }
+        if top.ashift != self.allocator.ashift || !(9..=16).contains(&top.ashift) || top.asize == 0
+        {
+            return Err(corrupt("ZFS TRIM allocator and vdev geometry disagree"));
+        }
+        let tree = config
+            .list("vdev_tree")
+            .and_then(|root| root.fields.get("children"))
+            .and_then(|children| match children {
+                Value::Lists(children) => children.get(self.allocator.vdev_id as usize),
+                _ => None,
+            })
+            .ok_or_else(|| corrupt("ZFS TRIM allocator vdev tree is absent"))?;
+        if let Some(children) = tree.fields.get("children") {
+            let Value::Lists(children) = children else {
+                return Err(corrupt("ZFS TRIM children are not a native vdev array"));
+            };
+            if children.iter().any(|child| {
+                !matches!(child.text("type"), Some("file" | "disk"))
+                    || !VdevHealth::from_vdev_tree(child).is_healthy()
+            }) {
+                return Err(unsupported(
+                    "ZFS TRIM requires healthy direct physical children",
+                ));
+            }
+        }
+        let divisor = match (&top.kind, &self.allocator.write_topology) {
+            (TopVdevKind::Leaf | TopVdevKind::Mirror, AllocatorWriteTopology::LeafOrMirror) => 1,
+            (
+                TopVdevKind::Raidz {
+                    parity,
+                    expanded: None,
+                },
+                AllocatorWriteTopology::Raidz {
+                    parity: allocated_parity,
+                    width,
+                },
+            ) if parity == allocated_parity
+                && *width == top.supplied_indices.len()
+                && !tree.fields.contains_key("raidz_expand_txgs")
+                && !tree.fields.contains_key("raidz_expanding") =>
+            {
+                u64::try_from(*width).map_err(|_| corrupt("ZFS TRIM RAIDZ width overflow"))?
+            }
+            _ => {
+                return Err(unsupported(
+                    "ZFS TRIM requires leaf, mirror, or ordinary unexpanded RAIDZ allocation",
+                ));
+            }
+        };
+        let members = top
+            .supplied_indices
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| corrupt("ZFS TRIM member routing is incomplete"))?;
+        let sector = 1_u64 << top.ashift;
+        let row_bytes = sector
+            .checked_mul(divisor)
+            .ok_or_else(|| corrupt("ZFS TRIM row size overflow"))?;
+        Ok(TrimGeometry {
+            members,
+            sector,
+            row_bytes,
+            divisor,
+            asize: top.asize,
+            vdev_guid: top.guid,
+        })
+    }
+
+    /// Resumable TRIM of free extents owned by the selected native allocator.
     ///
-    /// Persists `[cursor_offset, total_bytes_trimmed, completed_flag]` in MOS
-    /// directory ZAP entry `"vdev_trim_progress"` so an interrupted TRIM resumes
-    /// deterministically, checks `supports_discard_raw()` before issuing
-    /// `discard_raw`, and cleanly reports `EOPNOTSUPP` devices in
-    /// `ZfsTrimReport::unsupported_members` without failing pool durability.
+    /// Leaf and mirror offsets are direct; ordinary RAIDZ discards only whole
+    /// logical rows. Other vdevs, auxiliary devices, partial RAIDZ rows, and
+    /// checkpoint-retained allocations are never discarded. Expanded RAIDZ and
+    /// dRAID require separate native mappings and refuse before any discard or publication.
+    /// Progress is bound to the top-level GUID; old unbound progress restarts.
     #[allow(clippy::too_many_lines)]
     pub fn trim_pool(
         &mut self,
@@ -2368,153 +2585,244 @@ impl ZfsTransactionEngine {
         max_ranges_per_txg: usize,
         reset_cursor: bool,
     ) -> ZfsTxOutcome<ZfsTrimReport> {
+        if self.requires_recovery() {
+            return ZfsTxOutcome::NotCommitted(unsupported(
+                "ZFS TRIM requires recovery of the uncertain writer before using allocation maps",
+            ));
+        }
         if max_ranges_per_txg == 0 {
             return ZfsTxOutcome::NotCommitted(unsupported("max_ranges_per_txg must be >= 1"));
         }
+        let Some(next_txg) = self.committed_txg.checked_add(1) else {
+            return ZfsTxOutcome::NotCommitted(corrupt("ZFS TXG counter overflow"));
+        };
         let mut mos = match self.open_read_objects(cx) {
             Ok(m) => m,
+            Err(err) => return ZfsTxOutcome::NotCommitted(err),
+        };
+        let geometry = match self.trim_geometry(cx, &mut mos) {
+            Ok(geometry) => geometry,
             Err(err) => return ZfsTxOutcome::NotCommitted(err),
         };
         let dir = match mos.zap_values(cx, 1) {
             Ok(d) => d,
             Err(err) => return ZfsTxOutcome::NotCommitted(err),
         };
-        let (mut cursor, mut cumulative_bytes) = if reset_cursor {
-            (0_u64, 0_u64)
-        } else if let Some(entry) = dir.iter().find(|e| e.name == DMU_POOL_TRIM_PROGRESS_KEY)
-            && entry.values.len() >= 2
-        {
-            (entry.values[0], entry.values[1])
-        } else {
-            (0_u64, 0_u64)
+        let progress = dir
+            .iter()
+            .find(|entry| entry.name == DMU_POOL_TRIM_PROGRESS_KEY);
+        let (mut cursor, cumulative_bytes) = match progress.filter(|_| !reset_cursor) {
+            Some(entry)
+                if entry.integer_bytes != 8
+                    || !matches!(entry.values.len(), 3 | 4)
+                    || entry.values[2] > 1 =>
+            {
+                return ZfsTxOutcome::NotCommitted(corrupt("invalid native ZFS TRIM progress"));
+            }
+            Some(entry) if entry.values.get(3) == Some(&geometry.vdev_guid) => {
+                if entry.values[0] > geometry.asize
+                    || !entry.values[0].is_multiple_of(geometry.sector)
+                {
+                    return ZfsTxOutcome::NotCommitted(corrupt(
+                        "ZFS TRIM progress is outside its allocating vdev",
+                    ));
+                }
+                (entry.values[0], entry.values[1])
+            }
+            // A legacy cursor or another vdev's cursor cannot skip this domain.
+            _ => (0, 0),
         };
 
-        // Collect all currently FREE extents strictly above `cursor` across all metaslabs.
         let mut free_extents = Vec::new();
+        let mut previous_end = 0;
         for ms in &self.allocator.metaslabs {
+            let Some(ms_end) = ms.start.checked_add(ms.size) else {
+                return ZfsTxOutcome::NotCommitted(corrupt("ZFS TRIM metaslab end overflow"));
+            };
+            if ms.start < previous_end || ms_end > geometry.asize {
+                return ZfsTxOutcome::NotCommitted(corrupt(
+                    "ZFS TRIM metaslabs overlap or exceed vdev",
+                ));
+            }
             let mut pos = ms.start;
-            let ms_end = ms.start + ms.size;
-            for alloc_r in ms.final_map.ranges() {
-                if alloc_r.start > pos {
-                    free_extents.push(pos..alloc_r.start);
+            for allocated in ms.final_map.ranges() {
+                if allocated.start < pos
+                    || allocated.end < allocated.start
+                    || allocated.end > ms_end
+                {
+                    return ZfsTxOutcome::NotCommitted(corrupt(
+                        "invalid ZFS TRIM allocation extent",
+                    ));
                 }
-                pos = alloc_r.end;
+                if allocated.start > pos && allocated.start > cursor {
+                    free_extents.push(pos.max(cursor)..allocated.start);
+                }
+                pos = allocated.end;
             }
-            if pos < ms_end {
-                free_extents.push(pos..ms_end);
+            if pos < ms_end && ms_end > cursor {
+                free_extents.push(pos.max(cursor)..ms_end);
             }
+            previous_end = ms_end;
         }
-        free_extents.retain(|r| r.end > cursor);
 
-        let member_count = self.pool.leaves().len();
+        // Prove every selected physical range and member before the first
+        // destructive operation. A later bad member must not leave a partial
+        // discard plan behind, or silently advance a cursor past untrimmed data.
+        let completed = free_extents.len() <= max_ranges_per_txg;
+        let mut ranges = Vec::new();
+        for range in free_extents.into_iter().take(max_ranges_per_txg) {
+            let physical = match geometry.physical_range(range.start, range.end) {
+                Ok(physical) => physical,
+                Err(err) => return ZfsTxOutcome::NotCommitted(err),
+            };
+            if let Some(physical) = physical {
+                for &member in &geometry.members {
+                    let Some(leaf) = self.pool.leaves().get(member) else {
+                        return ZfsTxOutcome::NotCommitted(corrupt("ZFS TRIM member is absent"));
+                    };
+                    let data_end = match label_offsets(leaf.length_bytes()) {
+                        Ok(offsets) => offsets[2],
+                        Err(err) => return ZfsTxOutcome::NotCommitted(parse_err(&err)),
+                    };
+                    if physical.start < DATA_OFFSET || physical.end > data_end {
+                        return ZfsTxOutcome::NotCommitted(corrupt(
+                            "ZFS TRIM free extent overlaps reserved labels or exceeds its member",
+                        ));
+                    }
+                }
+                ranges.push(physical);
+            }
+            cursor = range.end;
+        }
+
+        let maximum_bytes = ranges.iter().try_fold(0_u64, |total, range| {
+            let len = range.end - range.start;
+            usize::try_from(len).map_err(|_| corrupt("ZFS TRIM length exceeds host size"))?;
+            let copies = u64::try_from(geometry.members.len())
+                .map_err(|_| corrupt("ZFS TRIM member count overflow"))?;
+            len.checked_mul(copies)
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| corrupt("ZFS TRIM byte accounting overflow"))
+        });
+        let maximum_bytes = match maximum_bytes {
+            Ok(bytes) => bytes,
+            Err(err) => return ZfsTxOutcome::NotCommitted(err),
+        };
+        if cumulative_bytes.checked_add(maximum_bytes).is_none() {
+            return ZfsTxOutcome::NotCommitted(corrupt("ZFS TRIM cumulative byte count overflow"));
+        }
+
+        let pool = self.pool.clone();
+        let mut protection = match pool.defer_protection(cx) {
+            Ok(holds) => holds,
+            Err(err) => return ZfsTxOutcome::NotCommitted(err),
+        };
         let mut supported_members = 0_usize;
         let mut unsupported_members = 0_usize;
-        let mut member_supports = vec![false; member_count];
-        for (m_idx, leaf) in self.pool.leaves().iter().enumerate() {
-            if leaf.supports_discard_raw() {
-                member_supports[m_idx] = true;
+        let mut member_supports = Vec::with_capacity(geometry.members.len());
+        for &member in &geometry.members {
+            let supported = pool.leaves()[member].supports_discard_raw();
+            member_supports.push(supported);
+            if supported {
                 supported_members += 1;
             } else {
                 unsupported_members += 1;
             }
         }
 
-        let next_txg = self.committed_txg.saturating_add(1);
         let mut trimmed_ranges = 0_u64;
-        let mut trimmed_bytes_chunk = 0_u64;
-        let mut reached_end = true;
-
-        for range in &free_extents {
-            if let Err(err) = checkpoint(cx) {
-                return ZfsTxOutcome::NotCommitted(err);
-            }
-            if trimmed_ranges as usize >= max_ranges_per_txg {
-                reached_end = false;
-                break;
-            }
-            let start = range.start.max(cursor);
-            let len = range.end.saturating_sub(start);
-            if len == 0 {
-                continue;
-            }
-            let phys_off = DATA_OFFSET + start;
-            for (m_idx, supports_discard) in
-                member_supports.iter_mut().enumerate().take(member_count)
-            {
+        let mut trimmed_bytes = 0_u64;
+        for physical in ranges {
+            let len = physical.end - physical.start;
+            let Ok(event_len) = usize::try_from(len) else {
+                return ZfsTxOutcome::NotCommitted(corrupt("ZFS TRIM length exceeds host size"));
+            };
+            for (&member, supports_discard) in geometry.members.iter().zip(&mut member_supports) {
                 if !*supports_discard {
                     continue;
                 }
-                if phys_off + len > self.pool.leaves()[m_idx].length_bytes() - 2 * LABEL_BYTES {
-                    continue;
+                if let Err(err) = checkpoint(cx) {
+                    return ZfsTxOutcome::NotCommitted(err);
                 }
                 if let Err(err) = self.emit_event(
                     "zfs_pool_trim",
                     ZfsPersistenceStage::TrimDiscard {
-                        member_index: m_idx,
+                        member_index: member,
                     },
                     next_txg,
-                    m_idx,
-                    phys_off,
-                    usize::try_from(len).unwrap_or(usize::MAX),
+                    member,
+                    physical.start,
+                    event_len,
                 ) {
                     return ZfsTxOutcome::NotCommitted(err);
                 }
-                match self.pool.leaves()[m_idx].discard_raw(cx, phys_off, len) {
-                    Ok(()) => {}
-                    Err(FfsError::Io(e))
-                        if e.raw_os_error().is_some_and(|code| {
+                match pool.leaves()[member].discard_raw(cx, physical.start, len) {
+                    Ok(()) => {
+                        trimmed_ranges += 1;
+                        trimmed_bytes += len;
+                    }
+                    Err(FfsError::Io(error))
+                        if error.raw_os_error().is_some_and(|code| {
                             code == libc::EOPNOTSUPP || code == libc::ENOSYS
                         }) =>
                     {
                         *supports_discard = false;
-                        supported_members = supported_members.saturating_sub(1);
+                        supported_members -= 1;
                         unsupported_members += 1;
                     }
                     Err(err) => return ZfsTxOutcome::NotCommitted(err),
                 }
             }
-            cursor = range.end;
-            trimmed_ranges += 1;
-            trimmed_bytes_chunk = trimmed_bytes_chunk.saturating_add(len);
         }
-        cumulative_bytes = cumulative_bytes.saturating_add(trimmed_bytes_chunk);
-
-        let final_cursor = cursor;
-        let final_completed = reached_end;
-        self.execute_staged_txg_typed(
+        let total_bytes = cumulative_bytes + trimmed_bytes;
+        let outcome = self.execute_staged_txg_typed(
             cx,
             "zfs_pool_trim",
             |mos, _mos_dirty, _features, alloc, txg, _staged| {
                 let mut entries = mos.zap_values(cx, 1)?;
-                entries.retain(|e| e.name != DMU_POOL_TRIM_PROGRESS_KEY);
+                entries.retain(|entry| entry.name != DMU_POOL_TRIM_PROGRESS_KEY);
                 entries.push(RawZapEntry {
                     name: DMU_POOL_TRIM_PROGRESS_KEY.to_vec(),
                     integer_bytes: 8,
-                    values: vec![final_cursor, cumulative_bytes, u64::from(final_completed)],
+                    values: vec![
+                        cursor,
+                        total_bytes,
+                        u64::from(completed),
+                        geometry.vdev_guid,
+                    ],
                     collision: 0,
                 });
                 alloc.pending_mos_directory = Some(entries);
                 Ok((
                     ZfsTrimReport {
                         ranges_trimmed: trimmed_ranges,
-                        bytes_trimmed: trimmed_bytes_chunk,
-                        cursor_offset: final_cursor,
-                        completed: final_completed,
+                        bytes_trimmed: trimmed_bytes,
+                        cursor_offset: cursor,
+                        completed,
                         supported_members,
                         unsupported_members,
                         txg,
                     },
-                    final_cursor,
+                    cursor,
                 ))
             },
-        )
+        );
+        if outcome.is_committed() {
+            for hold in &mut protection {
+                hold.complete();
+            }
+        }
+        outcome
     }
 
-    /// Resumable top-level vdev removal (`com.delphix:device_removal` +
-    /// `com.delphix:obsolete_counts`): copies allocated extents from `remove_vdev_id`
-    /// onto `target_vdev_id`, persists genuine OpenZFS `IndirectMappingPhys` +
-    /// `IndirectMappingEntry` + `IndirectBirthEntry` MOS objects, and converts
-    /// `remove_vdev_id` to `type = "indirect"` in MOS config!
+    /// Remove an empty trailing top-level leaf or mirror while retaining every
+    /// surviving native vdev ID. The committed source space maps and all current
+    /// head/snapshot references must prove that no source allocation remains.
+    ///
+    /// Allocated-source evacuation is refused before writes until native
+    /// survivor bootstrap and indirect-DVA free accounting are implemented.
+    /// An empty removal needs no indirect mapping objects and reports zero
+    /// evacuated bytes. Successful completion permits disconnecting the source.
     #[allow(clippy::too_many_lines)]
     pub fn remove_vdev(
         &mut self,
@@ -2523,360 +2831,96 @@ impl ZfsTransactionEngine {
         target_vdev_id: u32,
         extents_to_evacuate: &[(u64, u64)],
     ) -> ZfsTxOutcome<ZfsRemoveVdevReport> {
-        if remove_vdev_id == target_vdev_id {
-            return ZfsTxOutcome::NotCommitted(FfsError::Format(
-                "remove_vdev target must differ from removed vdev".into(),
-            ));
-        }
-        // Validate MOS topology before touching any disk: OpenZFS only permits
-        // removing leaf/mirror top-level vdevs and requires another normal vdev.
-        let mut pre_mos = match self.open_read_objects(cx) {
-            Ok(m) => m,
-            Err(err) => return ZfsTxOutcome::NotCommitted(err),
+        let plan = match removal::EmptyRemovalPlan::build(
+            cx,
+            self,
+            remove_vdev_id,
+            target_vdev_id,
+            extents_to_evacuate,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => return ZfsTxOutcome::NotCommitted(error),
         };
-        let pre_cfg = match pre_mos.load_mos_config_nvlist(cx) {
-            Ok(c) => c,
-            Err(err) => return ZfsTxOutcome::NotCommitted(err),
+        let removal::EmptyRemovalPlan {
+            mos,
+            config,
+            pool,
+            identity,
+            label_offsets,
+            labels,
+            retired_objects,
+            next_txg,
+        } = plan;
+        // The old committed MOS retains its own source handles. Staging reads
+        // may use them, but every new block and root is written only to survivors.
+        let protected_pool = pool.clone();
+        let mut protection = match protected_pool.defer_protection(cx) {
+            Ok(holds) => holds,
+            Err(error) => return ZfsTxOutcome::NotCommitted(error),
         };
-        let Some(Value::List(pre_root)) = pre_cfg.fields.get("vdev_tree") else {
-            return ZfsTxOutcome::NotCommitted(corrupt("MOS config missing vdev_tree"));
-        };
-        let Some(Value::Lists(pre_tops)) = pre_root.fields.get("children") else {
-            return ZfsTxOutcome::NotCommitted(corrupt("MOS config missing top-level children"));
-        };
-        let Some(remove_tree) = pre_tops.get(remove_vdev_id as usize) else {
-            return ZfsTxOutcome::NotCommitted(FfsError::NotFound(
-                "remove_vdev_id out of bounds".into(),
-            ));
-        };
-        if pre_tops.get(target_vdev_id as usize).is_none() {
-            return ZfsTxOutcome::NotCommitted(FfsError::NotFound(
-                "target_vdev_id out of bounds".into(),
-            ));
-        }
-        let remove_kind = remove_tree.text("type").unwrap_or("");
-        if matches!(remove_kind, "raidz" | "draid" | "indirect" | "hole") {
-            return ZfsTxOutcome::NotCommitted(unsupported(format!(
-                "OpenZFS device removal refuses vdev type `{remove_kind}`"
-            )));
-        }
-        let remaining_normal = pre_tops
-            .iter()
-            .enumerate()
-            .filter(|(idx, t)| {
-                *idx != remove_vdev_id as usize
-                    && !matches!(t.text("type"), Some("indirect" | "hole"))
-                    && t.unsigned("is_log").unwrap_or(0) == 0
-                    && !matches!(t.text("allocation_bias"), Some("special" | "dedup"))
-            })
-            .count();
-        if remaining_normal == 0 {
-            return ZfsTxOutcome::NotCommitted(unsupported(
-                "cannot remove the last remaining normal data vdev",
-            ));
-        }
-        let next_txg = self.committed_txg.saturating_add(1);
+        let old_pool = std::mem::replace(&mut self.pool, pool);
+        let old_offsets = std::mem::replace(&mut self.label_offsets_per_member, label_offsets);
+        let old_identity = std::mem::replace(&mut self.storage_identity, identity);
         let order = self.order;
-        let remove_leaf_idx = (remove_vdev_id as usize).min(self.pool.leaves().len() - 1);
-        let target_leaf_idx = (target_vdev_id as usize).min(self.pool.leaves().len() - 1);
-
-        // 1. Read every extent from the source vdev and validate alignment before staging!
-        let mut evacuated_payloads: Vec<(u64, Vec<u8>)> =
-            Vec::with_capacity(extents_to_evacuate.len());
-        let mut bytes_evacuated = 0_u64;
-        for &(src_off, len) in extents_to_evacuate {
-            if let Err(err) = checkpoint(cx) {
-                return ZfsTxOutcome::NotCommitted(err);
-            }
-            if len == 0 || !src_off.is_multiple_of(512) || !len.is_multiple_of(512) {
-                return ZfsTxOutcome::NotCommitted(corrupt("unaligned indirect removal extent"));
-            }
-            let Ok(len_usize) = usize::try_from(len) else {
-                return ZfsTxOutcome::NotCommitted(corrupt("extent length overflow"));
-            };
-            let raw = match self.pool.leaves()[remove_leaf_idx].read_raw(
-                cx,
-                DATA_OFFSET + src_off,
-                len_usize,
-            ) {
-                Ok(b) => b,
-                Err(err) => return ZfsTxOutcome::NotCommitted(err),
-            };
-            bytes_evacuated = bytes_evacuated.saturating_add(len);
-            evacuated_payloads.push((src_off, raw));
-        }
-
-        // For non-allocating secondary target vdevs, copy directly with explicit
-        // `RemovalCopyWrite`/`RemovalCopyBarrier`; when targeting the primary
-        // allocating vdev (`self.allocator.vdev_id`), allocate real space-map-tracked
-        // DVAs inside the TXG so no MOS or future block can ever overlap them!
-        let target_is_primary_alloc = target_vdev_id == self.allocator.vdev_id;
-        let mut external_entries = Vec::new();
-        if !target_is_primary_alloc {
-            let mut dst_cursor = 64 * 1024_u64;
-            for (src_off, raw) in &evacuated_payloads {
-                let len = raw.len() as u64;
-                let dst_off = dst_cursor;
-                dst_cursor = dst_cursor.saturating_add(len);
-                if let Err(err) = self.emit_event(
-                    "zfs_pool_remove_vdev",
-                    ZfsPersistenceStage::RemovalCopyWrite {
-                        member_index: target_leaf_idx,
-                    },
-                    next_txg,
-                    target_leaf_idx,
-                    DATA_OFFSET + dst_off,
-                    raw.len(),
-                ) {
-                    return ZfsTxOutcome::NotCommitted(err);
-                }
-                if let Err(err) =
-                    self.pool.leaves()[target_leaf_idx].write_raw(cx, DATA_OFFSET + dst_off, raw)
-                {
-                    return ZfsTxOutcome::NotCommitted(err);
-                }
-                external_entries.push(IndirectMappingEntry {
-                    src_offset: *src_off,
-                    marked: false,
-                    dst: Dva {
-                        vdev: target_vdev_id,
-                        offset: dst_off,
-                        allocated_bytes: len,
-                        gang: false,
-                    },
-                });
-            }
-            if let Err(err) = self.emit_event(
-                "zfs_pool_remove_vdev",
-                ZfsPersistenceStage::RemovalCopyBarrier {
-                    member_index: target_leaf_idx,
-                },
-                next_txg,
-                target_leaf_idx,
-                0,
-                0,
-            ) {
-                return ZfsTxOutcome::NotCommitted(err);
-            }
-            if let Err(err) = self.pool.leaves()[target_leaf_idx].sync_raw(cx) {
-                return ZfsTxOutcome::NotCommitted(err);
-            }
-        }
-
-        let mut encoded_labels = Vec::with_capacity(self.pool.leaves().len());
-        for leaf in self.pool.leaves() {
-            let mut lbl_cfg = match leaf.label(cx, 0) {
-                Ok(l) => l.config,
-                Err(err) => return ZfsTxOutcome::NotCommitted(err),
-            };
-            lbl_cfg
-                .fields
-                .insert("txg".to_owned(), Value::Unsigned(next_txg));
-            let mut rf_list = lbl_cfg
-                .list("features_for_read")
-                .cloned()
-                .unwrap_or_else(|| nv_list(Vec::new()));
-            rf_list.fields.insert(
-                "com.delphix:device_removal".to_owned(),
-                Value::Boolean(true),
-            );
-            lbl_cfg
-                .fields
-                .insert("features_for_read".to_owned(), Value::List(rf_list));
-            match lbl_cfg.encode_xdr() {
-                Ok(b) => encoded_labels.push(b),
-                Err(e) => return ZfsTxOutcome::NotCommitted(parse_err(&e)),
-            }
-        }
-
-        let outcome = self.execute_staged_txg_typed(
+        let outcome = self.execute_staged_txg_publication(
             cx,
             "zfs_pool_remove_vdev",
-            |mos, mos_dirty, features, alloc, txg, staged| {
-                let mut mapping_entries = if target_is_primary_alloc {
-                    let mut entries = Vec::with_capacity(evacuated_payloads.len());
-                    for (src_off, raw) in evacuated_payloads {
-                        let dst_dva = alloc.allocate(raw.len())?;
-                        staged.push(StagedBlockWrite::from_dva(
-                            WriteBucket::ChildBlocks,
-                            dst_dva,
-                            raw,
-                        ));
-                        entries.push(IndirectMappingEntry {
-                            src_offset: src_off,
-                            marked: false,
-                            dst: dst_dva,
-                        });
-                    }
-                    entries
-                } else {
-                    external_entries
-                };
-                mapping_entries.sort_by_key(|e| e.src_offset);
-
-                // 2. Encode OpenZFS `IndirectMappingPhys` + `IndirectMappingEntry` stream + `IndirectBirthsPhys`!
-                let mut mapping_stream = Vec::with_capacity(mapping_entries.len() * 24);
-                for entry in &mapping_entries {
-                    let raw = entry.encode(order).map_err(|e| parse_err(&e))?;
-                    mapping_stream.extend_from_slice(&raw);
+            Some(mos),
+            &[],
+            false,
+            |mos, mos_dirty, _features, alloc, txg, staged| {
+                let meta = mos.meta_dnode().clone();
+                let ceiling = mos.root_birth_txg();
+                for object in retired_objects {
+                    free_mos_object_completely(
+                        cx, mos, &meta, ceiling, mos_dirty, alloc, object, order, txg,
+                    )?;
                 }
-                let max_offset = mapping_entries
-                    .last()
-                    .map_or(0, |e| e.src_offset + e.dst.allocated_bytes);
-                let mapping_hdr = IndirectMappingPhys {
-                    max_offset,
-                    bytes_mapped: bytes_evacuated,
-                    num_entries: mapping_entries.len() as u64,
-                    counts_object: 0,
-                };
-                let births_hdr = IndirectBirthsPhys { count: 1 };
-                let birth_entry = IndirectBirthEntry {
-                    offset: max_offset,
-                    phys_birth_txg: txg,
-                };
-                let birth_stream = birth_entry.encode(order).to_vec();
-
-                let mos_meta = mos.meta_dnode().clone();
-                let mos_ceil = mos.root_birth_txg();
-                let map_obj = allocate_object_id(cx, mos, &mos_meta, mos_ceil, mos_dirty, 1)?;
-                let births_obj = allocate_object_id(cx, mos, &mos_meta, mos_ceil, mos_dirty, 1)?;
-
-                let mut map_padded = mapping_stream;
-                let map_bsize = map_padded.len().max(512).next_multiple_of(512);
-                map_padded.resize(map_bsize, 0);
-                let map_out = cow_update_dnode(
-                    cx,
-                    mos,
-                    alloc,
-                    DnodeCowSpec {
-                        existing: None,
-                        object_type: DMU_OTN_UINT64_METADATA,
-                        bonus_type: DMU_OTN_UINT64_METADATA,
-                        checksum_type: 7,
-                        compress_type: 2,
-                        user_flags: 0,
-                        indirect_shift: 14,
-                        data_bytes: map_bsize,
-                        max_block: 0,
-                        slots: 1,
-                        nblkptr: 3,
-                        bonus: mapping_hdr.encode(order).to_vec(),
-                        spill: None,
-                        order,
-                        new_txg: txg,
-                        leaf_bucket: WriteBucket::MosSpaceMap,
-                        indirect_bucket: WriteBucket::MosSpaceMap,
-                    },
-                    &BTreeMap::from([(0_u64, Some(map_padded))]),
-                    staged,
-                )?;
-                put_dnode_in_table(
-                    cx,
-                    mos,
-                    &mos_meta,
-                    mos_ceil,
-                    mos_dirty,
-                    map_obj,
-                    &map_out.dnode,
-                )?;
-
-                let mut birth_padded = birth_stream;
-                birth_padded.resize(512, 0);
-                let birth_out = cow_update_dnode(
-                    cx,
-                    mos,
-                    alloc,
-                    DnodeCowSpec {
-                        existing: None,
-                        object_type: DMU_OTN_UINT64_METADATA,
-                        bonus_type: DMU_OTN_UINT64_METADATA,
-                        checksum_type: 7,
-                        compress_type: 2,
-                        user_flags: 0,
-                        indirect_shift: 14,
-                        data_bytes: 512,
-                        max_block: 0,
-                        slots: 1,
-                        nblkptr: 3,
-                        bonus: births_hdr.encode(order).to_vec(),
-                        spill: None,
-                        order,
-                        new_txg: txg,
-                        leaf_bucket: WriteBucket::MosSpaceMap,
-                        indirect_bucket: WriteBucket::MosSpaceMap,
-                    },
-                    &BTreeMap::from([(0_u64, Some(birth_padded))]),
-                    staged,
-                )?;
-                put_dnode_in_table(
-                    cx,
-                    mos,
-                    &mos_meta,
-                    mos_ceil,
-                    mos_dirty,
-                    births_obj,
-                    &birth_out.dnode,
-                )?;
-
-                // Update MOS config slot `remove_vdev_id` -> `type = "indirect"`!
-                let mut mos_cfg = mos.load_mos_config_nvlist(cx)?;
-                if let Some(Value::List(root)) = mos_cfg.fields.get_mut("vdev_tree")
-                    && let Some(Value::Lists(tops)) = root.fields.get_mut("children")
-                    && let Some(slot) = tops.get_mut(remove_vdev_id as usize)
-                {
-                    *slot = nv_list(vec![
-                        ("type", Value::String("indirect".into())),
-                        ("id", Value::Unsigned(u64::from(remove_vdev_id))),
-                        ("guid", Value::Unsigned(0)),
-                        ("indirect_object", Value::Unsigned(map_obj)),
-                        ("indirect_births", Value::Unsigned(births_obj)),
-                        ("prev_indirect_vdev", Value::Unsigned(u64::MAX)),
-                    ]);
-                }
-                write_mos_config_nvlist(cx, mos, mos_dirty, alloc, order, txg, &mos_cfg, staged)?;
-
-                features
-                    .read_features
-                    .insert("com.delphix:device_removal".to_owned(), 1);
-                features.read_dirty = true;
-                features
-                    .write_features
-                    .insert("com.delphix:obsolete_counts".to_owned(), 1);
-                features.write_dirty = true;
-
+                write_mos_config_nvlist(cx, mos, mos_dirty, alloc, order, txg, &config, staged)?;
                 Ok((
                     ZfsRemoveVdevReport {
                         removed_vdev_id: remove_vdev_id,
                         target_vdev_id,
-                        extents_evacuated: mapping_entries.len() as u64,
-                        bytes_evacuated,
-                        indirect_mapping_object: map_obj,
-                        indirect_births_object: births_obj,
+                        extents_evacuated: 0,
+                        bytes_evacuated: 0,
+                        indirect_mapping_object: 0,
+                        indirect_births_object: 0,
                         completed: true,
                         txg,
                     },
-                    map_obj,
+                    u64::from(remove_vdev_id),
                 ))
             },
         );
-        if outcome.is_committed()
-            && let Err(err) =
-                self.publish_labels_2wave(cx, "zfs_pool_remove_vdev", next_txg, &encoded_labels)
-        {
-            return ZfsTxOutcome::Uncertain {
-                reason: err,
-                target_txg: next_txg,
-                target_slot: (next_txg as usize) % self.slots_per_label,
-            };
+        if outcome.is_committed() {
+            if let Err(reason) =
+                self.publish_labels_2wave(cx, "zfs_pool_remove_vdev", next_txg, &labels)
+            {
+                // New roots may be durable beside a partial topology-label
+                // cohort. Never permit another mutation through this owner.
+                self.poisoned_uncertain = true;
+                return ZfsTxOutcome::Uncertain {
+                    reason,
+                    target_txg: next_txg,
+                    target_slot: self.committed_slot,
+                };
+            }
+            for hold in &mut protection {
+                hold.complete();
+            }
+            self.acknowledge_committed_txg("zfs_pool_remove_vdev");
+            return outcome;
         }
+        self.pool = old_pool;
+        self.label_offsets_per_member = old_offsets;
+        self.storage_identity = old_identity;
         outcome
     }
 
-    /// Resumable RAIDZ1/2/3 width expansion (`org.openzfs:raidz_expansion`):
-    /// attaches `new_disk` to widen the RAIDZ group from `width` -> `width + 1`,
-    /// reflows stripes in bounded resumable chunks updating `ub_raidz_reflow_info`,
-    /// and commits `raidz_expand_txgs` + 2-wave labels upon completion!
-    #[allow(clippy::too_many_lines)]
+    /// Offline first RAIDZ expansion while its allocated prefix fits native
+    /// scratch space. Foreground TXGs pause until completion. Chunk progress
+    /// within a phase may restart after reopen; the native uberblock alone
+    /// decides whether reads use old data, complete scratch, or reflowed data.
     pub fn expand_raidz(
         &mut self,
         cx: &Cx,
@@ -2884,503 +2928,7 @@ impl ZfsTransactionEngine {
         chunk_bytes: u64,
         max_chunks_per_txg: usize,
     ) -> ZfsTxOutcome<ZfsExpandRaidzReport> {
-        let ZfsTopologyKind::Raidz { parity, width } = self.storage_identity.topology else {
-            return ZfsTxOutcome::NotCommitted(unsupported(
-                "expand_raidz requires a RAIDZ1/2/3 top-level vdev",
-            ));
-        };
-        if chunk_bytes == 0
-            || !chunk_bytes.is_multiple_of(1_u64 << self.allocator.ashift)
-            || max_chunks_per_txg == 0
-        {
-            return ZfsTxOutcome::NotCommitted(FfsError::Format(
-                "expand_raidz requires ashift-aligned chunk_bytes > 0 and max_chunks_per_txg >= 1"
-                    .into(),
-            ));
-        }
-        let min_leaf_len = self
-            .pool
-            .leaves()
-            .iter()
-            .map(Leaf::length_bytes)
-            .min()
-            .unwrap_or(0);
-        if new_disk.length_bytes() < min_leaf_len {
-            return ZfsTxOutcome::NotCommitted(FfsError::InvalidGeometry(
-                "RAIDZ expansion disk is smaller than existing RAIDZ children".into(),
-            ));
-        }
-        let new_width = width + 1;
-        let ashift = self.allocator.ashift;
-        let cur_reflow = if self.current_uberblock.raidz_reflow_info != 0 {
-            match RaidzReflowInfo::decode(self.current_uberblock.raidz_reflow_info) {
-                Ok(info) => info.offset,
-                Err(e) => return ZfsTxOutcome::NotCommitted(parse_err(&e)),
-            }
-        } else {
-            0
-        };
-        let mut pre_mos = match self.open_read_objects(cx) {
-            Ok(m) => m,
-            Err(err) => return ZfsTxOutcome::NotCommitted(err),
-        };
-        let live_blocks = match super::scan::collect_pool_blocks(cx, &mut pre_mos) {
-            Ok(b) => b,
-            Err(err) => return ZfsTxOutcome::NotCommitted(err),
-        };
-        let total_reflow_bytes = self
-            .allocator
-            .metaslabs
-            .iter()
-            .flat_map(|m| m.final_map.ranges())
-            .map(|r| r.end)
-            .max()
-            .unwrap_or(0);
-
-        let next_txg = self.committed_txg.saturating_add(1);
-        let mut reflow_cursor = cur_reflow;
-        let mut chunks_processed = 0_u64;
-        let mut all_leaves = self.pool.leaves().to_vec();
-        all_leaves.push(new_disk);
-
-        // Stage reflowed stripes into the crash-safe OpenZFS 3.5 MiB scratch zone
-        // (`DATA_OFFSET - VDEV_BOOT_SIZE`, plus `DATA_OFFSET` on the unattached
-        // `new_disk`) so committed live `DATA_OFFSET` stripes on existing leaves
-        // remain 100% intact across intermediate chunks and `ReflowChunkBarrier` cuts!
-        while reflow_cursor < total_reflow_bytes && (chunks_processed as usize) < max_chunks_per_txg
-        {
-            if let Err(err) = checkpoint(cx) {
-                return ZfsTxOutcome::NotCommitted(err);
-            }
-            let mut next_off = (reflow_cursor + chunk_bytes).min(total_reflow_bytes);
-            // Never split a live block across a chunk boundary!
-            for item in &live_blocks {
-                if let Ok(dvas) = item.bp.data_dvas() {
-                    for dva in &dvas {
-                        let end = dva.offset.saturating_add(dva.allocated_bytes);
-                        if dva.offset >= reflow_cursor && dva.offset < next_off && end > next_off {
-                            next_off = end.min(total_reflow_bytes);
-                        }
-                    }
-                }
-            }
-            let exp_cfg = ExpandedRaidzConfig {
-                ashift,
-                parity,
-                original_width: width,
-                physical_width: new_width,
-                expand_txgs: vec![next_txg],
-                reflow_offset_synced: u64::MAX,
-                reflow_offset_next: u64::MAX,
-                use_scratch: false,
-            };
-            for item in &live_blocks {
-                let Ok(dvas) = item.bp.data_dvas() else {
-                    continue;
-                };
-                for dva in &dvas {
-                    if dva.offset < reflow_cursor || dva.offset >= next_off {
-                        continue;
-                    }
-                    let verified_phys = match pre_mos.read_verified_physical_block(cx, &item.bp) {
-                        Ok(b) => b,
-                        Err(err) => return ZfsTxOutcome::NotCommitted(err),
-                    };
-                    let map = match ExpandedRaidzMap::new(
-                        &exp_cfg,
-                        dva.offset,
-                        verified_phys.len(),
-                        width,
-                    ) {
-                        Ok(m) => m,
-                        Err(e) => return ZfsTxOutcome::NotCommitted(parse_err(&e)),
-                    };
-                    let encoded_rows = match map.encode(&verified_phys) {
-                        Ok(r) => r,
-                        Err(e) => return ZfsTxOutcome::NotCommitted(parse_err(&e)),
-                    };
-                    for (row, r_bufs) in map.rows().iter().zip(&encoded_rows) {
-                        for (col, buf) in row.cols.iter().zip(r_bufs) {
-                            if buf.is_empty() || col.child_id >= all_leaves.len() {
-                                continue;
-                            }
-                            let scratch_off = if col.child_id == width {
-                                match col.leaf_byte_offset() {
-                                    Ok(o) => o,
-                                    Err(e) => return ZfsTxOutcome::NotCommitted(parse_err(&e)),
-                                }
-                            } else {
-                                let scratch_base =
-                                    DATA_OFFSET - ffs_ondisk::zfs::raidz::expand::VDEV_BOOT_SIZE;
-                                let max_scratch = ffs_ondisk::zfs::raidz::expand::VDEV_BOOT_SIZE
-                                    .saturating_sub(buf.len() as u64);
-                                scratch_base + (col.offset % max_scratch.max(1))
-                            };
-                            if let Err(err) = self.emit_event(
-                                "zfs_pool_expand_raidz",
-                                ZfsPersistenceStage::ReflowChunkWrite {
-                                    member_index: col.child_id,
-                                },
-                                next_txg,
-                                col.child_id,
-                                scratch_off,
-                                buf.len(),
-                            ) {
-                                return ZfsTxOutcome::NotCommitted(err);
-                            }
-                            if let Err(err) =
-                                all_leaves[col.child_id].write_raw(cx, scratch_off, buf)
-                            {
-                                return ZfsTxOutcome::NotCommitted(err);
-                            }
-                        }
-                    }
-                }
-            }
-            for (m_idx, leaf) in all_leaves.iter().enumerate() {
-                if let Err(err) = self.emit_event(
-                    "zfs_pool_expand_raidz",
-                    ZfsPersistenceStage::ReflowChunkBarrier {
-                        member_index: m_idx,
-                    },
-                    next_txg,
-                    m_idx,
-                    0,
-                    0,
-                ) {
-                    return ZfsTxOutcome::NotCommitted(err);
-                }
-                if let Err(err) = leaf.sync_raw(cx) {
-                    return ZfsTxOutcome::NotCommitted(err);
-                }
-            }
-            reflow_cursor = next_off;
-            chunks_processed += 1;
-        }
-
-        let completed = reflow_cursor >= total_reflow_bytes;
-        let reflow_info = RaidzReflowInfo {
-            offset: if completed { 0 } else { reflow_cursor },
-            state: if completed {
-                RaidzReflowScratchState::InvalidSyncedReflow
-            } else {
-                RaidzReflowScratchState::InvalidSynced
-            },
-        };
-        let encoded_reflow = match reflow_info.encode() {
-            Ok(v) => v,
-            Err(e) => return ZfsTxOutcome::NotCommitted(parse_err(&e)),
-        };
-
-        let prev_reflow_raw = self.current_uberblock.raidz_reflow_info;
-        self.current_uberblock.raidz_reflow_info = encoded_reflow;
-        let order = self.order;
-
-        if !completed {
-            let mut inter_labels = Vec::with_capacity(self.pool.leaves().len());
-            for leaf in self.pool.leaves() {
-                let mut lbl_cfg = match leaf.label(cx, 0) {
-                    Ok(l) => l.config,
-                    Err(err) => {
-                        self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                        return ZfsTxOutcome::NotCommitted(err);
-                    }
-                };
-                lbl_cfg
-                    .fields
-                    .insert("txg".to_owned(), Value::Unsigned(next_txg));
-                let mut rf_list = lbl_cfg
-                    .list("features_for_read")
-                    .cloned()
-                    .unwrap_or_else(|| nv_list(Vec::new()));
-                rf_list.fields.insert(
-                    "org.openzfs:raidz_expansion".to_owned(),
-                    Value::Boolean(true),
-                );
-                lbl_cfg
-                    .fields
-                    .insert("features_for_read".to_owned(), Value::List(rf_list));
-                match lbl_cfg.encode_xdr() {
-                    Ok(b) => inter_labels.push(b),
-                    Err(e) => {
-                        self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                        return ZfsTxOutcome::NotCommitted(parse_err(&e));
-                    }
-                }
-            }
-            let outcome = self.execute_staged_txg_with_mos(
-                cx,
-                "zfs_pool_expand_raidz",
-                Some(pre_mos),
-                &[],
-                |_mos, _mos_dirty, features, _alloc, txg, _staged| {
-                    features
-                        .read_features
-                        .insert("org.openzfs:raidz_expansion".to_owned(), 1);
-                    features.read_dirty = true;
-                    Ok((
-                        ZfsExpandRaidzReport {
-                            old_width: width,
-                            new_width,
-                            parity,
-                            reflow_offset: reflow_cursor,
-                            total_reflow_bytes,
-                            chunks_processed,
-                            completed: false,
-                            txg,
-                        },
-                        reflow_cursor,
-                    ))
-                },
-            );
-            if outcome.is_committed() {
-                if let Err(err) =
-                    self.publish_labels_2wave(cx, "zfs_pool_expand_raidz", next_txg, &inter_labels)
-                {
-                    return ZfsTxOutcome::Uncertain {
-                        reason: err,
-                        target_txg: next_txg,
-                        target_slot: (next_txg as usize) % self.slots_per_label,
-                    };
-                }
-                return outcome;
-            }
-            self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-            return outcome;
-        }
-
-        // Reflow reached `total_reflow_bytes`: compute complete 4-disk expanded
-        // stripes for every live pre-expansion block in memory, promote topology
-        // to `new_width`, commit new MOS + uberblock, and publish 2-wave labels!
-        let final_exp_cfg = ExpandedRaidzConfig {
-            ashift,
-            parity,
-            original_width: width,
-            physical_width: new_width,
-            expand_txgs: vec![next_txg],
-            reflow_offset_synced: u64::MAX,
-            reflow_offset_next: u64::MAX,
-            use_scratch: false,
-        };
-        let mut pre_commit_writes: Vec<(usize, u64, Vec<u8>)> = Vec::new();
-        for item in &live_blocks {
-            let Ok(dvas) = item.bp.data_dvas() else {
-                continue;
-            };
-            for dva in &dvas {
-                let verified_phys = match pre_mos.read_verified_physical_block(cx, &item.bp) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                        return ZfsTxOutcome::NotCommitted(err);
-                    }
-                };
-                let map = match ExpandedRaidzMap::new(
-                    &final_exp_cfg,
-                    dva.offset,
-                    verified_phys.len(),
-                    width,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                        return ZfsTxOutcome::NotCommitted(parse_err(&e));
-                    }
-                };
-                let encoded_rows = match map.encode(&verified_phys) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                        return ZfsTxOutcome::NotCommitted(parse_err(&e));
-                    }
-                };
-                for (row, r_bufs) in map.rows().iter().zip(&encoded_rows) {
-                    for (col, buf) in row.cols.iter().zip(r_bufs) {
-                        if buf.is_empty() || col.child_id >= all_leaves.len() {
-                            continue;
-                        }
-                        let leaf_off = match col.leaf_byte_offset() {
-                            Ok(o) => o,
-                            Err(e) => {
-                                self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                                return ZfsTxOutcome::NotCommitted(parse_err(&e));
-                            }
-                        };
-                        pre_commit_writes.push((col.child_id, leaf_off, buf.clone()));
-                    }
-                }
-            }
-        }
-
-        let new_child_guid = self
-            .storage_identity
-            .member_guids
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(self.storage_identity.top_guid)
-            .wrapping_add(0x307);
-        let mut new_member_guids = self.storage_identity.member_guids.clone();
-        new_member_guids.push(new_child_guid);
-        let new_guid_sum = new_member_guids.iter().fold(
-            self.storage_identity
-                .pool_guid
-                .wrapping_add(self.storage_identity.top_guid),
-            |acc, &g| acc.wrapping_add(g),
-        );
-        let new_asize = (self.storage_identity.asize / (width as u64)) * (new_width as u64);
-
-        let template_lbl = match self.pool.leaves()[0].label(cx, 0) {
-            Ok(l) => l.config,
-            Err(err) => {
-                self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                return ZfsTxOutcome::NotCommitted(err);
-            }
-        };
-        let Some(mut updated_top_tree) = template_lbl.list("vdev_tree").cloned() else {
-            self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-            return ZfsTxOutcome::NotCommitted(corrupt("missing RAIDZ vdev_tree"));
-        };
-        updated_top_tree
-            .fields
-            .insert("asize".to_owned(), Value::Unsigned(new_asize));
-        updated_top_tree.fields.insert(
-            "raidz_expand_txgs".to_owned(),
-            Value::UnsignedArray(vec![next_txg]),
-        );
-        if let Some(Value::Lists(kids)) = updated_top_tree.fields.get_mut("children")
-            && kids.len() == width
-        {
-            kids.push(nv_list(vec![
-                ("type", Value::String("file".into())),
-                ("id", Value::Unsigned(width as u64)),
-                ("guid", Value::Unsigned(new_child_guid)),
-                ("path", Value::String(format!("/dev/ffs-raidz-{width}"))),
-            ]));
-        }
-
-        let mut encoded_labels = Vec::with_capacity(new_member_guids.len());
-        for &g in &new_member_guids {
-            let mut lbl_cfg = template_lbl.clone();
-            lbl_cfg
-                .fields
-                .insert("txg".to_owned(), Value::Unsigned(next_txg));
-            lbl_cfg.fields.insert("guid".to_owned(), Value::Unsigned(g));
-            lbl_cfg.fields.insert(
-                "vdev_tree".to_owned(),
-                Value::List(updated_top_tree.clone()),
-            );
-            let mut rf_list = lbl_cfg
-                .list("features_for_read")
-                .cloned()
-                .unwrap_or_else(|| nv_list(Vec::new()));
-            rf_list.fields.insert(
-                "org.openzfs:raidz_expansion".to_owned(),
-                Value::Boolean(true),
-            );
-            lbl_cfg
-                .fields
-                .insert("features_for_read".to_owned(), Value::List(rf_list));
-            match lbl_cfg.encode_xdr() {
-                Ok(b) => encoded_labels.push(b),
-                Err(e) => {
-                    self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                    return ZfsTxOutcome::NotCommitted(parse_err(&e));
-                }
-            }
-        }
-
-        let new_pool = match crate::Pool::from_wide_leaves(all_leaves) {
-            Ok(p) => p,
-            Err(err) => {
-                self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                return ZfsTxOutcome::NotCommitted(err);
-            }
-        };
-        let mut new_offs = Vec::with_capacity(new_pool.leaves().len());
-        for leaf in new_pool.leaves() {
-            match label_offsets(leaf.length_bytes()) {
-                Ok(o) => new_offs.push(o),
-                Err(e) => {
-                    self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-                    return ZfsTxOutcome::NotCommitted(parse_err(&e));
-                }
-            }
-        }
-
-        let old_pool = std::mem::replace(&mut self.pool, new_pool);
-        let old_offs = std::mem::replace(&mut self.label_offsets_per_member, new_offs);
-        let old_id = self.storage_identity.clone();
-        let old_write_topo = self.allocator.write_topology.clone();
-
-        self.storage_identity.member_guids = new_member_guids;
-        self.storage_identity.guid_sum = new_guid_sum;
-        self.storage_identity.asize = new_asize;
-        self.storage_identity.topology = ZfsTopologyKind::Raidz {
-            parity,
-            width: new_width,
-        };
-        self.storage_identity.member_dev_inos.push(None);
-        self.allocator.write_topology = AllocatorWriteTopology::Raidz {
-            parity,
-            width: new_width,
-        };
-
-        let tree_for_mos = updated_top_tree;
-        let outcome = self.execute_staged_txg_with_mos(
-            cx,
-            "zfs_pool_expand_raidz",
-            Some(pre_mos),
-            &pre_commit_writes,
-            |mos, mos_dirty, features, alloc, txg, staged| {
-                features
-                    .read_features
-                    .insert("org.openzfs:raidz_expansion".to_owned(), 1);
-                features.read_dirty = true;
-                update_mos_config_top_tree(
-                    cx,
-                    mos,
-                    mos_dirty,
-                    alloc,
-                    order,
-                    txg,
-                    0,
-                    tree_for_mos,
-                    staged,
-                )?;
-                Ok((
-                    ZfsExpandRaidzReport {
-                        old_width: width,
-                        new_width,
-                        parity,
-                        reflow_offset: reflow_cursor,
-                        total_reflow_bytes,
-                        chunks_processed,
-                        completed: true,
-                        txg,
-                    },
-                    reflow_cursor,
-                ))
-            },
-        );
-        if outcome.is_committed() {
-            if let Err(err) =
-                self.publish_labels_2wave(cx, "zfs_pool_expand_raidz", next_txg, &encoded_labels)
-            {
-                return ZfsTxOutcome::Uncertain {
-                    reason: err,
-                    target_txg: next_txg,
-                    target_slot: (next_txg as usize) % self.slots_per_label,
-                };
-            }
-            return outcome;
-        }
-        self.pool = old_pool;
-        self.label_offsets_per_member = old_offs;
-        self.storage_identity = old_id;
-        self.allocator.write_topology = old_write_topo;
-        self.current_uberblock.raidz_reflow_info = prev_reflow_raw;
-        outcome
+        self.expand_raidz_inner(cx, new_disk, chunk_bytes, max_chunks_per_txg)
     }
 }
 
@@ -3474,4 +3022,98 @@ fn write_mos_config_nvlist(
     let mos_meta = mos.meta_dnode().clone();
     let mos_ceil = mos.root_birth_txg();
     put_dnode_in_table(cx, mos, &mos_meta, mos_ceil, mos_dirty, cfg_id, &out.dnode)
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    fn geometry(width: u64, ashift: u8) -> TrimGeometry {
+        TrimGeometry {
+            members: Vec::new(),
+            sector: 1_u64 << ashift,
+            row_bytes: width << ashift,
+            divisor: width,
+            asize: 64 * 1024 * 1024,
+            vdev_guid: 1,
+        }
+    }
+
+    #[test]
+    fn trim_rounds_raidz_free_ranges_inward_and_rejects_invalid_geometry() {
+        let map = geometry(3, 12);
+        assert_eq!(map.physical_range(4096, 8192).unwrap(), None);
+        assert_eq!(
+            map.physical_range(4096, 49_152).unwrap(),
+            Some(DATA_OFFSET + 4096..DATA_OFFSET + 16_384)
+        );
+        assert_eq!(map.physical_range(12_288, 12_288).unwrap(), None);
+        assert!(map.physical_range(1, 4096).is_err());
+        assert!(map.physical_range(8192, 4096).is_err());
+        assert!(map.physical_range(0, map.asize + 4096).is_err());
+
+        let leaf = geometry(1, 12);
+        assert_eq!(
+            leaf.physical_range(4096, 8192).unwrap(),
+            Some(DATA_OFFSET + 4096..DATA_OFFSET + 8192)
+        );
+    }
+
+    #[test]
+    fn trim_whole_rows_never_overlap_ordinary_raidz_allocation_or_skip_sectors() {
+        for parity in 1..=3 {
+            for width in [parity + 1, parity + 3, 13] {
+                for ashift in [9, 12] {
+                    let geometry = geometry(u64::try_from(width).unwrap(), ashift);
+                    let sector = 1_u64 << ashift;
+                    for offset in [
+                        0,
+                        sector,
+                        17 * sector,
+                        (1 << 20) - sector,
+                        1 << 20,
+                        (1 << 20) + sector,
+                    ] {
+                        for physical_bytes in [512, 4096, 65_536, 131_072, 1_048_576] {
+                            let (allocated_bytes, columns) = if parity == 1 {
+                                let map =
+                                    Raidz1Map::new_wide(offset, physical_bytes, ashift, width)
+                                        .unwrap();
+                                (map.allocated_bytes(), map.columns().to_vec())
+                            } else {
+                                let map = RaidzParityMap::new_wide(
+                                    offset,
+                                    physical_bytes,
+                                    ashift,
+                                    width,
+                                    parity,
+                                )
+                                .unwrap();
+                                (map.allocated_bytes(), map.columns().to_vec())
+                            };
+                            for (start, end) in
+                                [(0, offset), (offset + allocated_bytes, geometry.asize)]
+                            {
+                                if let Some(trim) = geometry.physical_range(start, end).unwrap() {
+                                    for column in &columns {
+                                        let used_start = DATA_OFFSET + column.offset;
+                                        let used_end = used_start
+                                            + u64::try_from(column.allocated_bytes).unwrap();
+                                        assert!(
+                                            used_start == used_end
+                                                || trim.end <= used_start
+                                                || used_end <= trim.start,
+                                            "TRIM overlaps RAIDZ{parity}/{width} allocation: \
+                                             offset={offset}, psize={physical_bytes}, \
+                                             column={column:?}, trim={trim:?}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
