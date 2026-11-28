@@ -2576,8 +2576,21 @@ impl<'a, W: Write> ScrubDaemon<'a, W> {
             }
 
             let tick_started = Instant::now();
-            match self.run_once(cx) {
-                Ok(_) => {}
+            let retry_snapshot = match self.run_once(cx) {
+                Ok(_) => false,
+                Err(FfsError::MvccConflict { tx, block }) => {
+                    // run_once leaves this group pending and the next attempt
+                    // rebuilds its validator, rotating any mounted MVCC view.
+                    // An expired observation must neither stop the daemon nor
+                    // become corruption/recovery evidence.
+                    debug!(
+                        target: "ffs::repair::daemon",
+                        tx,
+                        block,
+                        "scrub_snapshot_retry"
+                    );
+                    true
+                }
                 Err(FfsError::Cancelled) => {
                     info!(
                         target: "ffs::repair::daemon",
@@ -2592,12 +2605,20 @@ impl<'a, W: Write> ScrubDaemon<'a, W> {
                     return Ok(self.metrics.clone());
                 }
                 Err(err) => return Err(err),
-            }
+            };
 
             let tick_elapsed = tick_started.elapsed();
             let divisor = self.pipeline.max_recommended_interval_divisor();
             let effective_interval = self.config.interval / divisor;
-            let idle = effective_interval.saturating_sub(tick_elapsed);
+            let idle = if retry_snapshot {
+                // Even an explicitly zero interval must yield after a
+                // conflicting view, instead of spinning against an active writer.
+                effective_interval
+                    .max(self.config.cancel_check_interval)
+                    .max(Duration::from_millis(1))
+            } else {
+                effective_interval.saturating_sub(tick_elapsed)
+            };
             if let Err(err) = self.sleep_with_checkpoint(cx, idle) {
                 if matches!(err, FfsError::Cancelled) {
                     info!(
@@ -2703,8 +2724,17 @@ impl<'a, W: Write> ScrubDaemon<'a, W> {
             }
 
             let tick_started = cx.now();
-            match self.run_once(cx) {
-                Ok(_) => {}
+            let retry_snapshot = match self.run_once(cx) {
+                Ok(_) => false,
+                Err(FfsError::MvccConflict { tx, block }) => {
+                    debug!(
+                        target: "ffs::repair::daemon",
+                        tx,
+                        block,
+                        "scrub_snapshot_retry"
+                    );
+                    true
+                }
                 Err(FfsError::Cancelled) => {
                     info!(
                         target: "ffs::repair::daemon",
@@ -2719,12 +2749,18 @@ impl<'a, W: Write> ScrubDaemon<'a, W> {
                     return Ok(self.metrics.clone());
                 }
                 Err(err) => return Err(err),
-            }
+            };
 
             let tick_elapsed = Duration::from_nanos(cx.now().duration_since(tick_started));
             let divisor = self.pipeline.max_recommended_interval_divisor();
             let effective_interval = self.config.interval / divisor;
-            let idle = effective_interval.saturating_sub(tick_elapsed);
+            let idle = if retry_snapshot {
+                effective_interval
+                    .max(self.config.cancel_check_interval)
+                    .max(Duration::from_millis(1))
+            } else {
+                effective_interval.saturating_sub(tick_elapsed)
+            };
             if let Err(err) = sleep_with_checkpoint_async(cx, idle).await {
                 if matches!(err, FfsError::Cancelled) {
                     info!(
@@ -2770,7 +2806,11 @@ impl<'a, W: Write> ScrubDaemon<'a, W> {
 
         let mut remaining = duration;
         while !remaining.is_zero() {
-            let slice = remaining.min(self.config.cancel_check_interval);
+            let slice = remaining.min(
+                self.config
+                    .cancel_check_interval
+                    .max(Duration::from_millis(1)),
+            );
             let budget = cx.budget();
             let now = cx.now();
             if budget.is_past_deadline(now)
@@ -2975,6 +3015,44 @@ mod tests {
 
         fn sync(&self, _cx: &Cx) -> Result<()> {
             Ok(())
+        }
+    }
+
+    /// Interrupt the first scan after earlier blocks have already been
+    /// validated, then make the same group readable on its next snapshot.
+    struct SnapshotOnceDevice<'a> {
+        inner: &'a MemBlockDevice,
+        conflict_block_reads: AtomicU64,
+        reads: AtomicU64,
+        writes: AtomicU64,
+    }
+
+    impl BlockDevice for SnapshotOnceDevice<'_> {
+        fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<BlockBuf> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if block == BlockNumber(3)
+                && self.conflict_block_reads.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                return Err(FfsError::MvccConflict { tx: 73, block: 3 });
+            }
+            self.inner.read_block(cx, block)
+        }
+
+        fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<()> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.write_block(cx, block, data)
+        }
+
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+
+        fn sync(&self, cx: &Cx) -> Result<()> {
+            self.inner.sync(cx)
         }
     }
 
@@ -4182,9 +4260,20 @@ mod tests {
 
     #[test]
     fn ext4_view_factory_errors_and_cancellation_never_write_sources_bd_jufod() {
+        #[derive(Clone, Copy)]
+        enum AdmissionFailure {
+            Io,
+            Cancelled,
+            Snapshot,
+        }
+
         for fail_on_call in [0, 1] {
             // scan admission, then decoded-overlay admission
-            for cancelled in [false, true] {
+            for failure in [
+                AdmissionFailure::Io,
+                AdmissionFailure::Cancelled,
+                AdmissionFailure::Snapshot,
+            ] {
                 let cx = Cx::for_testing();
                 let fixture = Ext4RecoveryFixture::new(&cx);
                 fixture.encode(&cx);
@@ -4193,23 +4282,29 @@ mod tests {
                 let startup = Ext4MetadataValidator::from_device(&cx, &fixture.device, &fixture.sb)
                     .expect("startup");
                 let calls = AtomicU64::new(0);
-                let from_view = |cx: &Cx,
-                                 view: &dyn BlockDevice|
-                 -> Result<Box<dyn BlockValidator>> {
-                    if calls.fetch_add(1, Ordering::Relaxed) == fail_on_call {
-                        return if cancelled {
-                            cx.set_cancel_requested(true);
-                            Err(FfsError::Cancelled)
-                        } else {
-                            Err(std::io::Error::other("planted metadata-view I/O failure").into())
-                        };
-                    }
-                    Ok(Box::new(Ext4MetadataValidator::from_device(
-                        cx,
-                        view,
-                        &fixture.sb,
-                    )?))
-                };
+                let from_view =
+                    |cx: &Cx, view: &dyn BlockDevice| -> Result<Box<dyn BlockValidator>> {
+                        if calls.fetch_add(1, Ordering::Relaxed) == fail_on_call {
+                            return match failure {
+                                AdmissionFailure::Io => {
+                                    Err(std::io::Error::other("planted metadata-view I/O failure")
+                                        .into())
+                                }
+                                AdmissionFailure::Cancelled => {
+                                    cx.set_cancel_requested(true);
+                                    Err(FfsError::Cancelled)
+                                }
+                                AdmissionFailure::Snapshot => {
+                                    Err(FfsError::MvccConflict { tx: 73, block: 2 })
+                                }
+                            };
+                        }
+                        Ok(Box::new(Ext4MetadataValidator::from_device(
+                            cx,
+                            view,
+                            &fixture.sb,
+                        )?))
+                    };
                 let mut pipeline = ScrubWithRecovery::new(
                     &fixture.device,
                     &startup,
@@ -4222,14 +4317,18 @@ mod tests {
                 let result = pipeline.scrub_and_recover(&cx);
                 if fail_on_call == 0 {
                     let error = result.expect_err("scan authority failure must propagate");
-                    if cancelled {
-                        assert!(matches!(error, FfsError::Cancelled));
-                    } else {
-                        assert!(
+                    match failure {
+                        AdmissionFailure::Cancelled => {
+                            assert!(matches!(error, FfsError::Cancelled));
+                        }
+                        AdmissionFailure::Snapshot => {
+                            assert!(matches!(error, FfsError::MvccConflict { tx: 73, block: 2 }));
+                        }
+                        AdmissionFailure::Io => assert!(
                             error
                                 .to_string()
                                 .contains("planted metadata-view I/O failure")
-                        );
+                        ),
                     }
                 } else {
                     let report = result.expect("failed recovery is reported");
@@ -4250,7 +4349,7 @@ mod tests {
                     count_event(&records, EvidenceEventType::RepairFailed),
                     usize::from(fail_on_call != 0)
                 );
-                if cancelled {
+                if matches!(failure, AdmissionFailure::Cancelled) {
                     assert!(
                         cx.checkpoint().is_err(),
                         "cancellation must remain terminal"
@@ -6294,6 +6393,81 @@ mod tests {
         let metrics = daemon.run_until_cancelled(&cx).expect("cancelled stop");
         assert_eq!(metrics.blocks_scanned_total, 0);
         assert_eq!(metrics.scrub_rounds_completed, 0);
+    }
+
+    #[test]
+    fn scrub_daemon_retries_snapshot_conflicts_without_corruption_evidence() {
+        let cx = Cx::for_testing();
+        let base = MemBlockDevice::new(256, 128);
+        let original = write_source_blocks(&cx, &base, BlockNumber(0), 8);
+        let device = SnapshotOnceDevice {
+            inner: &base,
+            conflict_block_reads: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+        };
+        let validator = CorruptBlockValidator::new(vec![]);
+        let attempts = AtomicU64::new(0);
+        let from_view = |cx: &Cx, _view: &dyn BlockDevice| -> Result<Box<dyn BlockValidator>> {
+            match attempts.fetch_add(1, Ordering::Relaxed) {
+                // The first scan has a finding before its snapshot expires.
+                // The fresh view must be rebuilt before retrying that scan.
+                0 => Ok(Box::new(CorruptBlockValidator::new(vec![0]))),
+                1 => Ok(Box::new(CorruptBlockValidator::new(vec![]))),
+                _ => {
+                    cx.set_cancel_requested(true);
+                    Err(FfsError::Cancelled)
+                }
+            }
+        };
+        let group = GroupConfig {
+            layout: RepairGroupLayout::new(GroupNumber(0), BlockNumber(0), 64, 0, 4)
+                .expect("layout"),
+            source_first_block: BlockNumber(0),
+            source_block_count: 8,
+        };
+        let pipeline =
+            ScrubWithRecovery::new(&device, &validator, test_uuid(), vec![group], Vec::new(), 0)
+                .with_repair_writes_enabled(false)
+                .with_device_view_validator(&from_view);
+        let mut daemon = ScrubDaemon::new(
+            pipeline,
+            ScrubDaemonConfig {
+                interval: Duration::ZERO,
+                cancel_check_interval: Duration::ZERO,
+                ..ScrubDaemonConfig::default()
+            },
+        );
+        let metrics = daemon.run_until_cancelled(&cx).expect("retry then cancel");
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(device.reads.load(Ordering::Relaxed), 4 + 8);
+        assert_eq!(device.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.blocks_scanned_total, 8);
+        assert_eq!(metrics.scrub_rounds_completed, 1);
+        assert_eq!(metrics.blocks_corrupt_found, 0);
+        assert_eq!(metrics.blocks_recovered, 0);
+        assert_eq!(metrics.blocks_unrecoverable, 0);
+        assert!(cx.checkpoint().is_err());
+        let records = crate::evidence::parse_evidence_ledger(&daemon.into_pipeline().into_ledger());
+        assert_eq!(
+            count_event(&records, EvidenceEventType::ScrubCycleComplete),
+            1
+        );
+        assert_eq!(
+            count_event(&records, EvidenceEventType::CorruptionDetected),
+            0
+        );
+        assert_eq!(count_event(&records, EvidenceEventType::RepairAttempted), 0);
+        assert_eq!(count_event(&records, EvidenceEventType::RepairFailed), 0);
+        let read_cx = Cx::for_testing();
+        for (block, bytes) in original.iter().enumerate() {
+            assert_eq!(
+                base.read_block(&read_cx, BlockNumber(block as u64))
+                    .expect("unchanged source")
+                    .as_slice(),
+                bytes
+            );
+        }
     }
 
     #[test]
@@ -8670,6 +8844,167 @@ mod tests {
         assert!(last.null_rejected);
         assert_eq!(last.recommended_interval_divisor, 4);
         assert_eq!(last.recommended_overhead_bps, 1000);
+    }
+
+    #[test]
+    fn lab_runtime_scrub_snapshot_retries_rotate_views_and_remain_cancellable() {
+        use asupersync::lab::{LabConfig, LabRuntime};
+
+        for (interval, cancel_during_retry) in [
+            (Duration::ZERO, false),
+            (Duration::from_secs(1), false),
+            (Duration::from_secs(1), true),
+        ] {
+            let attempt_times = Arc::new(Mutex::new(Vec::new()));
+            let outcome = Arc::new(Mutex::new(None::<Result<ScrubDaemonMetrics>>));
+            let attempt_times_task = Arc::clone(&attempt_times);
+            let outcome_task = Arc::clone(&outcome);
+            let mut lab = LabRuntime::new(
+                LabConfig::new(0x5C12_73A9)
+                    .worker_count(2)
+                    .max_steps(20_000),
+            );
+            let root_region = lab
+                .state
+                .create_root_region(asupersync::types::Budget::INFINITE);
+            let (task_id, _handle) = lab
+                .state
+                .create_task(
+                    root_region,
+                    asupersync::types::Budget::INFINITE,
+                    async move {
+                        let root_cx = Cx::current().expect("lab task context");
+                        let scrub_region = ffs_block::OwnedChildRegion::open_async(&root_cx)
+                            .await
+                            .expect("scrub region");
+                        let mut daemon_task = scrub_region
+                            .spawn(move |cx| async move {
+                                let base = MemBlockDevice::new(256, 128);
+                                write_source_blocks(&cx, &base, BlockNumber(0), 8);
+                                let device = SnapshotOnceDevice {
+                                    inner: &base,
+                                    conflict_block_reads: AtomicU64::new(0),
+                                    reads: AtomicU64::new(0),
+                                    writes: AtomicU64::new(0),
+                                };
+                                let validator = CorruptBlockValidator::new(vec![]);
+                                let from_view = |view_cx: &Cx,
+                                                 _view: &dyn BlockDevice|
+                                 -> Result<Box<dyn BlockValidator>> {
+                                    let mut times = attempt_times_task.lock().expect("attempts");
+                                    times.push(view_cx.now());
+                                    match times.len() {
+                                        1 => Ok(Box::new(CorruptBlockValidator::new(vec![0]))),
+                                        2 => Ok(Box::new(CorruptBlockValidator::new(vec![]))),
+                                        _ => Err(FfsError::Cancelled),
+                                    }
+                                };
+                                let group = GroupConfig {
+                                    layout: RepairGroupLayout::new(
+                                        GroupNumber(0),
+                                        BlockNumber(0),
+                                        64,
+                                        0,
+                                        4,
+                                    )
+                                    .expect("layout"),
+                                    source_first_block: BlockNumber(0),
+                                    source_block_count: 8,
+                                };
+                                let pipeline = ScrubWithRecovery::new(
+                                    &device,
+                                    &validator,
+                                    test_uuid(),
+                                    vec![group],
+                                    Vec::new(),
+                                    0,
+                                )
+                                .with_repair_writes_enabled(false)
+                                .with_device_view_validator(&from_view);
+                                let mut daemon = ScrubDaemon::new(
+                                    pipeline,
+                                    ScrubDaemonConfig {
+                                        interval,
+                                        cancel_check_interval: Duration::ZERO,
+                                        ..ScrubDaemonConfig::default()
+                                    },
+                                );
+                                let metrics = daemon.run_until_cancelled_async(&cx).await?;
+                                assert_eq!(device.writes.load(Ordering::Relaxed), 0);
+                                assert_eq!(
+                                    device.reads.load(Ordering::Relaxed),
+                                    if cancel_during_retry { 4 } else { 12 }
+                                );
+                                let records = crate::evidence::parse_evidence_ledger(
+                                    &daemon.into_pipeline().into_ledger(),
+                                );
+                                assert_eq!(
+                                    count_event(&records, EvidenceEventType::ScrubCycleComplete),
+                                    usize::from(!cancel_during_retry)
+                                );
+                                for event in [
+                                    EvidenceEventType::CorruptionDetected,
+                                    EvidenceEventType::RepairAttempted,
+                                    EvidenceEventType::RepairFailed,
+                                    EvidenceEventType::RepairSucceeded,
+                                ] {
+                                    assert_eq!(count_event(&records, event), 0);
+                                }
+                                Ok(metrics)
+                            })
+                            .expect("spawn scrub daemon");
+                        if cancel_during_retry {
+                            asupersync::time::sleep(root_cx.now(), Duration::from_millis(500))
+                                .await;
+                            scrub_region.cx().cancel_with(
+                                asupersync::types::CancelKind::User,
+                                Some("unmount while a new scrub snapshot is pending"),
+                            );
+                        }
+                        let joined = ffs_block::join_task_uninterruptible(&mut daemon_task)
+                            .await
+                            .expect("daemon did not panic");
+                        *outcome_task.lock().expect("outcome") = Some(joined);
+                        scrub_region.close_async().await;
+                    },
+                )
+                .expect("create lab task");
+            lab.scheduler.lock().schedule(task_id, 0);
+            lab.run_with_auto_advance();
+            let report = lab.report();
+            assert!(
+                report.lab_test_passed(),
+                "snapshot retry oracle: {report:?}"
+            );
+            assert!(report.steps_total < 1_000, "retry must yield and quiesce");
+            let outcome = outcome.lock().expect("outcome");
+            let metrics = outcome
+                .as_ref()
+                .expect("daemon completed")
+                .as_ref()
+                .expect("snapshot conflict is retryable");
+            assert_eq!(
+                metrics.blocks_scanned_total,
+                if cancel_during_retry { 0 } else { 8 }
+            );
+            assert_eq!(
+                metrics.scrub_rounds_completed,
+                u64::from(!cancel_during_retry)
+            );
+            assert_eq!(metrics.blocks_corrupt_found, 0);
+            assert_eq!(metrics.blocks_recovered, 0);
+            assert_eq!(metrics.blocks_unrecoverable, 0);
+            let times = attempt_times.lock().expect("attempts");
+            assert_eq!(times.len(), if cancel_during_retry { 1 } else { 3 });
+            if !cancel_during_retry {
+                let minimum_delay = interval.max(Duration::from_millis(1));
+                assert!(
+                    times[1].duration_since(times[0])
+                        >= u64::try_from(minimum_delay.as_nanos()).expect("retry delay"),
+                    "a fresh snapshot must wait for the retry interval"
+                );
+            }
+        }
     }
 
     #[test]

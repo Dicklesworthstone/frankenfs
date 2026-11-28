@@ -332,8 +332,12 @@ impl<'a> RepairGroupStorage<'a> {
         }
 
         for (_slot, desc) in &candidates {
-            if self.read_symbols_for_desc(cx, desc).is_ok() {
-                return Ok(desc.clone());
+            match self.read_symbols_for_desc(cx, desc) {
+                Ok(_) => return Ok(desc.clone()),
+                Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                    return Err(error);
+                }
+                Err(_) => {}
             }
         }
 
@@ -415,8 +419,12 @@ impl<'a> RepairGroupStorage<'a> {
         }
 
         for (_slot, desc) in &candidates {
-            if let Ok(symbols) = self.read_symbols_for_desc(cx, desc) {
-                return Ok(symbols);
+            match self.read_symbols_for_desc(cx, desc) {
+                Ok(symbols) => return Ok(symbols),
+                Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                    return Err(error);
+                }
+                Err(_) => {}
             }
         }
 
@@ -654,6 +662,8 @@ impl<'a> RepairGroupStorage<'a> {
     /// unpopulated, the stored generation differs from `expected_generation`, or
     /// the manifest MAC itself is unreadable/corrupt (allowing metadata-CRC scrub
     /// and RaptorQ recovery to proceed rather than aborting validator construction).
+    /// Cancellation and snapshot conflicts propagate: an incomplete view must
+    /// not silently discard otherwise authoritative source-block checksums.
     pub fn read_source_digests_for_generation(
         &self,
         cx: &Cx,
@@ -679,7 +689,9 @@ impl<'a> RepairGroupStorage<'a> {
         let val_start = self.layout.validation_start_block();
         let first_buf = match self.device.read_block(cx, val_start) {
             Ok(buf) => buf,
-            Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+            Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                return Err(error);
+            }
             Err(_) => return Ok(None),
         };
         let first_slice = first_buf.as_slice();
@@ -737,10 +749,14 @@ impl<'a> RepairGroupStorage<'a> {
             let rest_blocks: Vec<BlockNumber> = (1..needed_usize)
                 .map(|idx| BlockNumber(val_start.0 + idx as u64))
                 .collect();
-            for read in Self::read_blocks_parallel(self.device, cx, &rest_blocks) {
+            let reads = Self::read_blocks_parallel(self.device, cx, &rest_blocks);
+            Self::check_read_interruptions(&reads)?;
+            for read in reads {
                 match read {
                     Ok(buf) => raw.extend_from_slice(buf.as_slice()),
-                    Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+                    Err(error @ (FfsError::Cancelled | FfsError::MvccConflict { .. })) => {
+                        return Err(error);
+                    }
                     Err(_) => return Ok(None),
                 }
             }
@@ -803,6 +819,25 @@ impl<'a> RepairGroupStorage<'a> {
             .collect()
     }
 
+    /// An interruption anywhere in an already-read batch invalidates the view.
+    /// Check it before format/media errors can select an older generation or
+    /// discard an optional manifest without ever examining a later result.
+    fn check_read_interruptions(reads: &[Result<BlockBuf>]) -> Result<()> {
+        for read in reads {
+            match read {
+                Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
+                Err(FfsError::MvccConflict { tx, block }) => {
+                    return Err(FfsError::MvccConflict {
+                        tx: *tx,
+                        block: *block,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn read_symbols_for_desc(&self, cx: &Cx, desc: &RepairGroupDescExt) -> Result<SymbolBatch> {
         self.validate_desc_layout(desc)?;
         let block_size = self.block_size_usize()?;
@@ -834,11 +869,13 @@ impl<'a> RepairGroupStorage<'a> {
         // The per-block reads are independent; only the parse below threads
         // `next_expected_esi` and the empty-tail check. Read every repair block
         // across the rayon pool (a blocking read parks its worker, so the access
-        // latencies overlap up to pool size), then parse SERIALLY in block order
-        // so the esi threading, empty-tail ordering, and first-error-in-block-
-        // order are byte-identical to the old loop (I/O-overlap, bd-g5v1s family).
+        // latencies overlap up to pool size), then parse serially in block
+        // order. Interruptions invalidate the entire view before an earlier
+        // format/media failure can trigger older-generation fallback. Other
+        // errors retain their block ordering (I/O-overlap, bd-g5v1s family).
         let blocks = Self::repair_block_numbers(desc);
         let reads = Self::read_blocks_parallel(self.device, cx, &blocks);
+        Self::check_read_interruptions(&reads)?;
 
         let mut out = Vec::new();
         let mut next_expected_esi = Some(u32::from(desc.source_block_count));
@@ -1238,6 +1275,7 @@ mod tests {
     use parking_lot::Mutex;
     use proptest::prelude::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MemBlockDevice {
         blocks: Mutex<HashMap<u64, Vec<u8>>>,
@@ -1347,6 +1385,125 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum ReadFault {
+        Io,
+        Cancelled,
+        Snapshot,
+    }
+
+    struct FaultDevice<'a> {
+        inner: &'a MemBlockDevice,
+        block: BlockNumber,
+        fault: ReadFault,
+        fail_once: bool,
+        preceding_media: Option<BlockNumber>,
+        fault_reads: AtomicUsize,
+        reads: Mutex<Vec<BlockNumber>>,
+    }
+
+    impl BlockDevice for FaultDevice<'_> {
+        fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<BlockBuf> {
+            self.reads.lock().push(block);
+            if block == self.block
+                && (self.fault_reads.fetch_add(1, Ordering::Relaxed) == 0 || !self.fail_once)
+            {
+                return Err(match self.fault {
+                    ReadFault::Io => std::io::Error::other("manifest media failure").into(),
+                    ReadFault::Cancelled => FfsError::Cancelled,
+                    ReadFault::Snapshot => FfsError::MvccConflict {
+                        tx: 73,
+                        block: block.0,
+                    },
+                });
+            }
+            if Some(block) == self.preceding_media {
+                return Err(std::io::Error::other("preceding media failure").into());
+            }
+            self.inner.read_block(cx, block)
+        }
+
+        fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<()> {
+            self.inner.write_block(cx, block, data)
+        }
+
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+
+        fn sync(&self, cx: &Cx) -> Result<()> {
+            self.inner.sync(cx)
+        }
+    }
+
+    #[test]
+    fn source_digest_manifest_interruptions_propagate_in_header_and_continuation() {
+        let cx = Cx::for_testing();
+        let device = MemBlockDevice::new(256, 128);
+        let layout =
+            RepairGroupLayout::new(GroupNumber(0), BlockNumber(0), 32, 3, 4).expect("layout");
+        let storage = RepairGroupStorage::new(&device, layout);
+        let digests: Vec<[u8; 32]> = (0_u8..16)
+            .map(|index| {
+                let source = [index; 256];
+                device
+                    .write_block(&cx, BlockNumber(u64::from(index)), &source)
+                    .expect("source");
+                *blake3::hash(&source).as_bytes()
+            })
+            .collect();
+        storage
+            .write_source_digests(&cx, BlockNumber(0), &digests, 7)
+            .expect("three-block digest manifest");
+        assert_eq!(
+            storage
+                .read_source_digests_for_generation(&cx, BlockNumber(0), 16, 7)
+                .expect("verified manifest"),
+            Some(digests)
+        );
+        let original = device.blocks.lock().clone();
+        let header = layout.validation_start_block();
+        for (block, preceding_media) in [
+            (header, None),
+            (BlockNumber(header.0 + 1), None),
+            (BlockNumber(header.0 + 2), Some(BlockNumber(header.0 + 1))),
+        ] {
+            for fault in [ReadFault::Io, ReadFault::Cancelled, ReadFault::Snapshot] {
+                let interrupted = FaultDevice {
+                    inner: &device,
+                    block,
+                    fault,
+                    fail_once: false,
+                    preceding_media,
+                    fault_reads: AtomicUsize::new(0),
+                    reads: Mutex::new(Vec::new()),
+                };
+                let result = RepairGroupStorage::new(&interrupted, layout)
+                    .read_source_digests_for_generation(&cx, BlockNumber(0), 16, 7);
+                match fault {
+                    ReadFault::Io => {
+                        assert!(result.expect("media failure remains optional").is_none())
+                    }
+                    ReadFault::Cancelled => assert!(matches!(result, Err(FfsError::Cancelled))),
+                    ReadFault::Snapshot => assert!(matches!(
+                        result,
+                        Err(FfsError::MvccConflict { tx: 73, block: failed }) if failed == block.0
+                    )),
+                }
+                assert_eq!(
+                    interrupted.reads.lock().len(),
+                    if block == header { 1 } else { 3 }
+                );
+                assert_eq!(interrupted.fault_reads.load(Ordering::Relaxed), 1);
+                assert_eq!(*device.blocks.lock(), original);
+            }
+        }
+    }
+
     #[test]
     fn storage_round_trip_symbols_and_generation_commit() {
         let cx = Cx::for_testing();
@@ -1428,6 +1585,79 @@ mod tests {
             "group={} expected symbol payload from generation 1",
             layout.group.0
         );
+    }
+
+    #[test]
+    fn storage_framed_generation_fallback_never_discards_read_interruptions() {
+        let cx = Cx::for_testing();
+        let device = MemBlockDevice::new(256, 128);
+        let layout =
+            RepairGroupLayout::new(GroupNumber(1), BlockNumber(32), 32, 0, 3).expect("layout");
+        let storage = RepairGroupStorage::new(&device, layout);
+        let bootstrap = make_desc(layout, 0, 32);
+        storage
+            .write_group_desc_ext(&cx, &bootstrap)
+            .expect("bootstrap");
+        let symbols = make_symbols(8, 6, 32);
+        storage
+            .write_repair_symbols(&cx, &symbols, 1)
+            .expect("generation 1");
+        let mut newer = storage
+            .read_group_desc_ext(&cx)
+            .expect("generation 1 descriptor");
+        newer.repair_generation = 2;
+        storage
+            .write_group_desc_ext(&cx, &newer)
+            .expect("descriptor-only generation 2");
+        let original = device.blocks.lock().clone();
+
+        for offset in [0, 1] {
+            let block = BlockNumber(layout.repair_start_block().0 + offset);
+            for fault in [ReadFault::Io, ReadFault::Cancelled, ReadFault::Snapshot] {
+                for descriptor_only in [false, true] {
+                    let interrupted = FaultDevice {
+                        inner: &device,
+                        block,
+                        fault,
+                        fail_once: true,
+                        preceding_media: None,
+                        fault_reads: AtomicUsize::new(0),
+                        reads: Mutex::new(Vec::new()),
+                    };
+                    let view = RepairGroupStorage::new(&interrupted, layout);
+                    let result = if descriptor_only {
+                        view.read_group_desc_ext(&cx)
+                            .map(|desc| desc.repair_generation)
+                    } else {
+                        view.read_repair_symbols(&cx).map(|actual| {
+                            assert_eq!(actual, symbols);
+                            1
+                        })
+                    };
+                    match fault {
+                        ReadFault::Io => {
+                            assert_eq!(result.expect("genuine failure can fall back"), 1);
+                            assert_eq!(interrupted.fault_reads.load(Ordering::Relaxed), 2);
+                        }
+                        ReadFault::Cancelled => {
+                            assert!(matches!(result, Err(FfsError::Cancelled)));
+                            assert_eq!(interrupted.fault_reads.load(Ordering::Relaxed), 1);
+                        }
+                        ReadFault::Snapshot => {
+                            assert!(matches!(
+                                result,
+                                Err(FfsError::MvccConflict { tx: 73, block: failed }) if failed == block.0
+                            ));
+                            assert_eq!(interrupted.fault_reads.load(Ordering::Relaxed), 1);
+                        }
+                    }
+                    // A fault in a later parallel read must propagate even
+                    // when the first block already mismatches generation 2.
+                    // No second attempt may silently switch snapshot/generation.
+                    assert_eq!(*device.blocks.lock(), original);
+                }
+            }
+        }
     }
 
     #[test]

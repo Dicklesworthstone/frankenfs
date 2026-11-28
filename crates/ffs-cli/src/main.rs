@@ -9217,25 +9217,28 @@ fn run_mount_background_scrub_daemon(
     let validator_from_view = |cx: &Cx,
                                view: &dyn BlockDevice|
      -> ffs_error::Result<Box<dyn BlockValidator>> {
+        let is_overlay = std::ptr::from_ref::<dyn BlockDevice>(view)
+            .cast::<()>()
+            .addr()
+            != scan_dev_data_addr;
+        if !is_overlay && let Some((pinned, _)) = &rw_scrub_ctx {
+            // Every mounted format needs a fresh pin when a scan retries.
+            // A decoded overlay still belongs to the scan that produced it;
+            // rotating here would mix its reconstructed bytes with a new base.
+            pinned.rotate_snapshot();
+        }
         match &plan.flavor {
-            FsFlavor::Ext4(sb) if plan.static_metadata => {
-                let is_overlay = std::ptr::from_ref::<dyn BlockDevice>(view)
-                    .cast::<()>()
-                    .addr()
-                    != scan_dev_data_addr;
-                Ok(Box::new(
-                    ffs_repair::scrub::Ext4MetadataValidator::from_device_with_group_layouts(
-                        cx,
-                        view,
-                        sb,
-                        &ext4_group_layouts,
-                        is_overlay,
-                    )?,
-                ))
-            }
+            FsFlavor::Ext4(sb) if plan.static_metadata => Ok(Box::new(
+                ffs_repair::scrub::Ext4MetadataValidator::from_device_with_group_layouts(
+                    cx,
+                    view,
+                    sb,
+                    &ext4_group_layouts,
+                    is_overlay,
+                )?,
+            )),
             FsFlavor::Ext4(sb) if rw_scrub_ctx.is_some() => {
-                let (pinned, tracker) = rw_scrub_ctx.as_ref().expect("checked is_some");
-                pinned.rotate_snapshot();
+                let (_, tracker) = rw_scrub_ctx.as_ref().expect("checked is_some");
                 Ok(Box::new(
                         ffs_repair::scrub::Ext4MetadataValidator::from_device_with_group_layouts_and_rw_live(
                             cx,
@@ -9250,10 +9253,17 @@ fn run_mount_background_scrub_daemon(
             _ => Ok(scrub_validator(&plan.flavor, plan.block_size)),
         }
     };
-    let validator = validator_from_view(cx, scan_dev.as_ref())
-        .context("failed to construct metadata validation for background scrub")?;
-    let rebuild_ext4_metadata = matches!(&plan.flavor, FsFlavor::Ext4(_))
-        && (plan.static_metadata || rw_scrub_ctx.is_some());
+    let rebuild_scan_validator = rw_scrub_ctx.is_some()
+        || (matches!(&plan.flavor, FsFlavor::Ext4(_)) && plan.static_metadata);
+    let validator = if rebuild_scan_validator {
+        // The factory below supplies authoritative metadata before every scan.
+        // Admit that view inside the daemon's retry loop: a writer racing an
+        // eager startup discovery must not permanently disable background scrub.
+        scrub_validator(&plan.flavor, plan.block_size)
+    } else {
+        validator_from_view(cx, scan_dev.as_ref())
+            .context("failed to construct metadata validation for background scrub")?
+    };
     let ledger = open_mount_background_scrub_ledger(config.ledger_path)?;
     let repair_symbol_count =
         mount_background_repair_symbol_count(&plan.groups, repair_writes_enabled);
@@ -9270,7 +9280,7 @@ fn run_mount_background_scrub_daemon(
     // decoded block it rejects (stale or damaged symbols) is never written.
     .with_decoded_block_verification(true)
     .with_metrics(config.pipeline_metrics);
-    if rebuild_ext4_metadata {
+    if rebuild_scan_validator {
         // Use the supplied physical/decoded view for both fixed metadata and
         // inode-owned discovery. A cached OpenFs or startup descriptor map can
         // describe corrupt owners, even after an earlier pass repairs them.
@@ -17433,6 +17443,134 @@ mod tests {
             guard
                 .stop()
                 .expect("background scrub must drain successfully");
+        });
+    }
+
+    #[test]
+    fn mount_background_btrfs_scrub_rotates_after_a_sector_commit_during_scan() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CommitDuringScrub {
+            fs: Arc<OpenFs>,
+            backing: Arc<dyn ffs_block::ByteDevice>,
+            committed: AtomicBool,
+            writes: AtomicUsize,
+        }
+
+        impl ffs_block::ByteDevice for CommitDuringScrub {
+            fn len_bytes(&self) -> u64 {
+                self.backing.len_bytes()
+            }
+
+            fn read_exact_at(
+                &self,
+                cx: &Cx,
+                offset: ffs_types::ByteOffset,
+                buf: &mut [u8],
+            ) -> ffs_error::Result<()> {
+                if offset.0 == 0 && !self.committed.swap(true, Ordering::SeqCst) {
+                    // The first raw scrub read has already selected its pin.
+                    // A non-first 4 KiB sector of this 16 KiB scrub block now
+                    // belongs to a newer MVCC generation, even though its
+                    // bytes remain zero. Retrying must acquire a new pin.
+                    let mut tx = self.fs.begin_transaction();
+                    tx.stage_write(BlockNumber(1), vec![0; self.fs.block_size() as usize]);
+                    self.fs.commit_transaction(cx, tx).expect("racing commit");
+                }
+                self.backing.read_exact_at(cx, offset, buf)
+            }
+
+            fn write_all_at(
+                &self,
+                cx: &Cx,
+                offset: ffs_types::ByteOffset,
+                buf: &[u8],
+            ) -> ffs_error::Result<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.backing.write_all_at(cx, offset, buf)
+            }
+
+            fn sync(&self, cx: &Cx) -> ffs_error::Result<()> {
+                self.backing.sync(cx)
+            }
+        }
+
+        let image = build_test_btrfs_image_with_root_inode_item();
+        with_temp_image_path(&image, |path| {
+            let cx = Cx::for_testing();
+            let fs = Arc::new(
+                OpenFs::open_read_write(&cx, &path, &OpenOptions::default())
+                    .expect("native Btrfs fixture"),
+            );
+            let sb = fs.btrfs_superblock().unwrap().clone();
+            assert_eq!((sb.sectorsize, sb.nodesize), (4096, 16_384));
+            let device = Arc::new(CommitDuringScrub {
+                backing: fs.shared_backing_device(),
+                fs: Arc::clone(&fs),
+                committed: AtomicBool::new(false),
+                writes: AtomicUsize::new(0),
+            });
+            let pipeline_metrics = ffs_repair::pipeline::RepairPipelineMetrics::new();
+            let observed = pipeline_metrics.clone();
+            let plan = super::MountBackgroundScrubPlan {
+                fs_uuid: sb.fsid,
+                block_size: sb.nodesize,
+                flavor: super::FsFlavor::Btrfs(Box::new(sb)),
+                groups: vec![super::GroupConfig {
+                    layout: ffs_repair::storage::RepairGroupLayout::new(
+                        ffs_types::GroupNumber(0),
+                        BlockNumber(0),
+                        32,
+                        0,
+                        4,
+                    )
+                    .unwrap(),
+                    source_first_block: BlockNumber(0),
+                    source_block_count: 1,
+                }],
+                static_metadata: false,
+            };
+            let config = super::MountBackgroundScrubThreadConfig {
+                interval: std::time::Duration::ZERO,
+                ledger_path: None,
+                repair_writes_enabled: false,
+                shared_backing_device: Some(Arc::clone(&device) as Arc<dyn ffs_block::ByteDevice>),
+                mounted_repair_writeback: None,
+                mounted_rw_scrub: Some((
+                    Arc::clone(&fs),
+                    Arc::new(super::RwScrubWriteTracker::new()),
+                )),
+                pipeline_metrics,
+                operation_id: "btrfs-snapshot-retry",
+                scenario_id: "cli_btrfs_snapshot_retry",
+            };
+            let metrics = std::thread::scope(|scope| {
+                let worker = scope
+                    .spawn(|| super::run_mount_background_scrub_daemon(&cx, &path, plan, config));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while observed.snapshot().scrub_rounds_completed == 0
+                    && std::time::Instant::now() < deadline
+                    && !worker.is_finished()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                cx.set_cancel_requested(true);
+                worker
+                    .join()
+                    .unwrap()
+                    .expect("scrub retries until cancelled")
+            });
+            assert!(device.committed.load(Ordering::SeqCst));
+            assert!(
+                metrics.scrub_rounds_completed > 0,
+                "expired pin never rotated"
+            );
+            assert_eq!(metrics.blocks_corrupt_found, 0);
+            assert_eq!(metrics.blocks_recovered, 0);
+            assert_eq!(metrics.blocks_unrecoverable, 0);
+            assert_eq!(device.writes.load(Ordering::SeqCst), 0);
+            assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+            assert_eq!(std::fs::read(path).unwrap(), image);
         });
     }
 
