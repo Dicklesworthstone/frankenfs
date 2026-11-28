@@ -2651,7 +2651,7 @@ impl BtrfsAllocState {
         if !self.chunk_trees_authoritative {
             return false;
         }
-        let Ok(chunks) = ffs_btrfs::chunk_entries_from_chunk_tree(&self.chunk_tree) else {
+        let Ok(mut chunks) = ffs_btrfs::chunk_entries_from_chunk_tree(&self.chunk_tree) else {
             return false;
         };
         let Ok(device) = ffs_btrfs::GrowthDevice::from_chunk_tree(&self.chunk_tree, *fsid) else {
@@ -2674,6 +2674,12 @@ impl BtrfsAllocState {
         ) else {
             return false;
         };
+        // alloc_data places an extent wholly in one group. A smaller chunk
+        // cannot satisfy the retry; committing it here would consume device
+        // space on a failed reservation. Fallocate retries with smaller pieces.
+        if plan.chunk.length < needed {
+            return false;
+        }
         match ffs_btrfs::apply_chunk_allocation(
             &plan,
             &mut self.chunk_tree,
@@ -2686,9 +2692,9 @@ impl BtrfsAllocState {
         ) {
             Ok(()) => {
                 self.chunk_trees_dirty = true;
-                if let Ok(fresh) = ffs_btrfs::chunk_entries_from_chunk_tree(&self.chunk_tree) {
-                    published.store(Some(std::sync::Arc::new(fresh)));
-                }
+                // Growth appends past the highest existing logical address.
+                chunks.push(plan.chunk);
+                published.store(Some(std::sync::Arc::new(chunks)));
                 true
             }
             Err(_) => false,
@@ -41841,24 +41847,20 @@ impl OpenFs {
     ) -> ffs_error::Result<ffs_btrfs::ExtentAllocation> {
         self.require_btrfs_allocation_space_locked(alloc)?;
         match alloc.extent_alloc.alloc_data(num_bytes) {
-            Ok(allocation) => Ok(allocation),
-            Err(nospace) => {
-                if !self.btrfs_grow_data_chunks_enabled() {
-                    return Err(btrfs_mutation_to_ffs(&nospace));
-                }
-                let sb = match &self.flavor {
-                    FsFlavor::Btrfs(boxed_sb) => boxed_sb.as_ref(),
-                    FsFlavor::Ext4(_) => return Err(btrfs_mutation_to_ffs(&nospace)),
+            Err(BtrfsMutationError::NoSpace) if self.btrfs_grow_data_chunks_enabled() => {
+                let Some(sb) = self.btrfs_superblock() else {
+                    return Err(FfsError::NoSpace);
                 };
                 if !alloc.grow_data_chunk_on_nospace(num_bytes, &sb.fsid, &self.btrfs_grown_chunks)
                 {
-                    return Err(btrfs_mutation_to_ffs(&nospace));
+                    return Err(FfsError::NoSpace);
                 }
-                match alloc.extent_alloc.alloc_data(num_bytes) {
-                    Ok(allocation) => Ok(allocation),
-                    Err(e) => Err(btrfs_mutation_to_ffs(&e)),
-                }
+                alloc
+                    .extent_alloc
+                    .alloc_data(num_bytes)
+                    .map_err(|error| btrfs_mutation_to_ffs(&error))
             }
+            result => result.map_err(|error| btrfs_mutation_to_ffs(&error)),
         }
     }
 
@@ -123346,6 +123348,23 @@ pub(crate) mod scrub;\n";
                 chunks.len()
             };
             let before = state();
+            if !fail_dev_load {
+                // This device has room for a new DATA group, but its policy
+                // caps each one below half of the device. Neither an oversized
+                // extent nor an invalid zero-sized reservation may consume it.
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                let oversized = fs.btrfs_superblock().unwrap().total_bytes / 2;
+                assert!(matches!(
+                    fs.btrfs_alloc_data_with_growth(&mut alloc, oversized),
+                    Err(FfsError::NoSpace)
+                ));
+                assert!(matches!(
+                    fs.btrfs_alloc_data_with_growth(&mut alloc, 0),
+                    Err(FfsError::Format(_))
+                ));
+                drop(alloc);
+                assert_eq!(state(), before, "failed reservations consumed device space");
+            }
             let attrs = [
                 fs.getattr(&cx, file.ino).unwrap(),
                 fs.getattr(&cx, inline.ino).unwrap(),
