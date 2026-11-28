@@ -7630,6 +7630,8 @@ fn free_device_runs<'a>(
 }
 
 struct ChunkPlacement {
+    /// Aligned bytes available in the free run containing the first stripe.
+    first_run_bytes: u64,
     length: u64,
     first: u64,
     duplicate: Option<u64>,
@@ -7676,6 +7678,7 @@ fn place_chunk(
         Some(placements.next()?.0)
     };
     Some(ChunkPlacement {
+        first_run_bytes: room,
         length,
         first,
         duplicate,
@@ -7707,11 +7710,30 @@ pub fn growable_chunk_bytes(
     };
     let mut total = 0_u64;
     while let Some(placement) = place_chunk(&occupancy, device, policy, kind, flags) {
-        occupancy.reserve(placement.first, placement.length);
-        if let Some(offset) = placement.duplicate {
-            occupancy.reserve(offset, placement.length);
-        }
-        total += placement.length;
+        // While the first eligible run can still hold the same placement,
+        // first-fit selects it again and the sizing policy returns the same
+        // length. Account for those chunks in one pass over the occupancy map.
+        let length = placement.length;
+        let width = match placement.duplicate {
+            Some(offset) if offset != placement.first + length => {
+                // DUP stripes in separate holes can choose different partners
+                // on the next placement. Advance only this pair.
+                occupancy.reserve(placement.first, length);
+                occupancy.reserve(offset, length);
+                total += length;
+                continue;
+            }
+            Some(_) => 2 * length,
+            None => length,
+        };
+        let count = if width.is_multiple_of(u64::from(device.sector_size)) {
+            placement.first_run_bytes / width
+        } else {
+            // The next stripe needs fresh alignment padding.
+            1
+        };
+        occupancy.reserve(placement.first, count * width);
+        total += count * length;
     }
     total
 }
@@ -7772,6 +7794,7 @@ pub fn plan_growth_for_shortfall(
         length,
         first: physical,
         duplicate,
+        ..
     }) = place_chunk(&occupancy, device, policy, kind, flags)
     else {
         debug!(
@@ -22245,6 +22268,68 @@ mod tests {
                 plan_growth_for_shortfall(&chunks, kind, 4096, &smaller, &policy),
                 Err(BtrfsMutationError::NoSpace)
             ));
+        }
+    }
+
+    #[test]
+    fn projected_capacity_matches_successive_real_chunk_plans() {
+        const MIB: u64 = 1024 * 1024;
+        let policy = ChunkSizePolicy {
+            data: 5 * MIB + BTRFS_STRIPE_LEN,
+            min_chunk: MIB,
+            ..ChunkSizePolicy::default()
+        };
+        for dup in [false, true] {
+            for layout in 0..64_u64 {
+                // The reserved head, fragmented holes on both sides of the
+                // 64 MiB superblock mirror, and a final partial chunk all
+                // influence which native placements are possible.
+                let mut device = growth_device(108 * MIB + 4096, 0);
+                let flags = if dup {
+                    BTRFS_BLOCK_GROUP_DATA | chunk_type_flags::BTRFS_BLOCK_GROUP_DUP
+                } else {
+                    BTRFS_BLOCK_GROUP_DATA
+                };
+                let stripes = if dup {
+                    vec![(1, MIB), (1, 2 * MIB)]
+                } else {
+                    vec![(1, MIB)]
+                };
+                let mut chunks = vec![logical_chunk(0, MIB, flags, &stripes)];
+                device.bytes_used = MIB * u64::try_from(stripes.len()).unwrap();
+                for (bit, start) in [10, 21, 40, 58, 73, 99].into_iter().enumerate() {
+                    if layout & (1 << bit) != 0 {
+                        let len = 2 * MIB + BTRFS_STRIPE_LEN;
+                        chunks.push(logical_chunk(
+                            start * MIB,
+                            len,
+                            BTRFS_BLOCK_GROUP_METADATA,
+                            &[(1, start * MIB + 4096)],
+                        ));
+                        device.bytes_used += len;
+                    }
+                }
+                let projection = growable_chunk_bytes(&chunks, ChunkKind::Data, &device, &policy);
+                let mut allocated = 0;
+                loop {
+                    match plan_growth_for_shortfall(
+                        &chunks,
+                        ChunkKind::Data,
+                        4096,
+                        &device,
+                        &policy,
+                    ) {
+                        Ok(Some(plan)) => {
+                            allocated += plan.chunk.length;
+                            device.bytes_used = plan.dev_bytes_used_after;
+                            chunks.push(plan.chunk);
+                        }
+                        Err(BtrfsMutationError::NoSpace) => break,
+                        other => panic!("unexpected planner result: {other:?}"),
+                    }
+                }
+                assert_eq!(projection, allocated, "DUP={dup}, layout={layout:#08b}");
+            }
         }
     }
 
