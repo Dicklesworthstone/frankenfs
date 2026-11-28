@@ -361,6 +361,41 @@ pub(super) fn enforce_dataset_quotas_for_growth(
     Ok(())
 }
 
+/// Bytes promised by a dataset's head and its DSL directory which have not yet
+/// been consumed. The directory already charges children and the unconsumed
+/// portion of its head's refreservation in `dd_used_bytes`.
+fn unconsumed_reservations(
+    cx: &Cx,
+    mos: &mut Objects,
+    head: &Dnode,
+    directory: &Dnode,
+) -> Result<(u64, u64)> {
+    let order = directory.order();
+    let used = order
+        .u64(directory.bonus(), 40)
+        .map_err(|e| parse_err(&e))?;
+    let reservation = order
+        .u64(directory.bonus(), 72)
+        .map_err(|e| parse_err(&e))?;
+    let properties = order
+        .u64(directory.bonus(), 80)
+        .map_err(|e| parse_err(&e))?;
+    let refreservation = if properties == 0 {
+        0
+    } else {
+        effective_local_numeric_prop(&mos.zap_values(cx, properties)?, "refreservation")?
+            .unwrap_or(0)
+    };
+    let unique = head
+        .order()
+        .u64(head.bonus(), 96)
+        .map_err(|e| parse_err(&e))?;
+    Ok((
+        refreservation.saturating_sub(unique),
+        reservation.saturating_sub(used),
+    ))
+}
+
 /// Ensure physical pool free bytes (`post_alloc_free_bytes`) cover all unconsumed
 /// `reservation` and `refreservation` commitments across every dataset in the pool.
 #[allow(clippy::too_many_arguments)]
@@ -448,32 +483,20 @@ pub(super) fn enforce_pool_reservations_for_growth(
             ds.directory_object,
             order,
         )?;
-        let cur_unique = order.u64(h_dn.bonus(), 96).map_err(|e| parse_err(&e))?;
-        let post_unique = if ds.head_object == target_head_object {
-            cur_unique.saturating_add(target_used_add)
+        let (head_slack, dir_slack) = unconsumed_reservations(cx, mos, &h_dn, &dd_dn)?;
+        let head_growth = if ds.head_object == target_head_object {
+            target_used_add
         } else {
-            cur_unique
+            0
         };
-        let props_zap = order.u64(dd_dn.bonus(), 80).map_err(|e| parse_err(&e))?;
-        let refrsrv_slack = if props_zap != 0
-            && let Some(refrsrv) =
-                effective_local_numeric_prop(&mos.zap_values(cx, props_zap)?, "refreservation")?
-        {
-            refrsrv.saturating_sub(post_unique)
+        let dir_growth = if ancestors.contains(&ds.directory_object) {
+            net_used_add
         } else {
-            0_u64
+            0
         };
-        let cur_dd_used = order.u64(dd_dn.bonus(), 40).map_err(|e| parse_err(&e))?;
-        let dd_reserved = order.u64(dd_dn.bonus(), 72).map_err(|e| parse_err(&e))?;
-        let post_dd_used = if ancestors.contains(&ds.directory_object) {
-            cur_dd_used.saturating_add(net_used_add)
-        } else {
-            cur_dd_used
-        };
-        let rsrv_slack = dd_reserved.saturating_sub(post_dd_used);
         total_reserved_slack = total_reserved_slack
-            .saturating_add(refrsrv_slack)
-            .saturating_add(rsrv_slack);
+            .saturating_add(head_slack.saturating_sub(head_growth))
+            .saturating_add(dir_slack.saturating_sub(dir_growth));
     }
 
     if total_reserved_slack > post_alloc_free_bytes {
@@ -7445,15 +7468,21 @@ pub(super) fn apply_properties_batch_on_ids(
     Ok(())
 }
 
-/// Compute effective `(referenced_bytes, available_bytes)` when `refquota` or any ancestor
-/// `quota` is active on `dataset_components`; returns `Ok(None)` when unconstrained by quotas.
+/// Compute effective head space when a quota or another dataset's reservation
+/// limits this head. An unconstrained dataset uses the caller's pool geometry.
 pub fn dataset_statfs_quota_space(
     cx: &Cx,
     mos: &mut Objects,
     dataset_components: &[Vec<u8>],
     pool_free_bytes: u64,
 ) -> Result<Option<(u64, u64)>> {
-    let (dir_obj, head_obj, _) = resolve_dataset_ids(cx, mos, dataset_components)?;
+    let datasets = mos.datasets(cx)?;
+    let target = datasets
+        .iter()
+        .find(|dataset| dataset.components == dataset_components)
+        .ok_or_else(|| FfsError::NotFound("ZFS dataset".into()))?;
+    let dir_obj = target.directory_object;
+    let head_obj = target.head_object;
     let (head_dn, _) = mos.object_with_ceiling(cx, head_obj)?;
     let order = head_dn.order();
     let referenced = order.u64(head_dn.bonus(), 72).map_err(|e| parse_err(&e))?;
@@ -7507,5 +7536,25 @@ pub fn dataset_statfs_quota_space(
         cur_dir = parent_dd;
     }
 
-    Ok(has_quota.then_some((referenced, avail)))
+    // Growth can spend this head's refreservation and reservation slack up its
+    // directory ancestry. Every other head and off-path directory has a claim
+    // on the same physical free bytes, including siblings with no local quota.
+    let mut unavailable = 0_u64;
+    for dataset in datasets {
+        checkpoint(cx)?;
+        if dataset.objectset_kind.is_none() || dataset.head_object == head_obj {
+            continue;
+        }
+        let (head, _) = mos.object_with_ceiling(cx, dataset.head_object)?;
+        let (directory, _) = mos.object_with_ceiling(cx, dataset.directory_object)?;
+        let (head_slack, dir_slack) = unconsumed_reservations(cx, mos, &head, &directory)?;
+        unavailable = unavailable.saturating_add(head_slack);
+        if !visited.contains(&dataset.directory_object) {
+            unavailable = unavailable.saturating_add(dir_slack);
+        }
+    }
+    if unavailable > 0 {
+        avail = avail.min(pool_free_bytes.saturating_sub(unavailable));
+    }
+    Ok((has_quota || unavailable > 0).then_some((referenced, avail)))
 }

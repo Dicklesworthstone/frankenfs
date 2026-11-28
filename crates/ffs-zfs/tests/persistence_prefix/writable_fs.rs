@@ -5387,3 +5387,77 @@ fn sa_xattr_migration_persistence_cuts_keep_value_and_private_retirement_atomic(
         }
     }
 }
+
+#[test]
+fn statfs_excludes_other_datasets_reservations_after_reopen() {
+    use ffs_zfs::ZfsPropertySetValue::Number;
+
+    let cx = Cx::for_testing();
+    let (mut engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let data = vec![b"data".to_vec()];
+    let peer = vec![b"data".to_vec(), b"peer".to_vec()];
+    engine
+        .create_dataset(
+            &cx,
+            &data,
+            b"peer",
+            &[],
+            Timestamp {
+                seconds: 1_720_100_000,
+                nanos: 0,
+            },
+        )
+        .into_result()
+        .unwrap();
+    let reservation = 2 * 1024 * 1024;
+    let refreservation = 512 * 1024;
+    for (name, limit) in [
+        ("reservation", reservation),
+        ("refreservation", refreservation),
+    ] {
+        engine
+            .set_property(&cx, &peer, name, Number(limit))
+            .into_result()
+            .unwrap();
+    }
+    let mut mos = engine.open_read_objects(&cx).unwrap();
+    let row = mos
+        .datasets(&cx)
+        .unwrap()
+        .into_iter()
+        .find(|dataset| dataset.components == peer)
+        .unwrap();
+    let head = mos.object(&cx, row.head_object).unwrap();
+    let dir = mos.object(&cx, row.directory_object).unwrap();
+    let unique = head.order().u64(head.bonus(), 96).unwrap();
+    let used = dir.order().u64(dir.bonus(), 40).unwrap();
+    assert!(unique < refreservation && used < reservation);
+    let reserved = (refreservation - unique) + (reservation - used);
+    let slot = engine.committed_slot();
+    drop(engine);
+
+    // Parent file growth cannot spend a child's head or directory promises.
+    // The reserving dataset itself can draw on both.
+    for (target, unavailable) in [(data, reserved), (peer, 0)] {
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened =
+            open_engine_on_devices(&cx, &durable, default_write_opts(POOL_GUID, slot)).unwrap();
+        let available = reopened.free_bytes() - unavailable;
+        let fs = ZfsFs::with_writer(&cx, reopened, target).unwrap();
+        let stats = fs.statfs(&cx, &mut RequestScope::empty(), ROOT).unwrap();
+        assert_eq!(
+            stats.blocks_available,
+            available / u64::from(stats.fragment_size)
+        );
+        assert_eq!(stats.blocks_free, stats.blocks_available);
+    }
+}
