@@ -43842,29 +43842,38 @@ impl OpenFs {
             gaps.push((cursor, end - cursor));
         }
         for (offset, len) in gaps {
-            let hole = BtrfsExtentData::Regular {
-                generation: alloc.generation,
-                ram_bytes: len,
-                extent_type: BTRFS_FILE_EXTENT_REG,
-                compression: 0,
-                disk_bytenr: 0,
-                disk_num_bytes: 0,
-                extent_offset: 0,
-                num_bytes: len,
-            };
-            alloc
-                .fs_tree
-                .insert(
-                    BtrfsKey {
-                        objectid: canonical,
-                        item_type: BTRFS_ITEM_EXTENT_DATA,
-                        offset,
-                    },
-                    &hole.to_bytes(),
-                )
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            Self::btrfs_insert_explicit_hole(alloc, canonical, offset, len)?;
         }
         Ok(())
+    }
+
+    fn btrfs_insert_explicit_hole(
+        alloc: &mut BtrfsAllocState,
+        canonical: u64,
+        offset: u64,
+        len: u64,
+    ) -> ffs_error::Result<()> {
+        let hole = BtrfsExtentData::Regular {
+            generation: alloc.generation,
+            ram_bytes: len,
+            extent_type: BTRFS_FILE_EXTENT_REG,
+            compression: 0,
+            disk_bytenr: 0,
+            disk_num_bytes: 0,
+            extent_offset: 0,
+            num_bytes: len,
+        };
+        alloc
+            .fs_tree
+            .insert(
+                BtrfsKey {
+                    objectid: canonical,
+                    item_type: BTRFS_ITEM_EXTENT_DATA,
+                    offset,
+                },
+                &hole.to_bytes(),
+            )
+            .map_err(|e| btrfs_mutation_to_ffs(&e))
     }
 
     /// File offset of the EXTENT_DATA item covering (or last preceding)
@@ -50627,6 +50636,7 @@ impl OpenFs {
                 let sectorsize = u64::from(alloc.sectorsize);
                 let mut cursor = offset;
                 let mut prealloc_gaps = Vec::new();
+                let mut explicit_holes = Vec::new();
 
                 for (key, extent_bytes) in extents {
                     if key.offset >= new_end {
@@ -50643,6 +50653,12 @@ impl OpenFs {
                         continue;
                     }
 
+                    // A zero bytenr describes a hole on disk. Leave the cursor
+                    // in place so this interval is included in the reservation.
+                    if Self::btrfs_extent_is_hole(&extent) {
+                        explicit_holes.push((key, logical_end));
+                        continue;
+                    }
                     if key.offset > cursor {
                         let gap_start = Self::btrfs_align_up(cursor, sectorsize)?;
                         let gap_end = Self::btrfs_align_down(key.offset.min(new_end), sectorsize);
@@ -50668,8 +50684,32 @@ impl OpenFs {
                 // Each segment rolls back its own allocations. Keep earlier gaps
                 // in the same operation atomic too: inode.nbytes is published only
                 // after the last reservation, and ENOSPC can trigger a commit/retry.
-                if prealloc_gaps.len() > 1 {
+                if prealloc_gaps.len() > 1 || !explicit_holes.is_empty() {
                     checkpoint.get_or_insert_with(|| take_checkpoint(&mut alloc));
+                }
+                // Keep explicit hole coverage on either side of a partial
+                // reservation. On ENOSPC the original markers must survive too.
+                for (key, hole_end) in explicit_holes {
+                    alloc
+                        .fs_tree
+                        .delete(&key)
+                        .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                    if key.offset < offset {
+                        Self::btrfs_insert_explicit_hole(
+                            &mut alloc,
+                            canonical,
+                            key.offset,
+                            offset - key.offset,
+                        )?;
+                    }
+                    if hole_end > new_end {
+                        Self::btrfs_insert_explicit_hole(
+                            &mut alloc,
+                            canonical,
+                            new_end,
+                            hole_end - new_end,
+                        )?;
+                    }
                 }
                 for (gap_offset, gap_len) in prealloc_gaps {
                     self.btrfs_insert_prealloc_extent_segment(
@@ -122350,6 +122390,43 @@ pub(crate) mod scrub;\n";
             shadow.resize(usize::try_from(size).unwrap(), 0);
         };
         write(65_536, &[0xA1; 4096], &mut shadow); // gap [0, 64K)
+        // Reserve only the middle of the explicit hole. Both outside pieces
+        // remain holes and the requested bytes gain a real DATA reservation.
+        let canonical = fs.btrfs_canonical_inode(attr.ino).unwrap();
+        let reserve = || {
+            fs.fallocate(&cx, attr.ino, 8192, 8192, libc::FALLOC_FL_KEEP_SIZE)
+                .unwrap();
+        };
+        reserve();
+        let extents = OpenFs::btrfs_extent_data_items(
+            &fs.require_btrfs_alloc_state().unwrap().read(),
+            canonical,
+        )
+        .unwrap();
+        let shape: Vec<_> = extents
+            .iter()
+            .map(|(key, extent)| {
+                (
+                    key.offset,
+                    OpenFs::btrfs_extent_logical_len(extent).unwrap(),
+                    OpenFs::btrfs_extent_is_hole(extent),
+                    OpenFs::btrfs_extent_is_prealloc(extent),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0, 8192, true, false),
+                (8192, 8192, false, true),
+                (16384, 49152, true, false),
+                (65536, 4096, false, false)
+            ]
+        );
+        let blocks = fs.getattr(&cx, attr.ino).unwrap().blocks;
+        assert_eq!(blocks, (4096 + 8192) / 512);
+        reserve();
+        assert_eq!(fs.getattr(&cx, attr.ino).unwrap().blocks, blocks);
         truncate(1 << 20, &mut shadow); // gap up to 1 MiB
         write(300_001, &[0xB2; 100], &mut shadow); // inside the hole, unaligned
         ops.fallocate(&cx, scope, attr.ino, 65_536, 4096, 0x03)
