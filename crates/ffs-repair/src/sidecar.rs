@@ -1181,6 +1181,67 @@ pub(crate) fn test_flock_holder() -> std::sync::RwLockReadGuard<'static, ()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn signed_fat_manifest_preserves_legacy_bytes_and_binds_new_bpb_digest() {
+        let key = [7; 32];
+        // The legacy binding predates the optional BPB digest.
+        let legacy =
+            r#"{"format":"fat","kind":"fat16","volume_id":17,"total_sectors":5000,"clean":true}"#;
+        let mut manifest = StorageSetManifest {
+            set_id: [1; 16],
+            generation: 3,
+            filesystem: "fat16".into(),
+            topology: StorageSetTopology::SingleData,
+            view: ProtectedViewIdentity::default(),
+            native_binding: serde_json::from_str(legacy).unwrap(),
+            members: vec![MemberProtectionBinding {
+                member_index: 0,
+                role: MemberRole::Data,
+                native_member_id: [2; 16],
+                geometry: MemberSliceGeometry {
+                    backing_bytes: 2_560_000,
+                    offset: 0,
+                    length: 2_560_000,
+                    block_size: 512,
+                    group_blocks: 100,
+                    repair_symbols: 4,
+                    groups: 50,
+                },
+                archive_filename: "data.rq".into(),
+                header_blake3: [3; 32],
+                snapshot_digest: [4; 32],
+                tables_root: [5; 32],
+            }],
+            provenance: ProvenanceAuth::UnauthenticatedChecksum,
+        };
+        let signed = manifest.encode(Some(&key)).unwrap();
+        // Golden digest from the encoder before BPB binding was introduced.
+        assert_eq!(
+            blake3::hash(&signed).to_hex().as_str(),
+            "883d5bc2f5d47b774ac7231390a910dd73f9291cf6153139c6053d0e03a8474d"
+        );
+        let policy = TrustPolicy::RequireTrustedRoot { key };
+        let reopened = StorageSetManifest::decode(&signed, policy).unwrap();
+        assert!(reopened.is_authenticated());
+        assert_eq!(
+            serde_json::to_string(&reopened.native_binding).unwrap(),
+            legacy
+        );
+        assert_eq!(reopened.encode(Some(&key)).unwrap(), signed);
+
+        let NativeCommitBinding::Fat { bpb_blake3, .. } = &mut manifest.native_binding else {
+            unreachable!()
+        };
+        *bpb_blake3 = Some([6; 32]);
+        let with_digest = manifest.encode(Some(&key)).unwrap();
+        assert_ne!(
+            with_digest.last_chunk::<32>().unwrap(),
+            signed.last_chunk::<32>().unwrap()
+        );
+        let reopened = StorageSetManifest::decode(&with_digest, policy).unwrap();
+        assert_eq!(reopened.native_binding, manifest.native_binding);
+    }
+
     /// The fixture's directory plus the flock guard, released together.
     struct FixtureDir {
         _dir: tempfile::TempDir,

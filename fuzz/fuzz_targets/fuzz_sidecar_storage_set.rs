@@ -88,6 +88,7 @@ fn synth_binding(c: &mut Cursor<'_>) -> NativeCommitBinding {
             volume_id: c.u32(),
             total_sectors: c.u64(),
             clean: c.bool(),
+            bpb_blake3: c.bool().then(|| c.bytes32()),
         },
         4 => NativeCommitBinding::Ntfs {
             volume_serial: c.u64(),
