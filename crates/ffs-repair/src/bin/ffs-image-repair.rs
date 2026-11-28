@@ -624,6 +624,15 @@ fn extract_native_binding_for_set(
     filesystem: &str,
     specs: &mut [StorageSetMemberSpec],
 ) -> Result<Option<ExtractedNativeSet>> {
+    // FAT and NTFS bind exactly one bounded volume. Additional members would
+    // otherwise be sealed using a binding extracted solely from the first.
+    if matches!(filesystem, "fat16" | "fat32" | "ntfs")
+        && !matches!(specs, [member] if member.role == MemberRole::Data)
+    {
+        return Err(FfsError::Format(format!(
+            "{filesystem} protection requires exactly one data member"
+        )));
+    }
     let Some(primary) = specs.first() else {
         return Ok(None);
     };
@@ -974,6 +983,40 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protect_set_rejects_extra_members_for_single_volume_formats_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.img");
+        let second = dir.path().join("second.img");
+        let first_sidecar = dir.path().join("first.rq");
+        let second_sidecar = dir.path().join("second.rq");
+        let manifest = dir.path().join("set");
+        std::fs::write(&first, [0; 8192]).unwrap();
+        std::fs::write(&second, [0; 8192]).unwrap();
+        for filesystem in ["fat16", "fat32", "ntfs"] {
+            for role in ["--member", "--log-member", "--special-member"] {
+                let args = Cli::try_parse_from([
+                    "ffs-image-repair",
+                    "protect-set",
+                    manifest.to_str().unwrap(),
+                    "--filesystem",
+                    filesystem,
+                    "--member",
+                    first.to_str().unwrap(),
+                    first_sidecar.to_str().unwrap(),
+                    role,
+                    second.to_str().unwrap(),
+                    second_sidecar.to_str().unwrap(),
+                    "--offline",
+                ])
+                .unwrap();
+                let error = run(args).unwrap_err();
+                assert!(error.to_string().contains("exactly one data member"));
+                assert!(!manifest.exists() && !first_sidecar.exists() && !second_sidecar.exists());
+            }
+        }
+    }
 
     #[test]
     fn protect_set_binds_the_selected_dataset_before_publication() {
@@ -1529,13 +1572,13 @@ mod tests {
         let original = std::fs::read(&image).unwrap();
         let mut candidates = good_specs;
         for (offset, value) in [
-            (0x48, 6_u64), // older generation
+            (0x48, 6_u64),       // older generation
             (0x50, 0x0030_0000), // divergent tree root
             (0x58, 0x0040_0000), // divergent chunk root
             (0x60, 0x0050_0000), // outstanding tree log
-            (0x88, 1), // divergent device count
-            (0xC9, 1), // same devid, different device UUID
-            (0xC9, 0), // unparseable device item
+            (0x88, 1),           // divergent device count
+            (0xC9, 1),           // same devid, different device UUID
+            (0xC9, 0),           // unparseable device item
         ] {
             let mut bytes = original.clone();
             let sb = &mut bytes[BTRFS_SUPER_INFO_OFFSET..];
