@@ -30,10 +30,10 @@ use crate::reader::dmu::{DatasetCryptoContext, Objects};
 
 use super::dmu_cow::{
     DatasetCompression, DatasetFeatureUsage, DatasetWriteCrypto, DnodeCowSpec, MosFeatureState,
-    PoolSpaceAllocator, SpaceDelta, StagedBlockWrite, WriteBucket, allocate_object_id,
-    cow_update_dnode_with_crypto, encode_zap_blocks_for_dnode, enqueue_into_dataset_deadlist,
-    put_dnode_in_table, read_staged_or_committed_dnode, write_dataset_objset_block,
-    zap_optional_u64, zap_required_u64,
+    PoolSpaceAllocator, SpaceDelta, StagedBlockWrite, WriteBucket, admit_sha512_feature,
+    allocate_object_id, cow_update_dnode_with_crypto, data_checksum, dataset_checksum,
+    encode_zap_blocks_for_dnode, enqueue_into_dataset_deadlist, put_dnode_in_table,
+    read_staged_or_committed_dnode, write_dataset_objset_block, zap_optional_u64, zap_required_u64,
 };
 use super::dsl_ops::{
     DD_FLAG_USED_BREAKDOWN, DMU_OT_DSL_DATASET, DMU_OT_DSL_DIR_CHILD_MAP, DMU_OT_DSL_DS_SNAP_MAP,
@@ -136,9 +136,16 @@ struct ZvolContext {
     prop_ceiling: u64,
     volsize: u64,
     volblocksize: usize,
+    checksum: u8,
     compression: DatasetCompression,
     new_features: DatasetFeatureUsage,
     write_crypto: Option<DatasetWriteCrypto>,
+}
+
+impl ZvolContext {
+    fn data_checksum(&self, requested: ZfsDataChecksum) -> Result<u8> {
+        data_checksum(self.checksum, requested, Some(&self.data_dnode))
+    }
 }
 
 fn validate_sector_span(offset: u64, len: u64, volsize: u64, max_bytes: usize) -> Result<()> {
@@ -203,7 +210,7 @@ fn open_zvol_head_context(
         cx,
         dataset,
         None,
-        &["readonly".into(), "compression".into()],
+        &["readonly".into(), "compression".into(), "checksum".into()],
     )?;
     match props.values.first().and_then(|p| p.value.as_ref()) {
         Some(PropertyValue::Number(0)) => {}
@@ -219,6 +226,7 @@ fn open_zvol_head_context(
         _ => 2,
     };
     let compression = DatasetCompression::from_property(compression_raw, features)?;
+    let checksum = dataset_checksum(props.values.get(2).and_then(|p| p.value.as_ref()))?;
 
     let crypto_info = mos.dataset_crypto_info(cx, dataset)?;
     let loaded_key = if let Some(ref info) = crypto_info {
@@ -238,6 +246,15 @@ fn open_zvol_head_context(
     let deadlist_obj = order.u64(head_dn.bonus(), 64).map_err(|e| parse_err(&e))?;
     let old_os_bp =
         BlockPointer::parse(&head_dn.bonus()[128..256], order).map_err(|e| parse_err(&e))?;
+    if checksum == 11 || old_os_bp.checksum_type() == 11 {
+        admit_sha512_feature(
+            cx,
+            mos,
+            ds_row.head_object,
+            &head_dn,
+            old_os_bp.checksum_type() == 11,
+        )?;
+    }
     let (os_raw, os_order, _) = mos.read_dataset_objset_block_raw(
         cx,
         &old_os_bp,
@@ -319,6 +336,7 @@ fn open_zvol_head_context(
             return Err(corrupt("invalid native ZVOL data or property dnode"));
         }
     }
+    data_checksum(checksum, ZfsDataChecksum::Inherit, Some(&data_dnode))?;
     let prop_rows = os_view.zap_values(cx, ZVOL_ZAP_OBJ)?;
     let volsize = zap_required_u64(&prop_rows, b"size")?;
     let volblocksize = data_dnode.data_bytes();
@@ -343,6 +361,7 @@ fn open_zvol_head_context(
         prop_ceiling,
         volsize,
         volblocksize,
+        checksum,
         compression,
         new_features: DatasetFeatureUsage::default(),
         write_crypto,
@@ -1257,11 +1276,7 @@ pub(super) fn stage_resize_zvol(
         let new_last_bid = (new_volsize / bs) - 1;
         if ctx.data_dnode.max_block() > new_last_bid {
             let empty_dirty: BTreeMap<u64, Option<Vec<u8>>> = BTreeMap::new();
-            let cksum = if matches!(ctx.data_dnode.checksum_type(), 6..=8 | 11) {
-                ctx.data_dnode.checksum_type()
-            } else {
-                7
-            };
+            let cksum = ctx.data_checksum(ZfsDataChecksum::Inherit)?;
             let data_out = cow_update_dnode_with_crypto(
                 cx,
                 &mut os_view,
@@ -1465,7 +1480,7 @@ pub(super) fn stage_zvol_write_at(
                 existing: Some((&ctx.data_dnode, ctx.data_ceiling)),
                 object_type: DMU_OT_ZVOL,
                 bonus_type: 0,
-                checksum_type: checksum.code(),
+                checksum_type: ctx.data_checksum(checksum)?,
                 compress_type: ctx.data_dnode.compress_type(),
                 user_flags: 0,
                 indirect_shift: ctx.data_dnode.indirect_shift(),
@@ -1599,7 +1614,7 @@ pub(super) fn stage_zvol_discard(
                     existing: Some((&ctx.data_dnode, ctx.data_ceiling)),
                     object_type: DMU_OT_ZVOL,
                     bonus_type: 0,
-                    checksum_type: checksum.code(),
+                    checksum_type: ctx.data_checksum(checksum)?,
                     compress_type: ctx.data_dnode.compress_type(),
                     user_flags: 0,
                     indirect_shift: ctx.data_dnode.indirect_shift(),
@@ -1718,7 +1733,7 @@ pub(super) fn stage_zvol_batch_apply(
                 existing: Some((&ctx.data_dnode, ctx.data_ceiling)),
                 object_type: DMU_OT_ZVOL,
                 bonus_type: 0,
-                checksum_type: checksum.code(),
+                checksum_type: ctx.data_checksum(checksum)?,
                 compress_type: ctx.data_dnode.compress_type(),
                 user_flags: 0,
                 indirect_shift: ctx.data_dnode.indirect_shift(),

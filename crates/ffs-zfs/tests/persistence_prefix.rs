@@ -7104,79 +7104,71 @@ fn native_block_feature_first_use_crash_cuts_publish_data_and_ownership_together
 }
 
 #[test]
-fn native_zvol_refuses_unresolved_checksum_inheritance_before_publication() {
+fn native_zvol_refuses_unadmitted_checksum_properties_before_publication() {
     let cx = Cx::for_testing();
     let dataset = [b"data".to_vec()];
-    let built = build_clean_zfs_pool(&PoolFixtureSpec {
-        zvol_orders: Some((Endian::Little, Endian::Little)),
-        ..PoolFixtureSpec::default()
-    });
-    let devices: Vec<_> = built
-        .members
-        .into_iter()
-        .map(FaultableMemberDevice::new)
-        .collect();
-    let mut engine = open_engine_on_devices(
-        &cx,
-        &devices,
-        default_write_opts(built.pool_guid, built.initial_slot),
-    )
-    .unwrap();
-    engine.zvol_info(&cx, &dataset, None).unwrap();
-    let txg = engine.committed_txg();
-    let events = engine.persistence_events().len();
-    let io_before: Vec<_> = devices
-        .iter()
-        .map(|device| {
-            let media = device.state.lock().unwrap();
-            (media.write_calls, media.sync_calls)
-        })
-        .collect();
-    let payload = [0x5A; 512];
-    let outcomes = [
-        engine.zvol_write_at(&cx, &dataset, 0, &payload, ZfsDataChecksum::Inherit),
-        engine.zvol_discard(&cx, &dataset, 0, 512, ZfsDataChecksum::Inherit),
-        engine.zvol_batch_apply(&cx, &dataset, &BTreeMap::new(), ZfsDataChecksum::Inherit),
-    ];
-    for outcome in outcomes {
-        match outcome {
-            ZfsTxOutcome::NotCommitted(FfsError::UnsupportedFeature(detail)) => {
-                assert_eq!(
-                    detail,
-                    "checksum inheritance is only supported for native ZPL writes"
+    // SHA512 without its pool feature is just as inadmissible as an unknown or
+    // disabled checksum. An explicit caller choice must not bypass that policy.
+    for value in [0, 2, 9, 11, u64::MAX] {
+        let built = build_clean_zfs_pool(&PoolFixtureSpec {
+            zvol_orders: Some((Endian::Little, Endian::Little)),
+            root_properties: vec![(b"checksum", value)],
+            ..PoolFixtureSpec::default()
+        });
+        let devices: Vec<_> = built
+            .members
+            .into_iter()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut engine = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(built.pool_guid, built.initial_slot),
+        )
+        .unwrap();
+        engine.zvol_info(&cx, &dataset, None).unwrap();
+        let txg = engine.committed_txg();
+        let events = engine.persistence_events().len();
+        let io_before: Vec<_> = devices
+            .iter()
+            .map(|device| {
+                let media = device.state.lock().unwrap();
+                (media.write_calls, media.sync_calls)
+            })
+            .collect();
+        let payload = [0x5A; 512];
+        for requested in [ZfsDataChecksum::Inherit, ZfsDataChecksum::Fletcher4] {
+            let outcomes = [
+                engine.zvol_write_at(&cx, &dataset, 0, &payload, requested),
+                engine.zvol_discard(&cx, &dataset, 0, 512, requested),
+                engine.zvol_batch_apply(&cx, &dataset, &BTreeMap::new(), requested),
+            ];
+            for outcome in outcomes {
+                assert!(
+                    matches!(
+                        outcome,
+                        ZfsTxOutcome::NotCommitted(FfsError::UnsupportedFeature(_))
+                    ),
+                    "checksum {value}: {outcome:?}"
                 );
             }
-            other => panic!("expected checksum admission refusal, got {other:?}"),
         }
+        assert_eq!(engine.committed_txg(), txg);
+        assert_eq!(engine.persistence_events().len(), events);
+        let io_after: Vec<_> = devices
+            .iter()
+            .map(|device| {
+                let media = device.state.lock().unwrap();
+                (media.write_calls, media.sync_calls)
+            })
+            .collect();
+        assert_eq!(io_after, io_before);
+        let mut actual = [0; 512];
+        engine
+            .zvol_read_at(&cx, &dataset, None, 0, &mut actual)
+            .unwrap();
+        assert_eq!(actual, [0x6a; 512]);
     }
-    assert_eq!(engine.committed_txg(), txg);
-    assert_eq!(engine.persistence_events().len(), events);
-    let io_after: Vec<_> = devices
-        .iter()
-        .map(|device| {
-            let media = device.state.lock().unwrap();
-            (media.write_calls, media.sync_calls)
-        })
-        .collect();
-    assert_eq!(io_after, io_before);
-    // Explicit volume checksums still publish and survive a fresh native open.
-    engine
-        .zvol_write_at(&cx, &dataset, 0, &payload, ZfsDataChecksum::Sha256)
-        .into_result()
-        .unwrap();
-    let slot = engine.committed_slot();
-    drop(engine);
-    let durable: Vec<_> = devices
-        .iter()
-        .map(FaultableMemberDevice::fresh_from_durable)
-        .collect();
-    let reopened =
-        open_engine_on_devices(&cx, &durable, default_write_opts(built.pool_guid, slot)).unwrap();
-    let mut actual = [0; 512];
-    reopened
-        .zvol_read_at(&cx, &dataset, None, 0, &mut actual)
-        .unwrap();
-    assert_eq!(actual, payload);
 }
 
 #[test]
