@@ -9061,7 +9061,7 @@ impl OpenFs {
         self.file_data_extent_cache.clear();
         self.extent_cache.invalidate_all();
         clear_readdir_snapshot(&self.readdir_snapshot);
-        for index in self.dir_name_index.iter() {
+        for index in &self.dir_name_index {
             *index.lock() = None;
         }
         // Preserve the existing MVCC store, registered snapshots, policies,
