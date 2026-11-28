@@ -1,0 +1,115 @@
+name: Native reservation, checksum and scrub validation
+
+on:
+  push:
+    branches: [validation/native-reservation-checksum-20261128-f303323]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-reservation-checksum-20261128-f303323
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTUP_TOOLCHAIN: nightly-2026-08-31
+  CARGO_BUILD_JOBS: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-Z threads=1 -Z unstable-options --jobs-backend=1"
+  CFLAGS: "-g0 -O2"
+  CARGO_HTTP_USER_AGENT: "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)"
+
+jobs:
+  validate:
+    name: Storage validation / ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [gates, repair, ntfs, zfs]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select exact implementation commit
+        run: |
+          set -euo pipefail
+          candidate=$(git rev-parse HEAD^)
+          git checkout --detach "$candidate"
+          echo "FFS_VALIDATED_CANDIDATE=$candidate" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ffs-feature-logs"
+          git rev-parse HEAD HEAD^{tree} | tee "$RUNNER_TEMP/ffs-feature-logs/source.txt"
+          git diff --check
+          test -z "$(git status --porcelain)"
+      - name: Prepare compiler, native tools and disk-backed scratch
+        run: |
+          set -euo pipefail
+          printf 'CARGO_TARGET_DIR=%s\nCARGO_BUILD_BUILD_DIR=%s\nTMPDIR=%s\n' "$RUNNER_TEMP/ffs-storage-target" "$RUNNER_TEMP/ffs-storage-target" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'FFS_STORAGE_CACHE_TARGET=%s\n' "$(realpath -m --relative-to="$GITHUB_WORKSPACE" "$RUNNER_TEMP/ffs-storage-target")" >> "$GITHUB_ENV"
+          rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs btrfs-progs ntfs-3g dosfstools mtools fuse3 pkg-config
+          validation_swap=$(sudo mktemp /mnt/ffs-native-reservation-XXXXXX.swap)
+          sudo fallocate -l 12G "$validation_swap"
+          sudo chmod 0600 "$validation_swap"
+          sudo mkswap "$validation_swap"
+          sudo swapon "$validation_swap"
+          rustc -Vv
+          free -h
+          df -h .
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ffs-storage-target-v1
+          shared-key: nightly-2026-08-31-${{ matrix.lane == 'gates' && 'gates' || 'tests' }}
+          workspaces: ". -> ${{ env.FFS_STORAGE_CACHE_TARGET }}"
+          cache-bin: "false"
+          cache-on-failure: "true"
+      - name: Workspace formatting
+        if: matrix.lane == 'gates'
+        run: cargo fmt --check
+      - name: Workspace compiler check
+        if: ${{ !cancelled() && matrix.lane == 'gates' }}
+        run: cargo check --locked --workspace --all-targets
+      - name: Workspace strict Clippy
+        if: ${{ !cancelled() && matrix.lane == 'gates' }}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Pinned scrub snapshots and repair suite
+        if: matrix.lane == 'repair'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-core --lib pinned_scrub_ -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-feature-logs/pinned-scrub.log"
+          grep -F 'test result: ok. 6 passed; 0 failed' "$RUNNER_TEMP/ffs-feature-logs/pinned-scrub.log"
+          cargo test --locked -p ffs-repair --lib -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-feature-logs/repair.log"
+          cargo test --locked -p ffs-cli --bin ffs-cli scrub -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-feature-logs/scrub-cli.log"
+      - name: NTFS persistence and CLI suites
+        if: matrix.lane == 'ntfs'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-ntfs --test persistence_prefix -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-feature-logs/ntfs-persistence.log"
+          cargo test --locked -p ffs-cli --bin ffs-ntfs -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-feature-logs/ntfs-cli.log"
+      - name: ZFS persistence and CLI suites
+        if: matrix.lane == 'zfs'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-zfs --test persistence_prefix -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-feature-logs/zfs-persistence.log"
+          cargo test --locked -p ffs-cli --bin ffs-zfs -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-feature-logs/zfs-cli.log"
+      - name: Confirm tested source stayed unchanged
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FFS_VALIDATED_CANDIDATE"
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: native-features-${{ matrix.lane }}-${{ github.sha }}
+          path: ${{ runner.temp }}/ffs-feature-logs
