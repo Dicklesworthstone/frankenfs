@@ -264,6 +264,48 @@ fn punch_hole_command(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn allocate_range_command(
+    cx: &Cx,
+    target: &TxWriteArgs,
+    path: &str,
+    stream: &StreamName,
+    start: u64,
+    bytes: u64,
+    keep_size: bool,
+) -> Result<()> {
+    // Dirty-volume recovery on open is itself a write, so reject invalid
+    // requests before admitting the native writer.
+    ensure!(bytes != 0, "allocation length must be nonzero");
+    ensure!(
+        start
+            .checked_add(bytes)
+            .is_some_and(|end| i64::try_from(end).is_ok()),
+        "allocation range exceeds the signed native size limit"
+    );
+    let mut engine = target.open(cx, false)?;
+    let reference = engine.resolve_path_reference(cx, path)?;
+    let outcome = engine.allocate_range_at(
+        cx,
+        reference,
+        stream.as_units(),
+        start,
+        bytes,
+        keep_size,
+        ffs_ntfs::DEFAULT_NTFS_FILETIME,
+    );
+    emit_tx_outcome("tx_allocate_range", &engine, outcome, |()| {
+        serde_json::json!({
+            "record": reference.record,
+            "sequence": reference.sequence,
+            "stream_name_utf16": stream.as_units(),
+            "start": start,
+            "bytes": bytes,
+            "keep_size": keep_size,
+        })
+    })
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct PayloadArgs {
     /// Exact UTF-8 payload string.
@@ -603,6 +645,27 @@ enum Command {
         /// Number of stream bytes to punch, distinct from the volume's --length.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
         bytes: u64,
+    },
+    /// Reserve native DATA clusters while preserving live bytes. Later COW overwrites still need scratch space.
+    TxAllocateRange {
+        #[command(flatten)]
+        target: TxWriteArgs,
+        path: String,
+        /// Exact existing Unicode stream name. Omit both selectors for unnamed DATA.
+        #[arg(long, conflicts_with = "stream_utf16")]
+        stream: Option<String>,
+        /// Exact UTF-16 units, comma-separated four-digit hex.
+        #[arg(long, value_parser = StreamName::parse, conflicts_with = "stream")]
+        stream_utf16: Option<StreamName>,
+        /// Byte offset in the stream, distinct from the volume's --offset.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
+        start: u64,
+        /// Number of stream bytes to reserve, distinct from the volume's --length.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
+        bytes: u64,
+        /// Retain EOF while reserving storage beyond it; otherwise extend EOF with zeroes.
+        #[arg(long)]
+        keep_size: bool,
     },
     /// Create a named DATA stream without replacing an existing stream or the unnamed data.
     TxCreateStream {
@@ -1615,6 +1678,18 @@ fn main() -> Result<()> {
         } => {
             let stream = select_write_stream(stream.as_deref(), stream_utf16)?;
             punch_hole_command(&cx, &target, &path, &stream, start, bytes)?;
+        }
+        Command::TxAllocateRange {
+            target,
+            path,
+            stream,
+            stream_utf16,
+            start,
+            bytes,
+            keep_size,
+        } => {
+            let stream = select_write_stream(stream.as_deref(), stream_utf16)?;
+            allocate_range_command(&cx, &target, &path, &stream, start, bytes, keep_size)?;
         }
         Command::TxCreateStream {
             target,
@@ -2733,6 +2808,16 @@ mod tests {
                 "--bytes",
                 "4096",
             ],
+            &[
+                "ffs-ntfs",
+                "tx-allocate-range",
+                "disk.img",
+                "/a.txt",
+                "--start",
+                "4096",
+                "--bytes",
+                "4096",
+            ],
             &["ffs-ntfs", "tx-rename", "disk.img", "/a.txt", "/b.txt"],
             &["ffs-ntfs", "tx-unlink", "disk.img", "/a.txt"],
             &["ffs-ntfs", "tx-grow-mft", "disk.img", "--records", "8"],
@@ -3070,11 +3155,85 @@ mod tests {
     }
 
     #[test]
+    fn cli_preallocation_preserves_volume_selection_and_rejects_invalid_ranges_before_open() {
+        let base = [
+            "ffs-ntfs",
+            "tx-allocate-range",
+            "/definitely-absent-ntfs-allocation-image",
+            "/large.bin",
+            "--offline-image",
+            "--allow-write",
+            "--recover-dirty",
+            "--offset",
+            "1048576",
+            "--length",
+            "67108864",
+        ];
+        assert!(Cli::try_parse_from(base).is_err());
+        for keep in [false, true] {
+            let mut args = base.to_vec();
+            args.extend(["--start", "33554432", "--bytes", "8388608"]);
+            if keep {
+                args.push("--keep-size");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::TxAllocateRange {
+                target,
+                path,
+                stream,
+                stream_utf16,
+                start,
+                bytes,
+                keep_size,
+            } = cli.command
+            else {
+                panic!("tx-allocate-range");
+            };
+            assert_eq!(path, "/large.bin");
+            assert_eq!((start, bytes, keep_size), (33_554_432, 8_388_608, keep));
+            assert_eq!(
+                (target.offset, target.length),
+                (1_048_576, Some(67_108_864))
+            );
+            assert!(target.offline_image && target.allow_write && target.recover_dirty);
+            let stream = select_write_stream(stream.as_deref(), stream_utf16).unwrap();
+            assert_eq!(stream.as_units(), [] as [u16; 0]);
+            let cx = Cx::for_testing();
+            for (start, bytes, expected) in [
+                (0, 0, "nonzero"),
+                (i64::MAX as u64, 1, "signed native size limit"),
+                (1, u64::MAX, "signed native size limit"),
+            ] {
+                let error =
+                    allocate_range_command(&cx, &target, &path, &stream, start, bytes, keep_size)
+                        .unwrap_err();
+                assert!(error.to_string().contains(expected), "{error:#}");
+            }
+        }
+        for (start, bytes) in [
+            ("0", "0"),
+            ("-1", "1"),
+            ("0", "-1"),
+            ("9223372036854775808", "1"),
+            ("0", "9223372036854775808"),
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    base.into_iter()
+                        .chain(["--start", start, "--bytes", bytes,])
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn cli_stream_edits_preserve_exact_selectors_and_refuse_conflicts() {
         for (command, edit) in [
             ("tx-write-range", vec!["--start", "3", "--data", "payload"]),
             ("tx-truncate", vec!["--size", "7"]),
             ("tx-punch-hole", vec!["--start", "3", "--bytes", "7"]),
+            ("tx-allocate-range", vec!["--start", "3", "--bytes", "7"]),
         ] {
             let mut base = vec![
                 "ffs-ntfs",
@@ -3101,6 +3260,11 @@ mod tests {
                     ..
                 }
                 | Command::TxPunchHole {
+                    stream,
+                    stream_utf16,
+                    ..
+                }
+                | Command::TxAllocateRange {
                     stream,
                     stream_utf16,
                     ..

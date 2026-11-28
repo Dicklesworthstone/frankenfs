@@ -1745,6 +1745,10 @@ impl NtfsTransactionEngine {
                             || nr.compression_unit != 0
                             || multi_extent
                             || sparse_run
+                            // Retain native reservation and ValidDataLength;
+                            // the whole-stream replacement planner would
+                            // discard the former and reallocate hidden tails.
+                            || nr.initialized_bytes < nr.allocated_bytes
                         {
                             has_extended_feature = true;
                         }
@@ -3087,7 +3091,11 @@ impl NtfsTransactionEngine {
         if new_size.div_ceil(cb).max(old_coverage_vcns) > i64::MAX as u64 / cb {
             return Err(too_large_edit());
         }
-        let updated_storage = if old_compressed {
+        let preallocated =
+            sparse::stage_preallocated_write(self, cx, &mut ws, &cur_stream, offset, data)?;
+        let updated_storage = if let Some(storage) = preallocated {
+            storage
+        } else if old_compressed {
             // Validate the whole native mapping before an extending write can
             // reclaim units in its uninitialized gap without decoding them.
             let volume = self.volume_view(cx)?;
@@ -3109,7 +3117,10 @@ impl NtfsTransactionEngine {
             ws.pre_payload_writes.extend(pre);
             ws.free_clusters_deferred(&disp);
             st
-        } else if !old_sparse && new_size <= MAX_RESIDENT_DATA_PAYLOAD as u64 {
+        } else if !old_sparse
+            && new_size <= MAX_RESIDENT_DATA_PAYLOAD as u64
+            && matches!(&cur_stream.storage, EditableStreamStorage::Resident(_))
+        {
             let mut buf = read_editable_stream_prefix(self, cx, &cur_stream, 0, new_size as usize)?;
             if !data.is_empty() {
                 buf[offset as usize..end_offset as usize].copy_from_slice(data);
@@ -3122,38 +3133,6 @@ impl NtfsTransactionEngine {
                 .div_ceil(cb)
                 .max(write_start_vcn + u64::from(!data.is_empty()));
             let mut working_runs = old_runs;
-            let init_vcn = old_init / cb;
-            if old_init % cb != 0 && init_vcn < write_start_vcn {
-                let partial_cluster =
-                    read_editable_stream_prefix(self, cx, &cur_stream, init_vcn * cb, cb as usize)?;
-                let span = ws.alloc_clusters(1, 1)?;
-                let new_run = [NtfsRun {
-                    vcn: 0,
-                    clusters: 1,
-                    lcn: Some(span[0].0),
-                }];
-                stage_runs_writes(
-                    &self.geometry,
-                    &new_run,
-                    &partial_cluster,
-                    &mut ws.pre_payload_writes,
-                )?;
-                let (spliced, disp) =
-                    splice_vcn_interval(&working_runs, init_vcn, init_vcn + 1, &span, true)?;
-                ws.free_clusters_deferred(&disp);
-                working_runs = spliced;
-            }
-            let hole_start_vcn = old_init.div_ceil(cb);
-            if hole_start_vcn < write_start_vcn {
-                let cur_cov: u64 = working_runs.iter().map(|r| r.clusters).sum();
-                if cur_cov > hole_start_vcn {
-                    let hole_end = write_start_vcn.min(cur_cov);
-                    let (without, disp) =
-                        splice_vcn_interval(&working_runs, hole_start_vcn, hole_end, &[], true)?;
-                    ws.free_clusters_deferred(&disp);
-                    working_runs = without;
-                }
-            }
             if write_end_vcn > write_start_vcn {
                 let cow_clusters = write_end_vcn - write_start_vcn;
                 let cow_bytes_u64 = cow_clusters
@@ -3162,6 +3141,17 @@ impl NtfsTransactionEngine {
                     .ok_or_else(too_large_edit)?;
                 let cow_bytes_len = cow_bytes_u64 as usize;
                 let cow_byte_start = write_start_vcn * cb;
+                // Advancing VDL must not discard reserved physical clusters in
+                // the sparse gap. Zero only their hidden bytes in place; the
+                // old VDL protects acknowledged data until metadata commits.
+                sparse::stage_uninitialized_gap(
+                    self,
+                    cx,
+                    &mut ws,
+                    &cur_stream,
+                    cow_byte_start,
+                    MAX_FILE_EDIT_BYTES + 2 * cb - cow_bytes_u64,
+                )?;
                 let mut merged_buf = read_editable_stream_prefix(
                     self,
                     cx,

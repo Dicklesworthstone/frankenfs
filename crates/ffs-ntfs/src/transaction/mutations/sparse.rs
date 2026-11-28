@@ -1,4 +1,5 @@
-//! Logged hole punching and allocated zero ranges without rewriting untouched DATA extents.
+//! Logged hole punching, preallocation, and allocated zero ranges.
+//! Preallocation retains existing physical extents and initializes only new storage.
 //! LZNT1 streams retire whole compression units and COW at most two edge units.
 
 use super::{
@@ -24,7 +25,58 @@ fn invalid_range(errno: i32, detail: &'static str) -> FfsError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllocationOperation {
+    Reserve,
+    Zero,
+}
+
+impl AllocationOperation {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Reserve => "allocate_range_at",
+            Self::Zero => "zero_range_at",
+        }
+    }
+}
+
 impl NtfsTransactionEngine {
+    /// Allocate native storage for a byte range without changing existing data.
+    ///
+    /// Only sparse holes and an unallocated tail acquire new zeroed clusters;
+    /// existing physical extents and ValidDataLength are retained. `keep_size`
+    /// reserves space past EOF without extending the logical stream. Otherwise
+    /// EOF grows to the range end. An already allocated, unchanged range is a
+    /// no-op, including on a full volume. The payload staging budget applies to
+    /// new physical storage, not to the length of an already allocated range.
+    ///
+    /// Publication uses the native WAL and updates link indexes and the active
+    /// change journal atomically. Compressed, encrypted, and provider-backed
+    /// streams require separate allocation semantics and remain unsupported.
+    /// Subsequent copy-on-write mutations still need their transaction workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_range_at(
+        &mut self,
+        cx: &Cx,
+        target: NtfsReference,
+        stream_utf16: &[u16],
+        offset: u64,
+        length: u64,
+        keep_size: bool,
+        now_ticks: u64,
+    ) -> NtfsTxOutcome<()> {
+        self.edit_allocated_range(
+            cx,
+            target,
+            stream_utf16,
+            offset,
+            length,
+            keep_size,
+            now_ticks,
+            AllocationOperation::Reserve,
+        )
+    }
+
     /// Zero and allocate a range of an ordinary resident or nonresident DATA stream.
     ///
     /// Existing bytes outside the range survive, including both partial boundary
@@ -48,6 +100,30 @@ impl NtfsTransactionEngine {
         keep_size: bool,
         now_ticks: u64,
     ) -> NtfsTxOutcome<()> {
+        self.edit_allocated_range(
+            cx,
+            target,
+            stream_utf16,
+            offset,
+            length,
+            keep_size,
+            now_ticks,
+            AllocationOperation::Zero,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edit_allocated_range(
+        &mut self,
+        cx: &Cx,
+        target: NtfsReference,
+        stream_utf16: &[u16],
+        offset: u64,
+        length: u64,
+        keep_size: bool,
+        now_ticks: u64,
+        operation: AllocationOperation,
+    ) -> NtfsTxOutcome<()> {
         let plan = (|| {
             checkpoint(cx)?;
             self.require_clean_writer()?;
@@ -55,7 +131,7 @@ impl NtfsTransactionEngine {
             if length == 0 {
                 return Err(invalid_range(
                     libc::EINVAL,
-                    "NTFS zero-range length is zero",
+                    "NTFS allocation-range length is zero",
                 ));
             }
             let end = offset
@@ -64,11 +140,13 @@ impl NtfsTransactionEngine {
                 .ok_or_else(|| {
                     invalid_range(
                         libc::EFBIG,
-                        "NTFS zero range exceeds the signed native limit",
+                        "NTFS allocation range exceeds the signed native limit",
                     )
                 })?;
             let mut digest = blake3::Hasher::new();
-            digest.update(b"ntfs.zero_range_at:");
+            digest.update(b"ntfs.");
+            digest.update(operation.name().as_bytes());
+            digest.update(b":");
             digest.update(&target.record.to_le_bytes());
             digest.update(&target.sequence.to_le_bytes());
             digest.update(&(stream_utf16.len() as u64).to_le_bytes());
@@ -79,7 +157,7 @@ impl NtfsTransactionEngine {
             digest.update(&length.to_le_bytes());
             digest.update(&[u8::from(keep_size)]);
             digest.update(&now_ticks.to_le_bytes());
-            self.plan_zero_range(
+            self.plan_allocated_range(
                 cx,
                 target,
                 stream_utf16,
@@ -87,16 +165,14 @@ impl NtfsTransactionEngine {
                 keep_size,
                 now_ticks,
                 *digest.finalize().as_bytes(),
+                operation,
             )
         })();
-        match plan {
-            Ok(plan) => self.execute_logged_tx(cx, plan),
-            Err(error) => NtfsTxOutcome::NotCommitted(error),
-        }
+        self.execute_range_plan(cx, plan)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn plan_zero_range(
+    fn plan_allocated_range(
         &self,
         cx: &Cx,
         target: NtfsReference,
@@ -105,6 +181,7 @@ impl NtfsTransactionEngine {
         keep_size: bool,
         now_ticks: u64,
         digest: [u8; 32],
+        operation: AllocationOperation,
     ) -> Result<PreparedTxPlan<()>> {
         let mut ws = TxWorkspace::load(self, cx)?;
         let catalog = ws.load_catalog(self, cx, target)?.clone();
@@ -121,7 +198,7 @@ impl NtfsTransactionEngine {
                     != 0)
         {
             return Err(unsupported(
-                "NTFS zero range requires uncompressed, unencrypted, non-provider DATA",
+                "NTFS range allocation requires uncompressed, unencrypted, non-provider DATA",
             ));
         }
         let stream_index = catalog
@@ -140,7 +217,7 @@ impl NtfsTransactionEngine {
         if new_size.max(range.end).div_ceil(cb) > i64::MAX as u64 / cb {
             return Err(invalid_range(
                 libc::EFBIG,
-                "NTFS zero-range rounded allocation exceeds the signed native limit",
+                "NTFS rounded allocation exceeds the signed native limit",
             ));
         }
         let storage = match &stream.storage {
@@ -148,28 +225,50 @@ impl NtfsTransactionEngine {
                 if new_size <= super::MAX_RESIDENT_DATA_PAYLOAD as u64
                     && (!keep_size || range.end <= old_size) =>
             {
-                let mut bytes = bytes.clone();
-                bytes.resize(new_size as usize, 0);
-                bytes[range.start as usize..range.end as usize].fill(0);
-                EditableStreamStorage::Resident(bytes)
-            }
-            _ => zero_allocated_range(self, cx, &mut ws, stream, &range, new_size)?,
-        };
-        let reason = if stream_utf16.is_empty() {
-            USN_REASON_DATA_OVERWRITE
-                | if new_size > old_size {
-                    USN_REASON_DATA_EXTEND
+                if operation == AllocationOperation::Reserve && new_size == old_size {
+                    None
                 } else {
-                    0
+                    let mut bytes = bytes.clone();
+                    bytes.resize(new_size as usize, 0);
+                    if operation == AllocationOperation::Zero {
+                        bytes[range.start as usize..range.end as usize].fill(0);
+                    }
+                    Some(EditableStreamStorage::Resident(bytes))
                 }
+            }
+            _ if operation == AllocationOperation::Reserve => {
+                reserve_allocated_range(self, cx, &mut ws, stream, &range, new_size)?
+            }
+            _ => Some(zero_allocated_range(
+                self, cx, &mut ws, stream, &range, new_size,
+            )?),
+        };
+        let Some(storage) = storage else {
+            return Ok(PreparedTxPlan {
+                operation: operation.name(),
+                operation_digest: digest,
+                result_value: (),
+                pre_payload_writes: Vec::new(),
+                mft_zero_writes: Vec::new(),
+                open_attr_registrations: Vec::new(),
+                mutation_specs: Vec::new(),
+                target_writes: Vec::new(),
+            });
+        };
+        let mut reason = if operation == AllocationOperation::Reserve {
+            USN_REASON_BASIC_INFO_CHANGE
+        } else if stream_utf16.is_empty() {
+            USN_REASON_DATA_OVERWRITE
         } else {
             USN_REASON_NAMED_DATA_OVERWRITE
-                | if new_size > old_size {
-                    USN_REASON_NAMED_DATA_EXTEND
-                } else {
-                    0
-                }
         } | USN_REASON_CLOSE;
+        if new_size > old_size {
+            reason |= if stream_utf16.is_empty() {
+                USN_REASON_DATA_EXTEND
+            } else {
+                USN_REASON_NAMED_DATA_EXTEND
+            };
+        }
         let snapshot = {
             let catalog = ws.catalog_mut(self, cx, target)?;
             catalog.data_streams[stream_index].storage = storage;
@@ -178,7 +277,7 @@ impl NtfsTransactionEngine {
         };
         ws.push_usn_event_for_catalog(&snapshot, reason, now_ticks);
         ws.sync_target_into_parent_dirs(self, cx, target)?;
-        ws.finalize(self, cx, "zero_range_at", digest, ())
+        ws.finalize(self, cx, operation.name(), digest, ())
     }
 
     /// Zero a byte range and reclaim fully covered clusters without changing EOF.
@@ -239,6 +338,14 @@ impl NtfsTransactionEngine {
                 *digest.finalize().as_bytes(),
             )
         })();
+        self.execute_range_plan(cx, plan)
+    }
+
+    fn execute_range_plan(
+        &mut self,
+        cx: &Cx,
+        plan: Result<PreparedTxPlan<()>>,
+    ) -> NtfsTxOutcome<()> {
         match plan {
             Ok(plan)
                 if plan.pre_payload_writes.is_empty()
@@ -248,8 +355,8 @@ impl NtfsTransactionEngine {
                     && plan.target_writes.is_empty() =>
             {
                 // The planner has checked the target sequence, complete
-                // stream and transform/provider semantics. An admitted range
-                // past EOF changes nothing, including $LogFile. Preserve the
+                // stream and transform/provider semantics. An admitted no-op
+                // changes nothing, including $LogFile. Preserve the
                 // current clean authority without initializing a journal or
                 // issuing a barrier for an empty transaction.
                 if let Err(error) = checkpoint(cx).and_then(|()| self.require_clean_writer()) {
@@ -392,6 +499,286 @@ impl NtfsTransactionEngine {
         ws.sync_target_into_parent_dirs(self, cx, target)?;
         ws.finalize(self, cx, "punch_hole_at", digest, ())
     }
+}
+
+/// Materialize only missing VCN intervals. Retaining allocated extents avoids
+/// reads or COW allocation for live bytes, including on an otherwise full volume.
+#[allow(clippy::too_many_lines)]
+fn reserve_allocated_range(
+    engine: &NtfsTransactionEngine,
+    cx: &Cx,
+    ws: &mut TxWorkspace,
+    stream: &EditableDataStream,
+    range: &Range<u64>,
+    new_size: u64,
+) -> Result<Option<EditableStreamStorage>> {
+    let cb = u64::from(engine.geometry.cluster_bytes());
+    let (old_runs, sparse, compression_unit, initialized, resident) = match &stream.storage {
+        EditableStreamStorage::Resident(bytes) => {
+            (&[][..], false, 0, bytes.len() as u64, Some(bytes))
+        }
+        EditableStreamStorage::NonResident {
+            runs,
+            sparse,
+            compressed,
+            encrypted,
+            compression_unit,
+            initialized_bytes,
+            ..
+        } => {
+            if *compressed || *encrypted {
+                return Err(unsupported(
+                    "NTFS preallocation requires an uncompressed and unencrypted DATA stream",
+                ));
+            }
+            if *compression_unit != 0 && !(*sparse && *compression_unit == 4) {
+                return Err(unsupported(
+                    "unsupported NTFS sparse compression-unit encoding",
+                ));
+            }
+            (
+                runs.as_slice(),
+                *sparse,
+                *compression_unit,
+                *initialized_bytes,
+                None,
+            )
+        }
+    };
+    let old_coverage = old_runs.last().map_or(0, |run| run.vcn + run.clusters);
+    if old_coverage > i64::MAX as u64 / cb {
+        return Err(invalid_range(
+            libc::EFBIG,
+            "NTFS DATA allocation exceeds the signed limit",
+        ));
+    }
+    let first = range.start / cb;
+    let start = if sparse {
+        first
+    } else {
+        first.min(old_coverage)
+    };
+    let end = range.end.div_ceil(cb).max(if resident.is_some() {
+        new_size.div_ceil(cb)
+    } else {
+        0
+    });
+    let mut missing = Vec::new();
+    for run in old_runs {
+        checkpoint(cx)?;
+        if run.lcn.is_none() {
+            if !sparse {
+                return Err(corrupt(0, "plain NTFS DATA contains a sparse run"));
+            }
+            let hole_start = start.max(run.vcn);
+            let hole_end = end.min(run.vcn + run.clusters);
+            if hole_start < hole_end {
+                missing.push(hole_start..hole_end);
+            }
+        }
+    }
+    if end > old_coverage.max(start) {
+        missing.push(old_coverage.max(start)..end);
+    }
+    let new_clusters = missing
+        .iter()
+        .try_fold(0_u64, |total, span| {
+            total.checked_add(span.end - span.start)
+        })
+        .and_then(|clusters| {
+            clusters
+                .checked_mul(cb)
+                .filter(|&bytes| bytes <= MAX_FILE_EDIT_BYTES + 2 * cb)
+                .map(|_| clusters)
+        })
+        .ok_or_else(|| {
+            invalid_range(
+                libc::EFBIG,
+                "NTFS preallocation exceeds the payload staging budget",
+            )
+        })?;
+    if new_clusters == 0 && new_size == stream.logical_size() {
+        return Ok(None);
+    }
+    let mut runs = old_runs.to_vec();
+    for span in missing {
+        checkpoint(cx)?;
+        let clusters = span.end - span.start;
+        let allocated = ws.alloc_clusters(clusters, 1)?;
+        let mut bytes = vec![0_u8; (clusters * cb) as usize];
+        if let Some(resident) = resident {
+            // Resident promotion always starts at VCN zero and preserves the
+            // whole value, even when the requested interval lies beyond EOF.
+            bytes[..resident.len()].copy_from_slice(resident);
+        }
+        let mut stage_runs = Vec::with_capacity(allocated.len());
+        let mut vcn = 0;
+        for &(lcn, count) in &allocated {
+            stage_runs.push(NtfsRun {
+                vcn,
+                clusters: count,
+                lcn: Some(lcn),
+            });
+            vcn += count;
+        }
+        stage_runs_writes(
+            &engine.geometry,
+            &stage_runs,
+            &bytes,
+            &mut ws.pre_payload_writes,
+        )?;
+        let (next, retired) = splice_vcn_interval(&runs, span.start, span.end, &allocated, sparse)?;
+        if !retired.is_empty() {
+            return Err(corrupt(
+                0,
+                "NTFS preallocation would replace live allocation",
+            ));
+        }
+        runs = next;
+    }
+    Ok(Some(EditableStreamStorage::NonResident {
+        runs,
+        sparse,
+        compressed: false,
+        encrypted: false,
+        compression_unit,
+        data_bytes: new_size,
+        initialized_bytes: initialized,
+    }))
+}
+
+/// A committed ValidDataLength hides the entire uninitialized suffix. Reuse
+/// already allocated clusters only within that suffix, so prepublication data
+/// writes cannot change acknowledged bytes. The ordinary WAL later publishes
+/// EOF/ValidDataLength; a failed write or barrier leaves the suffix invisible.
+pub(super) fn stage_preallocated_write(
+    engine: &NtfsTransactionEngine,
+    cx: &Cx,
+    ws: &mut TxWorkspace,
+    stream: &EditableDataStream,
+    offset: u64,
+    data: &[u8],
+) -> Result<Option<EditableStreamStorage>> {
+    let EditableStreamStorage::NonResident {
+        runs,
+        sparse,
+        compressed: false,
+        encrypted: false,
+        compression_unit,
+        data_bytes,
+        initialized_bytes,
+    } = &stream.storage
+    else {
+        return Ok(None);
+    };
+    let end = offset
+        .checked_add(data.len() as u64)
+        .ok_or_else(|| invalid_range(libc::EFBIG, "NTFS write exceeds the native byte domain"))?;
+    if data.is_empty() || offset < *initialized_bytes {
+        return Ok(None);
+    }
+    let cb = u64::from(engine.geometry.cluster_bytes());
+    if end > runs.last().map_or(0, |run| run.vcn + run.clusters) * cb
+        || runs.iter().any(|run| {
+            run.lcn.is_none() && run.vcn * cb < end && (run.vcn + run.clusters) * cb > offset
+        })
+    {
+        return Ok(None);
+    }
+    stage_uninitialized_bytes(
+        engine,
+        cx,
+        ws,
+        stream,
+        end,
+        MAX_FILE_EDIT_BYTES,
+        Some((offset, data)),
+    )?;
+    Ok(Some(EditableStreamStorage::NonResident {
+        runs: runs.clone(),
+        sparse: *sparse,
+        compressed: false,
+        encrypted: false,
+        compression_unit: *compression_unit,
+        data_bytes: (*data_bytes).max(end),
+        initialized_bytes: end,
+    }))
+}
+
+/// Preserve mapped reservations across sparse gaps while advancing VDL. Holes
+/// already read as zero; only physical bytes hidden by the old VDL need writes.
+pub(super) fn stage_uninitialized_gap(
+    engine: &NtfsTransactionEngine,
+    cx: &Cx,
+    ws: &mut TxWorkspace,
+    stream: &EditableDataStream,
+    end: u64,
+    budget: u64,
+) -> Result<()> {
+    stage_uninitialized_bytes(engine, cx, ws, stream, end, budget, None)
+}
+
+fn stage_uninitialized_bytes(
+    engine: &NtfsTransactionEngine,
+    cx: &Cx,
+    ws: &mut TxWorkspace,
+    stream: &EditableDataStream,
+    end: u64,
+    budget: u64,
+    payload: Option<(u64, &[u8])>,
+) -> Result<()> {
+    let EditableStreamStorage::NonResident {
+        runs,
+        initialized_bytes,
+        ..
+    } = &stream.storage
+    else {
+        return Err(corrupt(
+            0,
+            "NTFS hidden-data initialization requires nonresident DATA",
+        ));
+    };
+    if end <= *initialized_bytes {
+        return Ok(());
+    }
+    let cb = u64::from(engine.geometry.cluster_bytes());
+    let mut total = 0_u64;
+    for run in runs.iter().filter(|run| run.lcn.is_some()) {
+        checkpoint(cx)?;
+        let start = (*initialized_bytes).max(run.vcn * cb);
+        let limit = end.min((run.vcn + run.clusters) * cb);
+        total = total
+            .checked_add(limit.saturating_sub(start))
+            .filter(|&bytes| bytes <= budget)
+            .ok_or_else(|| {
+                invalid_range(
+                    libc::EFBIG,
+                    "NTFS hidden-data initialization exceeds the payload staging budget",
+                )
+            })?;
+    }
+    for run in runs.iter().filter(|run| run.lcn.is_some()) {
+        checkpoint(cx)?;
+        let start = (*initialized_bytes).max(run.vcn * cb);
+        let limit = end.min((run.vcn + run.clusters) * cb);
+        if start >= limit {
+            continue;
+        }
+        let mut bytes = vec![0; (limit - start) as usize];
+        if let Some((offset, data)) = payload {
+            let copy_start = offset.max(start);
+            let copy_end = (offset + data.len() as u64).min(limit);
+            if copy_start < copy_end {
+                bytes[(copy_start - start) as usize..(copy_end - start) as usize].copy_from_slice(
+                    &data[(copy_start - offset) as usize..(copy_end - offset) as usize],
+                );
+            }
+        }
+        let (phys_offset, _, _) = super::super::map_logical_offset(&engine.geometry, runs, start)?;
+        ws.pre_payload_writes
+            .push(super::DirPrePayloadWrite { phys_offset, bytes });
+    }
+    Ok(())
 }
 
 /// Allocate only the modified VCN interval. Whole overwritten clusters require

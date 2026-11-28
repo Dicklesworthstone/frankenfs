@@ -606,6 +606,35 @@ ffs-ntfs tx-truncate volume.img /large.bin --stream audit --size 33554432 \
   --offline-image --allow-write
 ```
 
+## NTFS: reserve space for later stream growth
+
+`tx-allocate-range` reserves native DATA clusters while preserving existing
+contents and the valid-data length. Use `--keep-size` to reserve beyond EOF
+without changing the visible size; otherwise the logical size grows to cover
+the range and the uninitialized suffix reads as zero:
+
+```bash
+ffs-ntfs tx-allocate-range volume.img /large.bin --start 0 --bytes 8388608 \
+  --keep-size --offline-image --allow-write
+ffs-ntfs tx-allocate-range volume.img /large.bin --stream audit \
+  --start 4096 --bytes 8388608 --offline-image --allow-write
+```
+
+Only missing clusters are allocated, and new storage is zeroed before its
+mappings are published through the native transaction log. Existing allocations,
+sparse holes outside the range, and exact named-stream selectors are preserved.
+Each operation has a 16 MiB staging budget plus boundary-cluster rounding,
+independently of the existing stream's size; larger reservations can be made in
+successive ranges.
+
+Later `tx-write-range` and writable FsOps writes can initialize the reserved
+tail without allocating replacement clusters, including on a full volume.
+Payload and gap zeros become durable before the transaction publishes the new
+valid-data length. Overwriting already initialized bytes still uses copy-on-write
+and needs scratch space. This command therefore exposes native reservation;
+general `fallocate` mode 0 and `KEEP_SIZE` remain unsupported. Compressed,
+encrypted and provider-transformed streams are refused before mutation.
+
 ## NTFS: reclaim file ranges without changing their size
 
 `tx-punch-hole` and writable FsOps `PUNCH_HOLE | KEEP_SIZE` zero a selected
