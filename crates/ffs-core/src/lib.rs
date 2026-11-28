@@ -50458,7 +50458,8 @@ impl OpenFs {
             item_type: BTRFS_ITEM_EXTENT_DATA,
             offset: 0,
         };
-        let inline = if punch_hole || zero_range || collapse_range || insert_range {
+        let rewrites_extents = punch_hole || zero_range || collapse_range || insert_range;
+        let inline = if rewrites_extents {
             None
         } else {
             alloc
@@ -50479,8 +50480,11 @@ impl OpenFs {
             let fs_tree = alloc.fs_tree.checkpoint();
             (fs_tree, BtrfsCommitSnapshot::take(alloc, self))
         };
-        let mut checkpoint =
-            (inline.is_some() || clears_eof_gap).then(|| take_checkpoint(&mut alloc));
+        // Range rewrites remove mappings before every replacement and the
+        // final inode update are known to succeed. Their source extents stay
+        // pinned until commit, so restoring the old mappings restores the bytes.
+        let mut checkpoint = (rewrites_extents || inline.is_some() || clears_eof_gap)
+            .then(|| take_checkpoint(&mut alloc));
         let result = (|| {
             // Every mode but collapse/insert (which shift every later extent)
             // changes only EXTENT_DATA items keyed in [window_lo, new_end]; nbytes
@@ -50518,93 +50522,17 @@ impl OpenFs {
                     .checked_add(length)
                     .ok_or_else(|| FfsError::InvalidGeometry("insert size overflow".into()))?;
             } else if punch_hole || zero_range {
-                // Only items keyed in [window_lo, new_end] can overlap the range.
-                let ext_start = BtrfsKey {
-                    objectid: canonical,
-                    item_type: BTRFS_ITEM_EXTENT_DATA,
-                    offset: window.map_or(0, |(lo, _)| lo),
-                };
-                let ext_end = BtrfsKey {
-                    objectid: canonical,
-                    item_type: BTRFS_ITEM_EXTENT_DATA,
-                    offset: new_end,
-                };
-                let extents = alloc
-                    .fs_tree
-                    .range(&ext_start, &ext_end)
-                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-                let mut touched_extents = Vec::new();
-                let mut segments = Vec::new();
-                let mut zero_cursor = offset;
-
-                for (key, extent_bytes) in extents {
-                    let extent =
-                        parse_extent_data(&extent_bytes).map_err(|e| parse_to_ffs_error(&e))?;
-                    let logical_len = Self::btrfs_extent_logical_len(&extent)?;
-                    let logical_end = key.offset.checked_add(logical_len).ok_or_else(|| {
-                        FfsError::InvalidGeometry("extent logical end overflow".into())
-                    })?;
-                    let overlap_start = key.offset.max(offset);
-                    let overlap_end = logical_end.min(new_end);
-                    if overlap_start >= overlap_end {
-                        continue;
-                    }
-
-                    if zero_range && zero_cursor < overlap_start {
-                        Self::btrfs_push_prealloc_rewrite_segment(
-                            &mut segments,
-                            zero_cursor,
-                            overlap_start - zero_cursor,
-                        )?;
-                    }
-
-                    let materialized = if Self::btrfs_extent_is_prealloc(&extent) {
-                        Vec::new()
-                    } else {
-                        self.btrfs_materialize_extent(cx, &extent)?
-                    };
-                    Self::btrfs_push_rewrite_segment(
-                        &mut segments,
-                        key.offset,
-                        &extent,
-                        &materialized,
-                        0,
-                        overlap_start - key.offset,
-                    )?;
-                    if zero_range {
-                        Self::btrfs_push_prealloc_rewrite_segment(
-                            &mut segments,
-                            overlap_start,
-                            overlap_end - overlap_start,
-                        )?;
-                    }
-                    Self::btrfs_push_rewrite_segment(
-                        &mut segments,
-                        overlap_end,
-                        &extent,
-                        &materialized,
-                        overlap_end - key.offset,
-                        logical_len,
-                    )?;
-                    zero_cursor = zero_cursor.max(overlap_end);
-                    touched_extents.push((key, extent));
-                }
-
-                if zero_range && zero_cursor < new_end {
-                    Self::btrfs_push_prealloc_rewrite_segment(
-                        &mut segments,
-                        zero_cursor,
-                        new_end - zero_cursor,
-                    )?;
-                }
-
-                self.btrfs_rewrite_extent_data_segments(
-                    cx,
-                    &mut alloc,
-                    canonical,
-                    &touched_extents,
-                    segments,
+                // Keep unaffected parts of regular/preallocated extents as
+                // views of their existing backing, as in the overwrite path.
+                // Punching a hole then needs no spare DATA for those bytes.
+                self.btrfs_remove_overlapping_extent_data(
+                    cx, &mut alloc, canonical, offset, new_end,
                 )?;
+                if zero_range {
+                    self.btrfs_insert_prealloc_extent_segment(
+                        &mut alloc, canonical, offset, length,
+                    )?;
+                }
             } else {
                 // If there's an existing inline extent at offset 0, convert it to
                 // a regular extent before inserting any prealloc extents. btrfs
@@ -77142,6 +77070,81 @@ mod tests {
                 "converted extent and accounting must be valid: {output}"
             );
         }
+    }
+
+    #[test]
+    fn btrfs_fallocate_range_rewrites_preserve_data_under_enospc() {
+        const BLOCK: u64 = 4096;
+        let (fs, cx) = open_writable_btrfs();
+        fs.set_btrfs_grow_chunks(false);
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        let root = InodeNumber(1);
+        let ino = fs
+            .create(&cx, root, OsStr::new("original"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
+        let mut bytes: Vec<u8> = (0..4 * BLOCK)
+            .map(|i| u8::try_from(i % 251 + 1).unwrap())
+            .collect();
+        fs.write(&cx, ino, 0, &bytes).unwrap();
+        let filler = fs
+            .create(&cx, root, OsStr::new("filler"), 0o644, 0, 0)
+            .unwrap();
+        let alloc_mutex = fs.require_btrfs_alloc_state().unwrap();
+        let canonical = fs.btrfs_canonical_inode(ino).unwrap();
+        let state = || {
+            let alloc = alloc_mutex.read();
+            (
+                alloc.extent_alloc.allocatable_bytes(BTRFS_BLOCK_GROUP_DATA),
+                OpenFs::btrfs_extent_data_items(&alloc, canonical).unwrap(),
+                alloc.extent_alloc.pinned_bytes_in(BTRFS_BLOCK_GROUP_DATA),
+                alloc.extent_alloc.delayed_ref_count(),
+            )
+        };
+        // Leave room for the first replacement sector, but not the rest.
+        let fill_len = state().0 - BLOCK;
+        fs.fallocate(&cx, filler.ino, 0, fill_len, 0).unwrap();
+        let before = state();
+        assert_eq!(before.0, BLOCK);
+        assert_eq!(before.1.len(), 1);
+        for mode in [
+            libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE,
+            libc::FALLOC_FL_COLLAPSE_RANGE,
+            libc::FALLOC_FL_INSERT_RANGE,
+        ] {
+            // INSERT/COLLAPSE split and reinsert the old file. ZERO_RANGE
+            // splits the mapping and then attempts a two-sector reservation.
+            let length = if mode == libc::FALLOC_FL_COLLAPSE_RANGE {
+                BLOCK
+            } else {
+                2 * BLOCK
+            };
+            let attr = fs.getattr(&cx, ino).unwrap();
+            let error = fs
+                .btrfs_fallocate(&cx, ino, BLOCK, length, mode)
+                .unwrap_err();
+            assert_eq!(error.to_errno(), libc::ENOSPC);
+            assert_eq!(fs.getattr(&cx, ino).unwrap(), attr);
+            assert_eq!(state(), before);
+            assert_eq!(fs.read(&cx, ino, 0, 16384).unwrap(), bytes);
+        }
+
+        // Consume the last sector. Punching the middle of a regular extent
+        // must keep its two data views even when no fresh DATA can be reserved.
+        fs.fallocate(&cx, filler.ino, fill_len, BLOCK, 0).unwrap();
+        assert_eq!(state().0, 0);
+        fs.fallocate(
+            &cx,
+            ino,
+            BLOCK,
+            2 * BLOCK,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+        )
+        .unwrap();
+        bytes[4096..12288].fill(0);
+        assert_eq!(fs.read(&cx, ino, 0, 16384).unwrap(), bytes);
+        assert_eq!(fs.getattr(&cx, ino).unwrap().blocks, 2 * BLOCK / 512);
+        assert_eq!(state().0, 0);
     }
 
     #[test]
