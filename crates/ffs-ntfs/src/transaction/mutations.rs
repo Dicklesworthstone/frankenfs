@@ -3516,11 +3516,17 @@ impl NtfsTransactionEngine {
                 initialized_bytes: old_init,
                 ..
             } => {
+                // An aligned cut may reclaim whole units without reading any
+                // payload, so check the native map before using those runs.
+                let volume = self.volume_view(cx)?;
+                let record = volume.record(cx, target_ref.record, Some(target_ref.sequence))?;
+                let _ = volume.data_stream(cx, &record, stream_utf16)?;
                 let mut pre = Vec::new();
                 let (st, disp) = compression::truncate_compressed_stream(
                     self,
                     cx,
                     runs,
+                    sparse,
                     old_sz,
                     old_init,
                     new_size,

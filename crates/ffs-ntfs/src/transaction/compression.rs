@@ -398,6 +398,7 @@ pub(super) fn truncate_compressed_stream<FAlloc>(
     engine: &NtfsTransactionEngine,
     cx: &Cx,
     old_runs: &[NtfsRun],
+    sparse: bool,
     old_size: u64,
     old_init: u64,
     new_size: u64,
@@ -416,7 +417,7 @@ where
         return Ok((
             EditableStreamStorage::NonResident {
                 runs: Vec::new(),
-                sparse: false,
+                sparse,
                 compressed: true,
                 encrypted: false,
                 compression_unit: COMPRESSION_UNIT_SHIFT,
@@ -429,6 +430,12 @@ where
 
     if new_size > old_size {
         let target_units = new_size.div_ceil(unit_bytes);
+        if target_units > i64::MAX as u64 / unit_bytes {
+            return Err(FfsError::RequestRejected {
+                errno: libc::EFBIG,
+                detail: "compressed truncate exceeds the signed native allocation limit".into(),
+            });
+        }
         let old_vcns: u64 = old_runs.iter().map(|r| r.clusters).sum();
         let mut working = old_runs.to_vec();
         let mut freed = Vec::new();
@@ -463,7 +470,7 @@ where
         return Ok((
             EditableStreamStorage::NonResident {
                 runs: working,
-                sparse: false,
+                sparse,
                 compressed: true,
                 encrypted: false,
                 compression_unit: COMPRESSION_UNIT_SHIFT,
@@ -474,45 +481,34 @@ where
         ));
     }
 
-    // Shrinking: re-encode the boundary unit (zeroing bytes >= new_size) and drop all
-    // units strictly beyond `keep_units`.
     let keep_units = new_size.div_ceil(unit_bytes);
-    let last_unit = keep_units - 1;
-    let mut logical = read_compressed_unit_plaintext(engine, cx, old_runs, old_init, last_unit)?;
-    let keep_in_last = (new_size - last_unit * unit_bytes) as usize;
-    if keep_in_last < logical.len() {
-        logical[keep_in_last..].fill(0);
-    }
-    let last_runs = encode_compressed_unit_cow(
-        &engine.geometry,
-        last_unit,
-        &logical,
-        pre_payload_writes,
-        &mut alloc_clusters,
-    )?;
+    // A cut between units has no partial payload to preserve. Rewriting the
+    // retained unit here would demand fresh space before releasing the tail.
+    let (first_replaced, replacement) = if new_size.is_multiple_of(unit_bytes) {
+        (keep_units, Vec::new())
+    } else {
+        let last_unit = keep_units - 1;
+        let mut logical =
+            read_compressed_unit_plaintext(engine, cx, old_runs, old_init, last_unit)?;
+        logical[(new_size % unit_bytes) as usize..].fill(0);
+        let runs = encode_compressed_unit_cow(
+            &engine.geometry,
+            last_unit,
+            &logical,
+            pre_payload_writes,
+            &mut alloc_clusters,
+        )?;
+        (last_unit, runs)
+    };
     let old_total_units = old_runs
-        .iter()
-        .map(|r| r.clusters)
-        .sum::<u64>()
-        .div_ceil(UNIT_CLUSTERS);
-    let (mut new_runs, displaced) = splice_compressed_units(
-        old_runs,
-        last_unit,
-        old_total_units.max(keep_units),
-        last_runs,
-    );
-    let max_vcns = keep_units * UNIT_CLUSTERS;
-    new_runs.retain_mut(|r| {
-        if r.vcn >= max_vcns {
-            return false;
-        }
-        r.clusters = r.clusters.min(max_vcns - r.vcn);
-        true
-    });
+        .last()
+        .map_or(0, |run| (run.vcn + run.clusters).div_ceil(UNIT_CLUSTERS));
+    let (new_runs, displaced) =
+        splice_compressed_units(old_runs, first_replaced, old_total_units, replacement);
     Ok((
         EditableStreamStorage::NonResident {
-            runs: normalize_ntfs_runs(new_runs),
-            sparse: false,
+            runs: new_runs,
+            sparse,
             compressed: true,
             encrypted: false,
             compression_unit: COMPRESSION_UNIT_SHIFT,

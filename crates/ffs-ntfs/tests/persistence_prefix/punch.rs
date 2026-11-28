@@ -998,6 +998,67 @@ fn hole_punch_noop_refuses_pending_native_recovery() {
 }
 
 #[test]
+fn compressed_truncate_reclaims_aligned_tail_on_a_full_volume_without_payload_writes() {
+    let cx = Cx::for_testing();
+    let unit = 16 * CLUSTER_BYTES;
+    let payload = vec![0x92; 4 * unit];
+    let (device, mut engine, file) = fixture(180, &payload);
+    engine
+        .set_compression_at(&cx, file, true, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    let free = 180 - used_clusters(&device) as usize;
+    engine
+        .create_file(&cx, "/", "fill.bin", &vec![0x53; free * CLUSTER_BYTES])
+        .into_result()
+        .unwrap();
+    assert_eq!(used_clusters(&device), 180);
+    let keep = 2 * unit;
+    let mut retained = mapped_clusters(&engine, file, &[]);
+    retained.retain(|&vcn, _| vcn < (keep / CLUSTER_BYTES) as u64);
+    let before = device.snapshot_durable_only();
+    let writes = device.write_bytes_total();
+    let failed = engine.truncate_file(&cx, "/punch.bin", (keep - 1) as u64);
+    let NtfsTxOutcome::NotCommitted(error) = failed else {
+        panic!("a partial live compressed unit still requires COW space");
+    };
+    assert_eq!(error.to_errno(), libc::ENOSPC);
+    assert_eq!(device.snapshot_live(), before);
+    assert_eq!(device.write_bytes_total(), writes);
+    let trace = engine.persistence_trace().len();
+    engine
+        .truncate_file(&cx, "/punch.bin", keep as u64)
+        .into_result()
+        .unwrap();
+    assert!(
+        engine.persistence_trace()[trace..]
+            .iter()
+            .all(|e| e.stage != NtfsPersistenceStage::PayloadDataWrite)
+    );
+    assert_eq!(used_clusters(&device), 178);
+    let durable = device.snapshot_durable_only();
+    let length = durable.len() as u64 - SECTOR_BYTES as u64;
+    let reopened = NtfsTransactionEngine::from_device(
+        &cx,
+        FaultInjectingNtfsDevice::new(durable) as Arc<dyn ByteDevice>,
+        0,
+        length,
+        write_options_clean(),
+    )
+    .unwrap();
+    assert_eq!(mapped_clusters(&reopened, file, &[]), retained);
+    assert_stream(
+        &reopened,
+        file,
+        &[],
+        &payload[..keep],
+        (2 * CLUSTER_BYTES) as u64,
+        keep as u64,
+    );
+    reopened.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
 fn compressed_hole_punch_on_full_volume_retires_only_whole_units_without_cow() {
     let cx = Cx::for_testing();
     let unit = 16 * CLUSTER_BYTES;
