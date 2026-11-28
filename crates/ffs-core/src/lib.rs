@@ -50475,10 +50475,12 @@ impl OpenFs {
             && !insert_range
             && new_end > inode.size
             && !inode.size.is_multiple_of(sectorsize);
-        let checkpoint = (inline.is_some() || clears_eof_gap).then(|| {
+        let take_checkpoint = |alloc: &mut BtrfsAllocState| {
             let fs_tree = alloc.fs_tree.checkpoint();
-            (fs_tree, BtrfsCommitSnapshot::take(&mut alloc, self))
-        });
+            (fs_tree, BtrfsCommitSnapshot::take(alloc, self))
+        };
+        let mut checkpoint =
+            (inline.is_some() || clears_eof_gap).then(|| take_checkpoint(&mut alloc));
         let result = (|| {
             // Every mode but collapse/insert (which shift every later extent)
             // changes only EXTENT_DATA items keyed in [window_lo, new_end]; nbytes
@@ -50622,10 +50624,8 @@ impl OpenFs {
                             )
                         })?;
                         let prev_alloc_size = Self::btrfs_align_up(prev_data_len, sectorsize)?;
-                        let prev_allocation = alloc
-                            .extent_alloc
-                            .alloc_data(prev_alloc_size)
-                            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                        let prev_allocation =
+                            self.btrfs_alloc_data_with_growth(&mut alloc, prev_alloc_size)?;
                         // `bytenr` is a btrfs LOGICAL address: write through
                         // the chunk map like every other data write. Writing
                         // the device at that number (as this did) put the
@@ -50737,6 +50737,12 @@ impl OpenFs {
                     }
                 }
 
+                // Each segment rolls back its own allocations. Keep earlier gaps
+                // in the same operation atomic too: inode.nbytes is published only
+                // after the last reservation, and ENOSPC can trigger a commit/retry.
+                if prealloc_gaps.len() > 1 {
+                    checkpoint.get_or_insert_with(|| take_checkpoint(&mut alloc));
+                }
                 for (gap_offset, gap_len) in prealloc_gaps {
                     self.btrfs_insert_prealloc_extent_segment(
                         &mut alloc, canonical, gap_offset, gap_len,
@@ -77135,6 +77141,106 @@ mod tests {
                 clean,
                 "converted extent and accounting must be valid: {output}"
             );
+        }
+    }
+
+    #[test]
+    fn btrfs_fallocate_rolls_back_all_sparse_gaps_on_enospc() {
+        let (fs, cx) = open_writable_btrfs();
+        fs.set_btrfs_grow_chunks(false);
+        let ino = fs
+            .create(&cx, InodeNumber(1), OsStr::new("sparse"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
+        let canonical = fs.btrfs_canonical_inode(ino).unwrap();
+        let alloc_mutex = fs.require_btrfs_alloc_state().unwrap();
+        let sector = u64::from(alloc_mutex.read().sectorsize);
+        let keep = libc::FALLOC_FL_KEEP_SIZE;
+        // A reservation beyond EOF divides the next request into two holes.
+        fs.fallocate(&cx, ino, sector, sector, keep).unwrap();
+        let state = || {
+            let alloc = alloc_mutex.read();
+            (
+                alloc.extent_alloc.allocatable_bytes(BTRFS_BLOCK_GROUP_DATA),
+                OpenFs::btrfs_extent_data_items(&alloc, canonical).unwrap(),
+                fs.btrfs_read_inode_from_tree(&alloc, canonical)
+                    .unwrap()
+                    .nbytes,
+                alloc.extent_alloc.space_info(),
+                alloc.extent_alloc.pinned_bytes_in(BTRFS_BLOCK_GROUP_DATA),
+                alloc.extent_alloc.delayed_ref_count(),
+            )
+        };
+        let before = state();
+        let (free, ..) = before;
+        assert!(free >= 2 * sector);
+        // The first sector fits. The trailing hole exceeds the remaining
+        // capacity. Inspect the failed attempt before the outer commit/retry.
+        let error = fs
+            .btrfs_fallocate(&cx, ino, 0, free + 2 * sector, keep)
+            .unwrap_err();
+        assert_eq!(error.to_errno(), libc::ENOSPC);
+        assert_eq!(state(), before);
+        fs.fallocate(&cx, ino, 0, 3 * sector, keep).unwrap();
+        let attr = fs.getattr(&cx, ino).unwrap();
+        assert_eq!(attr.size, 0);
+        assert_eq!(attr.blocks, 3 * sector / 512);
+    }
+
+    #[test]
+    fn btrfs_fallocate_grows_data_for_inline_conversion() {
+        let Some((fs, dev, _tmp, image)) =
+            open_writable_btrfs_mkfs_args(256, &["-m", "single", "-d", "single"])
+        else {
+            oracle_unavailable("btrfs image formatter");
+            return;
+        };
+        let cx = Cx::for_testing();
+        fs.set_btrfs_grow_chunks(false);
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        let root = InodeNumber(1);
+        let small = fs
+            .create(&cx, root, OsStr::new("inline"), 0o644, 0, 0)
+            .unwrap();
+        let payload = b"inline data survives growth";
+        fs.write(&cx, small.ino, 0, payload).unwrap();
+        let filler = fs
+            .create(&cx, root, OsStr::new("filler"), 0o644, 0, 0)
+            .unwrap();
+        let alloc_mutex = fs.require_btrfs_alloc_state().unwrap();
+        let sector = u64::from(alloc_mutex.read().sectorsize);
+        let free = || {
+            alloc_mutex
+                .read()
+                .extent_alloc
+                .allocatable_bytes(BTRFS_BLOCK_GROUP_DATA)
+        };
+        let initial_free = free();
+        assert!(initial_free >= sector);
+        fs.fallocate(&cx, filler.ino, 0, initial_free, 0).unwrap();
+        assert_eq!(free(), 0);
+        let mode = libc::FALLOC_FL_KEEP_SIZE;
+        assert_eq!(
+            fs.fallocate(&cx, small.ino, sector, sector, mode)
+                .unwrap_err()
+                .to_errno(),
+            libc::ENOSPC
+        );
+        fs.set_btrfs_grow_chunks(true);
+        fs.fallocate(&cx, small.ino, sector, sector, mode).unwrap();
+        fs.btrfs_full_transaction_commit(&cx, "inline-conversion-growth")
+            .unwrap();
+        std::fs::write(&image, dev.snapshot_bytes()).unwrap();
+        let reopened = OpenFs::from_device(&cx, Box::new(dev), &OpenOptions::default()).unwrap();
+        let attr = reopened.getattr(&cx, small.ino).unwrap();
+        assert_eq!(attr.size, payload.len() as u64);
+        assert_eq!(attr.blocks, 2 * sector / 512);
+        assert_eq!(reopened.read(&cx, small.ino, 0, 4096).unwrap(), payload);
+        reopened
+            .btrfs_verify_file_data_csums(&cx, small.ino)
+            .unwrap();
+        if let Some((clean, output)) = run_btrfs_check(&image) {
+            assert!(clean, "preallocation after DATA growth: {output}");
         }
     }
 
