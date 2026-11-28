@@ -3799,6 +3799,7 @@ pub struct InMemoryCowBtrfsTree {
 
 #[derive(Debug, Default)]
 struct CheckpointLog {
+    depth: usize,
     allocated: Vec<u64>,
     held_retired: Vec<u64>,
 }
@@ -3806,6 +3807,9 @@ struct CheckpointLog {
 /// What [`InMemoryCowBtrfsTree::rollback_to`] restores (bd-x4h1q).
 #[derive(Debug, Clone)]
 pub struct CowCheckpoint {
+    depth: usize,
+    allocated_len: usize,
+    held_retired_len: usize,
     root: u64,
     prev_committed_retired: Vec<u64>,
     deferred_frees_len: usize,
@@ -3865,13 +3869,16 @@ impl InMemoryCowBtrfsTree {
     /// nodes the one before it retired, which after two mutations includes
     /// the old root's path. So while a checkpoint is open nothing is evicted,
     /// and every node allocated is logged. Restoring is then O(changes), with
-    /// no copy of the tree. One checkpoint at a time; take it between
-    /// mutations.
+    /// no copy of the tree. Take checkpoints between mutations. Nested
+    /// checkpoints must be released or rolled back in reverse order.
     pub fn checkpoint(&mut self) -> CowCheckpoint {
-        debug_assert!(self.checkpoint.is_none(), "nested checkpoint");
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
-        self.checkpoint = Some(CheckpointLog::default());
+        let log = self.checkpoint.get_or_insert_with(CheckpointLog::default);
+        log.depth += 1;
         CowCheckpoint {
+            depth: log.depth,
+            allocated_len: log.allocated.len(),
+            held_retired_len: log.held_retired.len(),
             root: self.root,
             prev_committed_retired: self.prev_committed_retired.clone(),
             deferred_frees_len: self.deferred_frees.len(),
@@ -3887,10 +3894,19 @@ impl InMemoryCowBtrfsTree {
     /// were held, so the tree is complete. (Their ids also went to the
     /// allocator's deferred list; allocators never reuse ids, so that is
     /// harmless.)
+    ///
+    /// # Panics
+    /// Panics if the checkpoint is no longer open or an inner one is still open.
     pub fn rollback_to(&mut self, checkpoint: CowCheckpoint) {
-        let log = self.checkpoint.take().unwrap_or_default();
-        for block in log.allocated {
+        let log = self.checkpoint.as_mut().expect("open checkpoint");
+        assert_eq!(log.depth, checkpoint.depth, "out-of-order rollback");
+        for block in log.allocated.drain(checkpoint.allocated_len..) {
             self.nodes.remove(&block);
+        }
+        log.held_retired.truncate(checkpoint.held_retired_len);
+        log.depth -= 1;
+        if log.depth == 0 {
+            self.checkpoint = None;
         }
         self.root = checkpoint.root;
         self.prev_committed_retired = checkpoint.prev_committed_retired;
@@ -3904,6 +3920,13 @@ impl InMemoryCowBtrfsTree {
     /// Keep everything done since the checkpoint and resume eviction: the
     /// nodes it held back are two or more versions old and unreachable.
     pub fn release_checkpoint(&mut self) {
+        if let Some(log) = &mut self.checkpoint
+            && log.depth > 1
+        {
+            // An enclosing operation can still roll back all inner changes.
+            log.depth -= 1;
+            return;
+        }
         if let Some(log) = self.checkpoint.take() {
             for block in log.held_retired {
                 self.nodes.remove(&block);
@@ -7797,7 +7820,8 @@ pub fn plan_growth_for_shortfall(
 /// the superblock's `sys_chunk_array`, and registers the new block group so the
 /// SAME transaction can allocate out of it.
 ///
-/// ⚠️ EVERY REASON TO REFUSE IS CHECKED BEFORE THE FIRST INSERT. A chunk is only
+/// Preflight checks precede insertion. Checkpoints on all three trees undo
+/// their edits if any subsequent write fails. A chunk is only
 /// a chunk when all of its records exist: `btrfs check` reads a CHUNK_ITEM with
 /// no matching DEV_EXTENT as "chunk ... is not found in dev extent", and a
 /// SYSTEM chunk missing from the superblock array is a filesystem the kernel
@@ -7817,11 +7841,7 @@ pub fn plan_growth_for_shortfall(
 /// error from the underlying trees.
 #[expect(
     clippy::too_many_lines,
-    reason = "the length IS the structure: every refusal precedes every write, so a \
-              rejected plan leaves the trees untouched. Splitting the phases would have \
-              to thread the parsed DEV_ITEM, its key and its buffer across the seam, and \
-              the ordering this function exists to guarantee would become a convention \
-              between two functions instead of a property of one."
+    reason = "preflight and atomic publication share the parsed device records"
 )]
 pub fn apply_chunk_allocation(
     plan: &ChunkAllocationPlan,
@@ -7981,33 +8001,46 @@ pub fn apply_chunk_allocation(
         .to_bytes()
         .map_err(|_| BtrfsMutationError::InvalidConfig("dev extent does not serialize"))?;
 
-    // ── Writes. Nothing below here may fail for a reason checked above ─────
-    chunk_tree.insert(plan.chunk.key, &chunk_value)?;
-    for range in &physical_ranges {
-        dev_tree.insert(
-            BtrfsKey {
-                offset: range.start,
-                ..plan.dev_extent_key
-            },
-            &dev_extent_value,
-        )?;
+    // A later tree edit can fail after another tree accepted its edit. The
+    // caller can continue the transaction after a growth refusal, so restore
+    // every tree before returning the error.
+    let chunk_checkpoint = chunk_tree.checkpoint();
+    let dev_checkpoint = dev_tree.checkpoint();
+    let extent_tree = alloc.extent_tree_mut();
+    let extent_checkpoint = extent_tree.checkpoint();
+    let result = (|| {
+        chunk_tree.insert(plan.chunk.key, &chunk_value)?;
+        for range in &physical_ranges {
+            dev_tree.insert(
+                BtrfsKey {
+                    offset: range.start,
+                    ..plan.dev_extent_key
+                },
+                &dev_extent_value,
+            )?;
+        }
+        extent_tree.insert(plan.block_group_key, &plan.block_group.to_bytes())?;
+        chunk_tree.update(&dev_item_key, &dev_item_value)?;
+        if plan.needs_sys_chunk_array {
+            let sb = superblock.ok_or(BtrfsMutationError::BrokenInvariant(
+                "system chunk requires a superblock",
+            ))?;
+            sb.append_sys_chunk_entry(&plan.chunk).map_err(|_| {
+                BtrfsMutationError::BrokenInvariant("system chunk array append failed")
+            })?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        extent_tree.rollback_to(extent_checkpoint);
+        dev_tree.rollback_to(dev_checkpoint);
+        chunk_tree.rollback_to(chunk_checkpoint);
+        return Err(error);
     }
-    alloc
-        .extent_tree_mut()
-        .insert(plan.block_group_key, &plan.block_group.to_bytes())?;
+    extent_tree.release_checkpoint();
+    dev_tree.release_checkpoint();
+    chunk_tree.release_checkpoint();
     alloc.add_block_group(plan.chunk.key.offset, plan.block_group);
-    chunk_tree.update(&dev_item_key, &dev_item_value)?;
-
-    if plan.needs_sys_chunk_array {
-        let sb = superblock.ok_or(BtrfsMutationError::BrokenInvariant(
-            "superblock vanished between the capacity check and the append",
-        ))?;
-        sb.append_sys_chunk_entry(&plan.chunk).map_err(|_| {
-            BtrfsMutationError::BrokenInvariant(
-                "sys_chunk_array append failed after its capacity was checked",
-            )
-        })?;
-    }
     Ok(())
 }
 
@@ -21817,6 +21850,71 @@ mod tests {
             after_system,
             "a metadata chunk must not consume the superblock array"
         );
+    }
+
+    #[test]
+    fn chunk_growth_late_failure_rolls_back_and_allows_retry() {
+        const MIB: u64 = 1024 * 1024;
+        let (mut chunk_tree, failures) = cow_tree_with_shared_allocator_max(8);
+        let mut dev_tree = InMemoryCowBtrfsTree::new(8).expect("device tree");
+        let mut alloc = BtrfsExtentAllocator::new(7).expect("allocator");
+
+        let outer_chunk = chunk_tree.checkpoint();
+        let outer_dev = dev_tree.checkpoint();
+        let outer_alloc = alloc.snapshot();
+        seed_dev_item(&mut chunk_tree, 1, 512 * MIB, 64 * MIB);
+        let device_before = tree_items(&chunk_tree);
+        let roots_before = [
+            chunk_tree.root_block(),
+            dev_tree.root_block(),
+            alloc.extent_tree().root_block(),
+        ];
+        let plan = plan_chunk_allocation(&chunk_request(
+            ChunkKind::Data,
+            128 * MIB,
+            96 * MIB,
+            32 * MIB,
+        ))
+        .expect("plan");
+
+        // Admit the CHUNK_ITEM insert. Fail the final DEV_ITEM update after
+        // the DEV_EXTENT and BLOCK_GROUP_ITEM have both been inserted.
+        set_allocator_remaining_successes(&failures, Some(1));
+        assert_eq!(
+            apply_chunk_allocation(&plan, &mut chunk_tree, &mut dev_tree, &mut alloc, None),
+            Err(BtrfsMutationError::BrokenInvariant(
+                "injected allocation failure"
+            ))
+        );
+        assert_eq!(tree_items(&chunk_tree), device_before);
+        assert!(tree_items(&dev_tree).is_empty());
+        assert!(tree_items(alloc.extent_tree()).is_empty());
+        assert!(alloc.block_group(plan.chunk.key.offset).is_none());
+        assert_eq!(
+            [
+                chunk_tree.root_block(),
+                dev_tree.root_block(),
+                alloc.extent_tree().root_block(),
+            ],
+            roots_before
+        );
+
+        set_allocator_remaining_successes(&failures, None);
+        apply_chunk_allocation(&plan, &mut chunk_tree, &mut dev_tree, &mut alloc, None)
+            .expect("retry the same plan");
+        assert!(alloc.block_group(plan.chunk.key.offset).is_some());
+        assert!(dev_tree.get(&plan.dev_extent_key).is_some());
+        assert!(chunk_tree.get(&plan.chunk.key).is_some());
+
+        // Both the failed attempt and the successful retry occurred inside
+        // the caller's transaction. Its original rollback still undoes all work.
+        chunk_tree.rollback_to(outer_chunk);
+        dev_tree.rollback_to(outer_dev);
+        alloc.restore(outer_alloc);
+        assert!(tree_items(&chunk_tree).is_empty());
+        assert!(tree_items(&dev_tree).is_empty());
+        assert!(tree_items(alloc.extent_tree()).is_empty());
+        assert!(alloc.block_group(plan.chunk.key.offset).is_none());
     }
 
     /// bd-a136s. The duplicate-KEY checks would pass for a chunk that starts at a
