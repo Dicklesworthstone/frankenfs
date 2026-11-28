@@ -288,7 +288,7 @@ fn read_label(
     Ok(selected)
 }
 
-pub(super) fn extract(specs: &mut [StorageSetMemberSpec]) -> Result<Option<ExtractedNativeSet>> {
+pub fn extract(specs: &mut [StorageSetMemberSpec]) -> Result<Option<ExtractedNativeSet>> {
     let mut files = Vec::new();
     let mut members = Vec::new();
     let mut config = vec![0; LABEL_CONFIG_BYTES];
@@ -349,7 +349,7 @@ pub(super) fn extract(specs: &mut [StorageSetMemberSpec]) -> Result<Option<Extra
             }
         }
     }
-    candidates.sort_by(|(_, a), (_, b)| (b.txg, b.timestamp).cmp(&(a.txg, a.timestamp)));
+    candidates.sort_by_key(|(_, a)| std::cmp::Reverse((a.txg, a.timestamp)));
     for pair in candidates.windows(2) {
         let a = &pair[0].1;
         let b = &pair[1].1;

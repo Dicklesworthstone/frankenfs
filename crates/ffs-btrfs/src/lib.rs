@@ -21910,8 +21910,8 @@ mod tests {
             ))
         );
         assert_eq!(tree_items(&chunk_tree), device_before);
-        assert!(tree_items(&dev_tree).is_empty());
-        assert!(tree_items(alloc.extent_tree()).is_empty());
+        assert_eq!(tree_items(&dev_tree), Vec::new());
+        assert_eq!(tree_items(alloc.extent_tree()), Vec::new());
         assert!(alloc.block_group(plan.chunk.key.offset).is_none());
         assert_eq!(
             [
@@ -21934,9 +21934,9 @@ mod tests {
         chunk_tree.rollback_to(outer_chunk);
         dev_tree.rollback_to(outer_dev);
         alloc.restore(outer_alloc);
-        assert!(tree_items(&chunk_tree).is_empty());
-        assert!(tree_items(&dev_tree).is_empty());
-        assert!(tree_items(alloc.extent_tree()).is_empty());
+        assert_eq!(tree_items(&chunk_tree), Vec::new());
+        assert_eq!(tree_items(&dev_tree), Vec::new());
+        assert_eq!(tree_items(alloc.extent_tree()), Vec::new());
         assert!(alloc.block_group(plan.chunk.key.offset).is_none());
     }
 

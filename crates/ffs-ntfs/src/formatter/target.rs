@@ -11,7 +11,7 @@ use ffs_types::ByteOffset;
 
 use crate::reader::checkpoint;
 
-pub(crate) struct ImageOutput {
+pub struct ImageOutput {
     file: File,
     directory: File,
     path: PathBuf,
@@ -21,7 +21,7 @@ pub(crate) struct ImageOutput {
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
@@ -36,13 +36,13 @@ fn changed() -> FfsError {
 }
 
 // Detect changes by uncooperative writers while validation and publication use this file.
-pub(crate) struct ImageObservation<'a> {
+pub struct ImageObservation<'a> {
     output: &'a ImageOutput,
     metadata: Metadata,
 }
 
 impl ImageObservation<'_> {
-    pub(crate) fn verify(&self) -> Result<()> {
+    pub fn verify(&self) -> Result<()> {
         let current = self.output.observe()?.metadata;
         let previous = &self.metadata;
         if current.mtime() != previous.mtime()
@@ -60,7 +60,7 @@ impl ImageObservation<'_> {
 }
 
 impl ImageOutput {
-    pub(crate) fn open(path: &Path, len: u64, existing: Option<&Metadata>) -> Result<Self> {
+    pub fn open(path: &Path, len: u64, existing: Option<&Metadata>) -> Result<Self> {
         if existing.is_some_and(|meta| !meta.is_file()) {
             return Err(FfsError::UnsupportedFeature(
                 "NTFS output must be a regular offline image file".into(),
@@ -112,7 +112,7 @@ impl ImageOutput {
         Ok(())
     }
 
-    pub(crate) fn observe(&self) -> Result<ImageObservation<'_>> {
+    pub fn observe(&self) -> Result<ImageObservation<'_>> {
         self.verify_name()?;
         let metadata = self.file.metadata()?;
         if metadata.len() != self.len {
@@ -127,7 +127,7 @@ impl ImageOutput {
         })
     }
 
-    pub(crate) fn sync_directory(&self) -> Result<()> {
+    pub fn sync_directory(&self) -> Result<()> {
         self.verify_name()?;
         self.directory.sync_all()?;
         Ok(())
