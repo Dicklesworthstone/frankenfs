@@ -3992,7 +3992,7 @@ fn usn_stream_mutations_report_named_data_and_namespace_changes() {
                     .into_result()
                     .unwrap();
             }
-            10 => {
+            10 | 16 => {
                 engine
                     .create_stream_at(&cx, file, &utf16("empty"), &[], timestamp)
                     .into_result()
@@ -4004,7 +4004,7 @@ fn usn_stream_mutations_report_named_data_and_namespace_changes() {
                     .into_result()
                     .unwrap();
             }
-            12 => {
+            12 | 18 => {
                 engine
                     .unlink_stream_at(&cx, file, &utf16("empty"), timestamp)
                     .into_result()
@@ -4028,21 +4028,9 @@ fn usn_stream_mutations_report_named_data_and_namespace_changes() {
                     .into_result()
                     .unwrap();
             }
-            16 => {
-                engine
-                    .create_stream_at(&cx, file, &utf16("empty"), &[], timestamp)
-                    .into_result()
-                    .unwrap();
-            }
             17 => {
                 engine
                     .replace_stream_at(&cx, file, &utf16("empty"), &[], timestamp)
-                    .into_result()
-                    .unwrap();
-            }
-            18 => {
-                engine
-                    .unlink_stream_at(&cx, file, &utf16("empty"), timestamp)
                     .into_result()
                     .unwrap();
             }
