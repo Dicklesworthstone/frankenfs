@@ -803,6 +803,19 @@ pub enum NativeCommitBinding {
     },
 }
 
+impl From<&ffs_ondisk::BtrfsSuperblock> for NativeCommitBinding {
+    fn from(sb: &ffs_ondisk::BtrfsSuperblock) -> Self {
+        Self::Btrfs {
+            fsid: sb.fsid,
+            generation: sb.generation,
+            root_bytenr: sb.root,
+            chunk_root_bytenr: sb.chunk_root,
+            log_root: sb.log_root,
+            num_devices: sb.num_devices,
+        }
+    }
+}
+
 impl NativeCommitBinding {
     /// Concise deterministic summary string for audit ledgers and operator status.
     #[must_use]

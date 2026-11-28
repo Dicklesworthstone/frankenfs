@@ -475,9 +475,10 @@ fn extract_btrfs_native_binding(
     const BTRFS_SB_DEV_ITEM_OFFSET: usize = 0xC9;
     let mut region = vec![0_u8; BTRFS_SUPER_INFO_SIZE];
     let sb_offset = u64::try_from(BTRFS_SUPER_INFO_OFFSET).unwrap_or(65_536);
-    let mut primary_sb: Option<BtrfsSuperblock> = None;
-    let mut seen_dev_uuids: BTreeSet<[u8; 16]> = BTreeSet::new();
-    let mut pending_dev_uuids: Vec<(usize, [u8; 16])> = Vec::new();
+    let mut binding: Option<NativeCommitBinding> = None;
+    let mut seen_devids = BTreeSet::new();
+    let mut seen_uuids = BTreeSet::new();
+    let mut member_uuids = Vec::with_capacity(specs.len());
 
     for (idx, spec) in specs.iter().enumerate() {
         if spec.role != MemberRole::Data {
@@ -485,68 +486,66 @@ fn extract_btrfs_native_binding(
                 "Btrfs storage set does not support non-data member role at index {idx}"
             )));
         }
-        if read_spec_range(spec, sb_offset, &mut region).is_err() {
-            if primary_sb.is_some() {
-                return Err(FfsError::Format(format!(
-                    "Btrfs member {idx} superblock slice is unreadable or truncated"
-                )));
+        // A single unrecognized image may use raw protection. For an explicitly
+        // requested multi-device filesystem, every member must be identifiable.
+        if let Err(err) = read_spec_range(spec, sb_offset, &mut region) {
+            if specs.len() == 1 {
+                return Ok(None);
             }
-            return Ok(None);
+            return Err(err);
         }
-        if ffs_ondisk::btrfs::verify_superblock_checksum(&region).is_err() {
-            if primary_sb.is_some() {
-                return Err(FfsError::Format(format!(
-                    "Btrfs member {idx} failed superblock checksum verification"
-                )));
+        if let Err(err) = ffs_ondisk::btrfs::verify_superblock_checksum(&region) {
+            if specs.len() == 1 {
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        let Ok(sb) = BtrfsSuperblock::parse_superblock_region(&region) else {
-            if primary_sb.is_some() {
-                return Err(FfsError::Format(format!(
-                    "Btrfs member {idx} failed superblock parsing"
-                )));
-            }
-            return Ok(None);
-        };
-        if let Some(first) = &primary_sb {
-            if first.fsid != sb.fsid {
-                return Err(FfsError::Format(format!(
-                    "Btrfs member {idx} belongs to a different fsid than member 0"
-                )));
-            }
-        } else {
-            primary_sb = Some(sb);
-        }
-        let dev_uuid = region
-            .get(
-                BTRFS_SB_DEV_ITEM_OFFSET
-                    ..BTRFS_SB_DEV_ITEM_OFFSET + ffs_ondisk::btrfs::BTRFS_DEV_ITEM_SIZE,
-            )
-            .and_then(|slice| ffs_ondisk::btrfs::parse_dev_item(slice).ok())
-            .map_or([0_u8; 16], |item| item.uuid);
-        if dev_uuid != [0_u8; 16] && !seen_dev_uuids.insert(dev_uuid) {
             return Err(FfsError::Format(format!(
-                "duplicate Btrfs device UUID in storage set at member {idx}"
+                "Btrfs member {idx} failed superblock checksum verification: {err}"
             )));
         }
-        pending_dev_uuids.push((idx, dev_uuid));
+        let sb = match BtrfsSuperblock::parse_superblock_region(&region) {
+            Ok(sb) => sb,
+            Err(_) if specs.len() == 1 => return Ok(None),
+            Err(err) => {
+                return Err(FfsError::Format(format!(
+                    "Btrfs member {idx} failed superblock parsing: {err}"
+                )));
+            }
+        };
+        if u64::try_from(specs.len()).ok() != Some(sb.num_devices) {
+            return Err(FfsError::Format(format!(
+                "Btrfs member {idx} declares {} devices for a set of {}",
+                sb.num_devices,
+                specs.len()
+            )));
+        }
+        let candidate = NativeCommitBinding::from(&sb);
+        if binding.as_ref().is_some_and(|first| first != &candidate) {
+            return Err(FfsError::Format(format!(
+                "Btrfs member {idx} disagrees with member 0's native commit binding"
+            )));
+        }
+        binding = Some(candidate);
+        let item = ffs_ondisk::btrfs::parse_dev_item(&region[BTRFS_SB_DEV_ITEM_OFFSET..])
+            .map_err(|err| FfsError::Format(format!("Btrfs member {idx} device item: {err}")))?;
+        if !seen_devids.insert(item.devid) {
+            return Err(FfsError::Format(format!(
+                "duplicate Btrfs device ID {} in storage set",
+                item.devid
+            )));
+        }
+        if item.uuid == [0; 16] || !seen_uuids.insert(item.uuid) {
+            return Err(FfsError::Format(format!(
+                "missing or duplicate Btrfs device UUID at member {idx}"
+            )));
+        }
+        member_uuids.push(item.uuid);
     }
-
-    let Some(sb) = primary_sb else {
+    let Some(binding) = binding else {
         return Ok(None);
     };
-    let data_count = pending_dev_uuids.len();
-    if sb.num_devices > 0 && u64::try_from(data_count).unwrap_or(0) != sb.num_devices {
-        return Err(FfsError::Format(format!(
-            "Btrfs superblock declares {} device(s), but storage set supplied {data_count}",
-            sb.num_devices
-        )));
-    }
-    for (idx, dev_uuid) in pending_dev_uuids {
-        if dev_uuid != [0_u8; 16] {
-            specs[idx].native_member_id = dev_uuid;
-        }
+    let data_count = specs.len();
+    for (spec, uuid) in specs.iter_mut().zip(member_uuids) {
+        spec.native_member_id = uuid;
     }
     let topology_hint = if data_count > 1 {
         Some(StorageSetTopology::BtrfsDevices {
@@ -556,14 +555,7 @@ fn extract_btrfs_native_binding(
         None
     };
     Ok(Some(ExtractedNativeSet {
-        binding: NativeCommitBinding::Btrfs {
-            fsid: sb.fsid,
-            generation: sb.generation,
-            root_bytenr: sb.root,
-            chunk_root_bytenr: sb.chunk_root,
-            log_root: sb.log_root,
-            num_devices: sb.num_devices,
-        },
+        binding,
         topology_hint,
     }))
 }
@@ -1441,6 +1433,42 @@ mod tests {
             },
         ];
         assert!(extract_native_binding_for_set("btrfs", &mut log_role_specs).is_err());
+
+        // Even with a valid checksum and fsid, a stale or ambiguous final
+        // member cannot establish a shared recovery point.
+        let image = dir.path().join("btrfs_dev2.img");
+        let original = std::fs::read(&image).unwrap();
+        let mut candidates = good_specs;
+        for (offset, value) in [
+            (0x48, 6_u64), // older generation
+            (0x50, 0x0030_0000), // divergent tree root
+            (0x58, 0x0040_0000), // divergent chunk root
+            (0x60, 0x0050_0000), // outstanding tree log
+            (0x88, 1), // divergent device count
+            (0xC9, 1), // same devid, different device UUID
+            (0xC9, 0), // unparseable device item
+        ] {
+            let mut bytes = original.clone();
+            let sb = &mut bytes[BTRFS_SUPER_INFO_OFFSET..];
+            sb[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            let checksum = ffs_ondisk::btrfs::btrfs_csum(
+                ffs_types::BTRFS_CSUM_TYPE_CRC32C,
+                &sb[0x20..BTRFS_SUPER_INFO_SIZE],
+            )
+            .unwrap();
+            sb[..32].copy_from_slice(&checksum);
+            std::fs::write(&image, bytes).unwrap();
+            for spec in &mut candidates {
+                spec.native_member_id = [0; 16];
+            }
+            assert!(
+                extract_native_binding_for_set("btrfs", &mut candidates).is_err(),
+                "accepted inconsistent member at {offset:#x}"
+            );
+            assert!(candidates.iter().all(|s| s.native_member_id == [0; 16]));
+        }
+        mixed_csum_specs.swap(0, 1);
+        assert!(extract_native_binding_for_set("btrfs", &mut mixed_csum_specs).is_err());
     }
 
     #[test]
