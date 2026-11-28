@@ -590,7 +590,13 @@ impl RemovalReferences {
 companion_bin_tests! {
 #[cfg(test)]
 mod tests {
+    use super::super::{put_dnode_in_table, write_mos_config_nvlist};
     use super::*;
+    use crate::{
+        ZfsCreateVdevKind, ZfsCreateVdevSpec, ZfsPoolCreateSpec, ZfsTxOutcome,
+        create_pool_on_devices,
+    };
+    use ffs_block::ByteDevice;
     use ffs_types::ByteOffset;
     use std::sync::{
         Arc, Mutex,
