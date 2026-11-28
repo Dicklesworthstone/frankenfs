@@ -56,6 +56,7 @@ impl Pool {
             expanded_raidz: None,
             indirect_maps: None,
             topology: None,
+            imported_configuration: None,
         };
         let first = pool.members[0].label(cx, 0)?;
         let pool_guid = integer(&first.config, "pool_guid")?;

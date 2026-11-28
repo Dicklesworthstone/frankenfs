@@ -24,7 +24,8 @@ use ffs_block::ByteDevice;
 use ffs_error::{FfsError, Result};
 use ffs_ondisk::zfs::{
     BlockPointer, DATA_OFFSET, Endian, LABEL_CONFIG_BYTES, LABEL_CONFIG_OFFSET,
-    UBERBLOCK_RING_BYTES, UBERBLOCK_RING_OFFSET, Uberblock, UberblockMmpInfo, stamp_label_checksum,
+    UBERBLOCK_RING_BYTES, UBERBLOCK_RING_OFFSET, Uberblock, UberblockMmpInfo, label_offsets,
+    stamp_label_checksum,
 };
 use ffs_ondisk::zfs_dmu::ObjectSet;
 use ffs_ondisk::zfs_zpl::Timestamp;

@@ -473,13 +473,13 @@ fn zero_allocated_range(
         bytes[..old.len()].copy_from_slice(old);
         bytes[range.start as usize..range.end as usize].fill(0);
     } else {
-        if range.start % cb != 0 && first * cb < initialized {
+        if !range.start.is_multiple_of(cb) && first * cb < initialized {
             let prefix = read_editable_stream_prefix(engine, cx, stream, first * cb, cb as usize)?;
             let keep = (range.start % cb) as usize;
             let at = (first * cb - byte_start) as usize;
             bytes[at..at + keep].copy_from_slice(&prefix[..keep]);
         }
-        if range.end % cb != 0 && range.end < initialized {
+        if !range.end.is_multiple_of(cb) && range.end < initialized {
             let last = range.end / cb;
             let suffix = read_editable_stream_prefix(engine, cx, stream, last * cb, cb as usize)?;
             let from = (range.end % cb) as usize;

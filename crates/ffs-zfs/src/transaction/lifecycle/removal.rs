@@ -189,8 +189,9 @@ impl EmptyRemovalPlan {
                 ..crate::reader::dmu::allocation::AllocationLimits::default()
             },
         )?;
+        let expected_txg = engine.committed_txg;
         if allocation.pool_guid != topology.pool_guid
-            || allocation.txg != engine.committed_txg
+            || allocation.txg != expected_txg
             || allocation.vdevs.len() != topology.top_vdevs.len()
         {
             return Err(corrupt(
