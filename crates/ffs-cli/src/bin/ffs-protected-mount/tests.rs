@@ -5349,4 +5349,161 @@ mod bd_tqrnc {
             .expect_err("mismatched Btrfs dev_item UUID must fail closed");
         assert!(err.to_string().contains("dev_item UUID disagrees"));
     }
+
+    #[test]
+    fn bd_tqrnc_zfs_complete_membership_and_label_coherence_fail_closed() {
+        use ffs_ondisk::zfs::nvlist::{NvList, Value};
+        use ffs_ondisk::zfs::{
+            Endian, LABEL_CONFIG_BYTES, LABEL_CONFIG_OFFSET, label_offsets, stamp_label_checksum,
+        };
+
+        let make_list = |fields: Vec<(&str, Value)>| NvList {
+            fields: fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        };
+        let make_label =
+            |pool: u64, top_id: u64, top_guid: u64, guids: &[u64], leaf: u64, count: u64| {
+                let mut tree = make_list(vec![
+                    ("id", Value::Unsigned(top_id)),
+                    ("guid", Value::Unsigned(top_guid)),
+                    ("ashift", Value::Unsigned(12)),
+                    ("asize", Value::Unsigned(4 * 1024 * 1024)),
+                    (
+                        "type",
+                        Value::String(if guids.len() == 1 { "file" } else { "mirror" }.into()),
+                    ),
+                ]);
+                if guids.len() > 1 {
+                    let children = guids
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &g)| {
+                            make_list(vec![
+                                ("id", Value::Unsigned(idx as u64)),
+                                ("guid", Value::Unsigned(g)),
+                                ("type", Value::String("file".into())),
+                            ])
+                        })
+                        .collect();
+                    tree.fields
+                        .insert("children".into(), Value::Lists(children));
+                }
+                make_list(vec![
+                    ("pool_guid", Value::Unsigned(pool)),
+                    ("version", Value::Unsigned(5000)),
+                    ("txg", Value::Unsigned(8)),
+                    ("vdev_children", Value::Unsigned(count)),
+                    ("guid", Value::Unsigned(leaf)),
+                    ("top_guid", Value::Unsigned(top_guid)),
+                    ("vdev_tree", Value::List(tree)),
+                ])
+            };
+
+        let left = make_label(7, 0, 11, &[21, 22], 21, 2);
+        let right = make_label(7, 0, 11, &[21, 22], 22, 2);
+        let disk = make_label(7, 1, 31, &[31], 31, 2);
+        let foreign = make_label(99, 0, 11, &[21, 22], 22, 2);
+
+        // Complete striped-mirror set passes with exact pool+vdev+leaf guid_sum.
+        let verified = verify_complete_zfs_member_labels(&[&disk, &left, &right])
+            .expect("complete striped-mirror must pass");
+        assert_eq!(verified.pool_guid, 7);
+        assert_eq!(verified.guid_sum, 7 + 11 + 21 + 22 + 31);
+        assert_eq!(verified.member_guids, vec![31, 21, 22]);
+
+        // Degraded striped-mirror missing mirror leaf 22 (disk supplied first so member 0 has 1 child)
+        // previously bypassed member-0-only checks; must now fail closed!
+        assert!(
+            verify_complete_zfs_member_labels(&[&disk, &left]).is_err(),
+            "degraded striped-mirror missing mirror leaf must fail closed"
+        );
+        assert!(
+            verify_complete_zfs_member_labels(&[&disk, &left, &left]).is_err(),
+            "duplicate leaf GUID must fail closed"
+        );
+        assert!(
+            verify_complete_zfs_member_labels(&[&disk, &left, &foreign]).is_err(),
+            "cross-pool member must fail closed"
+        );
+
+        // Split-brain checksum-valid label copies on one leaf must fail closed in first_valid_zfs_label.
+        let cx = Cx::for_testing();
+        let dir = TempDir::new().unwrap();
+        let (mut raw_members, _pool_guid) = build_clean_writable_zfs_pool(1);
+        let offsets = label_offsets(raw_members[0].len() as u64).unwrap();
+        let l0_off = (offsets[0] + LABEL_CONFIG_OFFSET) as usize;
+        let l1_off = (offsets[1] + LABEL_CONFIG_OFFSET) as usize;
+        let mut cfg1 = NvList::parse(&raw_members[0][l0_off..l0_off + LABEL_CONFIG_BYTES - 40])
+            .expect("parse valid label 0 nvlist");
+        let old_txg = cfg1.unsigned("txg").unwrap_or(1);
+        cfg1.fields
+            .insert("txg".into(), Value::Unsigned(old_txg + 1));
+        let encoded = cfg1.encode_xdr().unwrap();
+        let mut label_buf = vec![0_u8; LABEL_CONFIG_BYTES];
+        label_buf[..encoded.len()].copy_from_slice(&encoded);
+        stamp_label_checksum(
+            &mut label_buf,
+            offsets[1] + LABEL_CONFIG_OFFSET,
+            Endian::Little,
+        )
+        .unwrap();
+        raw_members[0][l1_off..l1_off + LABEL_CONFIG_BYTES].copy_from_slice(&label_buf);
+        let split_img = dir.path().join("zfs_split_labels.img");
+        std::fs::write(&split_img, &raw_members[0]).unwrap();
+        let split_leaf = zfs::reader::Leaf::open(&cx, &split_img, 0, None).unwrap();
+        let err = first_valid_zfs_label(&cx, &split_leaf)
+            .expect_err("disagreeing checksum-valid ZFS label copies must fail closed");
+        assert!(err.to_string().contains("label copies disagree"));
+
+        // Tampered ZFS guid_sum/ashift/asize and NTFS mirror_cluster/index_bytes/checkpoint_lsn fail closed.
+        let zfs_good = NativeCommitBinding::Zfs {
+            pool_guid: 7,
+            top_guid: 11,
+            member_guids: vec![21, 22],
+            guid_sum: 7 + 11 + 21 + 22,
+            version: 5000,
+            ashift: 12,
+            asize: 4 * 1024 * 1024,
+            label_txg: 8,
+            committed_txg: 10,
+            published_slot: 1,
+            root_bp_blake3: [0xCC; 32],
+            generation: 10,
+            operation_digest: [0; 32],
+        };
+        let mut zfs_bad_sum = zfs_good.clone();
+        if let NativeCommitBinding::Zfs { guid_sum, .. } = &mut zfs_bad_sum {
+            *guid_sum += 1;
+        }
+        assert!(verify_manifest_native_binding("zfs", &zfs_good, "zfs", &zfs_bad_sum).is_err());
+
+        let ntfs_good = NativeCommitBinding::Ntfs {
+            volume_serial: 0x1122_3344_5566_7788,
+            volume_bytes: 2 * 1024 * 1024,
+            cluster_bytes: 4096,
+            record_bytes: 1024,
+            index_bytes: 4096,
+            mft_cluster: 4,
+            mirror_cluster: 16,
+            boot_blake3: [0xAA; 32],
+            transaction_id: 0,
+            commit_lsn: 42,
+            checkpoint_lsn: Some(40),
+            generation: 42,
+            operation_digest: [0; 32],
+        };
+        let mut ntfs_bad_mirror = ntfs_good.clone();
+        if let NativeCommitBinding::Ntfs { mirror_cluster, .. } = &mut ntfs_bad_mirror {
+            *mirror_cluster = 32;
+        }
+        assert!(
+            verify_manifest_native_binding("ntfs", &ntfs_good, "ntfs", &ntfs_bad_mirror).is_err()
+        );
+        let mut ntfs_bad_ckpt = ntfs_good.clone();
+        if let NativeCommitBinding::Ntfs { checkpoint_lsn, .. } = &mut ntfs_bad_ckpt {
+            *checkpoint_lsn = Some(41);
+        }
+        assert!(
+            verify_manifest_native_binding("ntfs", &ntfs_good, "ntfs", &ntfs_bad_ckpt).is_err()
+        );
+    }
 }

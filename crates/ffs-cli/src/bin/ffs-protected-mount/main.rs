@@ -502,18 +502,270 @@ fn first_valid_zfs_label(
     cx: &Cx,
     leaf: &zfs::reader::Leaf,
 ) -> ffs_error::Result<zfs::reader::Label> {
+    let mut selected: Option<zfs::reader::Label> = None;
     let mut last_err = None;
     for idx in 0..4 {
         match leaf.label(cx, idx) {
-            Ok(label) => return Ok(label),
+            Ok(label) => {
+                if let Some(existing) = &selected
+                    && existing.config != label.config
+                {
+                    return Err(FfsError::Corruption {
+                        block: 0,
+                        detail: "ZFS vdev label copies disagree; reconcile offline before protected mount"
+                            .into(),
+                    });
+                }
+                if selected.is_none() {
+                    selected = Some(label);
+                }
+            }
             Err(FfsError::Cancelled) => return Err(FfsError::Cancelled),
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| FfsError::Corruption {
-        block: 0,
-        detail: "no valid ZFS vdev label in copies 0..4".into(),
-    }))
+    selected.ok_or_else(|| {
+        last_err.unwrap_or_else(|| FfsError::Corruption {
+            block: 0,
+            detail: "no valid ZFS vdev label in copies 0..4".into(),
+        })
+    })
+}
+
+fn zfs_normal_vdev(tree: &ffs_ondisk::zfs::nvlist::NvList) -> bool {
+    use ffs_ondisk::zfs::nvlist::Value;
+    [
+        "is_log",
+        "is_spare",
+        "not_present",
+        "offline",
+        "faulted",
+        "removed",
+        "removing",
+        "degraded",
+        "unspare",
+        "is_hole",
+        "resilver_txg",
+        "rebuild_txg",
+        "resilver_defer",
+    ]
+    .iter()
+    .all(|&key| matches!(tree.fields.get(key), None | Some(Value::Unsigned(0))))
+        && !tree.fields.contains_key("allocation_bias")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ZfsTopVdev {
+    id: u64,
+    guid: u64,
+    kind: String,
+    ashift: u8,
+    asize: u64,
+    children: Vec<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedZfsMemberLabel {
+    pool_guid: u64,
+    leaf_guid: u64,
+    version: u64,
+    label_txg: u64,
+    vdev_children: u64,
+    top: ZfsTopVdev,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedZfsMembers {
+    pool_guid: u64,
+    top_guid: u64,
+    member_guids: Vec<u64>,
+    guid_sum: u64,
+    version: u64,
+    ashift: u8,
+    asize: u64,
+    label_txg: u64,
+}
+
+fn parse_zfs_member_label(
+    config: &ffs_ondisk::zfs::nvlist::NvList,
+) -> ffs_error::Result<ParsedZfsMemberLabel> {
+    use ffs_ondisk::zfs::nvlist::Value;
+
+    let format_err = |detail: &str| FfsError::Format(format!("protected ZFS: {detail}"));
+    let req_u64 = |list: &ffs_ondisk::zfs::nvlist::NvList, key: &str| -> ffs_error::Result<u64> {
+        list.unsigned(key)
+            .ok_or_else(|| format_err(&format!("missing native {key}")))
+    };
+    let req_guid = |list: &ffs_ondisk::zfs::nvlist::NvList, key: &str| -> ffs_error::Result<u64> {
+        let value = req_u64(list, key)?;
+        if value == 0 {
+            return Err(format_err(&format!("zero native {key}")));
+        }
+        Ok(value)
+    };
+
+    let pool_guid = req_guid(config, "pool_guid")?;
+    let leaf_guid = req_guid(config, "guid")?;
+    let top_guid = req_guid(config, "top_guid")?;
+    let version = req_u64(config, "version")?;
+    let label_txg = req_u64(config, "txg")?;
+    let vdev_children = req_u64(config, "vdev_children")?;
+    if label_txg == 0
+        || vdev_children == 0
+        || (!(1..=28).contains(&version) && version != 5000)
+        || config.fields.contains_key("hole_array")
+    {
+        return Err(format_err(
+            "uninitialized or unsupported pool configuration",
+        ));
+    }
+    let tree = config
+        .list("vdev_tree")
+        .ok_or_else(|| format_err("missing vdev_tree"))?;
+    if !zfs_normal_vdev(tree) {
+        return Err(FfsError::UnsupportedFeature(
+            "separate log, spare, or degraded ZFS vdev is outside the protected ZFS profile".into(),
+        ));
+    }
+    if req_guid(tree, "guid")? != top_guid {
+        return Err(format_err("top GUID disagrees with vdev_tree"));
+    }
+    let top_id = req_u64(tree, "id")?;
+    if top_id >= vdev_children {
+        return Err(format_err("top-level vdev id exceeds vdev_children"));
+    }
+    let kind = tree
+        .text("type")
+        .ok_or_else(|| format_err("missing vdev type"))?;
+    let children = match (kind, tree.fields.get("children")) {
+        ("disk" | "file", None) if leaf_guid == top_guid => vec![leaf_guid],
+        ("mirror" | "raidz" | "draid", Some(Value::Lists(items))) if items.len() >= 2 => {
+            let mut child_guids = Vec::with_capacity(items.len());
+            for (index, child) in items.iter().enumerate() {
+                if !zfs_normal_vdev(child)
+                    || !matches!(child.text("type"), Some("disk" | "file"))
+                    || child.fields.contains_key("children")
+                    || usize::try_from(req_u64(child, "id")?).ok() != Some(index)
+                {
+                    return Err(format_err("invalid physical child vdev type or slot"));
+                }
+                child_guids.push(req_guid(child, "guid")?);
+            }
+            if !child_guids.contains(&leaf_guid) {
+                return Err(format_err("member GUID is absent from its vdev_tree"));
+            }
+            child_guids
+        }
+        _ => {
+            return Err(format_err("unsupported or inconsistent physical vdev_tree"));
+        }
+    };
+    let ashift =
+        u8::try_from(req_u64(tree, "ashift")?).map_err(|_| format_err("invalid ashift"))?;
+    ffs_ondisk::zfs::uberblock_bytes(ashift).map_err(|err| format_err(&err.to_string()))?;
+    let asize = req_u64(tree, "asize")?;
+    if asize == 0 || !asize.is_multiple_of(1_u64 << ashift) {
+        return Err(format_err("invalid top-level allocation size"));
+    }
+    Ok(ParsedZfsMemberLabel {
+        pool_guid,
+        leaf_guid,
+        version,
+        label_txg,
+        vdev_children,
+        top: ZfsTopVdev {
+            id: top_id,
+            guid: top_guid,
+            kind: kind.to_owned(),
+            ashift,
+            asize,
+            children,
+        },
+    })
+}
+
+fn verify_complete_zfs_member_labels(
+    configs: &[&ffs_ondisk::zfs::nvlist::NvList],
+) -> ffs_error::Result<VerifiedZfsMembers> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let format_err = |detail: &str| FfsError::Format(format!("protected ZFS: {detail}"));
+    let parsed: Vec<ParsedZfsMemberLabel> = configs
+        .iter()
+        .map(|cfg| parse_zfs_member_label(cfg))
+        .collect::<ffs_error::Result<_>>()?;
+    let first = parsed
+        .first()
+        .ok_or_else(|| format_err("empty ZFS storage set"))?;
+
+    let mut max_label_txg = first.label_txg;
+    let mut member_guids = Vec::with_capacity(parsed.len());
+    let mut supplied = BTreeSet::new();
+    let mut tops: BTreeMap<u64, &ZfsTopVdev> = BTreeMap::new();
+
+    for member in &parsed {
+        if member.pool_guid != first.pool_guid
+            || member.version != first.version
+            || member.vdev_children != first.vdev_children
+        {
+            return Err(format_err(
+                "ZFS members disagree on pool GUID, version, or vdev_children",
+            ));
+        }
+        if !supplied.insert(member.leaf_guid) {
+            return Err(format_err(
+                "duplicate ZFS physical leaf GUID in storage set",
+            ));
+        }
+        if let Some(prev) = tops.insert(member.top.id, &member.top)
+            && *prev != member.top
+        {
+            return Err(format_err(
+                "ZFS labels disagree on their shared top-level vdev",
+            ));
+        }
+        max_label_txg = max_label_txg.max(member.label_txg);
+        member_guids.push(member.leaf_guid);
+    }
+
+    if usize::try_from(first.vdev_children).ok() != Some(tops.len()) {
+        return Err(FfsError::UnsupportedFeature(
+            "multi-member ZFS pool requires a complete storage-set manifest (--manifest + --member) covering every top-level vdev"
+                .into(),
+        ));
+    }
+    let mut identities = BTreeSet::from([first.pool_guid]);
+    let mut expected_leaves = BTreeSet::new();
+    for top in tops.into_values() {
+        if !identities.insert(top.guid) {
+            return Err(format_err(
+                "top-level GUID aliases another native pool identity",
+            ));
+        }
+        let multi_child = top.children.len() > 1;
+        for &child in &top.children {
+            if !expected_leaves.insert(child) || (multi_child && !identities.insert(child)) {
+                return Err(format_err("duplicate or aliased physical ZFS leaf GUID"));
+            }
+        }
+    }
+    if supplied != expected_leaves {
+        return Err(FfsError::UnsupportedFeature(
+            "multi-member ZFS pool requires a complete storage-set manifest (--manifest + --member) covering every vdev member"
+                .into(),
+        ));
+    }
+    let guid_sum = identities.into_iter().fold(0_u64, u64::wrapping_add);
+    Ok(VerifiedZfsMembers {
+        pool_guid: first.pool_guid,
+        top_guid: first.top.guid,
+        member_guids,
+        guid_sum,
+        version: first.version,
+        ashift: first.top.ashift,
+        asize: first.top.asize,
+        label_txg: max_label_txg,
+    })
 }
 
 fn compute_live_native_binding(
@@ -593,8 +845,7 @@ fn compute_live_native_binding(
         }
         "zfs" => {
             let mut leaves = Vec::with_capacity(storage_set.members().len());
-            let mut member_guids = Vec::with_capacity(storage_set.members().len());
-            let mut first_cfg = None;
+            let mut labels = Vec::with_capacity(storage_set.members().len());
             for m in storage_set.members() {
                 if m.role != MemberRole::Data {
                     return Err(FfsError::UnsupportedFeature(
@@ -604,57 +855,35 @@ fn compute_live_native_binding(
                 }
                 let dev = m.open_bounded_device(false)?;
                 let leaf = zfs::reader::Leaf::from_device(cx, dev, 0, m.length)?;
-                let lbl0 = first_valid_zfs_label(cx, &leaf)?;
-                let m_guid = lbl0.config.unsigned("guid").unwrap_or(0);
-                if first_cfg.is_none() {
-                    let pool_guid = lbl0.config.unsigned("pool_guid").unwrap_or(0);
-                    let top_guid = lbl0.config.unsigned("top_guid").unwrap_or(0);
-                    let version = lbl0.config.unsigned("version").unwrap_or(0);
-                    let label_txg = lbl0.config.unsigned("txg").unwrap_or(0);
-                    let vdev_children = lbl0.config.unsigned("vdev_children").unwrap_or(1);
-                    let required_children = lbl0
-                        .config
-                        .list("vdev_tree")
-                        .and_then(|tree| match tree.fields.get("children") {
-                            Some(ffs_ondisk::zfs::nvlist::Value::Lists(items)) => Some(items.len()),
-                            _ => None,
-                        })
-                        .unwrap_or(1);
-                    if u64::try_from(storage_set.members().len()).unwrap_or(0) < vdev_children
-                        || required_children > storage_set.members().len()
-                    {
-                        return Err(FfsError::UnsupportedFeature(
-                            "multi-member ZFS pool requires a complete storage-set manifest (--manifest + --member) covering every vdev member"
-                                .into(),
-                        ));
-                    }
-                    let (ashift, asize) = lbl0.config.list("vdev_tree").map_or((0, 0), |tree| {
-                        let ashift =
-                            u8::try_from(tree.unsigned("ashift").unwrap_or(0)).unwrap_or(0);
-                        let asize = tree.unsigned("asize").unwrap_or(0);
-                        (ashift, asize)
-                    });
-                    first_cfg = Some((pool_guid, top_guid, version, label_txg, ashift, asize));
-                }
-                member_guids.push(m_guid);
+                let lbl = first_valid_zfs_label(cx, &leaf)?;
+                labels.push(lbl);
                 leaves.push(leaf);
             }
-            let (pool_guid, top_guid, version, label_txg, ashift, asize) =
-                first_cfg.unwrap_or((0, 0, 0, 0, 0, 0));
+            let configs: Vec<_> = labels.iter().map(|lbl| &lbl.config).collect();
+            let verified = verify_complete_zfs_member_labels(&configs)?;
             let pool = zfs::reader::Pool::from_leaves(leaves)?;
             let (_, active_slot, root_block) = pool.import_active(cx, pool_guid_hint)?;
+            if root_block.uberblock.guid_sum != verified.guid_sum {
+                return Err(FfsError::Corruption {
+                    block: 0,
+                    detail: format!(
+                        "ZFS active uberblock guid_sum ({:#x}) disagrees with complete storage set ({:#x})",
+                        root_block.uberblock.guid_sum, verified.guid_sum
+                    ),
+                });
+            }
             let root_bp_blake3 =
                 blake3_digest(format!("{:?}", root_block.uberblock.root).as_bytes());
             let published_slot = u32::try_from(active_slot).unwrap_or(u32::MAX);
             Ok(NativeCommitBinding::Zfs {
-                pool_guid,
-                top_guid,
-                member_guids,
+                pool_guid: verified.pool_guid,
+                top_guid: verified.top_guid,
+                member_guids: verified.member_guids,
                 guid_sum: root_block.uberblock.guid_sum,
-                version,
-                ashift,
-                asize,
-                label_txg,
+                version: verified.version,
+                ashift: verified.ashift,
+                asize: verified.asize,
+                label_txg: verified.label_txg,
                 committed_txg: root_block.uberblock.txg,
                 published_slot,
                 root_bp_blake3,
@@ -772,9 +1001,12 @@ fn verify_manifest_native_binding(
                 volume_bytes: eb,
                 cluster_bytes: ec,
                 record_bytes: er,
+                index_bytes: expected_index_bytes,
                 mft_cluster: em,
+                mirror_cluster: expected_mirror_cluster,
                 boot_blake3: expected_boot_hash,
                 commit_lsn: el,
+                checkpoint_lsn: expected_checkpoint_lsn,
                 ..
             },
             NativeCommitBinding::Ntfs {
@@ -782,9 +1014,12 @@ fn verify_manifest_native_binding(
                 volume_bytes: ab,
                 cluster_bytes: ac,
                 record_bytes: ar,
+                index_bytes: actual_index_bytes,
                 mft_cluster: am,
+                mirror_cluster: actual_mirror_cluster,
                 boot_blake3: actual_boot_hash,
                 commit_lsn: al,
+                checkpoint_lsn: actual_checkpoint_lsn,
                 ..
             },
         ) => {
@@ -792,9 +1027,14 @@ fn verify_manifest_native_binding(
                 || eb != ab
                 || (*ec != 0 && ec != ac)
                 || (*er != 0 && er != ar)
+                || (*expected_index_bytes != 0 && expected_index_bytes != actual_index_bytes)
                 || (*em != 0 && em != am)
+                || (*expected_mirror_cluster != 0
+                    && expected_mirror_cluster != actual_mirror_cluster)
                 || (*expected_boot_hash != [0_u8; 32] && expected_boot_hash != actual_boot_hash)
                 || (*el != 0 && el != al)
+                || (expected_checkpoint_lsn.is_some()
+                    && expected_checkpoint_lsn != actual_checkpoint_lsn)
             {
                 bail!(
                     "storage-set manifest NTFS volume identity, boot digest, or committed LSN disagrees with on-disk volume"
@@ -807,6 +1047,10 @@ fn verify_manifest_native_binding(
                 pool_guid: ep,
                 top_guid: et,
                 member_guids: em,
+                guid_sum: expected_guid_sum,
+                version: expected_version,
+                ashift: expected_ashift,
+                asize: expected_asize,
                 committed_txg: ex,
                 root_bp_blake3: expected_root_digest,
                 ..
@@ -815,6 +1059,10 @@ fn verify_manifest_native_binding(
                 pool_guid: ap,
                 top_guid: at,
                 member_guids: am,
+                guid_sum: actual_guid_sum,
+                version: actual_version,
+                ashift: actual_ashift,
+                asize: actual_asize,
                 committed_txg: ax,
                 root_bp_blake3: actual_root_digest,
                 ..
@@ -823,12 +1071,16 @@ fn verify_manifest_native_binding(
             if ep != ap
                 || et != at
                 || em != am
+                || (*expected_guid_sum != 0 && expected_guid_sum != actual_guid_sum)
+                || (*expected_version != 0 && expected_version != actual_version)
+                || (*expected_ashift != 0 && expected_ashift != actual_ashift)
+                || (*expected_asize != 0 && expected_asize != actual_asize)
                 || ex != ax
                 || (*expected_root_digest != [0_u8; 32]
                     && expected_root_digest != actual_root_digest)
             {
                 bail!(
-                    "storage-set manifest ZFS pool/member GUIDs, root digest, or committed TXG ({ex} vs {ax}) disagrees with on-disk pool"
+                    "storage-set manifest ZFS pool/member GUIDs, topology, root digest, or committed TXG ({ex} vs {ax}) disagrees with on-disk pool"
                 );
             }
             Ok(())
@@ -844,12 +1096,17 @@ fn verify_manifest_member_identities(
     live_binding: &NativeCommitBinding,
 ) -> Result<()> {
     let multi_btrfs = filesystem == "btrfs" && storage_set.members().len() > 1;
+    let multi_zfs = filesystem == "zfs" && storage_set.members().len() > 1;
     let mut devids = std::collections::BTreeSet::new();
     let mut uuids = std::collections::BTreeSet::new();
+    let mut zfs_guids = std::collections::BTreeSet::new();
     for (idx, member) in storage_set.members().iter().enumerate() {
         if member.native_member_id == [0_u8; 16] {
             if multi_btrfs {
                 bail!("protected btrfs member {idx} has no bound device UUID");
+            }
+            if multi_zfs {
+                bail!("protected ZFS member {idx} has no bound physical leaf GUID");
             }
             continue;
         }
@@ -860,6 +1117,9 @@ fn verify_manifest_member_identities(
                         "storage-set manifest member {idx} is missing from live ZFS member GUID list"
                     );
                 };
+                if !zfs_guids.insert(actual_guid) {
+                    bail!("duplicate ZFS physical leaf GUID at member {idx}");
+                }
                 let mut expected_guid_bytes = [0_u8; 8];
                 expected_guid_bytes.copy_from_slice(&member.native_member_id[..8]);
                 if u64::from_le_bytes(expected_guid_bytes) != actual_guid {
@@ -904,6 +1164,68 @@ fn verify_manifest_member_identities(
 
 type NativeBindingExtractor =
     Arc<dyn Fn(&Cx) -> ffs_error::Result<NativeCommitBinding> + Send + Sync>;
+
+fn verify_multi_member_manifest_admission(
+    filesystem: &str,
+    rw: bool,
+    storage_set: &ProtectedStorageSet,
+    manifest: Option<&ffs_repair::sidecar::StorageSetManifest>,
+) -> Result<()> {
+    let count = storage_set.members().len();
+    if count <= 1 {
+        return Ok(());
+    }
+    if filesystem == "btrfs" {
+        if rw {
+            bail!("protected multi-device btrfs supports read-only filesystem access");
+        }
+        let Some(bound) = manifest else {
+            bail!("protected multi-device btrfs requires a native storage-set manifest");
+        };
+        let expected = StorageSetTopology::BtrfsDevices {
+            num_devices: u32::try_from(count)?,
+        };
+        if bound.topology != expected
+            || !matches!(bound.native_binding, NativeCommitBinding::Btrfs { .. })
+            || storage_set
+                .members()
+                .iter()
+                .any(|member| member.role != MemberRole::Data)
+        {
+            bail!("protected btrfs requires a native manifest binding every data member");
+        }
+    } else if filesystem == "zfs" {
+        let Some(bound) = manifest else {
+            bail!("protected multi-member ZFS requires a native storage-set manifest");
+        };
+        let topology_matches = match bound.topology {
+            StorageSetTopology::ZfsMirror { width } => usize::from(width) == count,
+            StorageSetTopology::ZfsMultiMemberReadOnly { member_count, .. } => {
+                if rw {
+                    bail!(
+                        "protected multi-member ZFS topology {:?} supports read-only filesystem access",
+                        bound.topology
+                    );
+                }
+                usize::try_from(member_count).ok() == Some(count)
+            }
+            _ => false,
+        };
+        if !topology_matches
+            || !matches!(
+                bound.native_binding,
+                NativeCommitBinding::Zfs { .. } | NativeCommitBinding::UninterpretedRaw
+            )
+            || storage_set
+                .members()
+                .iter()
+                .any(|member| member.role != MemberRole::Data)
+        {
+            bail!("protected multi-member ZFS requires a manifest binding every data member");
+        }
+    }
+    Ok(())
+}
 
 fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
     cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
@@ -965,25 +1287,7 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
 
     let manifest = storage_set.manifest();
     let multi_btrfs = filesystem == "btrfs" && storage_set.members().len() > 1;
-    if multi_btrfs {
-        if args.rw {
-            bail!("protected multi-device btrfs supports read-only filesystem access");
-        }
-        let Some(bound) = &manifest else {
-            bail!("protected multi-device btrfs requires a native storage-set manifest");
-        };
-        let count = u32::try_from(storage_set.members().len())?;
-        let expected = StorageSetTopology::BtrfsDevices { num_devices: count };
-        if bound.topology != expected
-            || !matches!(bound.native_binding, NativeCommitBinding::Btrfs { .. })
-            || storage_set
-                .members()
-                .iter()
-                .any(|member| member.role != MemberRole::Data)
-        {
-            bail!("protected btrfs requires a native manifest binding every data member");
-        }
-    }
+    verify_multi_member_manifest_admission(filesystem, args.rw, &storage_set, manifest.as_ref())?;
     let dataset_components = protected_dataset_components(
         filesystem,
         args.set.zfs_dataset.as_deref(),
