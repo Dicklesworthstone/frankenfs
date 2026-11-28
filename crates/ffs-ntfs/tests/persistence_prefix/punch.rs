@@ -1,4 +1,4 @@
-//! Hole-punch and allocated zero-range metadata and recovery through the native engine.
+//! Hole-punch, native reservation, and allocated zero-range recovery.
 
 use super::{
     Arc, ByteDevice, CLUSTER_BYTES, Cx, DEFAULT_FILETIME, FaultInjectingNtfsDevice, FfsError,
@@ -49,6 +49,609 @@ fn fixture(
         .into_result()
         .unwrap();
     (device, engine, file)
+}
+
+#[test]
+fn preallocation_retains_live_extents_and_reuses_reserved_tail_on_a_full_volume() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let original = b"resident prefix";
+    let (device, mut engine, file) = fixture(128, original);
+    let resident_before = device.snapshot_durable_only();
+    let resident_writes = device.write_bytes_total();
+    engine
+        .allocate_range_at(
+            &cx,
+            file,
+            &[],
+            0,
+            original.len() as u64,
+            true,
+            DEFAULT_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(device.write_bytes_total(), resident_writes);
+    assert_eq!(device.snapshot_live(), resident_before);
+    assert_eq!(device.snapshot_durable_only(), resident_before);
+    engine
+        .allocate_range_at(&cx, file, &[], 2 * cb + 7, cb, true, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    assert_stream(&engine, file, &[], original, 4 * cb, original.len() as u64);
+    assert_name_copies(&device, &engine, file, 4 * cb, original.len() as u64);
+    let reserved = mapped_clusters(&engine, file, &[]);
+    let free = 128 - used_clusters(&device) as usize;
+    engine
+        .create_file(&cx, "/", "fill.bin", &vec![0x73; free * CLUSTER_BYTES])
+        .into_result()
+        .unwrap();
+    assert_eq!(used_clusters(&device), 128);
+    let trace_start = engine.persistence_trace().len();
+    let reserved_before = device.snapshot_durable_only();
+    let reserved_writes = device.write_bytes_total();
+    engine
+        .allocate_range_at(&cx, file, &[], 0, 4 * cb, true, DEFAULT_FILETIME + 1)
+        .into_result()
+        .unwrap();
+    assert!(
+        engine.persistence_trace()[trace_start..]
+            .iter()
+            .all(|event| event.stage != NtfsPersistenceStage::PayloadDataWrite)
+    );
+    assert_eq!(device.write_bytes_total(), reserved_writes);
+    assert_eq!(device.snapshot_live(), reserved_before);
+    assert_eq!(device.snapshot_durable_only(), reserved_before);
+    assert_eq!(mapped_clusters(&engine, file, &[]), reserved);
+
+    // Already initialized data still requires COW scratch space; the explicit
+    // reservation API does not claim the full POSIX overwrite guarantee.
+    let before_failed_cow = device.snapshot_durable_only();
+    let writes_before_failed_cow = device.write_bytes_total();
+    assert!(matches!(
+        engine.write_stream_range(&cx, file, &[], 0, b"replace"),
+        NtfsTxOutcome::NotCommitted(FfsError::NoSpace)
+    ));
+    assert_eq!(device.write_bytes_total(), writes_before_failed_cow);
+    assert_eq!(device.snapshot_live(), before_failed_cow);
+    assert_eq!(device.snapshot_durable_only(), before_failed_cow);
+    engine
+        .write_stream_range(&cx, file, &[], original.len() as u64, b" appended")
+        .into_result()
+        .unwrap();
+    let mut expected = original.to_vec();
+    expected.extend_from_slice(b" appended");
+    assert_stream(&engine, file, &[], &expected, 4 * cb, expected.len() as u64);
+    assert_eq!(used_clusters(&device), 128);
+    assert_eq!(mapped_clusters(&engine, file, &[]), reserved);
+
+    // The same behavior reaches ordinary FsOps writes, including a positioned
+    // write whose uninitialized gap must be zeroed without allocating clusters.
+    let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+    let mut scope = RequestScope::empty();
+    let ino = fs
+        .lookup(&cx, &mut scope, InodeNumber(1), OsStr::new("punch.bin"))
+        .unwrap()
+        .ino;
+    assert_eq!(
+        fs.write(&cx, &mut scope, ino, 2 * cb + 7, b"tail").unwrap(),
+        4
+    );
+    expected.resize(2 * CLUSTER_BYTES + 11, 0);
+    expected[2 * CLUSTER_BYTES + 7..].copy_from_slice(b"tail");
+    assert_eq!(
+        fs.read(&cx, &mut scope, ino, 0, expected.len() as u32)
+            .unwrap(),
+        expected
+    );
+    assert_eq!(used_clusters(&device), 128);
+    drop(fs);
+    let durable = device.snapshot_durable_only();
+    let length = durable.len() as u64 - SECTOR_BYTES as u64;
+    let reopened = NtfsTransactionEngine::from_device(
+        &cx,
+        FaultInjectingNtfsDevice::new(durable) as Arc<dyn ByteDevice>,
+        0,
+        length,
+        write_options_clean(),
+    )
+    .unwrap();
+    assert_eq!(mapped_clusters(&reopened, file, &[]), reserved);
+    assert_stream(
+        &reopened,
+        file,
+        &[],
+        &expected,
+        4 * cb,
+        expected.len() as u64,
+    );
+    reopened.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
+fn preallocation_sparse_ads_preserves_valid_data_and_extension_catalogs() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let (device, mut engine, file, name) = large_sparse_stream_fixture();
+    let sentinels: Vec<Vec<u16>> = (0..8)
+        .map(|index| {
+            format!("reservation-sentinel-stream-with-long-name-{index}")
+                .encode_utf16()
+                .collect()
+        })
+        .collect();
+    for sentinel in &sentinels {
+        engine
+            .create_stream(&cx, file, sentinel, b"untouched")
+            .into_result()
+            .unwrap();
+    }
+    let (_, record) = view(&engine, file);
+    assert!(
+        record
+            .attributes()
+            .unwrap()
+            .iter()
+            .any(|a| a.kind == ATTRIBUTE_LIST)
+    );
+    let before = used_clusters(&device);
+    let far = (1_u64 << 29) + 13;
+    engine
+        .allocate_range_at(&cx, file, &name, far, 2 * cb, true, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    let (volume, record) = view(&engine, file);
+    let stream = volume.data_stream(&cx, &record, &name).unwrap();
+    assert_eq!(
+        (stream.size, stream.initialized, stream.allocated),
+        (1 << 30, 5, 6 * cb)
+    );
+    let mut prefix = [0; 32];
+    prefix[..5].fill(0xA6);
+    assert_eq!(volume.read(&cx, &stream, 0, prefix.len()).unwrap(), prefix);
+    assert_eq!(
+        volume.read(&cx, &stream, far, 2 * CLUSTER_BYTES).unwrap(),
+        vec![0; 2 * CLUSTER_BYTES]
+    );
+    assert_eq!(used_clusters(&device), before + 3);
+    assert_stream(&engine, file, &[], b"BASE", 4, 4);
+    assert_eq!(standard_flags(&record) & 0x200, 0);
+    for sentinel in &sentinels {
+        assert_stream(&engine, file, sentinel, b"untouched", 9, 9);
+    }
+    // A write within the already physical initial range must initialize the
+    // hidden poisoned bytes without replacing its clusters or the far reserve.
+    let allocated = used_clusters(&device);
+    engine
+        .write_stream_range(&cx, file, &name, cb + 7, b"X")
+        .into_result()
+        .unwrap();
+    let (volume, record) = view(&engine, file);
+    let stream = volume.data_stream(&cx, &record, &name).unwrap();
+    let mut expected = vec![0; CLUSTER_BYTES + 8];
+    expected[..5].fill(0xA6);
+    expected[CLUSTER_BYTES + 7] = b'X';
+    assert_eq!(
+        volume.read(&cx, &stream, 0, expected.len()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        (stream.size, stream.initialized, stream.allocated),
+        (1 << 30, cb + 8, 6 * cb)
+    );
+    assert_eq!(used_clusters(&device), allocated);
+    engine.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
+fn preallocation_sparse_gaps_retain_reservations_and_zero_hidden_physical_bytes() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    for reuse_reserved_target in [false, true] {
+        let (device, mut engine, file, name) = large_sparse_stream_fixture();
+        engine
+            .allocate_range_at(
+                &cx,
+                file,
+                &name,
+                100 * cb + 7,
+                2 * cb,
+                true,
+                DEFAULT_FILETIME,
+            )
+            .into_result()
+            .unwrap();
+        let before_mappings = physical_clusters(&engine, file, &name);
+        assert_eq!(before_mappings.len(), 6);
+        // Poison only bytes hidden by VDL to verify that advancing it cannot
+        // expose stale disk data, including across the intervening sparse hole.
+        for (&vcn, &lcn) in &before_mappings {
+            if vcn >= 100 {
+                device
+                    .write_all_at(
+                        &cx,
+                        ffs_types::ByteOffset(lcn * cb),
+                        &vec![0xD7; CLUSTER_BYTES],
+                    )
+                    .unwrap();
+            }
+        }
+        device.sync(&cx).unwrap();
+        if reuse_reserved_target {
+            let free = 128 - used_clusters(&device) as usize;
+            engine
+                .create_file(&cx, "/", "fill.bin", &vec![0x73; free * CLUSTER_BYTES])
+                .into_result()
+                .unwrap();
+            assert_eq!(used_clusters(&device), 128);
+        }
+        let before_used = used_clusters(&device);
+        let offset = if reuse_reserved_target { 101 } else { 110 } * cb + 7;
+        let before_durable = device.snapshot_durable_only();
+        device.set_fail_sync_call(Some(1));
+        assert!(matches!(
+            engine.write_stream_range(&cx, file, &name, offset, b"tail"),
+            NtfsTxOutcome::NotCommitted(FfsError::Io(_))
+        ));
+        device.set_fail_sync_call(None);
+        assert_eq!(device.snapshot_durable_only(), before_durable);
+        let (volume, record) = view(&engine, file);
+        let stream = volume.data_stream(&cx, &record, &name).unwrap();
+        assert_eq!(stream.initialized, 5);
+        assert_eq!(volume.read(&cx, &stream, offset, 4).unwrap(), [0; 4]);
+        assert_eq!(physical_clusters(&engine, file, &name), before_mappings);
+        engine
+            .write_stream_range(&cx, file, &name, offset, b"tail")
+            .into_result()
+            .unwrap();
+        let after_mappings = physical_clusters(&engine, file, &name);
+        for (vcn, lcn) in &before_mappings {
+            assert_eq!(after_mappings.get(vcn), Some(lcn));
+        }
+        let added = u32::from(!reuse_reserved_target);
+        assert_eq!(used_clusters(&device), before_used + added);
+        assert_eq!(after_mappings.len(), 6 + added as usize);
+        drop(engine);
+        let durable = device.snapshot_durable_only();
+        let reopened = NtfsTransactionEngine::from_device(
+            &cx,
+            FaultInjectingNtfsDevice::new(durable.clone()) as Arc<dyn ByteDevice>,
+            0,
+            durable.len() as u64 - SECTOR_BYTES as u64,
+            write_options_clean(),
+        )
+        .unwrap();
+        assert_eq!(physical_clusters(&reopened, file, &name), after_mappings);
+        let (volume, record) = view(&reopened, file);
+        let stream = volume.data_stream(&cx, &record, &name).unwrap();
+        assert_eq!(stream.size, 1 << 30);
+        assert_eq!(stream.initialized, offset + 4);
+        assert_eq!(stream.allocated, (6 + u64::from(added)) * cb);
+        let mut expected = vec![0; offset as usize + 4];
+        expected[..5].fill(0xA6);
+        expected[offset as usize..].copy_from_slice(b"tail");
+        assert_eq!(
+            volume.read(&cx, &stream, 0, expected.len()).unwrap(),
+            expected
+        );
+        reopened.check_clean_consistency(&cx).unwrap();
+    }
+}
+
+#[test]
+fn preallocation_refuses_invalid_unaffordable_and_cancelled_ranges_before_writes() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let (device, mut engine, file) = fixture(99, &vec![0x79; 5 * CLUSTER_BYTES]);
+    let before = device.snapshot_durable_only();
+    let written = device.write_bytes_total();
+    let stale = NtfsReference {
+        record: file.record,
+        sequence: file.sequence.wrapping_add(1),
+    };
+    for (target, name, offset, length, errno) in [
+        (file, &[][..], 0, 0, libc::EINVAL),
+        (file, &[][..], u64::MAX, 2, libc::EFBIG),
+        (file, &[][..], i64::MAX as u64 - 1, 1, libc::EFBIG),
+        (
+            file,
+            &[][..],
+            0,
+            ffs_ntfs::transaction::MAX_FILE_EDIT_BYTES + 9 * cb,
+            libc::EFBIG,
+        ),
+        (stale, &[][..], 0, 1, libc::ESTALE),
+        (file, &[u16::from(b'x')][..], 0, 1, libc::ENOENT),
+        (file, &[u16::from(b':')][..], 0, 1, libc::EINVAL),
+        (file, &[][..], 5 * cb, 4 * cb, libc::ENOSPC),
+    ] {
+        let outcome =
+            engine.allocate_range_at(&cx, target, name, offset, length, true, DEFAULT_FILETIME);
+        let NtfsTxOutcome::NotCommitted(error) = outcome else {
+            panic!("preallocation admission must precede writes: {outcome:?}");
+        };
+        assert_eq!(error.to_errno(), errno);
+        assert_eq!(device.write_bytes_total(), written);
+        assert_eq!(device.snapshot_live(), before);
+        assert_eq!(device.snapshot_durable_only(), before);
+    }
+    let cancelled = Cx::for_testing();
+    cancelled.set_cancel_requested(true);
+    assert!(matches!(
+        engine.allocate_range_at(&cancelled, file, &[], 0, 1, false, DEFAULT_FILETIME),
+        NtfsTxOutcome::NotCommitted(FfsError::Cancelled)
+    ));
+    assert_eq!(device.write_bytes_total(), written);
+}
+
+#[test]
+fn preallocation_and_reserved_tail_writes_recover_every_publication_cut() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    for (reserve, keep_size) in [(true, true), (true, false), (false, true)] {
+        let original = b"acknowledged prefix".to_vec();
+        let (device, mut engine, file) = fixture(160, &original);
+        if !reserve {
+            engine
+                .allocate_range_at(&cx, file, &[], 0, 4 * cb, true, DEFAULT_FILETIME)
+                .into_result()
+                .unwrap();
+        }
+        engine
+            .link_file(&cx, "/punch.bin", "/", "alias.bin")
+            .into_result()
+            .unwrap();
+        let ads: Vec<_> = "audit".encode_utf16().collect();
+        engine
+            .create_stream(&cx, file, &ads, b"unchanged stream")
+            .into_result()
+            .unwrap();
+        let before = used_clusters(&device);
+        let mut expected = original.clone();
+        let expected_init = if reserve {
+            original.len() as u64
+        } else {
+            2 * cb + 11
+        };
+        if reserve && !keep_size {
+            expected.resize(3 * CLUSTER_BYTES + 7, 0);
+        } else if !reserve {
+            expected.resize(2 * CLUSTER_BYTES + 11, 0);
+            expected[2 * CLUSTER_BYTES + 7..].copy_from_slice(b"tail");
+        }
+        type Cut = (NtfsPersistenceStage, bool, Vec<u8>, Vec<u8>);
+        let cuts: Arc<Mutex<Vec<Cut>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&cuts);
+        let source = Arc::clone(&device);
+        let mut committed = false;
+        engine.set_stage_hook(Some(Box::new(move |event| {
+            committed |= event.stage == NtfsPersistenceStage::LogCommitBarrier;
+            captured.lock().unwrap().push((
+                event.stage,
+                committed,
+                source.snapshot_durable_only(),
+                source.snapshot_reordered_pending(true),
+            ));
+            Ok(())
+        })));
+        if reserve {
+            engine
+                .allocate_range_at(
+                    &cx,
+                    file,
+                    &[],
+                    2 * cb + 7,
+                    cb,
+                    keep_size,
+                    DEFAULT_FILETIME + 1,
+                )
+                .into_result()
+                .unwrap();
+        } else {
+            engine
+                .write_stream_range(&cx, file, &[], 2 * cb + 7, b"tail")
+                .into_result()
+                .unwrap();
+        }
+        engine.set_stage_hook(None);
+        let captured = cuts.lock().unwrap();
+        assert!(captured.iter().any(|(_, committed, _, _)| !committed));
+        assert!(captured.iter().any(|(_, committed, _, _)| *committed));
+        for (stage, committed, durable, reordered) in captured.iter() {
+            for (image, may_be_newer) in [(durable, false), (reordered, true)] {
+                let recovered_device = FaultInjectingNtfsDevice::new(image.clone());
+                let recovered = NtfsTransactionEngine::from_device(
+                    &cx,
+                    Arc::clone(&recovered_device) as Arc<dyn ByteDevice>,
+                    0,
+                    image.len() as u64 - SECTOR_BYTES as u64,
+                    write_options_recover(),
+                )
+                .unwrap_or_else(|error| panic!("reservation recovery at {stage:?}: {error}"));
+                recovered.check_clean_consistency(&cx).unwrap();
+                let (volume, record) = view(&recovered, file);
+                let stream = volume.data_stream(&cx, &record, &[]).unwrap();
+                let applied = if reserve {
+                    stream.allocated == 4 * cb
+                } else {
+                    stream.initialized == expected_init
+                };
+                if *committed || !may_be_newer {
+                    assert_eq!(
+                        applied, *committed,
+                        "wrong prefix for reserve={reserve} at {stage:?}"
+                    );
+                }
+                let allocated = if reserve && !applied {
+                    original.len() as u64
+                } else {
+                    4 * cb
+                };
+                let visible = if applied { &expected } else { &original };
+                assert_stream(
+                    &recovered,
+                    file,
+                    &[],
+                    visible,
+                    allocated,
+                    if applied {
+                        expected_init
+                    } else {
+                        original.len() as u64
+                    },
+                );
+                assert_eq!(
+                    used_clusters(&recovered_device),
+                    before + if reserve && applied { 4 } else { 0 }
+                );
+                assert_stream(&recovered, file, &ads, b"unchanged stream", 16, 16);
+                let name_allocation = if reserve && !applied {
+                    original.len().next_multiple_of(8) as u64
+                } else {
+                    allocated
+                };
+                assert_name_copies(
+                    &recovered_device,
+                    &recovered,
+                    file,
+                    name_allocation,
+                    visible.len() as u64,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn preallocation_and_tail_initialization_keep_usn_atomic_on_failed_barriers() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let original = b"valid prefix";
+    let (device, mut engine, file) = journal_fixture(original);
+    let before = journal_records(&engine.volume_view(&cx).unwrap());
+    device.set_fail_sync_call(Some(1));
+    assert!(matches!(
+        engine.allocate_range_at(&cx, file, &[], 0, 4 * cb, false, DEFAULT_FILETIME + 1),
+        NtfsTxOutcome::NotCommitted(_)
+    ));
+    device.set_fail_sync_call(None);
+    assert_stream(
+        &engine,
+        file,
+        &[],
+        original,
+        original.len() as u64,
+        original.len() as u64,
+    );
+    assert_eq!(journal_records(&engine.volume_view(&cx).unwrap()), before);
+    engine
+        .allocate_range_at(&cx, file, &[], 0, 4 * cb, false, DEFAULT_FILETIME + 2)
+        .into_result()
+        .unwrap();
+    let after = assert_punch_record(
+        &engine,
+        file,
+        &before,
+        USN_REASON_BASIC_INFO_CHANGE | USN_REASON_DATA_EXTEND | USN_REASON_CLOSE,
+        DEFAULT_FILETIME + 2,
+    );
+    let mut expected = original.to_vec();
+    expected.resize(4 * CLUSTER_BYTES, 0);
+    device.set_fail_sync_call(Some(1));
+    assert!(matches!(
+        engine.write_stream_at(&cx, file, &[], cb + 3, b"tail", false, DEFAULT_FILETIME + 3),
+        NtfsTxOutcome::NotCommitted(_)
+    ));
+    device.set_fail_sync_call(None);
+    assert_stream(&engine, file, &[], &expected, 4 * cb, original.len() as u64);
+    assert_eq!(journal_records(&engine.volume_view(&cx).unwrap()), after);
+    assert!(!engine.requires_recovery());
+    engine
+        .write_stream_at(&cx, file, &[], cb + 3, b"tail", false, DEFAULT_FILETIME + 4)
+        .into_result()
+        .unwrap();
+    expected[CLUSTER_BYTES + 3..CLUSTER_BYTES + 7].copy_from_slice(b"tail");
+    assert_stream(&engine, file, &[], &expected, 4 * cb, cb + 7);
+    assert_punch_record(
+        &engine,
+        file,
+        &after,
+        USN_REASON_DATA_OVERWRITE | USN_REASON_CLOSE,
+        DEFAULT_FILETIME + 4,
+    );
+    engine.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
+fn preallocation_and_reserved_tail_writes_finish_committed_cancellation() {
+    for stage in [
+        NtfsPersistenceStage::LogCommitBarrier,
+        NtfsPersistenceStage::TargetMetadataBarrier,
+        NtfsPersistenceStage::AckPublished,
+    ] {
+        for reserve in [false, true] {
+            let cx = Cx::for_testing();
+            let cb = CLUSTER_BYTES as u64;
+            let original = b"live prefix";
+            let (device, mut engine, file) = fixture(128, original);
+            if !reserve {
+                engine
+                    .allocate_range_at(&cx, file, &[], 0, 3 * cb, true, DEFAULT_FILETIME)
+                    .into_result()
+                    .unwrap();
+            }
+            let cancelled = cx.clone();
+            engine.set_stage_hook(Some(Box::new(move |event| {
+                if event.stage == stage {
+                    cancelled.set_cancel_requested(true);
+                }
+                Ok(())
+            })));
+            let mut expected = original.to_vec();
+            let initialized = if reserve {
+                engine
+                    .allocate_range_at(&cx, file, &[], 0, 3 * cb, false, DEFAULT_FILETIME + 1)
+                    .into_result()
+                    .unwrap_or_else(|error| panic!("committed reservation at {stage:?}: {error}"));
+                expected.resize(3 * CLUSTER_BYTES, 0);
+                original.len() as u64
+            } else {
+                let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+                let mut scope = RequestScope::empty();
+                let ino = fs
+                    .lookup(&cx, &mut scope, InodeNumber(1), OsStr::new("punch.bin"))
+                    .unwrap()
+                    .ino;
+                fs.write(&cx, &mut scope, ino, cb + 3, b"tail")
+                    .unwrap_or_else(|error| panic!("committed tail write at {stage:?}: {error}"));
+                assert!(fs.last_durable_token().unwrap().is_some());
+                expected.resize(CLUSTER_BYTES + 7, 0);
+                expected[CLUSTER_BYTES + 3..].copy_from_slice(b"tail");
+                let next = Cx::for_testing();
+                assert_eq!(
+                    fs.read(&next, &mut scope, ino, 0, expected.len() as u32)
+                        .unwrap(),
+                    expected
+                );
+                cb + 7
+            };
+            assert!(cx.checkpoint().is_err());
+            let durable = device.snapshot_durable_only();
+            let length = durable.len() as u64 - SECTOR_BYTES as u64;
+            let reopened = NtfsTransactionEngine::from_device(
+                &Cx::for_testing(),
+                FaultInjectingNtfsDevice::new(durable) as Arc<dyn ByteDevice>,
+                0,
+                length,
+                write_options_clean(),
+            )
+            .unwrap();
+            assert_stream(&reopened, file, &[], &expected, 3 * cb, initialized);
+            reopened
+                .check_clean_consistency(&Cx::for_testing())
+                .unwrap();
+        }
+    }
 }
 
 #[test]
@@ -270,6 +873,21 @@ fn zero_range_transformed_and_provider_refusals_preserve_native_state() {
         let before = device.snapshot_durable_only();
         let writes = device.write_bytes_total();
         for keep_size in [false, true] {
+            assert!(
+                matches!(
+                    engine.allocate_range_at(
+                        &cx,
+                        file,
+                        &[],
+                        1,
+                        CLUSTER_BYTES as u64,
+                        keep_size,
+                        DEFAULT_FILETIME + 1
+                    ),
+                    NtfsTxOutcome::NotCommitted(FfsError::UnsupportedFeature(_))
+                ),
+                "{transform}"
+            );
             assert!(
                 matches!(
                     engine.zero_range_at(
@@ -508,6 +1126,42 @@ fn mapped_clusters(
                         .insert(run.vcn + relative, run.lcn.map(|lcn| lcn + relative))
                         .is_none()
                 );
+            }
+        }
+    }
+    mappings
+}
+
+fn physical_clusters(
+    engine: &NtfsTransactionEngine,
+    file: NtfsReference,
+    name: &[u16],
+) -> BTreeMap<u64, u64> {
+    let (volume, record) = view(engine, file);
+    let mut mappings = BTreeMap::new();
+    for attribute in record.attributes().unwrap() {
+        if attribute.kind != DATA || attribute.name != name {
+            continue;
+        }
+        let NtfsValue::NonResident(extent) = attribute.value else {
+            panic!("physical mappings require nonresident fixture DATA");
+        };
+        for run in decode_mapping_pairs(
+            extent.mapping_pairs,
+            extent.first_vcn,
+            extent.last_vcn,
+            volume.geometry.cluster_count(),
+        )
+        .unwrap()
+        {
+            if let Some(lcn) = run.lcn {
+                for relative in 0..run.clusters {
+                    assert!(
+                        mappings
+                            .insert(run.vcn + relative, lcn + relative)
+                            .is_none()
+                    );
+                }
             }
         }
     }
