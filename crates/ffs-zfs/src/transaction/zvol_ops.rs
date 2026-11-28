@@ -776,7 +776,7 @@ pub(super) fn stage_create_zvol(
     zvol_born.add_assign(SpaceDelta::from_bp(&new_os_bp)?)?;
     feature_usage.observe(&new_os_bp);
 
-    // 2. Enforce parent/ancestor quota and pool reservation headroom before linking into MOS.
+    // 2. Check parent and ancestor quotas before linking into the MOS.
     enforce_dataset_quotas_for_growth(
         cx,
         mos,
@@ -785,17 +785,6 @@ pub(super) fn stage_create_zvol(
         parent_dd_obj,
         0,
         zvol_born.dsize,
-        order,
-    )?;
-    enforce_pool_reservations_for_growth(
-        cx,
-        mos,
-        mos_dirty_dnodes,
-        parent_head_obj,
-        parent_dd_obj,
-        zvol_born.dsize,
-        0,
-        alloc.total_free_bytes(),
         order,
     )?;
 
@@ -1085,6 +1074,21 @@ pub(super) fn stage_create_zvol(
         order,
         new_txg,
         staged_writes,
+    )?;
+
+    // The new child's allocations increase directory usage up its ancestry.
+    // Its parent's head has acquired no unique data. Use the staged directory
+    // counters so each reservation is consumed only where the charge reached.
+    enforce_pool_reservations_for_growth(
+        cx,
+        mos,
+        mos_dirty_dnodes,
+        0,
+        0,
+        0,
+        0,
+        alloc.total_free_bytes(),
+        order,
     )?;
 
     let mut effective_props = opts.initial_props.clone();

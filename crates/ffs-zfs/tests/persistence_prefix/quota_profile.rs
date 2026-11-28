@@ -1663,3 +1663,66 @@ fn received_space_properties_restore_valid_limits_and_accounting_after_restart()
         }
     }
 }
+
+#[test]
+fn child_filesystems_and_volumes_cannot_spend_the_parent_heads_refreservation() {
+    use ffs_zfs::{ZfsPropertySetValue::Number, ZfsZvolCreateOptions};
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let unique = dataset_space(&cx, &engine, &dataset).unique;
+    let reserve = unique + engine.free_bytes();
+    engine
+        .set_property(&cx, &dataset, "refreservation", Number(reserve))
+        .into_result()
+        .unwrap();
+    let before = dataset_space(&cx, &engine, &dataset);
+    let txg = engine.committed_txg();
+    let volume = ZfsZvolCreateOptions {
+        volsize: 1024 * 1024,
+        volblocksize: 4096,
+        sparse: true,
+        initial_props: Vec::new(),
+        timestamp: TIME,
+    };
+    assert_native_write_refused(&mut engine, &devices, libc::ENOSPC, |writer| {
+        writer.create_dataset(&cx, &dataset, b"child", &[], TIME)
+    });
+    let io_counts = || {
+        devices
+            .iter()
+            .map(|device| {
+                let media = device.state.lock().unwrap();
+                (media.write_calls, media.sync_calls)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before_io = io_counts();
+    assert!(matches!(
+        engine.zvol_create(&cx, &dataset, b"vol", &volume),
+        ZfsTxOutcome::NotCommitted(FfsError::NoSpace)
+    ));
+    assert_eq!(io_counts(), before_io);
+    assert_eq!(engine.committed_txg(), txg);
+    assert_eq!(dataset_space(&cx, &engine, &dataset), before);
+
+    engine
+        .inherit_property(&cx, &dataset, "refreservation")
+        .into_result()
+        .unwrap();
+    engine
+        .create_dataset(&cx, &dataset, b"child", &[], TIME)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_create(&cx, &dataset, b"vol", &volume)
+        .into_result()
+        .unwrap();
+}

@@ -5521,6 +5521,21 @@ fn stage_create_dataset(
         staged_writes,
     )?;
 
+    // The new child's allocations increase directory usage up its ancestry.
+    // Its parent's head has acquired no unique data. Use the staged directory
+    // counters so each reservation is consumed only where the charge reached.
+    enforce_pool_reservations_for_growth(
+        cx,
+        mos,
+        mos_dirty_dnodes,
+        0,
+        0,
+        0,
+        0,
+        alloc.total_free_bytes(),
+        order,
+    )?;
+
     let mut effective_props = initial_props.to_vec();
     if let Some(loc) = root_keylocation_prop
         && !effective_props.iter().any(|(k, _)| k == "keylocation")
