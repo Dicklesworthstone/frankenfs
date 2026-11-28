@@ -293,6 +293,11 @@ impl SixFormatCliArgs {
                         "--recover-logfile is a read-only volatile overlay flag; recover an offline NTFS image first before --rw mount"
                     );
                 }
+                if self.ntfs_indexed_lookup {
+                    bail!(
+                        "--ntfs-indexed-lookup is a read-only lookup optimization flag and is refused on --rw NTFS mounts"
+                    );
+                }
                 ReadWriteBackend::Ntfs {
                     recover_dirty: false,
                     security_policy: None,
@@ -4196,6 +4201,17 @@ mod tests {
         };
         assert!(
             ntfs_recover
+                .build_read_write_options(FsFormatKind::Ntfs, None, &[], 1000, 1000)
+                .is_err()
+        );
+
+        let ntfs_indexed = SixFormatCliArgs {
+            offline_image: true,
+            ntfs_indexed_lookup: true,
+            ..SixFormatCliArgs::default()
+        };
+        assert!(
+            ntfs_indexed
                 .build_read_write_options(FsFormatKind::Ntfs, None, &[], 1000, 1000)
                 .is_err()
         );

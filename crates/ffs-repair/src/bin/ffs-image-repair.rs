@@ -93,6 +93,12 @@ enum Command {
         /// matching `--filesystem`.
         #[arg(long)]
         require_native_binding: bool,
+        /// Optional partition/slice byte offset for a single-member storage set.
+        #[arg(long)]
+        offset: Option<u64>,
+        /// Optional partition/slice byte length for a single-member storage set.
+        #[arg(long)]
+        length: Option<u64>,
         #[arg(long, default_value_t = 4096)]
         block_size: u32,
         #[arg(long, default_value_t = 256)]
@@ -206,20 +212,38 @@ struct ZfsPoolLabelMeta {
     vdev_type: Option<String>,
 }
 
-fn read_exact_range(path: &Path, offset: u64, out: &mut [u8]) -> Result<u64> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let end = offset
+fn checked_slice_len(file_len: u64, offset: u64, length: Option<u64>) -> Result<u64> {
+    let available = file_len
+        .checked_sub(offset)
+        .ok_or_else(|| FfsError::Format("slice offset exceeds backing image length".into()))?;
+    match length {
+        Some(len) if len <= available => Ok(len),
+        Some(_) => Err(FfsError::Format(
+            "slice offset + length exceeds backing image length".into(),
+        )),
+        None => Ok(available),
+    }
+}
+
+fn read_spec_range(spec: &StorageSetMemberSpec, rel_offset: u64, out: &mut [u8]) -> Result<u64> {
+    let mut file = File::open(&spec.image_path)?;
+    let file_len = file.metadata()?.len();
+    let slice_len = checked_slice_len(file_len, spec.offset, spec.length)?;
+    let rel_end = rel_offset
         .checked_add(u64::try_from(out.len()).unwrap_or(u64::MAX))
         .ok_or_else(|| FfsError::Format("range offset overflow".into()))?;
-    if end > len {
+    if rel_end > slice_len {
         return Err(FfsError::Format(
-            "image shorter than expected structure".into(),
+            "image slice shorter than expected structure".into(),
         ));
     }
-    file.seek(SeekFrom::Start(offset))?;
+    let abs_offset = spec
+        .offset
+        .checked_add(rel_offset)
+        .ok_or_else(|| FfsError::Format("slice absolute offset overflow".into()))?;
+    file.seek(SeekFrom::Start(abs_offset))?;
     file.read_exact(out)?;
-    Ok(len)
+    Ok(slice_len)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -238,8 +262,18 @@ fn extract_zfs_native_binding(
             continue;
         }
         let mut file = File::open(&spec.image_path)?;
-        let len = file.metadata()?.len();
-        let Ok(offsets) = label_offsets(len) else {
+        let file_len = file.metadata()?.len();
+        let slice_len = match checked_slice_len(file_len, spec.offset, spec.length) {
+            Ok(len) => len,
+            Err(err) if first_cfg.is_some() => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        let Ok(offsets) = label_offsets(slice_len) else {
+            if first_cfg.is_some() {
+                return Err(FfsError::Format(format!(
+                    "ZFS member {idx} slice ({slice_len} bytes) is too small for vdev labels"
+                )));
+            }
             return Ok(None);
         };
         let mut leaf_guid: Option<u64> = None;
@@ -249,7 +283,10 @@ fn extract_zfs_native_binding(
         // member identity and ashift/slot geometry.
         for label_offset in offsets {
             let config_offset = label_offset + LABEL_CONFIG_OFFSET;
-            file.seek(SeekFrom::Start(config_offset))?;
+            let Some(abs_config_offset) = spec.offset.checked_add(config_offset) else {
+                continue;
+            };
+            file.seek(SeekFrom::Start(abs_config_offset))?;
             if file.read_exact(&mut config_buf).is_err() {
                 continue;
             }
@@ -273,6 +310,9 @@ fn extract_zfs_native_binding(
             };
             let member_guid = config.unsigned("guid").unwrap_or(0);
             let label_pool_guid = config.unsigned("pool_guid").unwrap_or(0);
+            if label_pool_guid == 0 {
+                continue;
+            }
             leaf_guid = Some(member_guid);
             leaf_pool_guid = Some(label_pool_guid);
             leaf_slot_bytes = Some(slot_bytes);
@@ -302,6 +342,11 @@ fn extract_zfs_native_binding(
             break;
         }
         let (Some(m_guid), Some(slot_bytes)) = (leaf_guid, leaf_slot_bytes) else {
+            if first_cfg.is_some() {
+                return Err(FfsError::Format(format!(
+                    "ZFS member {idx} has no checksum-valid vdev label"
+                )));
+            }
             return Ok(None);
         };
         if let (Some(expected), Some(actual_pool_guid)) = (&first_cfg, leaf_pool_guid)
@@ -321,7 +366,10 @@ fn extract_zfs_native_binding(
         // an uberblock ring stays readable even when its adjacent config copy is torn.
         for label_offset in offsets {
             let ring_offset = label_offset + UBERBLOCK_RING_OFFSET;
-            file.seek(SeekFrom::Start(ring_offset))?;
+            let Some(abs_ring_offset) = spec.offset.checked_add(ring_offset) else {
+                continue;
+            };
+            file.seek(SeekFrom::Start(abs_ring_offset))?;
             if file.read_exact(&mut ring_buf).is_err() {
                 continue;
             }
@@ -433,15 +481,32 @@ fn extract_btrfs_native_binding(
 
     for (idx, spec) in specs.iter().enumerate() {
         if spec.role != MemberRole::Data {
-            continue;
+            return Err(FfsError::Format(format!(
+                "Btrfs storage set does not support non-data member role at index {idx}"
+            )));
         }
-        if read_exact_range(&spec.image_path, sb_offset, &mut region).is_err() {
+        if read_spec_range(spec, sb_offset, &mut region).is_err() {
+            if primary_sb.is_some() {
+                return Err(FfsError::Format(format!(
+                    "Btrfs member {idx} superblock slice is unreadable or truncated"
+                )));
+            }
             return Ok(None);
         }
         if ffs_ondisk::btrfs::verify_superblock_checksum(&region).is_err() {
+            if primary_sb.is_some() {
+                return Err(FfsError::Format(format!(
+                    "Btrfs member {idx} failed superblock checksum verification"
+                )));
+            }
             return Ok(None);
         }
         let Ok(sb) = BtrfsSuperblock::parse_superblock_region(&region) else {
+            if primary_sb.is_some() {
+                return Err(FfsError::Format(format!(
+                    "Btrfs member {idx} failed superblock parsing"
+                )));
+            }
             return Ok(None);
         };
         if let Some(first) = &primary_sb {
@@ -471,14 +536,21 @@ fn extract_btrfs_native_binding(
     let Some(sb) = primary_sb else {
         return Ok(None);
     };
+    let data_count = pending_dev_uuids.len();
+    if sb.num_devices > 0 && u64::try_from(data_count).unwrap_or(0) != sb.num_devices {
+        return Err(FfsError::Format(format!(
+            "Btrfs superblock declares {} device(s), but storage set supplied {data_count}",
+            sb.num_devices
+        )));
+    }
     for (idx, dev_uuid) in pending_dev_uuids {
         if dev_uuid != [0_u8; 16] {
             specs[idx].native_member_id = dev_uuid;
         }
     }
-    let topology_hint = if specs.len() > 1 {
+    let topology_hint = if data_count > 1 {
         Some(StorageSetTopology::BtrfsDevices {
-            num_devices: u32::try_from(specs.len()).unwrap_or(u32::MAX),
+            num_devices: u32::try_from(data_count).unwrap_or(u32::MAX),
         })
     } else {
         None
@@ -504,12 +576,11 @@ fn extract_native_binding_for_set(
     let Some(primary) = specs.first() else {
         return Ok(None);
     };
-    let primary_path = primary.image_path.clone();
     match filesystem {
         "ext4" => {
             let mut region = vec![0_u8; EXT4_SUPERBLOCK_SIZE];
-            if read_exact_range(
-                &primary_path,
+            if read_spec_range(
+                primary,
                 u64::try_from(EXT4_SUPERBLOCK_OFFSET).unwrap_or(1024),
                 &mut region,
             )
@@ -537,10 +608,10 @@ fn extract_native_binding_for_set(
         "btrfs" => extract_btrfs_native_binding(specs),
         "fat16" | "fat32" => {
             let mut boot = [0_u8; 512];
-            let Ok(len) = read_exact_range(&primary_path, 0, &mut boot) else {
+            let Ok(slice_len) = read_spec_range(primary, 0, &mut boot) else {
                 return Ok(None);
             };
-            let Ok(geom) = FatGeometry::parse(&boot, len) else {
+            let Ok(geom) = FatGeometry::parse(&boot, slice_len) else {
                 return Ok(None);
             };
             let expected_kind = if filesystem == "fat32" {
@@ -565,7 +636,7 @@ fn extract_native_binding_for_set(
             let total_sectors = if geom.sector_bytes() == 0 {
                 0
             } else {
-                len / u64::from(geom.sector_bytes())
+                slice_len / u64::from(geom.sector_bytes())
             };
             Ok(Some(ExtractedNativeSet {
                 binding: NativeCommitBinding::Fat {
@@ -579,10 +650,10 @@ fn extract_native_binding_for_set(
         }
         "ntfs" => {
             let mut boot = [0_u8; 512];
-            let Ok(len) = read_exact_range(&primary_path, 0, &mut boot) else {
+            let Ok(slice_len) = read_spec_range(primary, 0, &mut boot) else {
                 return Ok(None);
             };
-            let Ok(geo) = NtfsGeometry::parse(&boot, len) else {
+            let Ok(geo) = NtfsGeometry::parse(&boot, slice_len) else {
                 return Ok(None);
             };
             let boot_blake3 = *blake3::hash(&boot).as_bytes();
@@ -724,12 +795,24 @@ fn run(cli: Cli) -> Result<u8> {
             trust_key_file,
             offline: _,
             require_native_binding,
+            offset,
+            length,
             block_size,
             group_blocks,
             repair_symbols,
         } => {
             let signing_key = trust_key_file.as_deref().map(load_por_key).transpose()?;
             let mut specs = collect_specs(&members, &log_members, &special_members);
+            if (offset.is_some() || length.is_some()) && specs.len() != 1 {
+                return Err(FfsError::Format(
+                    "--offset and --length are only supported for single-member storage sets"
+                        .into(),
+                ));
+            }
+            if let Some(primary) = specs.first_mut() {
+                primary.offset = offset.unwrap_or(0);
+                primary.length = length;
+            }
             let filesystem = match (zfs_dataset.is_some(), filesystem.as_str()) {
                 (true, "raw") => "zfs".to_owned(),
                 (true, other) if other != "zfs" => {
@@ -1294,7 +1377,7 @@ mod tests {
         // 4. Corrupted Btrfs superblock checksum refuses native binding (Ok(None)).
         let mut bad_csum_specs = vec![StorageSetMemberSpec {
             role: MemberRole::Data,
-            image_path: bad_csum_img,
+            image_path: bad_csum_img.clone(),
             sidecar_path: dir.path().join("bad.ffsrq"),
             native_member_id: [0_u8; 16],
             offset: 0,
@@ -1305,5 +1388,153 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        // 5. Valid member 0 + corrupt-checksum member 1 fails closed with Err (never downgrades).
+        let mut mixed_csum_specs = vec![
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: dir.path().join("btrfs_dev1.img"),
+                sidecar_path: dir.path().join("m1.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: bad_csum_img,
+                sidecar_path: dir.path().join("m2.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+        ];
+        assert!(extract_native_binding_for_set("btrfs", &mut mixed_csum_specs).is_err());
+
+        // 6. Incomplete 1-of-2 Btrfs storage set (sb.num_devices == 2) fails closed with Err.
+        let mut incomplete_specs = vec![StorageSetMemberSpec {
+            role: MemberRole::Data,
+            image_path: dir.path().join("btrfs_dev1.img"),
+            sidecar_path: dir.path().join("inc1.ffsrq"),
+            native_member_id: [0_u8; 16],
+            offset: 0,
+            length: None,
+        }];
+        assert!(extract_native_binding_for_set("btrfs", &mut incomplete_specs).is_err());
+
+        // 7. Non-data role on Btrfs fails closed with Err.
+        let mut log_role_specs = vec![
+            StorageSetMemberSpec {
+                role: MemberRole::Data,
+                image_path: dir.path().join("btrfs_dev1.img"),
+                sidecar_path: dir.path().join("l1.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+            StorageSetMemberSpec {
+                role: MemberRole::Log,
+                image_path: dir.path().join("btrfs_dev2.img"),
+                sidecar_path: dir.path().join("l2.ffsrq"),
+                native_member_id: [0_u8; 16],
+                offset: 0,
+                length: None,
+            },
+        ];
+        assert!(extract_native_binding_for_set("btrfs", &mut log_role_specs).is_err());
+    }
+
+    #[test]
+    fn protect_set_honors_bounded_slice_offset_and_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_img = dir.path().join("gpt_padded_fat16.img");
+        let sidecar = dir.path().join("gpt_padded_fat16.ffsrq");
+        let manifest = dir.path().join("gpt_padded_fat16.ffsrqsm");
+
+        // Embed a valid FAT16 volume (4,927 clusters) at offset 32 KiB inside a padded disk image.
+        let slice_offset = 32 * 1024_u64;
+        let fat_sectors = 5_000_u16;
+        let slice_len = u64::from(fat_sectors) * 512;
+        let serial = 0x5152_5354_u32;
+        let mut boot = [0_u8; 512];
+        boot[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+        boot[3..11].copy_from_slice(b"FRANKEN ");
+        boot[11..13].copy_from_slice(&512_u16.to_le_bytes());
+        boot[13] = 1;
+        boot[14..16].copy_from_slice(&1_u16.to_le_bytes());
+        boot[16] = 2;
+        boot[17..19].copy_from_slice(&512_u16.to_le_bytes());
+        boot[19..21].copy_from_slice(&fat_sectors.to_le_bytes());
+        boot[21] = 0xF8;
+        boot[22..24].copy_from_slice(&20_u16.to_le_bytes());
+        boot[38] = 0x29;
+        boot[39..43].copy_from_slice(&serial.to_le_bytes());
+        boot[43..54].copy_from_slice(b"SLICE16    ");
+        boot[54..62].copy_from_slice(b"FAT16   ");
+        boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        let mut disk = File::create(&disk_img).unwrap();
+        disk.set_len(slice_offset + slice_len + 16 * 1024).unwrap();
+        disk.seek(SeekFrom::Start(slice_offset)).unwrap();
+        std::io::Write::write_all(&mut disk, &boot).unwrap();
+        drop(disk);
+
+        let args = [
+            "ffs-image-repair",
+            "protect-set",
+            manifest.to_str().unwrap(),
+            "--filesystem",
+            "fat16",
+            "--member",
+            disk_img.to_str().unwrap(),
+            sidecar.to_str().unwrap(),
+            "--offset",
+            &slice_offset.to_string(),
+            "--length",
+            &slice_len.to_string(),
+            "--offline",
+            "--require-native-binding",
+        ];
+        assert_eq!(run(Cli::try_parse_from(args).unwrap()).unwrap(), 0);
+        let decoded = ffs_repair::sidecar::StorageSetManifest::decode(
+            &std::fs::read(&manifest).unwrap(),
+            TrustPolicy::AllowUnauthenticated,
+        )
+        .unwrap();
+        assert_eq!(decoded.members[0].geometry.offset, slice_offset);
+        assert_eq!(decoded.members[0].geometry.length, slice_len);
+        match decoded.native_binding {
+            NativeCommitBinding::Fat {
+                kind,
+                volume_id,
+                total_sectors,
+                ..
+            } => {
+                assert_eq!(kind, "fat16");
+                assert_eq!(volume_id, serial);
+                assert_eq!(total_sectors, u64::from(fat_sectors));
+            }
+            other => panic!("expected NativeCommitBinding::Fat (fat16), got {other:?}"),
+        }
+
+        // Negative control: --offset is rejected on multi-member sets.
+        let other_img = dir.path().join("second.img");
+        std::fs::write(&other_img, vec![0_u8; 8192]).unwrap();
+        let multi_args = [
+            "ffs-image-repair",
+            "protect-set",
+            dir.path().join("multi_off.ffsrqsm").to_str().unwrap(),
+            "--filesystem",
+            "raw",
+            "--member",
+            disk_img.to_str().unwrap(),
+            dir.path().join("m1.ffsrq").to_str().unwrap(),
+            "--member",
+            other_img.to_str().unwrap(),
+            dir.path().join("m2.ffsrq").to_str().unwrap(),
+            "--offset",
+            "4096",
+            "--offline",
+        ];
+        assert!(run(Cli::try_parse_from(multi_args).unwrap()).is_err());
     }
 }
