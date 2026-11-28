@@ -681,6 +681,169 @@ fn compressed_hole_punch_reclaims_units_preserves_links_streams_and_eof() {
     assert_eq!(reopened_device.write_bytes_total(), 0);
 }
 
+// Reopen with a native producer's DATA layout. Only the unnamed attribute and
+// explicitly selected physical payload bytes differ from the committed image.
+fn with_compressed_data(
+    template: &[u8],
+    file: NtfsReference,
+    edit: impl FnOnce(&mut [u8], &mut [u8]),
+) -> (Arc<FaultInjectingNtfsDevice>, NtfsTransactionEngine) {
+    let mut image = template.to_vec();
+    let start = CLUSTER_BYTES + usize::try_from(file.record).unwrap() * super::RECORD_BYTES;
+    let slot = start..start + super::RECORD_BYTES;
+    let mut attrs = super::copied_test_record_attributes(&image[slot.clone()]);
+    let data = attrs
+        .iter_mut()
+        .find(|attr| u32::from_le_bytes(attr[..4].try_into().unwrap()) == DATA && attr[9] == 0)
+        .unwrap();
+    edit(data, &mut image);
+    image[slot].copy_from_slice(&super::build_file_record(
+        u32::try_from(file.record).unwrap(),
+        file.sequence,
+        1,
+        false,
+        &attrs,
+    ));
+    let length = image.len() as u64 - SECTOR_BYTES as u64;
+    let device = FaultInjectingNtfsDevice::new(image);
+    let engine = NtfsTransactionEngine::from_device(
+        &Cx::for_testing(),
+        Arc::clone(&device) as Arc<dyn ByteDevice>,
+        0,
+        length,
+        write_options_clean(),
+    )
+    .unwrap();
+    (device, engine)
+}
+
+#[test]
+fn compressed_positioned_write_zeroes_newly_visible_units_and_reclaims_their_storage() {
+    let cx = Cx::for_testing();
+    let unit = 16 * CLUSTER_BYTES;
+    let original = vec![0xA7; 5 * unit];
+    let (device, mut engine, file) = fixture(256, &original);
+    engine
+        .set_compression_at(&cx, file, true, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    let template = device.snapshot_durable_only();
+    let length = template.len() as u64 - SECTOR_BYTES as u64;
+
+    // Leave nonzero compressed physical payloads past ValidDataLength.
+    for initialized in [0, unit, unit + 17] {
+        let (device, mut writer) = with_compressed_data(&template, file, |data, _image| {
+            data[56..64].copy_from_slice(&(initialized as u64).to_le_bytes());
+        });
+        let before = used_clusters(&device);
+        let mut expected = vec![0; original.len()];
+        expected[..initialized].fill(0xA7);
+        assert_stream(
+            &writer,
+            file,
+            &[],
+            &expected,
+            5 * CLUSTER_BYTES as u64,
+            initialized as u64,
+        );
+        let offset = 3 * unit + 23;
+        let end = offset + 4;
+        writer
+            .write_file_range(&cx, "/punch.bin", offset as u64, b"edit")
+            .into_result()
+            .unwrap();
+        expected[offset..end].copy_from_slice(b"edit");
+        // The old valid prefix, edited unit and physical unit after the write
+        // survive. Whole intervening units become holes.
+        let kept = initialized.div_ceil(unit) + 2;
+        let allocated = (kept * CLUSTER_BYTES) as u64;
+        assert_eq!(
+            used_clusters(&device),
+            before - u32::try_from(5 - kept).unwrap()
+        );
+        let reopened = NtfsTransactionEngine::from_device(
+            &cx,
+            FaultInjectingNtfsDevice::new(device.snapshot_durable_only()) as Arc<dyn ByteDevice>,
+            0,
+            length,
+            write_options_clean(),
+        )
+        .unwrap();
+        assert_stream(&reopened, file, &[], &expected, allocated, end as u64);
+        reopened.check_clean_consistency(&cx).unwrap();
+    }
+}
+
+#[test]
+fn compressed_positioned_write_extends_partial_raw_final_unit_across_a_large_hole() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let payload = vec![0x63; CLUSTER_BYTES];
+    let (device, mut engine, file) = fixture(128, &payload);
+    engine
+        .set_compression_at(&cx, file, true, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    let template = device.snapshot_durable_only();
+    let length = template.len() as u64 - SECTOR_BYTES as u64;
+    // A native producer may end a compressed stream with just its literal
+    // clusters. Replace the one packed cluster and its sparse padding with a
+    // literal cluster, retaining $Bitmap ownership and physical size.
+    let (device, mut writer) = with_compressed_data(&template, file, |data, image| {
+        let map_at = usize::from(u16::from_le_bytes(data[32..34].try_into().unwrap()));
+        let runs = decode_mapping_pairs(&data[map_at..], 0, 15, 128).unwrap();
+        let first = runs[0];
+        assert_eq!(first.clusters, 1);
+        let at = usize::try_from(first.lcn.unwrap()).unwrap() * CLUSTER_BYTES;
+        image[at..at + CLUSTER_BYTES].copy_from_slice(&payload);
+        let (pairs, last_vcn) = ffs_ondisk::ntfs::encode_mapping_pairs(&[first], 0, 128).unwrap();
+        data[map_at..].fill(0);
+        data[map_at..map_at + pairs.len()].copy_from_slice(&pairs);
+        data[24..32].copy_from_slice(&last_vcn.to_le_bytes());
+        data[40..48].copy_from_slice(&cb.to_le_bytes());
+    });
+    assert_stream(&writer, file, &[], &payload, cb, cb);
+    let before = used_clusters(&device);
+    let writes = device.write_bytes_total();
+    let too_far = i64::MAX as u64 - cb;
+    let NtfsTxOutcome::NotCommitted(error) =
+        writer.write_stream_range(&cx, file, &[], too_far, b"!")
+    else {
+        panic!("rounded compression-unit allocation over the signed limit must fail");
+    };
+    assert_eq!(error.to_errno(), libc::EFBIG);
+    assert_eq!(device.write_bytes_total(), writes);
+
+    let far = (1_u64 << 40) + 17;
+    writer
+        .write_stream_range(&cx, file, &[], far, b"tail")
+        .into_result()
+        .unwrap();
+    assert_eq!(used_clusters(&device), before + 1);
+    let reopened = NtfsTransactionEngine::from_device(
+        &cx,
+        FaultInjectingNtfsDevice::new(device.snapshot_durable_only()) as Arc<dyn ByteDevice>,
+        0,
+        length,
+        write_options_clean(),
+    )
+    .unwrap();
+    let (volume, record) = view(&reopened, file);
+    let stream = volume.data_stream(&cx, &record, &[]).unwrap();
+    assert_eq!(
+        (stream.size, stream.initialized, stream.allocated),
+        (far + 4, far + 4, 2 * cb)
+    );
+    assert_eq!(
+        volume.read(&cx, &stream, 0, CLUSTER_BYTES).unwrap(),
+        payload
+    );
+    assert_eq!(volume.read(&cx, &stream, cb, 64).unwrap(), [0; 64]);
+    assert_eq!(volume.read(&cx, &stream, far / 2, 64).unwrap(), [0; 64]);
+    assert_eq!(volume.read(&cx, &stream, far - 2, 9).unwrap(), b"\0\0tail");
+    reopened.check_clean_consistency(&cx).unwrap();
+}
+
 #[test]
 fn compressed_hole_punch_large_sparse_tail_preserves_valid_data_length() {
     let cx = Cx::for_testing();
@@ -1105,6 +1268,15 @@ fn compressed_hole_punch_rejects_malformed_unit_layout_before_noop_or_writes() {
         assert_eq!(device.snapshot_live(), before);
         assert_eq!(device.snapshot_durable_only(), before);
     }
+    // Advancing ValidDataLength must also validate units that would be
+    // displaced without decoding their physical payload.
+    let outcome = engine.write_stream_range(&cx, file, &[], (3 * unit) as u64, b"tail");
+    assert!(matches!(
+        outcome,
+        NtfsTxOutcome::NotCommitted(FfsError::Corruption { .. })
+    ));
+    assert_eq!(device.write_bytes_total(), writes);
+    assert_eq!(device.snapshot_live(), before);
 }
 
 #[test]

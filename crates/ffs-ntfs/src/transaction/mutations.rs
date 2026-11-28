@@ -3088,11 +3088,17 @@ impl NtfsTransactionEngine {
             return Err(too_large_edit());
         }
         let updated_storage = if old_compressed {
+            // Validate the whole native mapping before an extending write can
+            // reclaim units in its uninitialized gap without decoding them.
+            let volume = self.volume_view(cx)?;
+            let record = volume.record(cx, target_ref.record, Some(target_ref.sequence))?;
+            let _ = volume.data_stream(cx, &record, stream_utf16)?;
             let mut pre = Vec::new();
             let (st, disp) = compression::rewrite_compressed_stream_range(
                 self,
                 cx,
                 &old_runs,
+                old_sparse,
                 old_size,
                 old_init,
                 offset,

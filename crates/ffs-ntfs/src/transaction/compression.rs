@@ -302,6 +302,7 @@ pub(super) fn rewrite_compressed_stream_range<FAlloc>(
     engine: &NtfsTransactionEngine,
     cx: &Cx,
     old_runs: &[NtfsRun],
+    sparse: bool,
     old_size: u64,
     old_init: u64,
     offset: u64,
@@ -315,76 +316,72 @@ where
     check_lznt1_geometry(&engine.geometry)?;
     let cb = u64::from(engine.geometry.cluster_bytes());
     let unit_bytes = UNIT_CLUSTERS * cb;
+    // Only nonempty payloads reach this planner. The caller handles an empty
+    // write without changing any native stream sizes.
+    debug_assert!(!data.is_empty());
     let end_offset = offset
         .checked_add(data.len() as u64)
-        .filter(|&e| i64::try_from(e).is_ok())
+        .filter(|&end| end.div_ceil(unit_bytes) <= i64::MAX as u64 / unit_bytes)
         .ok_or_else(|| FfsError::RequestRejected {
             errno: libc::EFBIG,
-            detail: "compressed write offset overflow".into(),
+            detail: "compressed write exceeds the signed native allocation limit".into(),
         })?;
     let new_size = old_size.max(end_offset);
     let new_init = old_init.max(end_offset);
-
-    if data.is_empty() {
-        return Ok((
-            EditableStreamStorage::NonResident {
-                runs: old_runs.to_vec(),
-                sparse: false,
-                compressed: true,
-                encrypted: false,
-                compression_unit: COMPRESSION_UNIT_SHIFT,
-                data_bytes: new_size,
-                initialized_bytes: new_init,
-            },
-            Vec::new(),
-        ));
-    }
-
     let first_unit = offset / unit_bytes;
     let end_unit = end_offset.div_ceil(unit_bytes);
-    // Also ensure any partial-unit old tail before `first_unit` (if `old_runs` ended
-    // mid-unit) gets normalized up to `first_unit * 16`.
-    let old_total_vcns: u64 = old_runs.iter().map(|r| r.clusters).sum();
-    let rewrite_start_unit = if old_total_vcns.is_multiple_of(UNIT_CLUSTERS) {
-        first_unit
-    } else {
-        let partial_unit = old_total_vcns / UNIT_CLUSTERS;
-        first_unit.min(partial_unit)
-    };
-    let rewrite_end_unit = end_unit.max(old_total_vcns.div_ceil(UNIT_CLUSTERS).min(first_unit + 1));
-
+    // Advancing ValidDataLength makes the interval from the old initialized
+    // end to the write visible. Its mapped clusters may contain arbitrary
+    // bytes, even when the on-disk unit decompresses successfully.
+    let rewrite_start = first_unit.min(old_init / unit_bytes);
     let mut replacement = Vec::new();
-    for u in rewrite_start_unit..rewrite_end_unit {
-        checkpoint(cx)?;
-        let mut logical = read_compressed_unit_plaintext(engine, cx, old_runs, old_init, u)?;
-        let u_start = u * unit_bytes;
-        let u_end = u_start + unit_bytes;
-        let ov_start = offset.max(u_start);
-        let ov_end = end_offset.min(u_end);
-        if ov_start < ov_end {
-            let dst_off = (ov_start - u_start) as usize;
-            let src_off = (ov_start - offset) as usize;
-            let cnt = (ov_end - ov_start) as usize;
-            logical[dst_off..dst_off + cnt].copy_from_slice(&data[src_off..src_off + cnt]);
+    if rewrite_start < first_unit {
+        let first_hole = old_init.div_ceil(unit_bytes);
+        if rewrite_start < first_hole {
+            // Preserve the initialized prefix of the boundary unit, including a
+            // partial raw final unit. The reader zeroes its uninitialized tail.
+            let prefix =
+                read_compressed_unit_plaintext(engine, cx, old_runs, old_init, rewrite_start)?;
+            replacement.extend(encode_compressed_unit_cow(
+                &engine.geometry,
+                rewrite_start,
+                &prefix,
+                pre_payload_writes,
+                &mut alloc_clusters,
+            )?);
         }
-        let u_runs = encode_compressed_unit_cow(
+        if first_hole < first_unit {
+            // Retire any old physical units in the gap in one splice. Memory and
+            // work for an unmapped gap are independent of its logical length.
+            replacement.push(NtfsRun {
+                vcn: first_hole * UNIT_CLUSTERS,
+                clusters: (first_unit - first_hole) * UNIT_CLUSTERS,
+                lcn: None,
+            });
+        }
+    }
+    for unit in first_unit..end_unit {
+        checkpoint(cx)?;
+        let mut logical = read_compressed_unit_plaintext(engine, cx, old_runs, old_init, unit)?;
+        let start = unit * unit_bytes;
+        let from = offset.max(start);
+        let to = end_offset.min(start + unit_bytes);
+        logical[(from - start) as usize..(to - start) as usize]
+            .copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
+        replacement.extend(encode_compressed_unit_cow(
             &engine.geometry,
-            u,
+            unit,
             &logical,
             pre_payload_writes,
             &mut alloc_clusters,
-        )?;
-        replacement.extend(u_runs);
+        )?);
     }
-
-    // If the file still had an unaligned final raw unit AFTER `rewrite_end_unit`, pad or
-    // leave it intact (it remains raw-only, satisfying CompressedStorage::new).
     let (new_runs, displaced) =
-        splice_compressed_units(old_runs, rewrite_start_unit, rewrite_end_unit, replacement);
+        splice_compressed_units(old_runs, rewrite_start, end_unit, replacement);
     Ok((
         EditableStreamStorage::NonResident {
             runs: new_runs,
-            sparse: false,
+            sparse,
             compressed: true,
             encrypted: false,
             compression_unit: COMPRESSION_UNIT_SHIFT,
