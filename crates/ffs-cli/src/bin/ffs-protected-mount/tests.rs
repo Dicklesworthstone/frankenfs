@@ -5210,6 +5210,65 @@ mod bd_tqrnc {
     }
 
     #[test]
+    fn protected_btrfs_opens_a_complete_striped_set_read_only() {
+        let cx = Cx::for_testing();
+        let dir = TempDir::new().unwrap();
+        let images = [dir.path().join("first.img"), dir.path().join("second.img")];
+        let sidecars = [dir.path().join("first.rq"), dir.path().join("second.rq")];
+        for path in &images {
+            File::create(path).unwrap().set_len(128 << 20).unwrap();
+        }
+        command(
+            Command::new("mkfs.btrfs")
+                .args([
+                    "-q", "-f", "-n", "16384", "-s", "4096", "-m", "raid0", "-d", "raid0",
+                ])
+                .args(&images),
+        );
+        let members = images.each_ref().map(|path| {
+            let mut region = [0; ffs_types::BTRFS_SUPER_INFO_SIZE];
+            File::open(path)
+                .unwrap()
+                .read_exact_at(&mut region, ffs_types::BTRFS_SUPER_INFO_OFFSET as u64)
+                .unwrap();
+            let sb = ffs_ondisk::BtrfsSuperblock::parse_superblock_region(&region).unwrap();
+            let device = ffs_ondisk::btrfs::parse_dev_item(&region[0xC9..]).unwrap();
+            (NativeCommitBinding::from(&sb), device.uuid)
+        });
+        let manifest = dir.path().join("pool.ffsrqset");
+        drop(open_protected_two_btrfs_members(
+            &cx,
+            &manifest,
+            &members[0].0,
+            (&images[0], &sidecars[0], members[0].1),
+            (&images[1], &sidecars[1], members[1].1),
+        ));
+        let mut args = check_args(&images[0], &sidecars[0]);
+        args.set.manifest = Some(manifest);
+        assert!(prepare(&cx, &args).is_err(), "missing stripe device");
+        args.set.extra_members = vec![images[1].clone(), sidecars[1].clone()];
+        let opened = prepare(&cx, &args).expect("open complete protected RAID0 filesystem");
+        assert!(core(&opened).btrfs_device_inventory_verified());
+        assert!(!opened.fs.is_writable());
+        FsOps::getattr(
+            core(&opened),
+            &cx,
+            &mut RequestScope::empty(),
+            InodeNumber(1),
+        )
+        .expect("read native root through protected devices");
+        opened.finish(&cx).unwrap();
+
+        let mountpoint = dir.path().join("mountpoint");
+        std::fs::create_dir(&mountpoint).unwrap();
+        args.mountpoint = Some(mountpoint);
+        args.check = false;
+        args.rw = true;
+        let error = prepare(&cx, &args).err().expect("deny multi-device writes");
+        assert!(error.to_string().contains("read-only filesystem access"));
+    }
+
+    #[test]
     fn bd_tqrnc_btrfs_member_uuid_verification_accepts_match_and_rejects_mismatch() {
         let cx = Cx::for_testing();
         let dir = TempDir::new().unwrap();

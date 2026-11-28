@@ -31,7 +31,9 @@ use ffs_repair::sidecar::live::{
     ProtectedStorageSet, SharedEvidenceLedger, SidecarImageDevice, StorageSetOpenOptions,
     blake3_digest, open_shared_evidence_ledger,
 };
-use ffs_repair::sidecar::{MemberRole, NativeCommitBinding, ProtectedViewIdentity, TrustPolicy};
+use ffs_repair::sidecar::{
+    MemberRole, NativeCommitBinding, ProtectedViewIdentity, StorageSetTopology, TrustPolicy,
+};
 use ffs_types::{ByteOffset, InodeNumber};
 use serde::Serialize;
 use std::io::Write;
@@ -469,8 +471,8 @@ fn clean_single_slice(
             if sb.log_root != 0 {
                 bail!("btrfs has an active log tree; reconcile offline before protected mount");
             }
-            if sb.num_devices != u64::try_from(member_count).unwrap_or(0) || sb.num_devices != 1 {
-                bail!("protected mount requires a clean single-device btrfs image");
+            if Some(sb.num_devices) != u64::try_from(member_count).ok() {
+                bail!("protected btrfs mount requires every declared device");
             }
             Ok("btrfs")
         }
@@ -538,14 +540,7 @@ fn compute_live_native_binding(
         "btrfs" => match detect_all_filesystems_on_device(cx, primary.as_ref())
             .map_err(|err| FfsError::Format(err.to_string()))?
         {
-            DetectedFilesystem::Btrfs(sb) => Ok(NativeCommitBinding::Btrfs {
-                fsid: sb.fsid,
-                generation: sb.generation,
-                root_bytenr: sb.root,
-                chunk_root_bytenr: sb.chunk_root,
-                log_root: sb.log_root,
-                num_devices: sb.num_devices,
-            }),
+            DetectedFilesystem::Btrfs(sb) => Ok(NativeCommitBinding::from(sb.as_ref())),
             _ => Err(FfsError::Format("expected btrfs superblock".into())),
         },
         "fat16" | "fat32" => {
@@ -739,7 +734,7 @@ fn verify_manifest_native_binding(
                 root_bytenr: er,
                 chunk_root_bytenr: expected_chunk_root,
                 num_devices: expected_num_devices,
-                ..
+                log_root: expected_log_root,
             },
             NativeCommitBinding::Btrfs {
                 fsid: af,
@@ -747,12 +742,13 @@ fn verify_manifest_native_binding(
                 root_bytenr: ar,
                 chunk_root_bytenr: actual_chunk_root,
                 num_devices: actual_num_devices,
-                ..
+                log_root: actual_log_root,
             },
         ) => {
             if ef != af
                 || eg != ag
                 || er != ar
+                || expected_log_root != actual_log_root
                 || (*expected_chunk_root != 0 && expected_chunk_root != actual_chunk_root)
                 || (*expected_num_devices != 0 && expected_num_devices != actual_num_devices)
             {
@@ -860,8 +856,14 @@ fn verify_manifest_member_identities(
     filesystem: &str,
     live_binding: &NativeCommitBinding,
 ) -> Result<()> {
+    let multi_btrfs = filesystem == "btrfs" && storage_set.members().len() > 1;
+    let mut devids = std::collections::BTreeSet::new();
+    let mut uuids = std::collections::BTreeSet::new();
     for (idx, member) in storage_set.members().iter().enumerate() {
         if member.native_member_id == [0_u8; 16] {
+            if multi_btrfs {
+                bail!("protected btrfs member {idx} has no bound device UUID");
+            }
             continue;
         }
         match (filesystem, live_binding) {
@@ -879,7 +881,7 @@ fn verify_manifest_member_identities(
                     );
                 }
             }
-            ("btrfs", NativeCommitBinding::Btrfs { fsid, .. }) => {
+            ("btrfs", NativeCommitBinding::Btrfs { .. }) => {
                 let dev = member
                     .open_bounded_device(false)
                     .with_context(|| format!("open bounded btrfs member {idx} slice"))?;
@@ -892,14 +894,15 @@ fn verify_manifest_member_identities(
                 let sb = ffs_ondisk::BtrfsSuperblock::parse_superblock_region(&sb_bytes).map_err(
                     |err| anyhow::anyhow!("member {idx} btrfs superblock invalid: {err}"),
                 )?;
-                if sb.fsid != *fsid {
-                    bail!(
-                        "storage-set manifest member {idx} btrfs fsid disagrees with primary superblock"
-                    );
+                if NativeCommitBinding::from(&sb) != *live_binding {
+                    bail!("btrfs member {idx} disagrees with the primary native commit binding");
                 }
                 let dev_item_end = 0xC9 + ffs_ondisk::btrfs::BTRFS_DEV_ITEM_SIZE;
                 let dev_item = ffs_ondisk::btrfs::parse_dev_item(&sb_bytes[0xC9..dev_item_end])
                     .map_err(|err| anyhow::anyhow!("member {idx} btrfs dev_item invalid: {err}"))?;
+                if !devids.insert(dev_item.devid) || !uuids.insert(dev_item.uuid) {
+                    bail!("duplicate btrfs physical device identity at member {idx}");
+                }
                 if dev_item.uuid != member.native_member_id {
                     bail!(
                         "storage-set manifest member {idx} btrfs dev_item UUID disagrees with physical superblock"
@@ -974,6 +977,26 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
     drop(probe_slice);
 
     let manifest = storage_set.manifest();
+    let multi_btrfs = filesystem == "btrfs" && storage_set.members().len() > 1;
+    if multi_btrfs {
+        if args.rw {
+            bail!("protected multi-device btrfs supports read-only filesystem access");
+        }
+        let Some(bound) = &manifest else {
+            bail!("protected multi-device btrfs requires a native storage-set manifest");
+        };
+        let count = u32::try_from(storage_set.members().len())?;
+        let expected = StorageSetTopology::BtrfsDevices { num_devices: count };
+        if bound.topology != expected
+            || !matches!(bound.native_binding, NativeCommitBinding::Btrfs { .. })
+            || storage_set
+                .members()
+                .iter()
+                .any(|member| member.role != MemberRole::Data)
+        {
+            bail!("protected btrfs requires a native manifest binding every data member");
+        }
+    }
     let dataset_components = protected_dataset_components(
         filesystem,
         args.set.zfs_dataset.as_deref(),
@@ -1011,8 +1034,33 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
                 ext4_journal_replay_mode: Ext4JournalReplayMode::Skip,
                 ..OpenOptions::default()
             };
-            let mut fs = OpenFs::from_device(cx, protected_device, &options)
-                .context("open filesystem through the protected device")?;
+            let mut fs = if multi_btrfs {
+                let mut additional = Vec::with_capacity(storage_set.members().len() - 1);
+                for idx in 1..storage_set.members().len() {
+                    let dev = storage_set
+                        .open_member_device_with_auto_seal(idx, false, Arc::clone(&extractor))
+                        .with_context(|| format!("open protected btrfs device {idx}"))?;
+                    additional.push(Arc::from(dev));
+                }
+                OpenFs::from_devices(
+                    cx,
+                    protected_device,
+                    &options,
+                    ffs_core::VolumeAccess::ReadOnly,
+                    None,
+                    additional,
+                )
+            } else {
+                OpenFs::from_device(cx, protected_device, &options)
+            }
+            .context("open filesystem through the protected storage set")?;
+            if multi_btrfs
+                && (!fs.btrfs_device_inventory_verified()
+                    || fs.btrfs_superblock().map(|sb| sb.num_devices)
+                        != u64::try_from(storage_set.members().len()).ok())
+            {
+                bail!("committed btrfs inventory differs from the protected storage set");
+            }
             FsOps::getattr(&fs, cx, &mut RequestScope::empty(), InodeNumber(1))
                 .context("read protected filesystem root")?;
             if args.rw {
