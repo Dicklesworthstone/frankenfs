@@ -1607,6 +1607,12 @@ fn build_zpl_objectset(
                     Some(XattrOwnershipFault::OversizedValue) => value_meta.size = 65_537,
                     _ => {}
                 }
+                let default_value_flags = value_meta.flags;
+                value_meta.flags = spec
+                    .zpl_flags
+                    .get(&14)
+                    .copied()
+                    .unwrap_or(default_value_flags);
                 let mut value_bonus = value_meta.encode_legacy(None, order).unwrap();
                 if fault == Some(XattrOwnershipFault::ValueNested) {
                     value_bonus[104..112].copy_from_slice(&order.encode(13));
@@ -1652,12 +1658,20 @@ fn build_zpl_objectset(
                 };
                 if let Some(extra_name) = extra_name {
                     let retained_bp = arena.alloc_block(&padded, 19, 0, birth, order);
+                    let retained_meta = Metadata {
+                        flags: spec
+                            .zpl_flags
+                            .get(&15)
+                            .copied()
+                            .unwrap_or(default_value_flags),
+                        ..value_meta.clone()
+                    };
                     let retained = make_dnode(
                         19,
                         padded.len(),
                         vec![retained_bp],
                         17,
-                        value_meta.encode_legacy(None, order).unwrap(),
+                        retained_meta.encode_legacy(None, order).unwrap(),
                         None,
                         acct_flags,
                         order,

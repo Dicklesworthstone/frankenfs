@@ -845,6 +845,17 @@ reused objects. Native mode bits and numeric ownership, including parent SGID
 inheritance, are exposed with kernel permission checks, `noatime`, `nodev`, and
 `nosuid`; `allow_other` is disabled. Native ACL evaluation is not implemented.
 
+Legacy znodes in ZPL v4/v5 datasets support creating, replacing and removing
+`user.*` extended attributes through native private xattr directories, including
+empty values and values up to 64 KiB. Values, directory entries, owner pointers
+and quota accounting publish in one TXG; snapshots retain their previous values.
+Replacement preserves existing private ownership and ACLs and removes stale
+compatibility aliases. New private objects use the owning object's UID/GID;
+caller-specific private-value ownership is outside the current API. Creating a
+private directory that requires native ACL inheritance remains refused. SA xattrs
+retain their existing layout and size admission. The new legacy regression suite
+is authored; runtime and native interchange qualification remain pending.
+
 Open and create requests retain backend handles. Final unlink or replacement of
 an admitted open regular file removes its name while preserving reads, writes
 and truncation through existing handles. The same native TXG records its

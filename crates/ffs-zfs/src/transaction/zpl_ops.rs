@@ -13,7 +13,9 @@ use ffs_ondisk::zfs_dmu::{
     OBJSET_PROJECTUSED_OFFSET, OBJSET_USERUSED_OFFSET, ObjectSet, dnode_at,
 };
 use ffs_ondisk::zfs_zap::Entry as RawZapEntry;
-use ffs_ondisk::zfs_zpl::acl::{AclInherit, AclMode, COMPUTED_FLAGS, NativeAcl};
+use ffs_ondisk::zfs_zpl::acl::{
+    AclInherit, AclMode, COMPUTED_FLAGS, NativeAcl, ZFS_ACL_AUTO_INHERIT,
+};
 use ffs_ondisk::zfs_zpl::{
     Kind, Metadata, SA_BYTES, SaRegistry, Timestamp, XATTR_BYTES, XATTR_COUNT, XATTR_NAME_BYTES,
     XattrSources, directory_reference, encode_directory_reference,
@@ -4930,6 +4932,11 @@ fn stage_legacy_xattr_mutation(
     if name.contains('/') {
         return Err(FfsError::Format("invalid private xattr name".into()));
     }
+    if loaded.metadata.flags & ZFS_XATTR != 0 {
+        return Err(unsupported(
+            "nested private xattr ownership is not supported",
+        ));
+    }
     if loaded.dnode.spill().is_some() {
         return Err(unsupported("legacy xattr owner has a spill block"));
     }
@@ -4978,6 +4985,11 @@ fn stage_legacy_xattr_mutation(
     if entries.len() - selected.len() + usize::from(set_op.is_some()) > XATTR_COUNT {
         return Err(FfsError::NoSpace);
     }
+    if source.directory == 0 && loaded.metadata.flags & ZFS_INHERIT_ACE != 0 {
+        return Err(unsupported(
+            "creating a private xattr directory requires legacy ACL inheritance",
+        ));
+    }
     // Preserve the native prefixed value when both admitted aliases exist;
     // otherwise normalize the compatibility name without changing its object.
     let retained = if set_op.is_some() {
@@ -5000,10 +5012,11 @@ fn stage_legacy_xattr_mutation(
         let value = private
             .get(&object)
             .ok_or_else(|| corrupt("xattr value is outside its validated private graph"))?;
-        reject_flags(
-            &value.metadata,
-            ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY | ZFS_NOUNLINK,
-        )?;
+        let mut prohibited = ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY;
+        if Some(object) != retained || entry.name != name.as_bytes() {
+            prohibited |= ZFS_NOUNLINK;
+        }
+        reject_flags(&value.metadata, prohibited)?;
         if Some(object) != retained {
             retire_zpl_object(
                 cx,
@@ -5150,9 +5163,17 @@ fn new_private_xattr_metadata(
     // sticky 01777 directory and regular 0644 values. The API has no separate
     // creator credentials: new private objects are charged to the file owner.
     let directory = kind == Kind::Directory;
-    let mode = (kind.to_tag() << 12) | if directory { 0o1777 } else { 0o644 };
-    let (_, flags) =
+    let permissions = if directory {
+        0o1777 | (owner.mode & 0o2000)
+    } else {
+        0o644
+    };
+    let mode = (kind.to_tag() << 12) | permissions;
+    let (_, mut flags) =
         NativeAcl::trivial(mode, directory).ownership_mode(kind, mode, owner.uid, owner.gid);
+    if directory {
+        flags |= ZFS_ACL_AUTO_INHERIT;
+    }
     Metadata {
         kind,
         mode,
