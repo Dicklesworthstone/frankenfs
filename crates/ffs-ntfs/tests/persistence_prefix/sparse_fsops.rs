@@ -12,6 +12,8 @@ use std::ffi::OsStr;
 const PUNCH_KEEP_SIZE: i32 = 0x03;
 const ZERO_RANGE: i32 = 0x10;
 const ZERO_KEEP_SIZE: i32 = 0x11;
+const COLLAPSE_RANGE: i32 = 0x08;
+const INSERT_RANGE: i32 = 0x20;
 
 struct Fixture {
     device: Arc<FaultInjectingNtfsDevice>,
@@ -193,6 +195,15 @@ fn fallocate_refuses_bad_modes_ranges_and_read_only_targets_without_writes() {
             .to_errno(),
         libc::EROFS
     );
+    for mode in [COLLAPSE_RANGE, INSERT_RANGE] {
+        assert_eq!(
+            read_only
+                .fallocate(&cx, &mut scope, file, 0, CLUSTER_BYTES as u64, mode)
+                .unwrap_err()
+                .to_errno(),
+            libc::EROFS
+        );
+    }
     drop(read_only);
     let fs = NtfsFs::from_engine(&cx, fixture.engine, 1000, 1000).unwrap();
     let file = lookup(&fs, &cx, &mut scope, "data");
@@ -203,6 +214,24 @@ fn fallocate_refuses_bad_modes_ranges_and_read_only_targets_without_writes() {
         (0, 4096, 0x01, libc::EOPNOTSUPP),
         (0, 4096, 0x13, libc::EOPNOTSUPP),
         (0, 4096, 0x4000, libc::EOPNOTSUPP),
+        (0, 4096, COLLAPSE_RANGE | 0x01, libc::EINVAL),
+        (0, 4096, INSERT_RANGE | 0x01, libc::EINVAL),
+        (0, 4096, COLLAPSE_RANGE | INSERT_RANGE, libc::EINVAL),
+        (0, 4096, INSERT_RANGE | ZERO_RANGE, libc::EINVAL),
+        (1, CLUSTER_BYTES as u64, INSERT_RANGE, libc::EINVAL),
+        (0, CLUSTER_BYTES as u64 - 1, COLLAPSE_RANGE, libc::EINVAL),
+        (
+            6 * CLUSTER_BYTES as u64,
+            CLUSTER_BYTES as u64,
+            INSERT_RANGE,
+            libc::EINVAL,
+        ),
+        (
+            5 * CLUSTER_BYTES as u64,
+            CLUSTER_BYTES as u64,
+            COLLAPSE_RANGE,
+            libc::EINVAL,
+        ),
         (i64::MAX as u64, 1, PUNCH_KEEP_SIZE, libc::EFBIG),
         (u64::MAX, 1, PUNCH_KEEP_SIZE, libc::EFBIG),
     ] {
@@ -248,6 +277,14 @@ fn fallocate_refuses_bad_modes_ranges_and_read_only_targets_without_writes() {
             .to_errno(),
         libc::EACCES
     );
+    for mode in [COLLAPSE_RANGE, INSERT_RANGE] {
+        assert_eq!(
+            fs.fallocate(&cx, &mut scope, file, 0, CLUSTER_BYTES as u64, mode)
+                .unwrap_err()
+                .to_errno(),
+            libc::EACCES
+        );
+    }
     assert_eq!(fixture.device.write_bytes_total(), writes);
     assert_eq!(fixture.device.snapshot_live(), before);
     assert_eq!(fixture.device.snapshot_durable_only(), before);
@@ -436,5 +473,185 @@ fn zero_range_fsops_finishes_publication_after_committed_cancellation() {
         );
         assert!(expected.len() > old_size);
         assert_clean(&fixture.device);
+    }
+}
+
+#[test]
+fn range_shift_fsops_publishes_aliases_ads_and_sparse_seek_mappings() {
+    let cx = Cx::for_testing();
+    let fixture = fixture();
+    let fs = NtfsFs::from_engine(&cx, fixture.engine, 1000, 1000).unwrap();
+    let mut scope = RequestScope::empty();
+    let file = lookup(&fs, &cx, &mut scope, "data");
+    let alias = lookup(&fs, &cx, &mut scope, "alias");
+    let ads = lookup(&fs, &cx, &mut scope, "data:audit");
+    let cb = CLUSTER_BYTES as u64;
+    let before = fs.getattr(&cx, &mut scope, file).unwrap();
+    let before_ads = fs.getattr(&cx, &mut scope, ads).unwrap();
+    let free = fs.statfs(&cx, &mut scope, file).unwrap().blocks_free;
+    assert_eq!(file, alias);
+    assert_eq!(
+        read_all(&fs, &cx, &mut scope, alias, fixture.data.len()),
+        fixture.data
+    );
+    assert_eq!(
+        read_all(&fs, &cx, &mut scope, ads, fixture.ads.len()),
+        fixture.ads
+    );
+
+    fs.fallocate(&cx, &mut scope, alias, cb, 2 * cb, INSERT_RANGE)
+        .unwrap();
+    let mut expected = fixture.data.clone();
+    drop(expected.splice(CLUSTER_BYTES..CLUSTER_BYTES, vec![0; 2 * CLUSTER_BYTES]));
+    assert_eq!(
+        read_all(&fs, &cx, &mut scope, file, expected.len()),
+        expected
+    );
+    assert_eq!(
+        read_all(&fs, &cx, &mut scope, alias, expected.len()),
+        expected
+    );
+    let inserted = fs.getattr(&cx, &mut scope, file).unwrap();
+    assert_eq!(inserted.size, before.size + 2 * cb);
+    assert_eq!(
+        (inserted.blocks, inserted.nlink, inserted.generation),
+        (before.blocks, 2, before.generation)
+    );
+    assert_eq!(fs.statfs(&cx, &mut scope, file).unwrap().blocks_free, free);
+    assert_eq!(
+        fs.lseek(&cx, &mut scope, file, 0, SeekWhence::Hole)
+            .unwrap(),
+        cb
+    );
+    assert_eq!(
+        fs.lseek(&cx, &mut scope, file, cb, SeekWhence::Data)
+            .unwrap(),
+        3 * cb
+    );
+    let extents = fs.fiemap(&cx, &mut scope, file, 0, u64::MAX).unwrap();
+    assert_ne!(extents, [] as [ffs_core::FiemapExtent; 0]);
+    assert!(
+        extents
+            .iter()
+            .all(|extent| { extent.logical >= 3 * cb || extent.logical + extent.length <= cb })
+    );
+    assert_eq!(
+        read_all(&fs, &cx, &mut scope, ads, fixture.ads.len()),
+        fixture.ads
+    );
+
+    fs.fallocate(&cx, &mut scope, file, cb, 2 * cb, COLLAPSE_RANGE)
+        .unwrap();
+    assert_eq!(
+        read_all(&fs, &cx, &mut scope, alias, fixture.data.len()),
+        fixture.data
+    );
+    assert_eq!(
+        fs.lseek(&cx, &mut scope, file, 0, SeekWhence::Hole)
+            .unwrap(),
+        before.size
+    );
+    assert_eq!(
+        fs.getattr(&cx, &mut scope, file).unwrap().blocks,
+        before.blocks
+    );
+
+    fs.fallocate(&cx, &mut scope, ads, 0, cb, INSERT_RANGE)
+        .unwrap();
+    let mut named = vec![0; CLUSTER_BYTES];
+    named.extend_from_slice(&fixture.ads);
+    assert_eq!(read_all(&fs, &cx, &mut scope, ads, named.len()), named);
+    let named_attr = fs.getattr(&cx, &mut scope, ads).unwrap();
+    assert_eq!(
+        (named_attr.size, named_attr.blocks, named_attr.generation),
+        (
+            before_ads.size + cb,
+            before_ads.blocks,
+            before_ads.generation
+        )
+    );
+    fs.fallocate(&cx, &mut scope, ads, 2 * cb, cb, COLLAPSE_RANGE)
+        .unwrap();
+    drop(named.drain(2 * CLUSTER_BYTES..3 * CLUSTER_BYTES));
+    assert_eq!(read_all(&fs, &cx, &mut scope, ads, named.len()), named);
+    let named_attr = fs.getattr(&cx, &mut scope, ads).unwrap();
+    assert_eq!(
+        (named_attr.size, named_attr.blocks),
+        (before_ads.size, before_ads.blocks - cb / 512)
+    );
+    let unchanged = fs.getattr(&cx, &mut scope, file).unwrap();
+    assert_eq!(
+        (unchanged.size, unchanged.blocks, unchanged.generation),
+        (before.size, before.blocks, before.generation)
+    );
+    assert_eq!(
+        read_all(&fs, &cx, &mut scope, file, fixture.data.len()),
+        fixture.data
+    );
+    assert_eq!(
+        fs.statfs(&cx, &mut scope, file).unwrap().blocks_free,
+        free + 1
+    );
+    assert!(fs.last_durable_token().unwrap().is_some());
+    assert_clean(&fixture.device);
+}
+
+#[test]
+fn range_shift_fsops_finishes_publication_after_committed_cancellation() {
+    for mode in [COLLAPSE_RANGE, INSERT_RANGE] {
+        for stage in [
+            NtfsPersistenceStage::LogCommitBarrier,
+            NtfsPersistenceStage::TargetMetadataBarrier,
+            NtfsPersistenceStage::AckPublished,
+        ] {
+            let cx = Cx::for_testing();
+            let mut fixture = fixture();
+            let cancelled = cx.clone();
+            fixture.engine.set_stage_hook(Some(Box::new(move |event| {
+                if event.stage == stage {
+                    cancelled.set_cancel_requested(true);
+                }
+                Ok(())
+            })));
+            let fs = NtfsFs::from_engine(&cx, fixture.engine, 1000, 1000).unwrap();
+            let mut scope = RequestScope::empty();
+            let file = lookup(&fs, &cx, &mut scope, "data");
+            let alias = lookup(&fs, &cx, &mut scope, "alias");
+            fs.fallocate(
+                &cx,
+                &mut scope,
+                file,
+                CLUSTER_BYTES as u64,
+                CLUSTER_BYTES as u64,
+                mode,
+            )
+            .unwrap_or_else(|error| {
+                panic!("committed range shift must publish at {stage:?}: {error}")
+            });
+            assert!(cx.checkpoint().is_err());
+            assert!(fs.last_durable_token().unwrap().is_some());
+            let next = Cx::for_testing();
+            let mut expected = fixture.data;
+            if mode == INSERT_RANGE {
+                drop(expected.splice(CLUSTER_BYTES..CLUSTER_BYTES, vec![0; CLUSTER_BYTES]));
+            } else {
+                drop(expected.drain(CLUSTER_BYTES..2 * CLUSTER_BYTES));
+            }
+            assert_eq!(
+                read_all(&fs, &next, &mut scope, alias, expected.len()),
+                expected
+            );
+            assert_eq!(
+                fs.getattr(&next, &mut scope, file).unwrap().size,
+                expected.len() as u64
+            );
+            assert_eq!(fs.write(&next, &mut scope, file, 7, b"live").unwrap(), 4);
+            expected[7..11].copy_from_slice(b"live");
+            assert_eq!(
+                read_all(&fs, &next, &mut scope, alias, expected.len()),
+                expected
+            );
+            assert_clean(&fixture.device);
+        }
     }
 }
