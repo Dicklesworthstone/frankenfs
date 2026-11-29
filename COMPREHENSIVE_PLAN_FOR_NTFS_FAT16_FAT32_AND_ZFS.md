@@ -306,6 +306,15 @@ reference release, directory pagination, and handle reuse before enabling writes
 FAT export-stable handles across remounts are a separate capability requiring
 persistent identity; do not promise NFS-export semantics from transient IDs.
 
+The NTFS adapter now extends its native retained-name ownership transaction to
+empty directories held by transport references. Removal and replacement preserve
+the FILE sequence, zero-link host identity and original parent until final
+reference cleanup, including former ancestors pinned only by removed children.
+Namespace insertion through a removed directory is refused. Writable reopen
+validates all ownership markers and directory emptiness before any cleanup;
+prefix-only user objects remain untouched. The FsOps and native-barrier
+regressions are authored; this does not establish mounted or Windows qualification.
+
 ### 7.3 Metadata policy
 
 Return native precision and representability limits for time, file size,

@@ -1,12 +1,13 @@
 //! Durable final-unlink ownership, native journal crash recovery, and refusal
 //! controls for names or streams that do not authorize automatic deletion.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 
 use asupersync::Cx;
 use ffs_block::ByteDevice;
-use ffs_core::vfs::ReleaseRequest;
+use ffs_core::vfs::{FileType, ReleaseRequest};
 use ffs_core::{FsOps, RequestScope, SetAttrRequest};
 use ffs_error::FfsError;
 use ffs_ntfs::formatter::{NtfsFormatOptions, NtfsFormatVersion, format_image_file};
@@ -120,6 +121,74 @@ fn release(fs: &NtfsFs, cx: &Cx, scope: &mut RequestScope, ino: InodeNumber, han
         },
     )
     .unwrap();
+}
+
+fn install_lookup_pins(fs: &NtfsFs) -> Arc<Mutex<BTreeSet<InodeNumber>>> {
+    // The FUSE transport retains directory inodes through LOOKUP references;
+    // its directory handles do not call the regular-file FsOps::open method.
+    let pins = Arc::new(Mutex::new(BTreeSet::new()));
+    let held = Arc::clone(&pins);
+    fs.install_open_handle_oracle(Arc::new(move |ino| {
+        u64::from(held.lock().unwrap().contains(&ino))
+    }));
+    pins
+}
+
+fn assert_removed_directory(
+    fs: &NtfsFs,
+    cx: &Cx,
+    scope: &mut RequestScope,
+    ino: InodeNumber,
+    parent: InodeNumber,
+) {
+    let attr = fs.getattr(cx, scope, ino).unwrap();
+    assert_eq!(attr.kind, FileType::Directory);
+    assert_eq!(attr.nlink, 0);
+    assert_eq!(fs.lookup(cx, scope, ino, OsStr::new(".")).unwrap().ino, ino);
+    assert_eq!(
+        fs.lookup(cx, scope, ino, OsStr::new("..")).unwrap().ino,
+        parent
+    );
+    let entries = fs.readdir(cx, scope, ino, 0).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, b".");
+    assert_eq!(entries[0].ino, ino);
+    assert_eq!(entries[1].name, b"..");
+    assert_eq!(entries[1].ino, parent);
+    assert_eq!(
+        fs.readdir(cx, scope, ino, entries[1].offset).unwrap(),
+        [] as [ffs_core::vfs::DirEntry; 0]
+    );
+}
+
+fn retain_directories(
+    cx: &Cx,
+    device: &Arc<FaultInjectingNtfsDevice>,
+    count: usize,
+) -> Vec<NtfsReference> {
+    let mut engine = engine_for(cx, device);
+    let root = engine.resolve_path_reference(cx, "/").unwrap();
+    let mut references = Vec::new();
+    for index in 0..count {
+        references.push(
+            engine
+                .mkdir_at(cx, root, &utf16(&format!("directory{index}")))
+                .into_result()
+                .unwrap(),
+        );
+    }
+    let fs = NtfsFs::from_engine(cx, engine, 1000, 1000).unwrap();
+    let pins = install_lookup_pins(&fs);
+    let mut scope = RequestScope::empty();
+    for index in 0..count {
+        let name = format!("directory{index}");
+        let directory = fs.lookup(cx, &mut scope, ROOT, OsStr::new(&name)).unwrap();
+        pins.lock().unwrap().insert(directory.ino);
+        fs.rmdir(cx, &mut scope, ROOT, OsStr::new(&name)).unwrap();
+        assert_removed_directory(&fs, cx, &mut scope, directory.ino, ROOT);
+    }
+    drop(fs);
+    references
 }
 
 fn retain_files(
@@ -975,4 +1044,753 @@ fn ntfs_orphan_marker_cannot_be_forged_through_fsops() {
     assert_eq!(device.write_bytes_total(), writes);
     assert_eq!(device.snapshot_live(), before);
     assert_eq!(device.snapshot_durable_only(), before);
+}
+
+#[test]
+fn ntfs_removed_directory_keeps_parent_identity_and_cascades_final_forget() {
+    let cx = Cx::for_testing();
+    let cleanup_cx = Cx::for_testing();
+    let device = synthetic_device();
+    let mut engine = engine_for(&cx, &device);
+    let cancellation = cleanup_cx.clone();
+    engine.set_stage_hook(Some(Box::new(move |event| {
+        if event.operation == "unlink_at" && event.stage == NtfsPersistenceStage::LogCommitBarrier {
+            cancellation.set_cancel_requested(true);
+        }
+        Ok(())
+    })));
+    let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+    let pins = install_lookup_pins(&fs);
+    let mut scope = RequestScope::empty();
+    let left = fs
+        .mkdir(&cx, &mut scope, ROOT, OsStr::new("left"), 0o755, 1000, 1000)
+        .unwrap();
+    let right = fs
+        .mkdir(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("right"),
+            0o755,
+            1000,
+            1000,
+        )
+        .unwrap();
+    let parent = fs
+        .mkdir(
+            &cx,
+            &mut scope,
+            left.ino,
+            OsStr::new("parent"),
+            0o755,
+            1000,
+            1000,
+        )
+        .unwrap();
+    let child = fs
+        .mkdir(
+            &cx,
+            &mut scope,
+            parent.ino,
+            OsStr::new("child"),
+            0o755,
+            1000,
+            1000,
+        )
+        .unwrap();
+    let source = fs
+        .create(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("source"),
+            0o644,
+            1000,
+            1000,
+        )
+        .unwrap();
+    pins.lock().unwrap().insert(child.ino);
+
+    // Moving the parent both before and after removal must keep `..` bound
+    // to the same FILE identity, while that parent's own ancestry changes.
+    fs.rename(
+        &cx,
+        &mut scope,
+        left.ino,
+        OsStr::new("parent"),
+        right.ino,
+        OsStr::new("before"),
+    )
+    .unwrap();
+    fs.rmdir(&cx, &mut scope, parent.ino, OsStr::new("child"))
+        .unwrap();
+    assert_removed_directory(&fs, &cx, &mut scope, child.ino, parent.ino);
+    assert!(matches!(
+        fs.lookup(&cx, &mut scope, parent.ino, OsStr::new("child")),
+        Err(FfsError::NotFound(_))
+    ));
+    assert_eq!(
+        fs.lookup(&cx, &mut scope, parent.ino, OsStr::new(".."))
+            .unwrap()
+            .ino,
+        right.ino
+    );
+    fs.rename(
+        &cx,
+        &mut scope,
+        right.ino,
+        OsStr::new("before"),
+        left.ino,
+        OsStr::new("after"),
+    )
+    .unwrap();
+    assert_removed_directory(&fs, &cx, &mut scope, child.ino, parent.ino);
+    assert_eq!(
+        fs.lookup(&cx, &mut scope, parent.ino, OsStr::new(".."))
+            .unwrap()
+            .ino,
+        left.ino
+    );
+
+    let before = device.snapshot_durable_only();
+    let writes = device.write_bytes_total();
+    assert!(matches!(
+        fs.create(
+            &cx,
+            &mut scope,
+            child.ino,
+            OsStr::new("new"),
+            0o644,
+            1000,
+            1000
+        ),
+        Err(FfsError::NotFound(_))
+    ));
+    assert!(matches!(
+        fs.mkdir(
+            &cx,
+            &mut scope,
+            child.ino,
+            OsStr::new("new"),
+            0o755,
+            1000,
+            1000
+        ),
+        Err(FfsError::NotFound(_))
+    ));
+    assert!(matches!(
+        fs.link(&cx, &mut scope, source.ino, child.ino, OsStr::new("new")),
+        Err(FfsError::NotFound(_))
+    ));
+    assert!(matches!(
+        fs.rename(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("source"),
+            child.ino,
+            OsStr::new("new")
+        ),
+        Err(FfsError::NotFound(_))
+    ));
+    assert_eq!(device.write_bytes_total(), writes);
+    assert_eq!(device.snapshot_live(), before);
+    assert_eq!(device.snapshot_durable_only(), before);
+
+    // Neither ancestor has a transport reference. The retained child's `..`
+    // must pin its parent, which in turn pins its own parent after removal.
+    fs.rmdir(&cx, &mut scope, left.ino, OsStr::new("after"))
+        .unwrap();
+    fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("left")).unwrap();
+    assert_removed_directory(&fs, &cx, &mut scope, child.ino, parent.ino);
+    assert_removed_directory(&fs, &cx, &mut scope, parent.ino, left.ino);
+    assert_removed_directory(&fs, &cx, &mut scope, left.ino, ROOT);
+    assert!(
+        !fs.finalize_unlinked_inode(&cx, &mut scope, parent.ino)
+            .unwrap()
+    );
+    assert!(
+        !fs.finalize_unlinked_inode(&cx, &mut scope, left.ino)
+            .unwrap()
+    );
+    assert!(
+        fs.readdir(&cx, &mut scope, ROOT, 0)
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.name.starts_with(PREFIX.as_bytes()))
+    );
+
+    pins.lock().unwrap().remove(&child.ino);
+    assert!(
+        fs.finalize_unlinked_inode(&cleanup_cx, &mut scope, child.ino)
+            .unwrap()
+    );
+    assert!(
+        cleanup_cx.checkpoint().is_err(),
+        "cleanup cancellation stays pending"
+    );
+    for retired in [child.ino, parent.ino, left.ino] {
+        assert!(fs.getattr(&cx, &mut scope, retired).is_err());
+        assert!(fs.readdir(&cx, &mut scope, retired, 0).is_err());
+        assert!(
+            !fs.finalize_unlinked_inode(&cx, &mut scope, retired)
+                .unwrap()
+        );
+    }
+    let reused = fs
+        .mkdir(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("reused"),
+            0o755,
+            1000,
+            1000,
+        )
+        .unwrap();
+    assert!(![child.ino, parent.ino, left.ino].contains(&reused.ino));
+    drop(fs);
+    let engine = engine_for(&cx, &device);
+    engine.check_clean_consistency(&cx).unwrap();
+    assert_eq!(
+        owned_files(&cx, &engine),
+        [] as [(NtfsReference, Vec<u16>); 0]
+    );
+    assert_eq!(
+        engine
+            .volume_view(&cx)
+            .unwrap()
+            .check_allocations(&cx, AllocationLimits::default())
+            .unwrap()
+            .allocated_without_reference,
+        Some(0)
+    );
+}
+
+#[test]
+fn ntfs_replaced_directory_survives_until_reopen_and_preserves_unowned_names() {
+    for version in [NtfsFormatVersion::V3_0, NtfsFormatVersion::V3_1] {
+        let cx = Cx::for_testing();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("directory-orphan.img");
+        let mut options = NtfsFormatOptions::new_image(path.clone(), 16);
+        options.version = version;
+        options.cluster_bytes = Some(4096);
+        options.logfile_bytes = Some(256 * 1024);
+        assert!(format_image_file(&cx, &options, None).unwrap().check_clean);
+        let device = FaultInjectingNtfsDevice::new(std::fs::read(path).unwrap());
+        let mut engine = engine_for(&cx, &device);
+        let root = engine.resolve_path_reference(&cx, "/").unwrap();
+        let left = engine
+            .mkdir_at(&cx, root, &utf16("left"))
+            .into_result()
+            .unwrap();
+        let right = engine
+            .mkdir_at(&cx, root, &utf16("right"))
+            .into_result()
+            .unwrap();
+        let source = engine
+            .mkdir_at(&cx, left, &utf16("source"))
+            .into_result()
+            .unwrap();
+        let victim = engine
+            .mkdir_at(&cx, right, &utf16("victim"))
+            .into_result()
+            .unwrap();
+        engine
+            .create_file_at(&cx, source, &utf16("payload"), b"moved child")
+            .into_result()
+            .unwrap();
+        let user = engine
+            .mkdir_at(&cx, root, &utf16(".ffs-unlinked-user-directory"))
+            .into_result()
+            .unwrap();
+        engine
+            .create_file_at(&cx, user, &utf16("keep"), b"unowned child")
+            .into_result()
+            .unwrap();
+        let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+        let pins = install_lookup_pins(&fs);
+        let mut scope = RequestScope::empty();
+        let left = fs
+            .lookup(&cx, &mut scope, ROOT, OsStr::new("left"))
+            .unwrap();
+        let right = fs
+            .lookup(&cx, &mut scope, ROOT, OsStr::new("right"))
+            .unwrap();
+        let old = fs
+            .lookup(&cx, &mut scope, right.ino, OsStr::new("victim"))
+            .unwrap();
+        let incoming = fs
+            .lookup(&cx, &mut scope, left.ino, OsStr::new("source"))
+            .unwrap();
+        pins.lock().unwrap().insert(old.ino);
+        fs.rename(
+            &cx,
+            &mut scope,
+            left.ino,
+            OsStr::new("source"),
+            right.ino,
+            OsStr::new("victim"),
+        )
+        .unwrap();
+        assert_removed_directory(&fs, &cx, &mut scope, old.ino, right.ino);
+        assert_eq!(
+            fs.lookup(&cx, &mut scope, right.ino, OsStr::new("victim"))
+                .unwrap()
+                .ino,
+            incoming.ino
+        );
+        assert_eq!(
+            fs.lookup(&cx, &mut scope, incoming.ino, OsStr::new(".."))
+                .unwrap()
+                .ino,
+            right.ino
+        );
+        let before = device.snapshot_durable_only();
+        drop(fs);
+
+        let crashed = FaultInjectingNtfsDevice::new(before.clone());
+        let engine = engine_for(&cx, &crashed);
+        engine.check_clean_consistency(&cx).unwrap();
+        let retained = owned_files(&cx, &engine);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].0, victim);
+        let retained_name = String::from_utf16(&retained[0].1).unwrap();
+        let read_only = NtfsFs::new(&cx, engine.volume_view(&cx).unwrap(), 1000, 1000).unwrap();
+        let survivor = read_only
+            .lookup(&cx, &mut scope, ROOT, OsStr::new(&retained_name))
+            .unwrap();
+        assert_eq!(survivor.kind, FileType::Directory);
+        assert_eq!(
+            read_only
+                .readdir(&cx, &mut scope, survivor.ino, 0)
+                .unwrap()
+                .len(),
+            2
+        );
+        read_only.flush_on_destroy(&cx).unwrap();
+        drop(read_only);
+        assert_eq!(crashed.write_bytes_total(), 0);
+        assert_eq!(crashed.snapshot_live(), before);
+
+        let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+        assert!(matches!(
+            fs.lookup(&cx, &mut scope, ROOT, OsStr::new(&retained_name)),
+            Err(FfsError::NotFound(_))
+        ));
+        let right = fs
+            .lookup(&cx, &mut scope, ROOT, OsStr::new("right"))
+            .unwrap();
+        let moved = fs
+            .lookup(&cx, &mut scope, right.ino, OsStr::new("victim"))
+            .unwrap();
+        assert_eq!(moved.ino, incoming.ino);
+        let payload = fs
+            .lookup(&cx, &mut scope, moved.ino, OsStr::new("payload"))
+            .unwrap();
+        assert_eq!(
+            fs.read(&cx, &mut scope, payload.ino, 0, 32).unwrap(),
+            b"moved child"
+        );
+        let user = fs
+            .lookup(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new(".ffs-unlinked-user-directory"),
+            )
+            .unwrap();
+        let keep = fs
+            .lookup(&cx, &mut scope, user.ino, OsStr::new("keep"))
+            .unwrap();
+        assert_eq!(
+            fs.read(&cx, &mut scope, keep.ino, 0, 32).unwrap(),
+            b"unowned child"
+        );
+        drop(fs);
+        let engine = engine_for(&cx, &crashed);
+        engine.check_clean_consistency(&cx).unwrap();
+        assert_eq!(
+            owned_files(&cx, &engine),
+            [] as [(NtfsReference, Vec<u16>); 0]
+        );
+        assert!(
+            engine
+                .volume_view(&cx)
+                .unwrap()
+                .record(&cx, victim.record, Some(victim.sequence))
+                .is_err()
+        );
+        assert_eq!(
+            engine.resolve_path_reference(&cx, "/right/victim").unwrap(),
+            source
+        );
+    }
+}
+
+#[test]
+fn ntfs_pinned_nonempty_directory_rejects_remove_and_overwrite_without_writes() {
+    let cx = Cx::for_testing();
+    let device = synthetic_device();
+    let fs = NtfsFs::from_engine(&cx, engine_for(&cx, &device), 1000, 1000).unwrap();
+    let pins = install_lookup_pins(&fs);
+    let mut scope = RequestScope::empty();
+    let victim = fs
+        .mkdir(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("victim"),
+            0o755,
+            1000,
+            1000,
+        )
+        .unwrap();
+    let child = fs
+        .create(
+            &cx,
+            &mut scope,
+            victim.ino,
+            OsStr::new("child"),
+            0o644,
+            1000,
+            1000,
+        )
+        .unwrap();
+    fs.write(&cx, &mut scope, child.ino, 0, b"preserved")
+        .unwrap();
+    let source = fs
+        .mkdir(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("source"),
+            0o755,
+            1000,
+            1000,
+        )
+        .unwrap();
+    pins.lock().unwrap().insert(victim.ino);
+    let before = device.snapshot_durable_only();
+    let writes = device.write_bytes_total();
+    assert!(matches!(
+        fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("victim")),
+        Err(FfsError::NotEmpty)
+    ));
+    assert!(matches!(
+        fs.rename(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("source"),
+            ROOT,
+            OsStr::new("victim")
+        ),
+        Err(FfsError::NotEmpty)
+    ));
+    assert_eq!(device.write_bytes_total(), writes);
+    assert_eq!(device.snapshot_live(), before);
+    assert_eq!(device.snapshot_durable_only(), before);
+    assert_eq!(fs.getattr(&cx, &mut scope, victim.ino).unwrap().nlink, 1);
+    assert_eq!(
+        fs.read(&cx, &mut scope, child.ino, 0, 32).unwrap(),
+        b"preserved"
+    );
+    assert_eq!(
+        fs.lookup(&cx, &mut scope, ROOT, OsStr::new("source"))
+            .unwrap()
+            .ino,
+        source.ino
+    );
+    assert!(
+        !fs.finalize_unlinked_inode(&cx, &mut scope, victim.ino)
+            .unwrap()
+    );
+    drop(fs);
+    let engine = engine_for(&cx, &device);
+    engine.check_clean_consistency(&cx).unwrap();
+    assert_eq!(
+        owned_files(&cx, &engine),
+        [] as [(NtfsReference, Vec<u16>); 0]
+    );
+}
+
+#[test]
+fn ntfs_directory_orphan_recovery_checks_all_children_before_any_cleanup() {
+    let cx = Cx::for_testing();
+    let device = synthetic_device();
+    let mut engine = engine_for(&cx, &device);
+    let file = engine
+        .create_file(&cx, "/", "file", b"earlier survivor")
+        .into_result()
+        .unwrap()
+        .0;
+    let root = engine.resolve_path_reference(&cx, "/").unwrap();
+    let directory = engine
+        .mkdir_at(&cx, root, &utf16("directory"))
+        .into_result()
+        .unwrap();
+    let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+    let pins = install_lookup_pins(&fs);
+    let mut scope = RequestScope::empty();
+    let file_attr = fs
+        .lookup(&cx, &mut scope, ROOT, OsStr::new("file"))
+        .unwrap();
+    let directory_attr = fs
+        .lookup(&cx, &mut scope, ROOT, OsStr::new("directory"))
+        .unwrap();
+    pins.lock()
+        .unwrap()
+        .extend([file_attr.ino, directory_attr.ino]);
+    fs.unlink(&cx, &mut scope, ROOT, OsStr::new("file"))
+        .unwrap();
+    fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("directory"))
+        .unwrap();
+    drop(fs);
+
+    let mut engine = engine_for(&cx, &device);
+    let retained = owned_files(&cx, &engine);
+    assert_eq!(retained.len(), 2);
+    assert_eq!(
+        retained[0].0, file,
+        "the malformed directory must be the later candidate"
+    );
+    assert_eq!(retained[1].0, directory);
+    let rescued = engine
+        .create_file_at(
+            &cx,
+            directory,
+            &utf16("rescued-by-native-writer"),
+            b"keep new child",
+        )
+        .into_result()
+        .unwrap();
+    engine.check_clean_consistency(&cx).unwrap();
+    let before = device.snapshot_durable_only();
+    let writes = device.write_bytes_total();
+    assert!(matches!(
+        NtfsFs::from_engine(&cx, engine, 1000, 1000),
+        Err(FfsError::Corruption { .. })
+    ));
+    assert_eq!(device.write_bytes_total(), writes);
+    assert_eq!(device.snapshot_live(), before);
+    assert_eq!(device.snapshot_durable_only(), before);
+    let engine = engine_for(&cx, &device);
+    assert_eq!(owned_files(&cx, &engine).len(), 2);
+    let volume = engine.volume_view(&cx).unwrap();
+    assert_eq!(native_stream(&cx, &volume, file, ""), b"earlier survivor");
+    assert_eq!(native_stream(&cx, &volume, rescued, ""), b"keep new child");
+}
+
+#[test]
+fn ntfs_directory_orphan_retention_and_replacement_recover_at_native_barriers() {
+    for replace in [false, true] {
+        let cx = Cx::for_testing();
+        let device = synthetic_device();
+        let mut engine = engine_for(&cx, &device);
+        let root = engine.resolve_path_reference(&cx, "/").unwrap();
+        let victim = engine
+            .mkdir_at(&cx, root, &utf16("victim"))
+            .into_result()
+            .unwrap();
+        let source = engine
+            .mkdir_at(&cx, root, &utf16("source"))
+            .into_result()
+            .unwrap();
+        engine
+            .create_file_at(&cx, source, &utf16("payload"), b"source contents")
+            .into_result()
+            .unwrap();
+        let cuts = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&cuts);
+        let backing = Arc::clone(&device);
+        engine.set_stage_hook(Some(Box::new(move |event| {
+            if matches!(
+                event.stage,
+                NtfsPersistenceStage::DirtyRestartBarrier
+                    | NtfsPersistenceStage::LogCommitBarrier
+                    | NtfsPersistenceStage::TargetMetadataBarrier
+                    | NtfsPersistenceStage::AckPublished
+            ) {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((event.stage, backing.snapshot_durable_only()));
+            }
+            Ok(())
+        })));
+        let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+        let pins = install_lookup_pins(&fs);
+        let mut scope = RequestScope::empty();
+        let old = fs
+            .lookup(&cx, &mut scope, ROOT, OsStr::new("victim"))
+            .unwrap();
+        let incoming = fs
+            .lookup(&cx, &mut scope, ROOT, OsStr::new("source"))
+            .unwrap();
+        pins.lock().unwrap().insert(old.ino);
+        if replace {
+            fs.rename(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new("source"),
+                ROOT,
+                OsStr::new("victim"),
+            )
+            .unwrap();
+        } else {
+            fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("victim"))
+                .unwrap();
+        }
+        assert_removed_directory(&fs, &cx, &mut scope, old.ino, ROOT);
+        drop(fs);
+        let cuts = std::mem::take(&mut *cuts.lock().unwrap());
+        for expected in [
+            NtfsPersistenceStage::DirtyRestartBarrier,
+            NtfsPersistenceStage::LogCommitBarrier,
+            NtfsPersistenceStage::TargetMetadataBarrier,
+            NtfsPersistenceStage::AckPublished,
+        ] {
+            assert!(cuts.iter().any(|(stage, _)| *stage == expected));
+        }
+        for (stage, image) in cuts {
+            let committed = stage != NtfsPersistenceStage::DirtyRestartBarrier;
+            let crashed = FaultInjectingNtfsDevice::new(image);
+            let engine = engine_for(&cx, &crashed);
+            engine.check_clean_consistency(&cx).unwrap();
+            assert_eq!(
+                owned_files(&cx, &engine).len(),
+                usize::from(committed),
+                "{stage:?}"
+            );
+            let volume = engine.volume_view(&cx).unwrap();
+            let record = volume
+                .record(&cx, victim.record, Some(victim.sequence))
+                .unwrap();
+            assert!(record.is_directory());
+            assert_eq!(
+                volume
+                    .list_directory(&cx, &record)
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.reference)
+                    .collect::<Vec<_>>(),
+                [] as [NtfsReference; 0]
+            );
+            let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+            let destination = fs.lookup(&cx, &mut scope, ROOT, OsStr::new("victim"));
+            if committed && !replace {
+                assert!(matches!(destination, Err(FfsError::NotFound(_))));
+            } else {
+                assert_eq!(
+                    destination.unwrap().ino,
+                    if committed { incoming.ino } else { old.ino }
+                );
+            }
+            assert_eq!(
+                fs.lookup(&cx, &mut scope, ROOT, OsStr::new("source"))
+                    .is_err(),
+                committed && replace
+            );
+            let payload = fs
+                .lookup(&cx, &mut scope, incoming.ino, OsStr::new("payload"))
+                .unwrap();
+            assert_eq!(
+                fs.read(&cx, &mut scope, payload.ino, 0, 32).unwrap(),
+                b"source contents"
+            );
+            assert_eq!(fs.getattr(&cx, &mut scope, old.ino).is_err(), committed);
+            drop(fs);
+            let engine = engine_for(&cx, &crashed);
+            engine.check_clean_consistency(&cx).unwrap();
+            assert_eq!(
+                owned_files(&cx, &engine),
+                [] as [(NtfsReference, Vec<u16>); 0]
+            );
+            assert_eq!(
+                engine
+                    .volume_view(&cx)
+                    .unwrap()
+                    .check_allocations(&cx, AllocationLimits::default())
+                    .unwrap()
+                    .allocated_without_reference,
+                Some(0)
+            );
+        }
+    }
+}
+
+#[test]
+fn ntfs_directory_orphan_cleanup_recovers_at_barriers_and_failed_syncs() {
+    let cx = Cx::for_testing();
+    let seed = synthetic_device();
+    let target = retain_directories(&cx, &seed, 1)[0];
+    let retained_image = seed.snapshot_durable_only();
+    let device = FaultInjectingNtfsDevice::new(retained_image.clone());
+    let mut engine = engine_for(&cx, &device);
+    let cuts = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&cuts);
+    let backing = Arc::clone(&device);
+    engine.set_stage_hook(Some(Box::new(move |event| {
+        if matches!(
+            event.stage,
+            NtfsPersistenceStage::DirtyRestartBarrier
+                | NtfsPersistenceStage::LogCommitBarrier
+                | NtfsPersistenceStage::TargetMetadataBarrier
+                | NtfsPersistenceStage::AckPublished
+        ) {
+            captured
+                .lock()
+                .unwrap()
+                .push((event.stage, backing.snapshot_durable_only()));
+        }
+        Ok(())
+    })));
+    drop(NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap());
+    let sync_count = device.state.lock().unwrap().sync_calls;
+    assert!(sync_count > 0);
+    let captured = std::mem::take(&mut *cuts.lock().unwrap());
+    for expected in [
+        NtfsPersistenceStage::DirtyRestartBarrier,
+        NtfsPersistenceStage::LogCommitBarrier,
+        NtfsPersistenceStage::TargetMetadataBarrier,
+        NtfsPersistenceStage::AckPublished,
+    ] {
+        assert!(captured.iter().any(|(stage, _)| *stage == expected));
+    }
+    let mut images: Vec<_> = captured.into_iter().map(|(_, image)| image).collect();
+    for fail_at in 1..=sync_count {
+        let device = FaultInjectingNtfsDevice::new(retained_image.clone());
+        let engine = engine_for(&cx, &device);
+        device.set_fail_sync_call(Some(fail_at));
+        assert!(
+            NtfsFs::from_engine(&cx, engine, 1000, 1000).is_err(),
+            "sync {fail_at}"
+        );
+        images.push(device.snapshot_durable_only());
+    }
+    for image in images {
+        let crashed = FaultInjectingNtfsDevice::new(image);
+        drop(NtfsFs::from_engine(&cx, engine_for(&cx, &crashed), 1000, 1000).unwrap());
+        let engine = engine_for(&cx, &crashed);
+        engine.check_clean_consistency(&cx).unwrap();
+        assert_eq!(
+            owned_files(&cx, &engine),
+            [] as [(NtfsReference, Vec<u16>); 0]
+        );
+        assert!(
+            engine
+                .volume_view(&cx)
+                .unwrap()
+                .record(&cx, target.record, Some(target.sequence))
+                .is_err()
+        );
+        let before = crashed.snapshot_durable_only();
+        let writes = crashed.write_bytes_total();
+        drop(NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap());
+        assert_eq!(crashed.write_bytes_total(), writes);
+        assert_eq!(crashed.snapshot_durable_only(), before);
+    }
 }

@@ -2,6 +2,26 @@
 
 Created by CC agent 2026-04-22. Import when bead database clears.
 
+## Current execution — 2026-11-29, native storage and directory lifetime gaps
+
+Continued from `ed188d21c8cc81db5d878e5b7cac9c7849bb2171` after reading the
+comprehensive plan and current bead records. Prioritize concrete ZFS storage and
+NTFS lifetime gaps; broad `bd-jdned` / `bd-3nf06` acceptance remains open.
+
+- [x] Fix the CI-confirmed Btrfs sparse-hole insertion return type and exact
+  strict-Clippy blockers; publish directly to main as `52a4e9d` through GitHub.
+- [x] Extend native NTFS retained ownership to pinned empty directories, preserve
+  original-parent identity, reject namespace resurrection and cascade final
+  reference cleanup through removed ancestors.
+- [x] Add six directory lifetime/recovery regression groups, including both
+  NTFS versions, malformed later candidates, native barriers and sync failures.
+- [ ] Execute the native directory regressions and finish workspace qualification.
+  Restored pinned nightly and locked dependencies; both workspace check and
+  strict Clippy were killed by SIGKILL inside unchanged `asupersync 0.7.0` under
+  single-job/thread limits. No owning NTFS or ZFS test binary ran locally. The
+  execution environment subsequently became unavailable; recover changes from
+  the pinned GitHub base and retained manual patches before direct publication.
+
 ## Current execution — 2026-11-28, native ZFS replication and legacy xattrs
 
 Started at `795985819931349107c99134f6736b6670a54a6a`. Read the comprehensive

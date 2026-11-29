@@ -553,21 +553,27 @@ the unnamed DATA stream does not prevent removal of an independently closed ADS.
 Directory streams, stream rename, transformed data and extension-record catalogs
 remain outside this writer profile.
 
-Ownership and modes are fixed host projections; native Windows ACLs are not
-enforced. Replacement of a mounted destination held open through an ADS handle
-remains refused. An open file survives its final unlink or ordinary-file
-replacement through a retained native name hidden from the live mounted
-namespace and reclaimed after its final handle and lookup reference are released.
+Writable mounts use either synthetic ownership/mode projection or the configured
+native SID/DACL policy. An open file survives its final unlink or replacement
+through a retained native name hidden from the live mounted namespace and
+reclaimed after its final handle and lookup reference are released. Empty
+directories held by transport references also survive removal or replacement.
+Their FsOps attributes report zero links, and their original parent identity
+remains available even if that parent moves or is subsequently removed. Removed
+directories cannot acquire new namespace entries. Final reference cleanup
+reclaims the removed directory and any former ancestors retained only by it.
 
 The retained `.ffs-unlinked-*` name and its identity-bound `$FrankenFS.Orphan`
 named DATA stream commit together through native `$LogFile` transactions.
 Writable FrankenFS reopen validates the complete candidate set before reclaiming
-owned survivors; recovery admits at most 4,096 retained files. Malformed or
-foreign ownership markers refuse admission before any cleanup writes. Read-only
-opens and native tools preserve the ordinary surviving files, and legacy or user
-files carrying only the prefix remain untouched. This is FrankenFS cleanup of
-ordinary native files, not Windows `$Deleted` recovery or native Windows/mounted
-interoperability qualification.
+owned survivors; recovery admits at most 4,096 retained objects. Malformed or
+foreign ownership markers, and retained directories that acquired children,
+refuse admission before any cleanup writes. Read-only opens and native tools
+preserve the ordinary surviving objects; files and directories carrying only the
+prefix remain untouched. This is FrankenFS cleanup of ordinary native objects.
+Windows `$Deleted` recovery, native Windows interchange and mounted directory
+lifetime qualification remain separate work. The new directory regressions are
+authored; local compiler execution remains blocked in `asupersync`.
 
 ## NTFS: positioned writes into large streams
 

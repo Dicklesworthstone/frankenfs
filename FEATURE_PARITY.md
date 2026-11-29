@@ -4269,3 +4269,31 @@ check and strict Clippy are blocked by SIGKILL in unchanged `asupersync 0.7.0`;
 no ZFS test binary ran. The direct commit records the documented gate exception.
 Native OpenZFS interchange and mounted-syscall qualification remain open, as does
 the complete `bd-jdned` acceptance contract.
+
+## NTFS removed-directory lifetime and recovery (2026-11-29)
+
+Pinned empty directories now use the existing native retained-name and
+identity-bound `$FrankenFS.Orphan` stream transaction for rmdir and directory
+replacement. Their mounted inode identity remains sequence-bound; FsOps reports
+zero links and preserves the original parent across parent moves and subsequent
+removal. Removed children pin their former parents, and final-reference cleanup
+cascades through ancestors that have no other references. Namespace insertion
+through a removed directory refuses before writes. Post-commit publication and
+cleanup preserve success when cancellation arrives at a native barrier.
+
+Writable reopen validates the entire retained candidate set, including directory
+emptiness, before starting cleanup. Native tools and read-only opens can inspect
+survivors; an unowned name prefix never authorizes deletion. Six new regression
+groups cover nested parent retention, cross-parent overwrite, NTFS 3.0/3.1 cold
+reopen, nonempty refusal, a late malformed recovery candidate, native transaction
+barriers and every observed cleanup sync failure. Run the owning corpus with
+`cargo test --locked -p ffs-ntfs --test persistence_prefix orphans:: -- --nocapture --test-threads=1`.
+
+These are authored adapter/native-device regressions, not executed mounted
+syscall or Windows evidence. The pinned local workspace check and strict Clippy
+attempts both stopped in unchanged `asupersync 0.7.0` when rustc received SIGKILL,
+even with one job, one compiler thread, debug information disabled and incremental
+compilation disabled. No NTFS test binary ran locally. The execution environment
+subsequently became unavailable; the complete changes were recovered from the
+pinned GitHub base and retained manual patches. Broader `bd-3nf06` native
+interchange and lifecycle acceptance remains open.

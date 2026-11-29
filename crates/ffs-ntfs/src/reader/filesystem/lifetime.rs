@@ -28,6 +28,13 @@ struct DirectoryCookies {
     next: u64,
 }
 
+struct RetainedEntry {
+    name: Vec<u16>,
+    // Native retention moves the entry to the volume root. A removed
+    // directory's mounted `..` still names its original parent identity.
+    directory_parent: Option<NtfsReference>,
+}
+
 #[derive(Default)]
 pub(super) struct NtfsLifetime {
     oracle: Option<OpenHandleOracle>,
@@ -37,7 +44,7 @@ pub(super) struct NtfsLifetime {
     ads: BTreeMap<InodeNumber, AdsIdentity>,
     ads_keys: BTreeMap<(InodeNumber, Vec<u16>), InodeNumber>,
     next_ads: u64,
-    retained: BTreeMap<InodeNumber, Vec<u16>>,
+    retained: BTreeMap<InodeNumber, RetainedEntry>,
     directories: BTreeMap<InodeNumber, DirectoryCookies>,
 }
 
@@ -298,16 +305,26 @@ impl NtfsFs {
                     }
                 }
             }
-            let own = candidates
+            let mut own = candidates
                 .iter()
                 .any(|cand| state.counts.get(cand).copied().unwrap_or(0) != 0);
+            for parent in state
+                .retained
+                .values()
+                .filter_map(|entry| entry.directory_parent)
+            {
+                if self.inode(parent)? == ino {
+                    own = true;
+                    break;
+                }
+            }
             let oracle = (!is_ads_ino(ino)).then(|| state.oracle.clone()).flatten();
             (own, oracle)
         };
         // The callback may reenter transport state; invoke outside our mutex.
         // Note: FrankenFuse's oracle reports kernel dentry lookup refcounts
-        // (`LOOKUP`/`CREATE` minus `FORGET`), which apply only to base file
-        // orphan retention, never to ADS open-handle checks.
+        // (`LOOKUP`/`CREATE` minus `FORGET`), which apply to base object
+        // retention, including directories, never to ADS open-handle checks.
         Ok(own || oracle.is_some_and(|oracle| oracle(ino) != 0))
     }
 
@@ -337,9 +354,19 @@ impl NtfsFs {
 
     /// The caller holds the exclusive operation gate, so a successful check
     /// remains valid until its following native rename and registration.
-    pub(super) fn check_retained_file(&self, ino: InodeNumber, name: &[u16]) -> Result<()> {
+    pub(super) fn check_retained_file(
+        &self,
+        ino: InodeNumber,
+        name: &[u16],
+        directory_parent: Option<NtfsReference>,
+    ) -> Result<()> {
         if is_ads_ino(ino) || ino == ROOT || name.is_empty() || name.len() > 255 {
             return Err(corrupt(0, "invalid NTFS retained file identity"));
+        }
+        if let Some(parent) = directory_parent
+            && self.inode(parent)? == ino
+        {
+            return Err(corrupt(0, "NTFS retained directory cannot pin itself"));
         }
         let folded = self.fold_units(name);
         let state = locked(&self.lifetime)?;
@@ -350,34 +377,60 @@ impl NtfsFs {
             || state
                 .retained
                 .values()
-                .any(|name| self.fold_units(name) == folded)
+                .any(|entry| self.fold_units(&entry.name) == folded)
         {
             return Err(FfsError::Exists);
         }
         Ok(())
     }
 
-    pub(super) fn register_retained_file(&self, ino: InodeNumber, name: Vec<u16>) -> Result<()> {
-        self.check_retained_file(ino, &name)?;
-        locked(&self.lifetime)?.retained.insert(ino, name);
+    pub(super) fn register_retained_file(
+        &self,
+        ino: InodeNumber,
+        name: Vec<u16>,
+        directory_parent: Option<NtfsReference>,
+    ) -> Result<()> {
+        self.check_retained_file(ino, &name, directory_parent)?;
+        locked(&self.lifetime)?.retained.insert(
+            ino,
+            RetainedEntry {
+                name,
+                directory_parent,
+            },
+        );
         Ok(())
     }
 
     pub(super) fn retained_file_name(&self, ino: InodeNumber) -> Result<Option<Vec<u16>>> {
-        Ok(locked(&self.lifetime)?.retained.get(&ino).cloned())
+        Ok(locked(&self.lifetime)?
+            .retained
+            .get(&ino)
+            .map(|entry| entry.name.clone()))
+    }
+
+    pub(super) fn retained_directory_parent(
+        &self,
+        ino: InodeNumber,
+    ) -> Result<Option<NtfsReference>> {
+        Ok(locked(&self.lifetime)?
+            .retained
+            .get(&ino)
+            .and_then(|entry| entry.directory_parent))
     }
 
     pub(super) fn retained_files(&self) -> Result<Vec<(InodeNumber, Vec<u16>)>> {
         Ok(locked(&self.lifetime)?
             .retained
             .iter()
-            .map(|(ino, name)| (*ino, name.clone()))
+            .map(|(ino, entry)| (*ino, entry.name.clone()))
             .collect())
     }
 
     pub(super) fn forget_retained_file(&self, ino: InodeNumber) -> Result<()> {
         self.retire_ads_for_base(ino)?;
-        locked(&self.lifetime)?.retained.remove(&ino);
+        let mut state = locked(&self.lifetime)?;
+        state.retained.remove(&ino);
+        state.directories.remove(&ino);
         Ok(())
     }
 
@@ -389,7 +442,7 @@ impl NtfsFs {
         Ok(locked(&self.lifetime)?
             .retained
             .values()
-            .any(|candidate| self.fold_units(candidate) == name))
+            .any(|entry| self.fold_units(&entry.name) == name))
     }
 
     pub(super) fn fold_units(&self, name: &[u16]) -> Vec<u16> {

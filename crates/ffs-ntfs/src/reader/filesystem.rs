@@ -381,6 +381,9 @@ impl NtfsFs {
         if reference(record) == self.root {
             return Ok(self.root);
         }
+        if let Some(parent) = self.retained_directory_parent(self.inode(reference(record))?)? {
+            return Ok(parent);
+        }
         let volume = self.active_volume()?;
         let catalog = volume.attributes(cx, record)?;
         let mut parent = None;

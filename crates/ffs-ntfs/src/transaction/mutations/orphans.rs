@@ -1,8 +1,8 @@
-//! Durable ownership of files retained for open handles after their last unlink.
+//! Durable ownership of files and empty directories retained after their last unlink.
 //!
 //! The ownership record is ordinary resident named DATA, not a second journal.
 //! It commits with its sole retained FILE_NAME and $I30 entry through $LogFile.
-//! Native readers can inspect that valid file after a crash; only a newly
+//! Native readers can inspect that valid object after a crash; only a newly
 //! admitted FrankenFS writer interprets this private stream as cleanup intent.
 //! This does not implement or claim Windows $Extend/$Deleted recovery.
 
@@ -91,9 +91,6 @@ impl NtfsTransactionEngine {
                 return Err(stale_target());
             }
             let original = ws.load_catalog(self, cx, expected)?.clone();
-            if original.is_directory {
-                return Err(FfsError::IsDirectory);
-            }
             let remaining = remove_link_from_workspace(
                 self,
                 cx,
@@ -175,6 +172,16 @@ impl NtfsTransactionEngine {
         if ws.lookup_in_dir(self, cx, root, name)?.is_some() {
             return Err(FfsError::Exists);
         }
+        let target_catalog = ws.load_catalog(self, cx, target)?;
+        if target_catalog.is_directory {
+            let index = target_catalog
+                .dir_index
+                .as_ref()
+                .ok_or_else(|| corrupt(0, "retained directory lacks $I30"))?;
+            if !self.catalog_directory_is_empty(cx, index)? {
+                return Err(FfsError::NotEmpty);
+            }
+        }
         let marker_name: Vec<_> = ORPHAN_STREAM_NAME.encode_utf16().collect();
         let marker_folded = self.fold_upcase(&marker_name);
         let marker = ownership_record(self.storage_identity(), target, root, name)?;
@@ -185,7 +192,7 @@ impl NtfsTransactionEngine {
         };
         let (raw_fn_bytes, flags) = {
             let cat = ws.catalog_mut(self, cx, target)?;
-            if cat.is_directory || !cat.file_names.is_empty() {
+            if !cat.file_names.is_empty() {
                 return Err(unsupported("NTFS retained file still has native links"));
             }
             if cat
@@ -330,7 +337,6 @@ impl NtfsTransactionEngine {
             // all of the candidates' DATA and extension catalogs in memory.
             let cat = self.load_editable_catalog(cx, &ws.mft_runs, entry.reference)?;
             if entry.reference.record < FIRST_NON_RESERVED_SLOT
-                || cat.is_directory
                 || cat.file_names.len() != 1
                 || cat.file_names[0].file_name != entry.filename
                 || entry.filename.parent != root
@@ -340,6 +346,15 @@ impl NtfsTransactionEngine {
                     0,
                     "NTFS retained-file ownership has unexpected native links",
                 ));
+            }
+            if cat.is_directory {
+                let index = cat
+                    .dir_index
+                    .as_ref()
+                    .ok_or_else(|| corrupt(0, "retained directory lacks $I30"))?;
+                if !self.catalog_directory_is_empty(cx, index)? {
+                    return Err(corrupt(0, "NTFS retained directory has acquired children"));
+                }
             }
             if retained.len() >= MAX_RECOVERED_ORPHANS {
                 return Err(unsupported("NTFS retained-file recovery budget exceeded"));
