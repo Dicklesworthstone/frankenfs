@@ -1682,9 +1682,11 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Set or replace a ZPL `user.*` extended attribute in SA (`ZPL_DXATTR` inline or spill).
-    /// On an SA-formatted ZPL v5 owner, replacement also retires matching private
-    /// directory values and unprefixed compatibility aliases in the same TXG.
+    /// Set or replace a ZPL `user.*` extended attribute in its native store.
+    /// SA-formatted owners use `ZPL_DXATTR` (inline or spill); legacy znodes use
+    /// private xattr directories and value objects, including in ZPL v5 datasets.
+    /// Replacement retires obsolete values and unprefixed compatibility aliases
+    /// in the same TXG while preserving retained value ownership and metadata.
     /// Snapshots retain their old values and native owner usage is reconciled.
     #[allow(clippy::too_many_arguments)]
     pub fn set_xattr(
@@ -1710,8 +1712,8 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Remove a ZPL `user.*` extended attribute from both native stores of an
-    /// SA-formatted ZPL v5 owner, including unprefixed compatibility aliases.
+    /// Remove a ZPL `user.*` extended attribute from an SA or legacy owner,
+    /// including matching directory values and unprefixed compatibility aliases.
     pub fn remove_xattr(
         &mut self,
         cx: &Cx,

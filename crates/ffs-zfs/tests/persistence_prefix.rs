@@ -167,6 +167,7 @@ struct PoolFixtureSpec {
     hello_size: Option<u64>,
     data_root_references: Vec<(&'static [u8], u64)>,
     hello_mode: u16,
+    legacy_hello: bool,
     hello_compress_type: u8,
     lz4_feature: Option<u64>,
     hello_sa_xattrs: BTreeMap<String, Vec<u8>>,
@@ -223,6 +224,7 @@ impl Default for PoolFixtureSpec {
             hello_size: None,
             data_root_references: Vec::new(),
             hello_mode: 0o644,
+            legacy_hello: false,
             hello_compress_type: 0,
             lz4_feature: Some(1),
             hello_sa_xattrs: BTreeMap::new(),
@@ -1320,7 +1322,11 @@ fn build_zpl_objectset(
         };
         let (bt, mut bbytes, mut spill) = encode_zpl_bonus_for_fixture(
             &hello_meta,
-            spec.zpl_version,
+            if spec.legacy_hello {
+                4
+            } else {
+                spec.zpl_version
+            },
             sa_reg.as_ref(),
             if spec.hello_ownership.is_some() {
                 SaSpillFixture::None
@@ -1332,7 +1338,7 @@ fn build_zpl_objectset(
             order,
         );
         if let Some(ownership) = spec.hello_ownership {
-            if spec.zpl_version == 4 {
+            if bt == 17 {
                 assert_eq!(ownership.project_id, 0, "legacy znodes have no project ID");
                 bbytes[104..112].copy_from_slice(&order.encode(ownership.xattr_directory));
                 bbytes[176..184].copy_from_slice(&order.encode(ownership.external_acl_object));
@@ -1562,7 +1568,7 @@ fn build_zpl_objectset(
         )
         .unwrap();
         assert!(owner_node.spill().is_none());
-        let metadata = if spec.zpl_version == 4 {
+        let metadata = if owner_node.bonus_type() == 17 {
             Metadata::legacy(owner_node.bonus(), order).unwrap()
         } else {
             sa_reg
@@ -1767,7 +1773,7 @@ fn build_zpl_objectset(
                 0,
             );
             Some(arena.alloc_block(&raw, 44, 0, birth, order))
-        } else if spec.zpl_version == 4 {
+        } else if owner_node.bonus_type() == 17 {
             bonus[attribute..attribute + payload.len()].copy_from_slice(&payload);
             None
         } else {
