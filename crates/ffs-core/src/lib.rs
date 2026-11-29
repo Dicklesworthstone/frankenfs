@@ -43985,7 +43985,8 @@ impl OpenFs {
                 },
                 &hole.to_bytes(),
             )
-            .map_err(|e| btrfs_mutation_to_ffs(&e))
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        Ok(())
     }
 
     /// File offset of the EXTENT_DATA item covering (or last preceding)
