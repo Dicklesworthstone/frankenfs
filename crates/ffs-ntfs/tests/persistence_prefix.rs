@@ -8818,6 +8818,427 @@ fn rename_replacement_fixture(keep_victim: bool) -> RenameReplacementFixture {
 }
 
 #[test]
+fn native_exchange_preserves_both_files_links_streams_and_exact_name_spelling() {
+    let cx = Cx::for_testing();
+    for cross_directory in [false, true] {
+        let RenameReplacementFixture {
+            device,
+            mut engine,
+            source,
+            victim,
+            directory,
+        } = rename_replacement_fixture(true);
+        let root = engine.resolve_path_reference(&cx, "/").unwrap();
+        let before =
+            recover_rename_replacement_state(&device.snapshot_durable_only(), source, victim);
+        let (parent, name, path) = if cross_directory {
+            (directory, "VICTIMKEEP", "/saved/victimkeep")
+        } else {
+            (root, "STREAMS.BIN", "/Streams.bin")
+        };
+        let (exchanged, token) = engine
+            .exchange_entries_at(
+                &cx,
+                root,
+                &"SOURCE".encode_utf16().collect::<Vec<_>>(),
+                parent,
+                &name.encode_utf16().collect::<Vec<_>>(),
+                DEFAULT_FILETIME,
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(exchanged, (source, victim));
+        assert!(token.matches_engine(&engine));
+        let after =
+            recover_rename_replacement_state(&device.snapshot_durable_only(), source, victim);
+        let mut expected = before.clone();
+        expected
+            .files
+            .insert("/source".into(), before.files[path].clone());
+        expected
+            .files
+            .insert(path.into(), before.files["/source"].clone());
+        assert_eq!(
+            after, expected,
+            "exchange must preserve every unrelated link and stream"
+        );
+        let view = engine.volume_view(&cx).unwrap();
+        assert_eq!(
+            u64::from(view.resolve(&cx, "/source").unwrap().number),
+            victim.record
+        );
+        assert_eq!(
+            u64::from(view.resolve(&cx, path).unwrap().number),
+            source.record
+        );
+        engine.check_clean_consistency(&cx).unwrap();
+    }
+}
+
+#[test]
+fn native_exchange_recovers_both_names_together_at_every_persistence_cut() {
+    let cx = Cx::for_testing();
+    let RenameReplacementFixture {
+        device,
+        mut engine,
+        source,
+        victim,
+        directory,
+    } = rename_replacement_fixture(true);
+    let root = engine.resolve_path_reference(&cx, "/").unwrap();
+    let before = recover_rename_replacement_state(&device.snapshot_durable_only(), source, victim);
+    type Cut = (NtfsPersistenceStage, bool, Vec<u8>, Vec<u8>, Vec<u8>);
+    let cuts: Arc<Mutex<Vec<Cut>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&cuts);
+    let backing = Arc::clone(&device);
+    let mut committed = false;
+    engine.set_stage_hook(Some(Box::new(move |event| {
+        committed |= event.stage == NtfsPersistenceStage::LogCommitBarrier;
+        captured.lock().unwrap().push((
+            event.stage,
+            committed,
+            backing.snapshot_durable_only(),
+            backing.snapshot_live(),
+            backing.snapshot_reordered_pending(true),
+        ));
+        Ok(())
+    })));
+    engine
+        .exchange_entries_at(
+            &cx,
+            root,
+            &"source".encode_utf16().collect::<Vec<_>>(),
+            directory,
+            &"victimkeep".encode_utf16().collect::<Vec<_>>(),
+            DEFAULT_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    engine.set_stage_hook(None);
+    let after = recover_rename_replacement_state(&device.snapshot_durable_only(), source, victim);
+    let mut expected = before.clone();
+    expected
+        .files
+        .insert("/source".into(), before.files["/saved/victimkeep"].clone());
+    expected
+        .files
+        .insert("/saved/victimkeep".into(), before.files["/source"].clone());
+    assert_eq!(after, expected);
+    let cuts = std::mem::take(&mut *cuts.lock().unwrap());
+    assert!(cuts.iter().any(|(_, committed, _, _, _)| !committed));
+    assert!(cuts.iter().any(|(_, committed, _, _, _)| *committed));
+    assert!(
+        cuts.iter()
+            .any(|(stage, _, _, _, _)| *stage == NtfsPersistenceStage::TargetMetadataWrite)
+    );
+    for (stage, committed, durable, live, reordered) in cuts {
+        assert_eq!(
+            recover_rename_replacement_state(&durable, source, victim),
+            if committed { &after } else { &before }.clone(),
+            "durable exchange at {stage:?}"
+        );
+        for image in [live, reordered] {
+            let recovered = recover_rename_replacement_state(&image, source, victim);
+            if committed {
+                assert_eq!(recovered, after, "committed exchange at {stage:?}");
+            } else {
+                assert!(
+                    recovered == before || recovered == after,
+                    "exchange recovered mixed names, streams or ownership at {stage:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn exchange_fsops_moves_nonempty_directories_and_preserves_open_file_and_ads_identity() {
+    use ffs_core::{FsOps, ReleaseRequest, RequestScope};
+    use ffs_types::InodeNumber;
+    use std::ffi::OsStr;
+
+    let cx = Cx::for_testing();
+    let RenameReplacementFixture {
+        device,
+        engine,
+        source,
+        victim,
+        ..
+    } = rename_replacement_fixture(true);
+    let fs = ffs_ntfs::NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+    let mut scope = RequestScope::empty();
+    let root = InodeNumber(1);
+    let file = fs
+        .lookup(&cx, &mut scope, root, OsStr::new("Streams.bin"))
+        .unwrap();
+    let ads = fs
+        .lookup(&cx, &mut scope, root, OsStr::new("Streams.bin:content"))
+        .unwrap();
+    let directory = fs
+        .lookup(&cx, &mut scope, root, OsStr::new("saved"))
+        .unwrap();
+    let child = fs
+        .lookup(&cx, &mut scope, directory.ino, OsStr::new("sourcekeep"))
+        .unwrap();
+    let expected_ads = fs.read(&cx, &mut scope, ads.ino, 0, 9000).unwrap();
+    let (fh, _) = fs.open(&cx, &mut scope, file.ino, libc::O_RDWR).unwrap();
+    let (ads_fh, _) = fs.open(&cx, &mut scope, ads.ino, libc::O_RDONLY).unwrap();
+    fs.rename2(
+        &cx,
+        &mut scope,
+        root,
+        OsStr::new("Streams.bin"),
+        root,
+        OsStr::new("saved"),
+        libc::RENAME_EXCHANGE,
+    )
+    .unwrap();
+    assert_eq!(
+        fs.lookup(&cx, &mut scope, root, OsStr::new("saved"))
+            .unwrap()
+            .ino,
+        file.ino
+    );
+    assert_eq!(
+        fs.lookup(&cx, &mut scope, root, OsStr::new("Streams.bin"))
+            .unwrap()
+            .ino,
+        directory.ino
+    );
+    assert_eq!(
+        fs.lookup(&cx, &mut scope, directory.ino, OsStr::new("sourcekeep"))
+            .unwrap()
+            .ino,
+        child.ino
+    );
+    assert_eq!(
+        fs.lookup(&cx, &mut scope, root, OsStr::new("saved:content"))
+            .unwrap()
+            .ino,
+        ads.ino
+    );
+    assert_eq!(
+        fs.read(&cx, &mut scope, ads.ino, 0, 9000).unwrap(),
+        expected_ads
+    );
+    assert_eq!(
+        fs.read(&cx, &mut scope, file.ino, 0, 5000).unwrap(),
+        vec![0x77; 5000]
+    );
+    fs.write(&cx, &mut scope, file.ino, 0, b"exchanged")
+        .unwrap();
+    let alias = fs
+        .lookup(&cx, &mut scope, directory.ino, OsStr::new("victimkeep"))
+        .unwrap();
+    assert_eq!(alias.ino, file.ino);
+    assert_eq!(
+        fs.read(&cx, &mut scope, alias.ino, 0, 9).unwrap(),
+        b"exchanged"
+    );
+    for (ino, fh, flags) in [
+        (file.ino, fh, libc::O_RDWR),
+        (ads.ino, ads_fh, libc::O_RDONLY),
+    ] {
+        fs.release(
+            &cx,
+            &mut scope,
+            ReleaseRequest {
+                ino,
+                fh,
+                flags,
+                lock_owner: None,
+                flush: false,
+            },
+        )
+        .unwrap();
+    }
+    fs.flush_on_destroy(&cx).unwrap();
+    let state = recover_rename_replacement_state(&device.snapshot_durable_only(), source, victim);
+    assert!(state.files.contains_key("/Streams.bin/sourcekeep"));
+    assert_eq!(&state.files["/saved"][..9], b"exchanged");
+}
+
+#[test]
+fn exchange_fsops_refuses_missing_names_streams_flags_and_ancestor_cycles_before_writes() {
+    use ffs_core::{FsOps, RequestScope};
+    use ffs_types::InodeNumber;
+    use std::ffi::OsStr;
+
+    let cx = Cx::for_testing();
+    let RenameReplacementFixture { device, engine, .. } = rename_replacement_fixture(true);
+    let read_only =
+        ffs_ntfs::NtfsFs::new(&cx, engine.volume_view(&cx).unwrap(), 1000, 1000).unwrap();
+    let mut scope = RequestScope::empty();
+    let root = InodeNumber(1);
+    let before = device.snapshot_durable_only();
+    let writes = device.write_bytes_total();
+    assert_eq!(
+        read_only
+            .rename2(
+                &cx,
+                &mut scope,
+                root,
+                OsStr::new("source"),
+                root,
+                OsStr::new("saved"),
+                libc::RENAME_EXCHANGE
+            )
+            .unwrap_err()
+            .to_errno(),
+        libc::EROFS
+    );
+    drop(read_only);
+    let fs = ffs_ntfs::NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+    let directory = fs
+        .lookup(&cx, &mut scope, root, OsStr::new("saved"))
+        .unwrap()
+        .ino;
+    for (parent, name, target_parent, target, flags, errno) in [
+        (
+            root,
+            "source",
+            root,
+            "missing",
+            libc::RENAME_EXCHANGE,
+            libc::ENOENT,
+        ),
+        (
+            root,
+            "source",
+            root,
+            "Streams.bin:content",
+            libc::RENAME_EXCHANGE,
+            libc::EOPNOTSUPP,
+        ),
+        (
+            root,
+            "source",
+            root,
+            "saved",
+            libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE,
+            libc::EINVAL,
+        ),
+        (
+            root,
+            "source",
+            root,
+            "saved",
+            libc::RENAME_EXCHANGE | libc::RENAME_WHITEOUT,
+            libc::EINVAL,
+        ),
+        (
+            root,
+            "saved",
+            directory,
+            "sourcekeep",
+            libc::RENAME_EXCHANGE,
+            libc::EINVAL,
+        ),
+        (
+            directory,
+            "sourcekeep",
+            root,
+            "saved",
+            libc::RENAME_EXCHANGE,
+            libc::EINVAL,
+        ),
+    ] {
+        assert_eq!(
+            fs.rename2(
+                &cx,
+                &mut scope,
+                parent,
+                OsStr::new(name),
+                target_parent,
+                OsStr::new(target),
+                flags
+            )
+            .unwrap_err()
+            .to_errno(),
+            errno,
+            "{name} <-> {target}, flags={flags}"
+        );
+    }
+    let cancelled = Cx::for_testing();
+    cancelled.set_cancel_requested(true);
+    assert!(
+        fs.rename2(
+            &cancelled,
+            &mut scope,
+            root,
+            OsStr::new("source"),
+            root,
+            OsStr::new("saved"),
+            libc::RENAME_EXCHANGE
+        )
+        .is_err()
+    );
+    assert_eq!(device.write_bytes_total(), writes);
+    assert_eq!(device.snapshot_live(), before);
+    assert_eq!(device.snapshot_durable_only(), before);
+    assert!(fs.last_durable_token().unwrap().is_none());
+}
+
+#[test]
+fn exchange_fsops_publishes_committed_names_despite_late_cancellation() {
+    use ffs_core::{FsOps, RequestScope};
+    use ffs_types::InodeNumber;
+    use std::ffi::OsStr;
+
+    for stage in [
+        NtfsPersistenceStage::LogCommitBarrier,
+        NtfsPersistenceStage::TargetMetadataBarrier,
+        NtfsPersistenceStage::AckPublished,
+    ] {
+        let cx = Cx::for_testing();
+        let RenameReplacementFixture { mut engine, .. } = rename_replacement_fixture(true);
+        let cancelled = cx.clone();
+        engine.set_stage_hook(Some(Box::new(move |event| {
+            if event.stage == stage {
+                cancelled.set_cancel_requested(true);
+            }
+            Ok(())
+        })));
+        let fs = ffs_ntfs::NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+        let mut scope = RequestScope::empty();
+        let root = InodeNumber(1);
+        let source = fs
+            .lookup(&cx, &mut scope, root, OsStr::new("source"))
+            .unwrap()
+            .ino;
+        let destination = fs
+            .lookup(&cx, &mut scope, root, OsStr::new("Streams.bin"))
+            .unwrap()
+            .ino;
+        fs.rename2(
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("source"),
+            root,
+            OsStr::new("Streams.bin"),
+            libc::RENAME_EXCHANGE,
+        )
+        .unwrap_or_else(|error| panic!("committed exchange must publish at {stage:?}: {error}"));
+        assert!(cx.checkpoint().is_err());
+        assert!(fs.last_durable_token().unwrap().is_some());
+        let next = Cx::for_testing();
+        assert_eq!(
+            fs.lookup(&next, &mut scope, root, OsStr::new("source"))
+                .unwrap()
+                .ino,
+            destination
+        );
+        assert_eq!(
+            fs.lookup(&next, &mut scope, root, OsStr::new("Streams.bin"))
+                .unwrap()
+                .ino,
+            source
+        );
+    }
+}
+
+#[test]
 fn native_rename_replacement_preserves_source_and_surviving_victim_links_and_streams() {
     let cx = Cx::for_testing();
     for keep_victim in [false, true] {
@@ -9108,7 +9529,7 @@ fn native_rename_replacement_composes_shared_leaf_and_promoted_separator_edits()
 
 type StreamBytesMap = BTreeMap<Vec<u16>, Vec<u8>>;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RenameReplacementState {
     files: BTreeMap<String, Vec<u8>>,
     source_links: u16,

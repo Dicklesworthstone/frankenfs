@@ -4258,6 +4258,159 @@ impl NtfsTransactionEngine {
         )
     }
 
+    /// Exchange two existing namespace entries in one native logged transaction.
+    ///
+    /// Both FILE identities, streams, hard links and open handles survive. The
+    /// entries may have different types, including nonempty directories, but
+    /// neither directory may become its own ancestor. Names retain their native
+    /// spelling at each location. DOS-only aliases are refused because exchanging
+    /// one alias does not identify an independent native link to move.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_entries_at(
+        &mut self,
+        cx: &Cx,
+        src_parent: NtfsReference,
+        src_name: &[u16],
+        dst_parent: NtfsReference,
+        dst_name: &[u16],
+        now_ticks: u64,
+    ) -> NtfsTxOutcome<(NtfsReference, NtfsReference)> {
+        let plan = (|| {
+            checkpoint(cx)?;
+            self.require_clean_writer()?;
+            validate_ntfs_component_utf16(src_name)?;
+            validate_ntfs_component_utf16(dst_name)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"ntfs.exchange_entries_at:");
+            for (parent, name) in [(src_parent, src_name), (dst_parent, dst_name)] {
+                hasher.update(&parent.record.to_le_bytes());
+                hasher.update(&parent.sequence.to_le_bytes());
+                hasher.update(&(name.len() as u64).to_le_bytes());
+                for unit in name {
+                    hasher.update(&unit.to_le_bytes());
+                }
+            }
+            hasher.update(&now_ticks.to_le_bytes());
+            let digest = *hasher.finalize().as_bytes();
+            let mut ws = TxWorkspace::load(self, cx)?;
+            let source = ws
+                .lookup_in_dir(self, cx, src_parent, src_name)?
+                .ok_or_else(|| FfsError::NotFound("NTFS exchange source not found".into()))?;
+            let destination = ws
+                .lookup_in_dir(self, cx, dst_parent, dst_name)?
+                .ok_or_else(|| FfsError::NotFound("NTFS exchange destination not found".into()))?;
+            let result = (source.reference, destination.reference);
+            if source.reference.record < FIRST_NON_RESERVED_SLOT
+                || destination.reference.record < FIRST_NON_RESERVED_SLOT
+            {
+                return Err(FfsError::PermissionDenied);
+            }
+            let source_catalog = ws.load_catalog(self, cx, source.reference)?.clone();
+            let destination_catalog = ws.load_catalog(self, cx, destination.reference)?.clone();
+            if source.reference == destination.reference {
+                // Both names already identify the same FILE, including ordinary
+                // hard links. No catalog becomes dirty and no data is retired.
+                return ws.finalize(self, cx, "exchange_entries_at", digest, result);
+            }
+            if source.file_name.namespace == 2 || destination.file_name.namespace == 2 {
+                return Err(unsupported(
+                    "NTFS exchange through a DOS-only alias is not admitted",
+                ));
+            }
+            for (catalog, parent) in [
+                (&source_catalog, dst_parent),
+                (&destination_catalog, src_parent),
+            ] {
+                if catalog.is_directory {
+                    validate_exchange_ancestry(self, cx, &mut ws, catalog.base_ref, parent)?;
+                }
+            }
+
+            // Plan both removals before either insertion. No backing writes or
+            // final-link reclamation occur until the entire exchange is ready.
+            for (entry, parent) in [(&source, src_parent), (&destination, dst_parent)] {
+                remove_link_from_workspace(
+                    self,
+                    cx,
+                    &mut ws,
+                    parent,
+                    entry.reference,
+                    &entry.file_name,
+                    now_ticks,
+                )?;
+            }
+            for (entry, catalog, old_parent, new_parent, new_slot) in [
+                (
+                    &source,
+                    &source_catalog,
+                    src_parent,
+                    dst_parent,
+                    &destination.file_name,
+                ),
+                (
+                    &destination,
+                    &destination_catalog,
+                    dst_parent,
+                    src_parent,
+                    &source.file_name,
+                ),
+            ] {
+                // Namespace/collation belongs to the retained name slot. In
+                // particular, do not normalize a native POSIX name to WIN32.
+                let name = new_slot.clone();
+                let mut renamed = catalog
+                    .file_names
+                    .iter()
+                    .find(|item| item.file_name == entry.file_name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        corrupt(0, "NTFS exchange target lacks its indexed FILE_NAME")
+                    })?;
+                renamed.file_name = name.clone();
+                let raw_fn_bytes = {
+                    let target = ws.catalog_mut(self, cx, entry.reference)?;
+                    target.file_names.push(renamed);
+                    target.sync_filename_duplicated_fields(self.geometry.cluster_bytes());
+                    target
+                        .file_names
+                        .last()
+                        .expect("exchange name inserted")
+                        .encode()?
+                };
+                ws.dir_entries_mut(self, cx, new_parent)?.push(I30RawEntry {
+                    reference: entry.reference,
+                    file_name: name,
+                    raw_fn_bytes,
+                });
+                ws.push_usn_event_explicit(
+                    entry.reference,
+                    old_parent,
+                    USN_REASON_RENAME_OLD_NAME,
+                    catalog.std_flags(),
+                    now_ticks,
+                    entry.file_name.name.clone(),
+                );
+                ws.push_usn_event_explicit(
+                    entry.reference,
+                    new_parent,
+                    USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE,
+                    catalog.std_flags(),
+                    now_ticks,
+                    new_slot.name.clone(),
+                );
+            }
+            // Refresh every surviving hard-link index only after both replacement
+            // entries exist, including when both names share one parent.
+            ws.sync_target_into_parent_dirs(self, cx, source.reference)?;
+            ws.sync_target_into_parent_dirs(self, cx, destination.reference)?;
+            ws.finalize(self, cx, "exchange_entries_at", digest, result)
+        })();
+        match plan {
+            Ok(plan) => self.execute_logged_tx(cx, plan),
+            Err(error) => NtfsTxOutcome::NotCommitted(error),
+        }
+    }
+
     /// Rename `(src_parent_ref, src_name_utf16)` to `(dst_parent_ref, dst_name_utf16)`,
     /// supporting `no_replace` (`RENAME_NOREPLACE`), case-only self-rename, POSIX same-inode
     /// hard-link no-op, directory ancestry cycle prevention, atomic target replacement, and
@@ -4682,6 +4835,55 @@ impl NtfsTransactionEngine {
             Err(err) => NtfsTxOutcome::NotCommitted(err),
         }
     }
+}
+
+/// Validate the complete destination ancestry before exchanging directory links.
+/// A missing parent, ambiguous directory hard link, cycle or exhausted walk is
+/// corruption/refusal, never evidence that the proposed move is safe.
+fn validate_exchange_ancestry(
+    engine: &NtfsTransactionEngine,
+    cx: &Cx,
+    ws: &mut TxWorkspace,
+    moved: NtfsReference,
+    mut parent: NtfsReference,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for _ in 0..4096 {
+        checkpoint(cx)?;
+        if parent == moved {
+            return Err(FfsError::RequestRejected {
+                errno: libc::EINVAL,
+                detail: "cannot exchange an NTFS directory with its own subtree".into(),
+            });
+        }
+        if !seen.insert((parent.record, parent.sequence)) {
+            return Err(corrupt(0, "NTFS exchange ancestry contains a cycle"));
+        }
+        let catalog = ws.load_catalog(engine, cx, parent)?;
+        if !catalog.is_directory {
+            return Err(corrupt(0, "NTFS exchange ancestor is not a directory"));
+        }
+        if parent.record == 5 {
+            return Ok(());
+        }
+        let mut names = catalog
+            .file_names
+            .iter()
+            .filter(|name| name.file_name.namespace != 2);
+        let next = names
+            .next()
+            .ok_or_else(|| corrupt(0, "NTFS exchange ancestor has no native parent"))?;
+        if names.next().is_some() {
+            return Err(corrupt(
+                0,
+                "NTFS exchange ancestor has ambiguous native parents",
+            ));
+        }
+        parent = next.file_name.parent;
+    }
+    Err(unsupported(
+        "NTFS exchange ancestry exceeds 4096 directories",
+    ))
 }
 
 fn remove_link_from_workspace(

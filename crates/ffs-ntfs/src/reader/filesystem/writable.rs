@@ -1126,6 +1126,39 @@ impl NtfsFs {
         cx.masked(|| self.describe(cx, ino))
     }
 
+    pub(super) fn exchange_locked(
+        &self,
+        cx: &Cx,
+        parent: InodeNumber,
+        name: &OsStr,
+        new_parent: InodeNumber,
+        new_name: &OsStr,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        // Streams have their own identity/lifetime protocol. Exchanging FILE
+        // links must not be reinterpreted as swapping two projected ADS names.
+        let name = self.component(parent, name)?;
+        let new_name = self.component(new_parent, new_name)?;
+        let parent = self.directory_reference(cx, parent)?;
+        let new_parent = self.directory_reference(cx, new_parent)?;
+        let (source, destination) = {
+            let engine = self.writer()?;
+            (
+                engine.lookup_reference(cx, parent, &name)?,
+                engine.lookup_reference(cx, new_parent, &new_name)?,
+            )
+        };
+        self.enforce_namespace_delete(cx, parent, source)?;
+        self.enforce_namespace_delete(cx, new_parent, destination)?;
+        self.enforce_namespace_add(cx, new_parent, source)?;
+        self.enforce_namespace_add(cx, parent, destination)?;
+        let now = system_time_to_filetime(SystemTime::now())?;
+        self.transact(cx, |engine| {
+            engine.exchange_entries_at(cx, parent, &name, new_parent, &new_name, now)
+        })?;
+        Ok(())
+    }
+
     pub(super) fn rename_locked(
         &self,
         cx: &Cx,
