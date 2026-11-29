@@ -1881,7 +1881,7 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Add a name for an existing regular file or symbolic link in the same head dataset.
+    /// Add a name for an existing non-directory object in the same head dataset.
     /// A symlink alias shares the symlink object and its uninterpreted target bytes.
     /// The source object and destination directory are dataset-local object IDs;
     /// the link count and namespace entry publish together in one native TXG.
@@ -1930,6 +1930,53 @@ impl ZfsTransactionEngine {
                 dst_name: dst_name.to_vec(),
                 expected_source_object,
                 retain_replaced: None,
+                whiteout_owner: None,
+                no_replace: false,
+                timestamp,
+            },
+        )
+    }
+
+    /// Atomically rename an entry and leave a native character-device whiteout
+    /// (`mode = S_IFCHR`, `rdev = 0`) at its former name in the same TXG.
+    ///
+    /// The new node inherits the source parent's native ACL and belongs to
+    /// `owner`; callers apply parent group inheritance before supplying its
+    /// GID. `no_replace` rejects any existing destination, including aliases of
+    /// the source. Otherwise same-object renames are no-ops without a whiteout.
+    /// An optional generation-bound replacement remains in `DELETE_QUEUE`
+    /// until its last open handle releases it. Quota admission covers the new
+    /// node, replacement retirement and both directory updates together.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_entry_with_whiteout(
+        &mut self,
+        cx: &Cx,
+        dataset_components: &[Vec<u8>],
+        src_dir: u64,
+        src_name: &[u8],
+        dst_dir: u64,
+        dst_name: &[u8],
+        expected_source_object: Option<u64>,
+        retain_replaced: Option<ZfsUnlinkedObject>,
+        owner: (u64, u64),
+        no_replace: bool,
+        timestamp: Timestamp,
+    ) -> ZfsTxOutcome<u64> {
+        if timestamp.nanos >= 1_000_000_000 {
+            return ZfsTxOutcome::NotCommitted(FfsError::Format("invalid ZPL nanoseconds".into()));
+        }
+        self.execute_zpl_txg(
+            cx,
+            dataset_components,
+            &ZplMutation::RenameEntry {
+                src_dir,
+                src_name: src_name.to_vec(),
+                dst_dir,
+                dst_name: dst_name.to_vec(),
+                expected_source_object,
+                retain_replaced,
+                whiteout_owner: Some(owner),
+                no_replace,
                 timestamp,
             },
         )
@@ -2043,6 +2090,8 @@ impl ZfsTransactionEngine {
                 dst_name: dst_name.to_vec(),
                 expected_source_object,
                 retain_replaced: Some(target),
+                whiteout_owner: None,
+                no_replace: false,
                 timestamp,
             },
         )

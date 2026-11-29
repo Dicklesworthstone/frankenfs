@@ -392,6 +392,8 @@ pub(super) enum ZplMutation {
         dst_name: Vec<u8>,
         expected_source_object: Option<u64>,
         retain_replaced: Option<ZfsUnlinkedObject>,
+        whiteout_owner: Option<(u64, u64)>,
+        no_replace: bool,
         timestamp: Timestamp,
     },
     ExchangeEntries {
@@ -446,6 +448,10 @@ impl ZplMutation {
             Self::SetXattr { .. } => "set_xattr",
             Self::RemoveXattr { .. } => "remove_xattr",
             Self::LinkEntry { .. } => "link_entry",
+            Self::RenameEntry {
+                whiteout_owner: Some(_),
+                ..
+            } => "rename_whiteout",
             Self::RenameEntry { .. } => "rename_entry",
             Self::ExchangeEntries { .. } => "exchange_entries",
             Self::UnlinkEntry { .. } => "unlink_entry",
@@ -1771,6 +1777,122 @@ fn encode_new_zpl_bonus(
     })
 }
 
+/// Stage one new non-directory object without publishing a directory entry.
+/// Creation and rename-whiteout share the same ACL, SA, quota and COW path;
+/// the caller publishes all names together with this dnode in its native TXG.
+#[allow(clippy::too_many_arguments)]
+fn stage_new_zpl_node(
+    cx: &Cx,
+    os_view: &mut Objects,
+    zpl_meta_base: &Dnode,
+    zpl_ceiling: u64,
+    zpl_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
+    context: &mut DatasetContext,
+    parent_loaded: &LoadedZplNode,
+    metadata: &Metadata,
+    symlink_target: Option<&[u8]>,
+    checksum: ZfsDataChecksum,
+    alloc: &mut PoolSpaceAllocator,
+    order: Endian,
+    new_txg: u64,
+    staged_writes: &mut Vec<StagedBlockWrite>,
+    born: &mut SpaceDelta,
+    retired: &mut Vec<BlockPointer>,
+    quota_deltas: &mut Vec<QuotaDelta>,
+) -> Result<u64> {
+    let new_obj = allocate_object_id(
+        cx,
+        os_view,
+        zpl_meta_base,
+        zpl_ceiling,
+        zpl_dirty_dnodes,
+        1,
+    )?;
+    let NewZplBonus {
+        bonus_type,
+        nblkptr,
+        bonus,
+        spill,
+        project_id,
+    } = encode_new_zpl_bonus(
+        parent_loaded,
+        metadata,
+        context,
+        order,
+        new_obj,
+        alloc,
+        new_txg,
+        staged_writes,
+    )?;
+    let min_blk = (1_usize << alloc.ashift).max(512);
+    let (data_bytes, file_contents) = match symlink_target {
+        Some(target) if metadata.inline_symlink.is_none() => {
+            let data_bytes = target.len().next_power_of_two().max(min_blk);
+            let mut bytes = vec![0_u8; data_bytes];
+            bytes[..target.len()].copy_from_slice(target);
+            (data_bytes, Some(bytes))
+        }
+        _ => (min_blk, None),
+    };
+    let file_dirty = BTreeMap::from([(0, file_contents)]);
+    let file_out = cow_update_dnode_with_crypto(
+        cx,
+        os_view,
+        alloc,
+        DnodeCowSpec {
+            existing: None,
+            object_type: DMU_OT_PLAIN_FILE_CONTENTS,
+            bonus_type,
+            checksum_type: context.data_checksum(checksum, None)?,
+            compress_type: 0,
+            user_flags: objectset_user_accounting_flags(&context.os, order)?,
+            indirect_shift: 17,
+            data_bytes,
+            max_block: 0,
+            slots: 1,
+            nblkptr,
+            bonus,
+            spill,
+            order,
+            new_txg,
+            leaf_bucket: WriteBucket::ChildBlocks,
+            indirect_bucket: WriteBucket::ChildBlocks,
+        },
+        &file_dirty,
+        new_obj,
+        context.compression,
+        context.write_crypto.as_mut(),
+        staged_writes,
+    )?;
+    context.new_features.extend(file_out.feature_usage);
+    born.add_assign(file_out.born)?;
+    retired.extend(file_out.retired_bps);
+    let mut file_dn = file_out.dnode;
+    if checksum == ZfsDataChecksum::Sha256 {
+        // Record explicit ZIO_CHECKSUM_SHA256 (8) on the new dnode.
+        let mut raw = file_dn.encode().map_err(|error| parse_err(&error))?;
+        raw[5] = ZfsDataChecksum::Sha256.code();
+        file_dn = Dnode::parse(&raw, order).map_err(|error| parse_err(&error))?;
+    }
+    put_dnode_in_table(
+        cx,
+        os_view,
+        zpl_meta_base,
+        zpl_ceiling,
+        zpl_dirty_dnodes,
+        new_obj,
+        &file_dn,
+    )?;
+    quota_deltas.push(QuotaDelta {
+        uid: metadata.uid,
+        gid: metadata.gid,
+        projid: Some(project_id),
+        bytes_delta: signed_bytes_delta(file_dn.used_bytes(), 0)?,
+        objs_delta: 1,
+    });
+    Ok(new_obj)
+}
+
 fn read_dir_entries(
     cx: &Cx,
     os_view: &mut Objects,
@@ -2307,14 +2429,6 @@ pub(super) fn stage_zpl_mutation(
             if entries.iter().any(|e| e.name == *name) {
                 return Err(FfsError::Exists);
             }
-            let new_obj = allocate_object_id(
-                cx,
-                &mut os_view,
-                &zpl_meta_base,
-                zpl_ceiling,
-                &mut zpl_dirty_dnodes,
-                1,
-            )?;
             let mut clean_meta = Metadata {
                 mode: (kind.to_tag() << 12) | u64::from((*mode) & 0o7777),
                 kind: *kind,
@@ -2342,87 +2456,25 @@ pub(super) fn stage_zpl_mutation(
                 let acl = NativeAcl::trivial(clean_meta.mode, false);
                 clean_meta.flags = acl.ownership_mode(*kind, clean_meta.mode, *uid, *gid).1;
             }
-            let NewZplBonus {
-                bonus_type,
-                nblkptr,
-                bonus,
-                spill,
-                project_id,
-            } = encode_new_zpl_bonus(
-                &parent_loaded,
-                &clean_meta,
-                &mut ds_ctx,
-                order,
-                new_obj,
-                alloc,
-                new_txg,
-                staged_writes,
-            )?;
-            let (data_bytes, file_contents) = match symlink_target {
-                Some(target) if clean_meta.inline_symlink.is_none() => {
-                    let data_bytes = target.len().next_power_of_two().max(min_blk);
-                    let mut bytes = vec![0_u8; data_bytes];
-                    bytes[..target.len()].copy_from_slice(target);
-                    (data_bytes, Some(bytes))
-                }
-                _ => (min_blk, None),
-            };
-            let file_dirty = BTreeMap::from([(0, file_contents)]);
-            let file_out = cow_update_dnode_with_crypto(
-                cx,
-                &mut os_view,
-                alloc,
-                DnodeCowSpec {
-                    existing: None,
-                    object_type: DMU_OT_PLAIN_FILE_CONTENTS,
-                    bonus_type,
-                    checksum_type: ds_ctx.data_checksum(*checksum, None)?,
-                    compress_type: 0,
-                    user_flags: acct_flags,
-                    indirect_shift: 17,
-                    data_bytes,
-                    max_block: 0,
-                    slots: 1,
-                    nblkptr,
-                    bonus,
-                    spill,
-                    order,
-                    new_txg,
-                    leaf_bucket: WriteBucket::ChildBlocks,
-                    indirect_bucket: WriteBucket::ChildBlocks,
-                },
-                &file_dirty,
-                new_obj,
-                ds_ctx.compression,
-                ds_ctx.write_crypto.as_mut(),
-                staged_writes,
-            )?;
-            ds_ctx.new_features.extend(file_out.feature_usage);
-            zpl_born.add_assign(file_out.born)?;
-            zpl_retired.extend(file_out.retired_bps);
-            let mut file_dn = file_out.dnode;
-            if *checksum == ZfsDataChecksum::Sha256 {
-                // Record explicit ZIO_CHECKSUM_SHA256 (8) on dnode checksum_type if requested.
-                let mut raw = file_dn.encode().map_err(|e| parse_err(&e))?;
-                raw[5] = ZfsDataChecksum::Sha256.code();
-                file_dn = Dnode::parse(&raw, order).map_err(|e| parse_err(&e))?;
-            }
-            put_dnode_in_table(
+            let new_obj = stage_new_zpl_node(
                 cx,
                 &mut os_view,
                 &zpl_meta_base,
                 zpl_ceiling,
                 &mut zpl_dirty_dnodes,
-                new_obj,
-                &file_dn,
+                &mut ds_ctx,
+                &parent_loaded,
+                &clean_meta,
+                symlink_target.as_deref(),
+                *checksum,
+                alloc,
+                order,
+                new_txg,
+                staged_writes,
+                &mut zpl_born,
+                &mut zpl_retired,
+                &mut quota_deltas,
             )?;
-            quota_deltas.push(QuotaDelta {
-                uid: *uid,
-                gid: *gid,
-                projid: Some(project_id),
-                bytes_delta: signed_bytes_delta(file_dn.used_bytes(), 0)?,
-                objs_delta: 1,
-            });
 
             let ref_val = encode_directory_reference(new_obj, *kind).map_err(|e| parse_err(&e))?;
             entries.push(RawZapEntry {
@@ -3597,6 +3649,8 @@ pub(super) fn stage_zpl_mutation(
             dst_name,
             expected_source_object,
             retain_replaced,
+            whiteout_owner,
+            no_replace,
             timestamp,
         } => {
             validate_component(src_name, ds_ctx.utf8_only)?;
@@ -3698,6 +3752,9 @@ pub(super) fn stage_zpl_mutation(
             }
 
             if *src_dir == *dst_dir && src_name == dst_name {
+                if *no_replace {
+                    return Err(FfsError::Exists);
+                }
                 return Ok(source_obj);
             }
 
@@ -3709,6 +3766,9 @@ pub(super) fn stage_zpl_mutation(
 
             let mut replaced_dir = false;
             if let Some(dst_pos) = dst_entries.iter().position(|e| e.name == *dst_name) {
+                if *no_replace {
+                    return Err(FfsError::Exists);
+                }
                 let dst_ref = dst_entries[dst_pos].scalar().map_err(|e| parse_err(&e))?;
                 let (target_obj, _) = directory_reference(dst_ref).map_err(|e| parse_err(&e))?;
                 if target_obj == source_obj {
@@ -3811,6 +3871,52 @@ pub(super) fn stage_zpl_mutation(
 
             let encoded_ref = encode_directory_reference(source_obj, src_obj_loaded.metadata.kind)
                 .map_err(|e| parse_err(&e))?;
+            let whiteout_ref = if let Some((uid, gid)) = *whiteout_owner {
+                // Native zfs_rename creates a mode-000 character device with
+                // rdev 0, inheriting the source parent's ACL and default
+                // project. It is part of this rename, never a later mknod TXG.
+                admit_directory_add(&src_parent, &ds_ctx, &features.write_features)?;
+                let mode = Kind::CharDevice.to_tag() << 12;
+                let acl = NativeAcl::trivial(mode, false);
+                let metadata = Metadata {
+                    mode,
+                    kind: Kind::CharDevice,
+                    uid,
+                    gid,
+                    rdev: 0,
+                    size: 0,
+                    links: 1,
+                    parent: *src_dir,
+                    flags: acl.ownership_mode(Kind::CharDevice, mode, uid, gid).1,
+                    generation: new_txg,
+                    times: [*timestamp; 4],
+                    inline_symlink: None,
+                };
+                let object = stage_new_zpl_node(
+                    cx,
+                    &mut os_view,
+                    &zpl_meta_base,
+                    zpl_ceiling,
+                    &mut zpl_dirty_dnodes,
+                    &mut ds_ctx,
+                    &src_parent,
+                    &metadata,
+                    None,
+                    ZfsDataChecksum::Inherit,
+                    alloc,
+                    order,
+                    new_txg,
+                    staged_writes,
+                    &mut zpl_born,
+                    &mut zpl_retired,
+                    &mut quota_deltas,
+                )?;
+                Some(
+                    encode_directory_reference(object, Kind::CharDevice).map_err(|e| parse_err(&e))?
+                )
+            } else {
+                None
+            };
 
             if *src_dir == *dst_dir {
                 let rm_pos = dst_entries
@@ -3818,7 +3924,11 @@ pub(super) fn stage_zpl_mutation(
                     .position(|e| e.name == *src_name)
                     .ok_or_else(|| corrupt("missing source entry in same-dir rename"))?;
                 let had_replacement = dst_entries.len() < src_entries.len();
-                dst_entries.remove(rm_pos);
+                if let Some(reference) = whiteout_ref {
+                    dst_entries[rm_pos].values = vec![reference];
+                } else {
+                    dst_entries.remove(rm_pos);
+                }
                 dst_entries.push(RawZapEntry {
                     name: dst_name.clone(),
                     integer_bytes: 8,
@@ -3831,6 +3941,12 @@ pub(super) fn stage_zpl_mutation(
                     if replaced_dir {
                         p_meta.links -= 1;
                     }
+                }
+                if whiteout_ref.is_some() {
+                    p_meta.size = p_meta
+                        .size
+                        .checked_add(1)
+                        .ok_or_else(|| corrupt("ZPL directory entry count overflow"))?;
                 }
                 p_meta.times[1] = *timestamp;
                 p_meta.times[2] = *timestamp;
@@ -3866,9 +3982,13 @@ pub(super) fn stage_zpl_mutation(
             } else {
                 let had_replacement = dst_entries.len()
                     < read_dir_entries(cx, &mut os_view, *dst_dir, &staged_dirs)?.len();
-                src_entries.remove(src_pos);
                 let mut sp_meta = src_parent.metadata.clone();
-                sp_meta.size -= 1;
+                if let Some(reference) = whiteout_ref {
+                    src_entries[src_pos].values = vec![reference];
+                } else {
+                    src_entries.remove(src_pos);
+                    sp_meta.size -= 1;
+                }
                 if is_dir {
                     sp_meta.links -= 1;
                 }

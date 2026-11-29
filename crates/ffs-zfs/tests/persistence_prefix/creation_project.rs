@@ -504,6 +504,170 @@ fn special_nodes_inherit_native_acls_keep_default_project_and_survive_snapshot_r
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn rename_whiteout_inherits_native_acl_and_default_project_in_one_publication() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    for (order, spilled) in [(Endian::Little, false), (Endian::Big, true)] {
+        let built = build_clean_zfs_pool(&inherited_acl_spec(order, spilled));
+        let devices: Vec<_> = built
+            .members
+            .into_iter()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut engine = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(built.pool_guid, built.initial_slot),
+        )
+        .unwrap();
+        let source = engine
+            .create_file(
+                &cx,
+                &dataset,
+                6,
+                b"source",
+                0o600,
+                1000,
+                1000,
+                TIME,
+                ZfsDataChecksum::Inherit,
+            )
+            .into_result()
+            .unwrap()
+            .0;
+        let source_before = metadata(&cx, &engine, source);
+        let source_acl = stored_acl(
+            &cx,
+            &mut engine.open_read_objects(&cx).unwrap(),
+            &devices[0],
+            source
+        )
+        .0;
+        engine
+            .create_snapshot(&cx, &dataset, b"before-whiteout", TIME)
+            .into_result()
+            .unwrap();
+        let (_, initial) = native_accounting_snapshot(&cx, &engine, &devices[0]);
+        let initial_txg = engine.committed_txg();
+        let (moved, token) = engine
+            .rename_entry_with_whiteout(
+                &cx,
+                &dataset,
+                6,
+                b"source",
+                6,
+                b"moved",
+                Some(source),
+                None,
+                (2000, 3000),
+                true,
+                TIME,
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(moved, source);
+        assert_eq!(token.committed_txg(), initial_txg + 1);
+        let mut head = engine
+            .open_read_objects(&cx)
+            .unwrap()
+            .zpl(&cx, &dataset)
+            .unwrap();
+        assert_eq!(head.resolve(&cx, b"/sub/moved").unwrap(), source);
+        let whiteout = head.resolve(&cx, b"/sub/source").unwrap();
+        assert_ne!(whiteout, source);
+        let node = head.stat(&cx, whiteout).unwrap().0;
+        // The requested mode is S_IFCHR. As for native mknod, inherited
+        // passthrough ACLs can supply permission bits in the stored mode.
+        assert_eq!(
+            (node.kind, node.mode, node.rdev, node.size),
+            (Kind::CharDevice, 0o020_644, 0, 0)
+        );
+        assert_eq!(
+            (node.uid, node.gid, node.links, node.parent),
+            (2000, 3000, 1, 6)
+        );
+        assert_eq!(node.flags & (INHERIT | PRESENT | 0x42), 0);
+        assert_eq!(node.times, [TIME; 4]);
+        let (acl, has_spill) = stored_acl(
+            &cx,
+            &mut engine.open_read_objects(&cx).unwrap(),
+            &devices[0],
+            whiteout,
+        );
+        assert_eq!(has_spill, spilled);
+        assert_eq!(acl.aces()[0].principal, Principal::User(77));
+        assert_eq!(acl.aces()[0].kind, AceKind::Deny);
+        assert_eq!(acl.aces()[0].access_mask, 0x22);
+        assert_eq!(acl.aces()[0].flags, 0x80);
+        assert!(!acl.has_inheritable_aces());
+        assert!(
+            acl.aces()
+                .iter()
+                .all(|ace| ace.principal != Principal::Group(99))
+        );
+        assert_eq!(
+            stored_acl(
+                &cx,
+                &mut engine.open_read_objects(&cx).unwrap(),
+                &devices[0],
+                source
+            )
+            .0,
+            source_acl
+        );
+        assert_eq!(metadata(&cx, &engine, source), source_before);
+        let (_, after) = native_accounting_snapshot(&cx, &engine, &devices[0]);
+        assert_eq!(after[0][b"obj-7d0".as_slice()], 1);
+        assert_eq!(after[1][b"obj-bb8".as_slice()], 1);
+        assert_eq!(
+            after[2][b"obj-0".as_slice()],
+            initial[2][b"obj-0".as_slice()] + 1
+        );
+        assert_eq!(
+            after[2][b"obj-2a".as_slice()],
+            initial[2][b"obj-2a".as_slice()]
+        );
+        let dnode = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, whiteout);
+        assert!(dnode.pointers().iter().all(BlockPointer::hole));
+        let mut snapshot = head.open_snapshot(&cx, b"before-whiteout").unwrap();
+        assert_eq!(snapshot.resolve(&cx, b"/sub/source").unwrap(), source);
+        assert_eq!(
+            snapshot.resolve(&cx, b"/sub/moved").unwrap_err().to_errno(),
+            libc::ENOENT
+        );
+
+        drop(engine);
+        for device in &devices {
+            device.state.lock().unwrap().crash_drop_unsynced();
+        }
+        let fresh: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let engine = open_engine_on_devices(
+            &cx,
+            &fresh,
+            default_write_opts(built.pool_guid, token.published_slot()),
+        )
+        .unwrap();
+        assert_eq!(metadata(&cx, &engine, whiteout), node);
+        assert_eq!(
+            stored_acl(
+                &cx,
+                &mut engine.open_read_objects(&cx).unwrap(),
+                &fresh[0],
+                whiteout
+            )
+            .0,
+            acl
+        );
+        assert_eq!(native_accounting_snapshot(&cx, &engine, &fresh[0]).1, after);
+        assert_pool_scrub_and_allocation_clean(&cx, &fresh, built.pool_guid, None);
+    }
+}
+
+#[test]
 fn native_acl_profiles_and_restricted_chmod_refuse_before_backing_writes() {
     let cx = Cx::for_testing();
     let dataset = [b"data".to_vec()];

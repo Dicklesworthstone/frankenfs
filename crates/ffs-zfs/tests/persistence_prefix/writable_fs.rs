@@ -273,6 +273,796 @@ fn rename_exchange_fsops_keeps_handles_and_moves_nonempty_directories() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn rename_whiteout_fsops_preserves_caller_ownership_aliases_and_open_replacements() {
+    let cx = Cx::for_testing();
+    for zpl_version in [4, 5] {
+        let (engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                zpl_version,
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+        let mut scope = RequestScope::empty();
+        let source = lookup(&fs, &cx, ROOT, "hello.txt");
+        let target = lookup(&fs, &cx, ROOT, "keep.bin");
+        let source_bytes = read(&fs, &cx, source.ino);
+        let target_bytes = read(&fs, &cx, target.ino);
+        let (source_handle, _) = fs.open(&cx, &mut scope, source.ino, libc::O_RDWR).unwrap();
+        let (target_handle, _) = fs.open(&cx, &mut scope, target.ino, libc::O_RDWR).unwrap();
+        let root_before = fs.getattr(&cx, &mut scope, ROOT).unwrap();
+        fs.rename2_with_owner(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("hello.txt"),
+            ROOT,
+            OsStr::new("keep.bin"),
+            libc::RENAME_WHITEOUT,
+            (3456, 7890),
+        )
+        .unwrap();
+        let whiteout = lookup(&fs, &cx, ROOT, "hello.txt");
+        assert_eq!(whiteout.kind, FileType::CharDevice);
+        assert_eq!((whiteout.perm, whiteout.rdev, whiteout.size), (0, 0, 0));
+        assert_eq!((whiteout.uid, whiteout.gid, whiteout.nlink), (3456, 7890, 1));
+        assert_ne!(whiteout.ino, source.ino);
+        assert_eq!(lookup(&fs, &cx, ROOT, "keep.bin").ino, source.ino);
+        assert_eq!(
+            fs.getattr(&cx, &mut scope, ROOT).unwrap().size,
+            root_before.size
+        );
+        assert_eq!(read(&fs, &cx, source.ino), source_bytes);
+        assert_eq!(read(&fs, &cx, target.ino), target_bytes);
+        assert_eq!(fs.getattr(&cx, &mut scope, target.ino).unwrap().nlink, 0);
+        fs.write(&cx, &mut scope, target.ino, 0, b"held target")
+            .unwrap();
+        assert!(read(&fs, &cx, target.ino).starts_with(b"held target"));
+        assert_eq!(read(&fs, &cx, source.ino), source_bytes);
+        release(&fs, &cx, target.ino, target_handle);
+        assert!(fs.getattr(&cx, &mut scope, target.ino).is_err());
+        release(&fs, &cx, source.ino, source_handle);
+
+        fs.link(&cx, &mut scope, source.ino, ROOT, OsStr::new("alias"))
+            .unwrap();
+        let counts = io_counts(&devices);
+        for destination in ["keep.bin", "alias"] {
+            fs.rename2_with_owner(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new("keep.bin"),
+                ROOT,
+                OsStr::new(destination),
+                libc::RENAME_WHITEOUT,
+                (8888, 9999),
+            )
+            .unwrap();
+            assert_eq!(lookup(&fs, &cx, ROOT, "keep.bin").ino, source.ino);
+            assert_eq!(lookup(&fs, &cx, ROOT, "alias").ino, source.ino);
+            assert_eq!(fs.getattr(&cx, &mut scope, source.ino).unwrap().nlink, 2);
+            assert_eq!(
+                fs.rename2_with_owner(
+                    &cx,
+                    &mut scope,
+                    ROOT,
+                    OsStr::new("keep.bin"),
+                    ROOT,
+                    OsStr::new(destination),
+                    libc::RENAME_WHITEOUT | libc::RENAME_NOREPLACE,
+                    (8888, 9999),
+                )
+                .unwrap_err()
+                .to_errno(),
+                libc::EEXIST
+            );
+            assert_eq!(io_counts(&devices), counts);
+        }
+
+        let group = fs
+            .mkdir(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new("group"),
+                0o2750,
+                1111,
+                4321
+            )
+            .unwrap();
+        let grouped = create(&fs, &cx, group.ino, "source");
+        fs.write(&cx, &mut scope, grouped.ino, 0, b"cross-parent")
+            .unwrap();
+        let group_before = fs.getattr(&cx, &mut scope, group.ino).unwrap();
+        let root_before = fs.getattr(&cx, &mut scope, ROOT).unwrap();
+        fs.rename2_with_owner(
+            &cx,
+            &mut scope,
+            group.ino,
+            OsStr::new("source"),
+            ROOT,
+            OsStr::new("moved"),
+            libc::RENAME_WHITEOUT | libc::RENAME_NOREPLACE,
+            (9012, 3456),
+        )
+        .unwrap();
+        let grouped_whiteout = lookup(&fs, &cx, group.ino, "source");
+        assert_eq!(grouped_whiteout.kind, FileType::CharDevice);
+        assert_eq!((grouped_whiteout.uid, grouped_whiteout.gid), (9012, 4321));
+        assert_eq!((grouped_whiteout.perm, grouped_whiteout.rdev), (0, 0));
+        assert_eq!(lookup(&fs, &cx, ROOT, "moved").ino, grouped.ino);
+        assert_eq!(read(&fs, &cx, grouped.ino), b"cross-parent");
+        assert_eq!(
+            fs.getattr(&cx, &mut scope, group.ino).unwrap().size,
+            group_before.size
+        );
+        assert_eq!(
+            fs.getattr(&cx, &mut scope, ROOT).unwrap().size,
+            root_before.size + 1
+        );
+
+        let token = fs.last_durable_token().unwrap().unwrap();
+        drop(fs);
+        for device in &devices {
+            device.state.lock().unwrap().crash_drop_unsynced();
+        }
+        let fresh: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let engine = open_engine_on_devices(
+            &cx,
+            &fresh,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        assert!(
+            engine
+                .pending_unlinks(&cx, &[b"data".to_vec()])
+                .unwrap()
+                .is_empty()
+        );
+        let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+        let group = lookup(&fs, &cx, ROOT, "group");
+        let whiteout = lookup(&fs, &cx, group.ino, "source");
+        assert_eq!(
+            (whiteout.kind, whiteout.uid, whiteout.gid),
+            (FileType::CharDevice, 9012, 4321)
+        );
+        assert_eq!(
+            read(&fs, &cx, lookup(&fs, &cx, ROOT, "moved").ino),
+            b"cross-parent"
+        );
+        assert_eq!(
+            read(&fs, &cx, lookup(&fs, &cx, ROOT, "keep.bin").ino),
+            source_bytes
+        );
+        assert_pool_scrub_and_allocation_clean(&cx, &fresh, POOL_GUID, None);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rename_whiteout_moves_nonempty_directories_and_keeps_native_parent_counts() {
+    let cx = Cx::for_testing();
+    for zpl_version in [4, 5] {
+        let (engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                zpl_version,
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+        let mut scope = RequestScope::empty();
+        let left = fs
+            .mkdir(&cx, &mut scope, ROOT, OsStr::new("left"), 0o755, 0, 0)
+            .unwrap();
+        let right = fs
+            .mkdir(&cx, &mut scope, ROOT, OsStr::new("right"), 0o755, 0, 0)
+            .unwrap();
+        let directory = fs
+            .mkdir(
+                &cx,
+                &mut scope,
+                left.ino,
+                OsStr::new("directory"),
+                0o755,
+                0,
+                0
+            )
+            .unwrap();
+        let child = create(&fs, &cx, directory.ino, "child");
+        let left_before = fs.getattr(&cx, &mut scope, left.ino).unwrap();
+        let right_before = fs.getattr(&cx, &mut scope, right.ino).unwrap();
+        fs.rename2_with_owner(
+            &cx,
+            &mut scope,
+            left.ino,
+            OsStr::new("directory"),
+            right.ino,
+            OsStr::new("moved"),
+            libc::RENAME_WHITEOUT,
+            (1234, 5678),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup(&fs, &cx, left.ino, "directory").kind,
+            FileType::CharDevice
+        );
+        assert_eq!(lookup(&fs, &cx, right.ino, "moved").ino, directory.ino);
+        assert_eq!(lookup(&fs, &cx, directory.ino, "..").ino, right.ino);
+        assert_eq!(lookup(&fs, &cx, directory.ino, "child").ino, child.ino);
+        let left_after = fs.getattr(&cx, &mut scope, left.ino).unwrap();
+        let right_after = fs.getattr(&cx, &mut scope, right.ino).unwrap();
+        assert_eq!(
+            (left_after.size, left_after.nlink),
+            (left_before.size, left_before.nlink - 1)
+        );
+        assert_eq!(
+            (right_after.size, right_after.nlink),
+            (right_before.size + 1, right_before.nlink + 1)
+        );
+        fs.mkdir(
+            &cx,
+            &mut scope,
+            right.ino,
+            OsStr::new("empty"),
+            0o755,
+            0,
+            0
+        )
+        .unwrap();
+        let before = fs.getattr(&cx, &mut scope, right.ino).unwrap();
+        fs.rename2_with_owner(
+            &cx,
+            &mut scope,
+            right.ino,
+            OsStr::new("moved"),
+            right.ino,
+            OsStr::new("empty"),
+            libc::RENAME_WHITEOUT,
+            (1234, 5678),
+        )
+        .unwrap();
+        let after = fs.getattr(&cx, &mut scope, right.ino).unwrap();
+        assert_eq!(
+            (after.size, after.nlink),
+            (before.size, before.nlink - 1)
+        );
+        assert_eq!(lookup(&fs, &cx, right.ino, "moved").kind, FileType::CharDevice);
+        assert_eq!(lookup(&fs, &cx, right.ino, "empty").ino, directory.ino);
+        assert_eq!(lookup(&fs, &cx, directory.ino, "child").ino, child.ino);
+        let counts = io_counts(&devices);
+        assert_eq!(
+            fs.rename2_with_owner(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new("right"),
+                directory.ino,
+                OsStr::new("cycle"),
+                libc::RENAME_WHITEOUT,
+                (1234, 5678),
+            )
+            .unwrap_err()
+            .to_errno(),
+            libc::EINVAL
+        );
+        assert_eq!(io_counts(&devices), counts);
+        assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, None);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rename_whiteout_refuses_invalid_flags_quota_and_native_ownership_without_writes() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_715_000_340,
+        nanos: 41
+    };
+    let (mut engine, devices) = writer_fixture(&cx, &PoolFixtureSpec::default());
+    for destination in [b"hello.txt".as_slice(), b"keep.bin"] {
+        assert_native_write_refused(&mut engine, &devices, libc::EEXIST, |writer| {
+            writer.rename_entry_with_whiteout(
+                &cx,
+                &dataset,
+                2,
+                b"hello.txt",
+                2,
+                destination,
+                Some(4),
+                None,
+                (2000, 3000),
+                true,
+                timestamp,
+            )
+        });
+    }
+    assert_native_write_refused(&mut engine, &devices, libc::EAGAIN, |writer| {
+        writer.rename_entry_with_whiteout(
+            &cx,
+            &dataset,
+            2,
+            b"hello.txt",
+            2,
+            b"new",
+            Some(99),
+            None,
+            (2000, 3000),
+            false,
+            timestamp,
+        )
+    });
+    assert_native_write_refused(&mut engine, &devices, libc::ESTALE, |writer| {
+        writer.rename_entry_with_whiteout(
+            &cx,
+            &dataset,
+            2,
+            b"hello.txt",
+            2,
+            b"keep.bin",
+            Some(4),
+            Some(ZfsUnlinkedObject {
+                object: 5,
+                generation: u64::MAX
+            }),
+            (2000, 3000),
+            false,
+            timestamp,
+        )
+    });
+    assert_native_write_refused(&mut engine, &devices, libc::EINVAL, |writer| {
+        writer.rename_entry_with_whiteout(
+            &cx,
+            &dataset,
+            2,
+            b"hello.txt",
+            2,
+            b"new",
+            Some(4),
+            None,
+            (2000, 3000),
+            false,
+            Timestamp {
+                seconds: 1,
+                nanos: 1_000_000_000
+            },
+        )
+    });
+    let fs = ZfsFs::with_writer(&cx, engine, dataset.to_vec()).unwrap();
+    let mut scope = RequestScope::empty();
+    let source = lookup(&fs, &cx, ROOT, "hello.txt");
+    let counts = io_counts(&devices);
+    for flags in [
+        libc::RENAME_WHITEOUT | libc::RENAME_EXCHANGE,
+        libc::RENAME_WHITEOUT | libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE,
+        libc::RENAME_WHITEOUT | (1 << 31),
+    ] {
+        assert_eq!(
+            fs.rename2_with_owner(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new("hello.txt"),
+                ROOT,
+                OsStr::new("new"),
+                flags,
+                (2000, 3000),
+            )
+            .unwrap_err()
+            .to_errno(),
+            libc::EINVAL
+        );
+    }
+    assert_eq!(
+        fs.rename2(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("hello.txt"),
+            ROOT,
+            OsStr::new("new"),
+            libc::RENAME_WHITEOUT,
+        )
+        .unwrap_err()
+        .to_errno(),
+        libc::EINVAL
+    );
+    let ctl = lookup(&fs, &cx, ROOT, ".zfs");
+    let snapshots = lookup(&fs, &cx, ctl.ino, "snapshot");
+    let snapshot = lookup(&fs, &cx, snapshots.ino, "before");
+    assert_eq!(
+        fs.rename2_with_owner(
+            &cx,
+            &mut scope,
+            snapshot.ino,
+            OsStr::new("hello.txt"),
+            ROOT,
+            OsStr::new("new"),
+            libc::RENAME_WHITEOUT,
+            (2000, 3000),
+        )
+        .unwrap_err()
+        .to_errno(),
+        libc::EROFS
+    );
+    assert_eq!(lookup(&fs, &cx, ROOT, "hello.txt").ino, source.ino);
+    assert_eq!(io_counts(&devices), counts);
+    assert!(fs.last_durable_token().unwrap().is_none());
+
+    for (spec, expected_errno) in [
+        (
+            PoolFixtureSpec {
+                zpl_flags: BTreeMap::from([(2, 1 << 36)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EPERM
+        ),
+        (
+            PoolFixtureSpec {
+                zpl_flags: BTreeMap::from([(2, 1 << 38)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EPERM
+        ),
+        (
+            PoolFixtureSpec {
+                zpl_flags: BTreeMap::from([(4, 1 << 37)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EPERM
+        ),
+        (
+            PoolFixtureSpec {
+                zpl_flags: BTreeMap::from([(5, 1 << 37)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EPERM
+        ),
+        (
+            PoolFixtureSpec {
+                zpl_version: 4,
+                zpl_flags: BTreeMap::from([(2, 0x2)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EOPNOTSUPP
+        ),
+        (
+            PoolFixtureSpec {
+                zpl_flags: BTreeMap::from([(2, 0x2)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EOPNOTSUPP
+        ),
+        (
+            PoolFixtureSpec {
+                root_properties: vec![(b"readonly", 1)],
+                ..PoolFixtureSpec::default()
+            },
+            libc::EROFS
+        ),
+        (
+            PoolFixtureSpec {
+                user_accounting: true,
+                owner_quota_objects: vec![(b"userobjquota@", 11)],
+                owner_quota_entries: BTreeMap::from([(11, vec![(b"7d0".as_slice(), 0)])]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EDQUOT
+        ),
+    ] {
+        let (mut engine, devices) = writer_fixture(&cx, &spec);
+        let before = devices
+            .iter()
+            .map(FaultableMemberDevice::durable_snapshot)
+            .collect::<Vec<_>>();
+        assert_native_write_refused(&mut engine, &devices, expected_errno, |writer| {
+            writer.rename_entry_with_whiteout(
+                &cx,
+                &dataset,
+                2,
+                b"hello.txt",
+                2,
+                b"keep.bin",
+                Some(4),
+                None,
+                (2000, 3000),
+                false,
+                timestamp,
+            )
+        });
+        let mut head = engine
+            .open_read_objects(&cx)
+            .unwrap()
+            .zpl(&cx, &dataset)
+            .unwrap();
+        assert_eq!(head.resolve(&cx, b"/hello.txt").unwrap(), 4);
+        assert_eq!(head.resolve(&cx, b"/keep.bin").unwrap(), 5);
+        for (device, original) in devices.iter().zip(before) {
+            assert_eq!(device.durable_snapshot(), original);
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rename_whiteout_publication_cuts_keep_both_names_owners_and_quotas_atomic() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_715_000_345,
+        nanos: 43
+    };
+    for overwrite in [false, true] {
+        let destination = if overwrite {
+            b"keep.bin".as_slice()
+        } else {
+            b"moved"
+        };
+        let destination_path = if overwrite {
+            b"/keep.bin".as_slice()
+        } else {
+            b"/moved"
+        };
+        let built = build_clean_zfs_pool(&PoolFixtureSpec {
+            mirror_width: 2,
+            project_accounting: true,
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            additional_write_features: vec![(b"org.zfsonlinux:project_quota", 1)],
+            ..PoolFixtureSpec::default()
+        });
+        let probe_devices: Vec<_> = built
+            .members
+            .iter()
+            .cloned()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut probe = open_engine_on_devices(
+            &cx,
+            &probe_devices,
+            default_write_opts(built.pool_guid, built.initial_slot),
+        )
+        .unwrap();
+        let (_, old_counters) = native_accounting_snapshot(&cx, &probe, &probe_devices[0]);
+        let initial_size = probe
+            .open_read_objects(&cx)
+            .unwrap()
+            .zpl(&cx, &dataset)
+            .unwrap()
+            .stat(&cx, 2)
+            .unwrap()
+            .0
+            .size;
+        let (moved, token) = probe
+            .rename_entry_with_whiteout(
+                &cx,
+                &dataset,
+                2,
+                b"hello.txt",
+                2,
+                destination,
+                Some(4),
+                None,
+                (2000, 3000),
+                false,
+                timestamp,
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(moved, 4);
+        assert_eq!(token.committed_txg(), INITIAL_TXG + 1);
+        let (_, new_counters) = native_accounting_snapshot(&cx, &probe, &probe_devices[0]);
+        assert_eq!(new_counters[0][b"obj-7d0".as_slice()], 1);
+        assert_eq!(new_counters[1][b"obj-bb8".as_slice()], 1);
+        assert_eq!(
+            new_counters[2][b"obj-0".as_slice()],
+            old_counters[2][b"obj-0".as_slice()] + u64::from(!overwrite)
+        );
+        assert_native_write_refused(&mut probe, &probe_devices, libc::EAGAIN, |writer| {
+            writer.rename_entry_with_whiteout(
+                &cx,
+                &dataset,
+                2,
+                b"hello.txt",
+                2,
+                destination,
+                Some(4),
+                None,
+                (2000, 3000),
+                false,
+                timestamp,
+            )
+        });
+        let events = probe.persistence_events().to_vec();
+        let first_publication = events
+            .iter()
+            .find(|event| matches!(event.stage, ZfsPersistenceStage::UberblockWrite { .. }))
+            .unwrap()
+            .seq;
+        let durable = events
+            .iter()
+            .find(|event| event.stage == ZfsPersistenceStage::BeforeAcknowledge)
+            .unwrap()
+            .seq;
+        for cut in events {
+            for reorder in [false, true] {
+                let devices: Vec<_> = built
+                    .members
+                    .iter()
+                    .cloned()
+                    .map(FaultableMemberDevice::new)
+                    .collect();
+                let mut engine = open_engine_on_devices(
+                    &cx,
+                    &devices,
+                    default_write_opts(built.pool_guid, built.initial_slot),
+                )
+                .unwrap();
+                let sequence = cut.seq;
+                engine.with_fault_hook(move |event| {
+                    if event.seq == sequence {
+                        Err(FfsError::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                });
+                let result = engine.rename_entry_with_whiteout(
+                    &cx,
+                    &dataset,
+                    2,
+                    b"hello.txt",
+                    2,
+                    destination,
+                    Some(4),
+                    None,
+                    (2000, 3000),
+                    false,
+                    timestamp,
+                );
+                if sequence <= first_publication {
+                    assert!(
+                        matches!(result, ZfsTxOutcome::NotCommitted(_)),
+                        "{:?}",
+                        cut.stage
+                    );
+                } else if sequence < durable {
+                    assert!(
+                        matches!(result, ZfsTxOutcome::Uncertain { .. }),
+                        "{:?}",
+                        cut.stage
+                    );
+                } else {
+                    assert!(result.is_committed(), "{:?}", cut.stage);
+                }
+                for device in &devices {
+                    let mut media = device.state.lock().unwrap();
+                    if reorder {
+                        media.crash_reorder_and_drop_half_unsynced();
+                    } else {
+                        media.crash_drop_unsynced();
+                    }
+                }
+                let leaves = devices
+                    .iter()
+                    .map(|device| {
+                        let fresh = device.fresh_from_durable();
+                        let len = fresh.len_bytes();
+                        Leaf::from_device(&cx, Box::new(fresh), 0, len).unwrap()
+                    })
+                    .collect();
+                let pool = Pool::from_leaves(leaves).unwrap();
+                let mut mos = pool.import_objects(&cx, Some(built.pool_guid)).unwrap();
+                assert!([INITIAL_TXG, INITIAL_TXG + 1].contains(&mos.txg));
+                let published = mos.txg == INITIAL_TXG + 1;
+                if sequence <= first_publication {
+                    assert!(!published);
+                }
+                if sequence >= durable {
+                    assert!(published);
+                }
+
+                // Decode all owner counters from the very root used for the
+                // namespace, without a live writer surviving this crash.
+                let head_node = mos.object(&cx, 18).unwrap();
+                let pointer =
+                    BlockPointer::parse(&head_node.bonus()[128..256], head_node.order()).unwrap();
+                let image = devices[0].durable_snapshot();
+                let read_block = |pointer: &BlockPointer| {
+                    let dva = pointer.regular_dvas().unwrap()[0];
+                    let start = usize::try_from(DATA_OFFSET + dva.offset).unwrap();
+                    ffs_ondisk::zfs::decompress(
+                        &image[start..start + pointer.physical_bytes()],
+                        pointer.compression(),
+                        pointer.logical_bytes(),
+                    )
+                    .unwrap()
+                };
+                let objectset =
+                    ObjectSet::parse(&read_block(&pointer), pointer.payload_order()).unwrap();
+                for (index, offset) in [
+                    OBJSET_USERUSED_OFFSET,
+                    OBJSET_GROUPUSED_OFFSET,
+                    OBJSET_PROJECTUSED_OFFSET
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let accounting = objectset
+                        .embedded_dnode(offset, pointer.payload_order())
+                        .unwrap()
+                        .unwrap();
+                    let counter_pointer = &accounting.pointers()[0];
+                    let actual: BTreeMap<_, _> = ffs_ondisk::zfs_dmu::microzap(
+                        &read_block(counter_pointer),
+                        counter_pointer.payload_order()
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| (entry.name, entry.value))
+                    .collect();
+                    assert_eq!(
+                        actual,
+                        if published {
+                            new_counters[index].clone()
+                        } else {
+                            old_counters[index].clone()
+                        }
+                    );
+                }
+                let mut head = mos.zpl(&cx, &dataset).unwrap();
+                if published {
+                    assert_eq!(head.resolve(&cx, destination_path).unwrap(), 4);
+                    let whiteout = head.resolve(&cx, b"/hello.txt").unwrap();
+                    assert_ne!(whiteout, 4);
+                    let metadata = head.stat(&cx, whiteout).unwrap().0;
+                    assert_eq!(
+                        (metadata.kind, metadata.mode, metadata.rdev, metadata.size),
+                        (Kind::CharDevice, 0o020_000, 0, 0)
+                    );
+                    assert_eq!(
+                        (metadata.uid, metadata.gid, metadata.links, metadata.parent),
+                        (2000, 3000, 1, 2)
+                    );
+                    assert_eq!(metadata.generation, INITIAL_TXG + 1);
+                    assert_eq!(metadata.times, [timestamp; 4]);
+                    assert_eq!(
+                        head.stat(&cx, 2).unwrap().0.size,
+                        initial_size + u64::from(!overwrite)
+                    );
+                } else {
+                    assert_eq!(head.resolve(&cx, b"/hello.txt").unwrap(), 4);
+                    assert_eq!(head.resolve(&cx, b"/keep.bin").unwrap(), 5);
+                    if !overwrite {
+                        assert_eq!(
+                            head.resolve(&cx, destination_path).unwrap_err().to_errno(),
+                            libc::ENOENT
+                        );
+                    }
+                    assert_eq!(head.stat(&cx, 2).unwrap().0.size, initial_size);
+                }
+                assert_eq!(head.read(&cx, 4, 0, 8192).unwrap(), built.snap_hello_expected);
+                let mut snapshot = head.open_snapshot(&cx, b"before").unwrap();
+                assert_eq!(snapshot.resolve(&cx, b"/hello.txt").unwrap(), 4);
+                assert_eq!(snapshot.resolve(&cx, b"/keep.bin").unwrap(), 5);
+                assert_eq!(
+                    snapshot.read(&cx, 4, 0, 8192).unwrap(),
+                    built.snap_hello_expected
+                );
+                assert_eq!(snapshot.read(&cx, 5, 0, 7).unwrap(), vec![0x5a; 7]);
+                assert_pool_scrub_and_allocation_clean(&cx, &devices, built.pool_guid, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn native_fsops_lifecycle_persists_metadata_and_reads_its_latest_txg() {
     let cx = Cx::for_testing();
     for (zpl_version, mirror_width, ashift) in [(4, 1, 9), (5, 2, 12)] {
@@ -4580,6 +5370,21 @@ fn native_reclamation_refuses_external_owners_without_writes() {
                     b"hello.txt",
                     Some(source),
                     identity,
+                    timestamp,
+                )
+            });
+            assert_native_write_refused(&mut engine, &devices, expected_errno, |writer| {
+                writer.rename_entry_with_whiteout(
+                    &cx,
+                    &dataset,
+                    2,
+                    b"keep.bin",
+                    2,
+                    b"hello.txt",
+                    Some(source),
+                    Some(identity),
+                    (1000, 1000),
+                    false,
                     timestamp,
                 )
             });

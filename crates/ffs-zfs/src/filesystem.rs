@@ -1241,19 +1241,49 @@ impl FsOps for ZfsFs {
     fn rename2(
         &self,
         cx: &Cx,
-        _scope: &mut RequestScope,
+        scope: &mut RequestScope,
         parent: InodeNumber,
         name: &OsStr,
         new_parent: InodeNumber,
         new_name: &OsStr,
         flags: u32,
     ) -> Result<()> {
+        // Whiteout ownership must come from the request, not mount defaults.
+        if flags & libc::RENAME_WHITEOUT != 0 {
+            return Err(errno(libc::EINVAL));
+        }
+        self.rename2_with_owner(
+            cx,
+            scope,
+            parent,
+            name,
+            new_parent,
+            new_name,
+            flags,
+            (self.uid, self.gid),
+        )
+    }
+
+    fn rename2_with_owner(
+        &self,
+        cx: &Cx,
+        _scope: &mut RequestScope,
+        parent: InodeNumber,
+        name: &OsStr,
+        new_parent: InodeNumber,
+        new_name: &OsStr,
+        flags: u32,
+        owner: (u32, u32),
+    ) -> Result<()> {
+        let supported = libc::RENAME_NOREPLACE | libc::RENAME_EXCHANGE | libc::RENAME_WHITEOUT;
+        if flags & !supported != 0
+            || (flags & libc::RENAME_EXCHANGE != 0 && flags != libc::RENAME_EXCHANGE)
+        {
+            return Err(errno(libc::EINVAL));
+        }
         let mut state = self.state(cx)?;
         let source_parent = state.writable_parent(cx, parent, name.as_bytes())?;
         let target_parent = state.writable_parent(cx, new_parent, new_name.as_bytes())?;
-        if !matches!(flags, 0 | libc::RENAME_NOREPLACE | libc::RENAME_EXCHANGE) {
-            return Err(errno(libc::EINVAL));
-        }
         let source = state.child(cx, parent, name.as_bytes())?;
         let object = state.head.nodes[&source].object;
         if flags == libc::RENAME_EXCHANGE {
@@ -1316,9 +1346,30 @@ impl FsOps for ZfsFs {
             Err(FfsError::NotFound(_)) => None,
             Err(error) => return Err(error),
         };
+        let whiteout_owner = if flags & libc::RENAME_WHITEOUT != 0 {
+            let (_, gid) = state.creation_mode_gid(cx, parent, 0, owner.1, false)?;
+            state.reserve_identity()?;
+            Some((u64::from(owner.0), u64::from(gid)))
+        } else {
+            None
+        };
         let timestamp = native_timestamp(SystemTime::now())?;
         state.mutate(cx, |engine, dataset| {
-            if let Some((_, identity)) = retained {
+            if let Some(owner) = whiteout_owner {
+                engine.rename_entry_with_whiteout(
+                    cx,
+                    dataset,
+                    source_parent,
+                    name.as_bytes(),
+                    target_parent,
+                    new_name.as_bytes(),
+                    Some(object),
+                    retained.map(|(_, identity)| identity),
+                    owner,
+                    flags & libc::RENAME_NOREPLACE != 0,
+                    timestamp,
+                )
+            } else if let Some((_, identity)) = retained {
                 engine.rename_retaining_open_target(
                     cx,
                     dataset,
