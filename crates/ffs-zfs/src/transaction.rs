@@ -28,7 +28,7 @@ use ffs_ondisk::zfs::{
     stamp_label_checksum,
 };
 use ffs_ondisk::zfs_dmu::ObjectSet;
-use ffs_ondisk::zfs_zpl::Timestamp;
+use ffs_ondisk::zfs_zpl::{Kind, Timestamp};
 use ffs_types::ParseError;
 use serde::Serialize;
 
@@ -1344,12 +1344,78 @@ impl ZfsTransactionEngine {
             &ZplMutation::CreateFile {
                 parent_dir,
                 name: name.to_vec(),
+                kind: Kind::Regular,
+                rdev: 0,
                 mode,
                 uid,
                 gid,
                 symlink_target: None,
                 timestamp,
                 checksum,
+            },
+        )
+    }
+
+    /// Create a native FIFO, socket, character device or block device in one TXG.
+    ///
+    /// `mode` includes the native file type and permission bits. Device IDs use
+    /// the Linux kernel's native 12-bit-major/20-bit-minor encoding stored in
+    /// `zp_rdev` / `ZPL_RDEV`; callers receiving FUSE's encoded device number
+    /// must convert it first. FIFO/socket device IDs are ignored. No file data
+    /// blocks are allocated. Parent ACLs, owner quotas and snapshots follow the
+    /// same native publication boundary as ordinary file creation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_special_file(
+        &mut self,
+        cx: &Cx,
+        dataset_components: &[Vec<u8>],
+        parent_dir: u64,
+        name: &[u8],
+        mode: u16,
+        rdev: u64,
+        uid: u64,
+        gid: u64,
+        timestamp: Timestamp,
+    ) -> ZfsTxOutcome<u64> {
+        let kind = match mode & 0o170_000 {
+            0o010_000 => Kind::Fifo,
+            0o020_000 => Kind::CharDevice,
+            0o060_000 => Kind::BlockDevice,
+            0o140_000 => Kind::Socket,
+            _ => {
+                return ZfsTxOutcome::NotCommitted(FfsError::Format(
+                    "ZPL mknod requires a FIFO, socket or device mode".into(),
+                ));
+            }
+        };
+        let rdev = if matches!(kind, Kind::CharDevice | Kind::BlockDevice) {
+            if u32::try_from(rdev).is_err() {
+                return ZfsTxOutcome::NotCommitted(FfsError::RequestRejected {
+                    errno: libc::EOVERFLOW,
+                    detail: "ZPL device number exceeds the native Linux encoding".into(),
+                });
+            }
+            rdev
+        } else {
+            0
+        };
+        if timestamp.nanos >= 1_000_000_000 {
+            return ZfsTxOutcome::NotCommitted(FfsError::Format("invalid ZPL nanoseconds".into()));
+        }
+        self.execute_zpl_txg(
+            cx,
+            dataset_components,
+            &ZplMutation::CreateFile {
+                parent_dir,
+                name: name.to_vec(),
+                kind,
+                rdev,
+                mode,
+                uid,
+                gid,
+                symlink_target: None,
+                timestamp,
+                checksum: ZfsDataChecksum::Inherit,
             },
         )
     }
@@ -1398,6 +1464,8 @@ impl ZfsTransactionEngine {
             &ZplMutation::CreateFile {
                 parent_dir,
                 name: name.to_vec(),
+                kind: Kind::Symlink,
+                rdev: 0,
                 mode: 0o777,
                 uid,
                 gid,

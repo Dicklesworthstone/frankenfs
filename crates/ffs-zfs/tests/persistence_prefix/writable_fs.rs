@@ -1066,6 +1066,572 @@ fn native_setattr_persistence_cuts_never_split_size_from_explicit_times() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
+fn native_mknod_fsops_preserves_device_ids_and_special_file_namespace_lifecycle() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let cases = [
+        ("pipe", 0o010_640, u32::MAX, Kind::Fifo, FileType::Fifo, 0),
+        (
+            "socket",
+            0o140_640,
+            u32::MAX,
+            Kind::Socket,
+            FileType::Socket,
+            0,
+        ),
+        (
+            "char",
+            0o020_640,
+            0x1230_0845,
+            Kind::CharDevice,
+            FileType::CharDevice,
+            0x0081_2345,
+        ),
+        (
+            "block",
+            0o060_640,
+            u32::MAX,
+            Kind::BlockDevice,
+            FileType::BlockDevice,
+            0xffff_ffff,
+        ),
+        (
+            "whiteout",
+            0o020_600,
+            0,
+            Kind::CharDevice,
+            FileType::CharDevice,
+            0,
+        ),
+    ];
+    for (zpl_version, mirror_width, ashift) in [(4, 1, 9), (5, 2, 12)] {
+        let (engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                zpl_version,
+                mirror_width,
+                ashift,
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                user_accounting: true,
+                image_bytes: 24 * 1024 * 1024,
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let fs = ZfsFs::with_writer(&cx, engine, dataset.to_vec()).unwrap();
+        let mut scope = RequestScope::empty();
+        let directory = fs
+            .mkdir(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new("nodes"),
+                0o2750,
+                1234,
+                5678,
+            )
+            .unwrap();
+        let mut created = Vec::new();
+        for (name, mode, rdev, kind, file_type, native_rdev) in cases {
+            let before = fs.last_durable_token().unwrap().unwrap();
+            let attr = fs
+                .mknod(
+                    &cx,
+                    &mut scope,
+                    directory.ino,
+                    OsStr::new(name),
+                    mode,
+                    rdev,
+                    1234,
+                    9999,
+                )
+                .unwrap();
+            let expected_rdev = if matches!(kind, Kind::CharDevice | Kind::BlockDevice) {
+                rdev
+            } else {
+                0
+            };
+            assert_eq!(attr.kind, file_type);
+            assert_eq!((attr.perm, attr.uid, attr.gid), (mode & 0o7777, 1234, 5678));
+            assert_eq!(
+                (attr.nlink, attr.size, attr.blocks, attr.rdev),
+                (1, 0, 0, expected_rdev)
+            );
+            assert_eq!(lookup(&fs, &cx, directory.ino, name), attr);
+            assert_eq!(
+                fs.last_durable_token().unwrap().unwrap().committed_txg(),
+                before.committed_txg() + 1
+            );
+            assert!(
+                fs.readdir(&cx, &mut scope, directory.ino, 0)
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.name == name.as_bytes()
+                        && entry.ino == attr.ino
+                        && entry.kind == file_type)
+            );
+            let counts = io_counts(&devices);
+            assert_eq!(
+                fs.mknod(
+                    &cx,
+                    &mut scope,
+                    directory.ino,
+                    OsStr::new(name),
+                    mode,
+                    rdev,
+                    1234,
+                    5678,
+                )
+                .unwrap_err()
+                .to_errno(),
+                libc::EEXIST
+            );
+            assert_eq!(io_counts(&devices), counts);
+            let alias = format!("alias-{name}");
+            let linked = fs
+                .link(&cx, &mut scope, attr.ino, ROOT, OsStr::new(&alias))
+                .unwrap();
+            assert_eq!(
+                (linked.ino, linked.generation, linked.nlink),
+                (attr.ino, attr.generation, 2)
+            );
+            assert_eq!((linked.kind, linked.rdev), (file_type, expected_rdev));
+            let moved = format!("moved-{name}");
+            fs.rename(
+                &cx,
+                &mut scope,
+                directory.ino,
+                OsStr::new(name),
+                ROOT,
+                OsStr::new(&moved),
+            )
+            .unwrap();
+            assert_eq!(
+                lookup(&fs, &cx, ROOT, &moved),
+                lookup(&fs, &cx, ROOT, &alias)
+            );
+            created.push((moved, alias, attr, kind, native_rdev));
+        }
+        let control = lookup(&fs, &cx, ROOT, ".zfs");
+        let snapshots = lookup(&fs, &cx, control.ino, "snapshot");
+        let before = lookup(&fs, &cx, snapshots.ino, "before");
+        let counts = io_counts(&devices);
+        assert_eq!(
+            fs.mknod(
+                &cx,
+                &mut scope,
+                before.ino,
+                OsStr::new("forbidden"),
+                0o010_600,
+                0,
+                0,
+                0,
+            )
+            .unwrap_err()
+            .to_errno(),
+            libc::EROFS
+        );
+        assert_eq!(io_counts(&devices), counts);
+        let token = fs.last_durable_token().unwrap().unwrap();
+        drop(fs);
+        for device in &devices {
+            device.state.lock().unwrap().crash_drop_unsynced();
+        }
+        let fresh: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let engine = open_engine_on_devices(
+            &cx,
+            &fresh,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        let mut head = engine
+            .open_read_objects(&cx)
+            .unwrap()
+            .zpl(&cx, &dataset)
+            .unwrap();
+        for (name, _, original, kind, native_rdev) in &created {
+            let object = head.resolve(&cx, format!("/{name}").as_bytes()).unwrap();
+            let metadata = head.stat(&cx, object).unwrap().0;
+            assert_eq!(metadata.kind, *kind);
+            assert_eq!(
+                (metadata.rdev, metadata.links, metadata.size),
+                (*native_rdev, 2, 0)
+            );
+            assert_eq!(metadata.mode & 0o7777, u64::from(original.perm));
+            assert_eq!(metadata.generation, original.generation);
+            assert_ne!(metadata.flags & 0x4, 0);
+            let node = native_zpl_file_dnode(&cx, &engine, &fresh[0], &dataset, object);
+            assert!(native_plain_leaf_pointers(&fresh[0], &node).is_empty());
+            if zpl_version == 4 {
+                let raw = node.bonus();
+                assert_eq!(u16::from_le_bytes(raw[188..190].try_into().unwrap()), 1);
+                let bytes = u32::from_le_bytes(raw[184..188].try_into().unwrap()) as usize;
+                let count = u16::from_le_bytes(raw[190..192].try_into().unwrap());
+                let acl = ffs_ondisk::zfs_zpl::acl::NativeAcl::parse_v1(
+                    &raw[192..192 + bytes],
+                    u64::from(count),
+                    Endian::Little,
+                )
+                .unwrap();
+                assert!(acl.is_trivial());
+                assert_eq!(
+                    acl.ownership_mode(*kind, metadata.mode, metadata.uid, metadata.gid)
+                        .0,
+                    metadata.mode
+                );
+            }
+        }
+        let reopened = ZfsFs::with_writer(&cx, engine, dataset.to_vec()).unwrap();
+        for (name, alias_name, original, _, _) in created {
+            let attr = lookup(&reopened, &cx, ROOT, &name);
+            assert_eq!(attr, lookup(&reopened, &cx, ROOT, &alias_name));
+            assert_eq!(
+                (
+                    attr.kind,
+                    attr.rdev,
+                    attr.generation,
+                    attr.crtime,
+                    attr.uid,
+                    attr.gid
+                ),
+                (
+                    original.kind,
+                    original.rdev,
+                    original.generation,
+                    original.crtime,
+                    1234,
+                    5678
+                )
+            );
+            let changed = reopened
+                .setattr(
+                    &cx,
+                    &mut scope,
+                    attr.ino,
+                    &SetAttrRequest {
+                        mode: Some(0o600),
+                        ..SetAttrRequest::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                (changed.kind, changed.rdev, changed.perm),
+                (attr.kind, attr.rdev, 0o600)
+            );
+            reopened
+                .unlink(&cx, &mut scope, ROOT, OsStr::new(&name))
+                .unwrap();
+            let alias = lookup(&reopened, &cx, ROOT, &alias_name);
+            assert_eq!((alias.ino, alias.nlink), (attr.ino, 1));
+            reopened
+                .unlink(&cx, &mut scope, ROOT, OsStr::new(&alias_name))
+                .unwrap();
+            assert!(reopened.getattr(&cx, &mut scope, attr.ino).is_err());
+        }
+        reopened
+            .rmdir(&cx, &mut scope, ROOT, OsStr::new("nodes"))
+            .unwrap();
+        let live = lookup(&reopened, &cx, ROOT, "hello.txt");
+        assert_eq!(read(&reopened, &cx, live.ino), b"SNAPDATA".repeat(512));
+        let token = reopened.last_durable_token().unwrap().unwrap();
+        assert_pool_scrub_and_allocation_clean(
+            &cx,
+            &fresh,
+            POOL_GUID,
+            Some(token.published_slot()),
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn native_mknod_rejects_invalid_requests_and_protected_parents_without_writes() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_715_000_330,
+        nanos: 31,
+    };
+    let (mut engine, devices) = writer_fixture(&cx, &PoolFixtureSpec::default());
+    for mode in [0, 0o100_600, 0o040_700, 0o120_777, 0o170_600] {
+        assert_native_write_refused(&mut engine, &devices, libc::EINVAL, |writer| {
+            writer.create_special_file(&cx, &dataset, 2, b"refused", mode, 0, 0, 0, timestamp)
+        });
+    }
+    assert_native_write_refused(&mut engine, &devices, libc::EOVERFLOW, |writer| {
+        writer.create_special_file(
+            &cx,
+            &dataset,
+            2,
+            b"refused",
+            0o020_600,
+            1_u64 << 32,
+            0,
+            0,
+            timestamp,
+        )
+    });
+    assert_native_write_refused(&mut engine, &devices, libc::EINVAL, |writer| {
+        writer.create_special_file(
+            &cx,
+            &dataset,
+            2,
+            b"refused",
+            0o010_600,
+            0,
+            0,
+            0,
+            Timestamp {
+                seconds: 1,
+                nanos: 1_000_000_000,
+            },
+        )
+    });
+    for (parent, name, errno) in [
+        (4, b"node".as_slice(), libc::ENOTDIR),
+        (2, b"hello.txt".as_slice(), libc::EEXIST),
+        (2, b"bad/name".as_slice(), libc::EINVAL),
+    ] {
+        assert_native_write_refused(&mut engine, &devices, errno, |writer| {
+            writer.create_special_file(&cx, &dataset, parent, name, 0o010_600, 0, 0, 0, timestamp)
+        });
+    }
+    let fs = ZfsFs::with_writer(&cx, engine, dataset.to_vec()).unwrap();
+    let mut scope = RequestScope::empty();
+    let counts = io_counts(&devices);
+    for mode in [0, 0o100_600, 0o040_700, 0o120_777, 0o170_600] {
+        assert_eq!(
+            fs.mknod(&cx, &mut scope, ROOT, OsStr::new("refused"), mode, 0, 0, 0,)
+                .unwrap_err()
+                .to_errno(),
+            libc::EINVAL
+        );
+        assert_eq!(io_counts(&devices), counts);
+        assert!(fs.last_durable_token().unwrap().is_none());
+    }
+    for (spec, errno) in [
+        (
+            PoolFixtureSpec {
+                zpl_flags: BTreeMap::from([(2, 1 << 36)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EPERM,
+        ),
+        (
+            PoolFixtureSpec {
+                zpl_version: 4,
+                zpl_flags: BTreeMap::from([(2, 0x2)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EOPNOTSUPP,
+        ),
+        (
+            PoolFixtureSpec {
+                zpl_flags: BTreeMap::from([(2, 0x2)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EOPNOTSUPP,
+        ),
+        (
+            PoolFixtureSpec {
+                zpl_flags: BTreeMap::from([(2, 1 << 46)]),
+                ..PoolFixtureSpec::default()
+            },
+            libc::EOPNOTSUPP,
+        ),
+        (
+            PoolFixtureSpec {
+                root_properties: vec![(b"readonly", 1)],
+                ..PoolFixtureSpec::default()
+            },
+            libc::EROFS,
+        ),
+    ] {
+        let (mut engine, devices) = writer_fixture(&cx, &spec);
+        assert_native_write_refused(&mut engine, &devices, errno, |writer| {
+            writer.create_special_file(
+                &cx,
+                &dataset,
+                2,
+                b"refused",
+                0o020_600,
+                0x0010_0003,
+                0,
+                0,
+                timestamp,
+            )
+        });
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn native_mknod_persistence_cuts_publish_complete_device_metadata_or_no_node() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_715_000_335,
+        nanos: 37,
+    };
+    let built = build_clean_zfs_pool(&PoolFixtureSpec {
+        mirror_width: 2,
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        user_accounting: true,
+        ..PoolFixtureSpec::default()
+    });
+    let probe_devices: Vec<_> = built
+        .members
+        .iter()
+        .cloned()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut probe = open_engine_on_devices(
+        &cx,
+        &probe_devices,
+        default_write_opts(built.pool_guid, built.initial_slot),
+    )
+    .unwrap();
+    probe
+        .create_special_file(
+            &cx,
+            &dataset,
+            2,
+            b"atomic-device",
+            0o020_640,
+            0x0081_2345,
+            1234,
+            5678,
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    let events = probe.persistence_events().to_vec();
+    let first_publication = events
+        .iter()
+        .find(|event| matches!(event.stage, ZfsPersistenceStage::UberblockWrite { .. }))
+        .unwrap()
+        .seq;
+    let durable = events
+        .iter()
+        .find(|event| event.stage == ZfsPersistenceStage::BeforeAcknowledge)
+        .unwrap()
+        .seq;
+    for cut in events {
+        for reorder in [false, true] {
+            let devices: Vec<_> = built
+                .members
+                .iter()
+                .cloned()
+                .map(FaultableMemberDevice::new)
+                .collect();
+            let mut engine = open_engine_on_devices(
+                &cx,
+                &devices,
+                default_write_opts(built.pool_guid, built.initial_slot),
+            )
+            .unwrap();
+            let sequence = cut.seq;
+            engine.with_fault_hook(move |event| {
+                if event.seq == sequence {
+                    Err(FfsError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            let result = engine.create_special_file(
+                &cx,
+                &dataset,
+                2,
+                b"atomic-device",
+                0o020_640,
+                0x0081_2345,
+                1234,
+                5678,
+                timestamp,
+            );
+            if sequence <= first_publication {
+                assert!(
+                    matches!(result, ZfsTxOutcome::NotCommitted(_)),
+                    "{:?}",
+                    cut.stage
+                );
+            } else if sequence < durable {
+                assert!(
+                    matches!(result, ZfsTxOutcome::Uncertain { .. }),
+                    "{:?}",
+                    cut.stage
+                );
+            } else {
+                assert!(result.is_committed(), "{:?}", cut.stage);
+            }
+            for device in &devices {
+                let mut media = device.state.lock().unwrap();
+                if reorder {
+                    media.crash_reorder_and_drop_half_unsynced();
+                } else {
+                    media.crash_drop_unsynced();
+                }
+            }
+            let leaves = devices
+                .iter()
+                .map(|device| {
+                    let fresh = device.fresh_from_durable();
+                    let len = fresh.len_bytes();
+                    Leaf::from_device(&cx, Box::new(fresh), 0, len).unwrap()
+                })
+                .collect();
+            let pool = Pool::from_leaves(leaves).unwrap();
+            let mut mos = pool.import_objects(&cx, Some(built.pool_guid)).unwrap();
+            assert!([INITIAL_TXG, INITIAL_TXG + 1].contains(&mos.txg));
+            let committed = mos.txg == INITIAL_TXG + 1;
+            if sequence <= first_publication {
+                assert!(!committed);
+            }
+            if sequence >= durable {
+                assert!(committed);
+            }
+            let mut head = mos.zpl(&cx, &dataset).unwrap();
+            if committed {
+                let object = head.resolve(&cx, b"/atomic-device").unwrap();
+                let metadata = head.stat(&cx, object).unwrap().0;
+                assert_eq!(metadata.kind, Kind::CharDevice);
+                assert_eq!(
+                    (metadata.mode, metadata.links, metadata.size, metadata.rdev),
+                    (0o020_640, 1, 0, 0x0081_2345)
+                );
+                assert_eq!(
+                    (metadata.uid, metadata.gid, metadata.parent),
+                    (1234, 5678, 2)
+                );
+                assert_eq!(metadata.times, [timestamp; 4]);
+                assert_ne!(metadata.flags & 0x4, 0);
+            } else {
+                assert_eq!(
+                    head.resolve(&cx, b"/atomic-device").unwrap_err().to_errno(),
+                    libc::ENOENT
+                );
+            }
+            let mut snapshot = head.open_snapshot(&cx, b"before").unwrap();
+            assert_eq!(
+                snapshot
+                    .resolve(&cx, b"/atomic-device")
+                    .unwrap_err()
+                    .to_errno(),
+                libc::ENOENT
+            );
+            assert_eq!(
+                snapshot.read(&cx, 4, 0, 8192).unwrap(),
+                built.snap_hello_expected
+            );
+            assert_pool_scrub_and_allocation_clean(&cx, &devices, built.pool_guid, None);
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
 fn native_symlink_targets_persist_inline_and_in_data_with_namespace_lifecycle() {
     let cx = Cx::for_testing();
     for (zpl_version, mirror_width, ashift) in [(4, 1, 9), (5, 2, 12)] {

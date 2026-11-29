@@ -1132,6 +1132,95 @@ fn trivial_acl_create_and_chmod_store_actual_ace_counts() {
 }
 
 #[test]
+fn special_node_sa_creation_stores_native_device_ids_with_inline_and_spilled_acls() {
+    use super::acl::{Ace, AceKind, NativeAcl, Principal};
+
+    for order in [Endian::Little, Endian::Big] {
+        for (kind, rdev) in [
+            (Kind::Fifo, 0),
+            (Kind::Socket, 0),
+            (Kind::CharDevice, 0xffff_ffff),
+            (Kind::BlockDevice, 0x0081_2345),
+        ] {
+            for spilled in [false, true] {
+                let parent_attrs = attributes(order, 0o040_755, 2);
+                let mut layouts = vec![layout(2, &parent_attrs)];
+                let mut registrations = Vec::new();
+                let mut registry = SaRegistry::from_zaps(&registrations, &layouts).unwrap();
+                let parent = packed(2, &parent_attrs, &[], order);
+                let mut metadata = registry.decode(&parent, None).unwrap().metadata().unwrap();
+                metadata.kind = kind;
+                metadata.mode = (kind.to_tag() << 12) | 0o640;
+                metadata.size = 0;
+                metadata.links = 1;
+                metadata.rdev = rdev;
+                let mut entries = NativeAcl::trivial(metadata.mode, false).aces().to_vec();
+                if spilled {
+                    entries.extend((0..18).map(|index| Ace {
+                        kind: AceKind::Allow,
+                        flags: acl::INHERITED,
+                        access_mask: 0x01,
+                        principal: Principal::User(0x0000_0007_0000_0000 + index),
+                    }));
+                }
+                let native = NativeAcl::new(entries).unwrap();
+                let (mode, flags) =
+                    native.ownership_mode(kind, metadata.mode, metadata.uid, metadata.gid);
+                metadata.mode = mode;
+                metadata.flags = flags;
+                let (bonus, spill) = registry
+                    .encode_new_with_acl(
+                        &mut registrations,
+                        &mut layouts,
+                        &parent,
+                        &metadata,
+                        None,
+                        &native,
+                        320,
+                        192,
+                    )
+                    .unwrap();
+                assert_eq!(spill.is_some(), spilled);
+                assert!(bonus.len() <= if spilled { 192 } else { 320 });
+                // Native fixed ownership offsets, independent of registration IDs.
+                assert_eq!(order.u64(&bonus, 8 + 24).unwrap(), metadata.uid);
+                assert_eq!(order.u64(&bonus, 8 + 32).unwrap(), metadata.gid);
+                if matches!(kind, Kind::CharDevice | Kind::BlockDevice) {
+                    // RDEV follows the four times and LINKS when PROJID is absent.
+                    assert_eq!(order.u64(&bonus, 8 + 128).unwrap(), rdev);
+                }
+                let reopened = SaRegistry::from_zaps(&registrations, &layouts).unwrap();
+                let decoded = reopened.decode(&bonus, spill.as_deref()).unwrap();
+                assert_eq!(decoded.metadata().unwrap(), metadata);
+                assert_eq!(decoded.project_id().unwrap(), 0);
+                assert_eq!(decoded.native_acl().unwrap().unwrap(), native);
+                assert_eq!(
+                    decoded.values.contains_key(b"ZPL_RDEV".as_slice()),
+                    matches!(kind, Kind::CharDevice | Kind::BlockDevice)
+                );
+                assert_eq!(
+                    decoded.reclamation_ownership().unwrap().external_acl_object,
+                    0
+                );
+                metadata.uid += 1;
+                metadata.gid += 1;
+                let (updated, updated_spill) = reopened
+                    .encode_updated_bonus_and_spill(&bonus, spill.as_deref(), &metadata)
+                    .unwrap();
+                assert_eq!(
+                    reopened
+                        .decode(&updated, updated_spill.as_deref())
+                        .unwrap()
+                        .metadata()
+                        .unwrap(),
+                    metadata
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn native_acl_creation_and_chmod_split_spills_preserve_quota_offsets_and_fuid_counts() {
     use super::acl::{Ace, AceKind, AclMode, NativeAcl, Principal};
 

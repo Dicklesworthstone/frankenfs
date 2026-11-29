@@ -1,5 +1,6 @@
-//! Native ZPL head-dataset mutations (create, mkdir, symlink, write, setattr, link, rename, unlink)
-//! lowered into COW DMU object-set, DSL dataset/dir accounting, and deadlist updates.
+//! Native ZPL head-dataset mutations (create, mknod, mkdir, symlink, write,
+//! setattr, link, rename, unlink) lowered into COW DMU object-set, DSL
+//! dataset/dir accounting, and deadlist updates.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -321,6 +322,8 @@ pub(super) enum ZplMutation {
     CreateFile {
         parent_dir: u64,
         name: Vec<u8>,
+        kind: Kind,
+        rdev: u64,
         mode: u16,
         uid: u64,
         gid: u64,
@@ -416,7 +419,11 @@ impl ZplMutation {
                 symlink_target: Some(_),
                 ..
             } => "create_symlink",
-            Self::CreateFile { .. } => "create_file",
+            Self::CreateFile {
+                kind: Kind::Regular,
+                ..
+            } => "create_file",
+            Self::CreateFile { .. } => "mknod",
             Self::Mkdir { .. } => "mkdir",
             Self::WriteData { .. } => "write_data",
             Self::EditRange {
@@ -1542,15 +1549,21 @@ fn encode_new_zpl_bonus(
     // ACL inheritance applies independently of project inheritance and of the
     // parent's legacy/SA representation. A fresh mode-only ACL cannot replace
     // inheritable native ACEs. Native symlinks deliberately inherit no ACEs.
-    if matches!(new_meta.kind, Kind::Regular | Kind::Directory)
-        && parent_loaded.metadata.flags & ZFS_INHERIT_ACE != 0
+    let special = matches!(
+        new_meta.kind,
+        Kind::Fifo | Kind::Socket | Kind::CharDevice | Kind::BlockDevice
+    );
+    let inherit_acl =
+        new_meta.kind != Kind::Symlink && parent_loaded.metadata.flags & ZFS_INHERIT_ACE != 0;
+    if inherit_acl
+        || (special && context.zpl_version >= 5 && parent_loaded.dnode.bonus_type() == DMU_OT_SA)
     {
         if context.zpl_version < 5 || parent_loaded.dnode.bonus_type() != DMU_OT_SA {
             return Err(unsupported(
                 "native ACL inheritance requires a ZPL v5 SA parent",
             ));
         }
-        let parent_acl = {
+        let (acl, mode, flags) = if inherit_acl {
             let registry = context
                 .sa_registry
                 .as_ref()
@@ -1579,22 +1592,32 @@ fn encode_new_zpl_bonus(
                     "parent inheritance flag lacks inheritable native ACEs",
                 ));
             }
-            acl
+            let inherited = acl
+                .inherit(
+                    new_meta.kind,
+                    new_meta.mode,
+                    new_meta.uid,
+                    new_meta.gid,
+                    context.acl_inherit,
+                    context.acl_mode,
+                )
+                .map_err(|error| unsupported(error.to_string()))?;
+            (inherited.acl, inherited.mode, inherited.flags)
+        } else {
+            // Device nodes need an explicit RDEV-bearing SA layout. Building
+            // the native ACL layout also avoids copying the parent's project
+            // ID or unrelated SA attributes onto a new special file.
+            let acl = NativeAcl::trivial(new_meta.mode, false);
+            let (mode, flags) =
+                acl.ownership_mode(new_meta.kind, new_meta.mode, new_meta.uid, new_meta.gid);
+            (acl, mode, flags)
         };
-        let inherited = parent_acl
-            .inherit(
-                new_meta.kind,
-                new_meta.mode,
-                new_meta.uid,
-                new_meta.gid,
-                context.acl_inherit,
-                context.acl_mode,
-            )
-            .map_err(|error| unsupported(error.to_string()))?;
         let mut metadata = new_meta.clone();
-        metadata.mode = inherited.mode;
-        metadata.flags = (metadata.flags & !COMPUTED_FLAGS) | inherited.flags;
-        let project = if parent_loaded.metadata.flags & ZFS_PROJINHERIT != 0 {
+        metadata.mode = mode;
+        metadata.flags = (metadata.flags & !COMPUTED_FLAGS) | flags;
+        let project = if matches!(new_meta.kind, Kind::Regular | Kind::Directory)
+            && parent_loaded.metadata.flags & ZFS_PROJINHERIT != 0
+        {
             metadata.flags |= ZFS_PROJID | ZFS_PROJINHERIT;
             Some(parent_loaded.project_id)
         } else {
@@ -1613,7 +1636,7 @@ fn encode_new_zpl_bonus(
                 parent_loaded.dnode.bonus(),
                 &metadata,
                 project,
-                &inherited.acl,
+                &acl,
                 DNODE_BYTES - 64 - 128,
                 DNODE_BYTES - 64 - 256,
             )
@@ -1656,7 +1679,7 @@ fn encode_new_zpl_bonus(
     }
 
     // zfs_mknode inherits both ID and flag for regular files and directories.
-    // Symlinks keep the default project, even inside a project tree.
+    // Symlinks and special nodes keep the default project inside a project tree.
     if matches!(new_meta.kind, Kind::Regular | Kind::Directory)
         && parent_loaded.metadata.flags & ZFS_PROJINHERIT != 0
     {
@@ -1711,7 +1734,7 @@ fn encode_new_zpl_bonus(
         });
     }
     let mut bonus = new_meta
-        .encode_legacy(None, order)
+        .encode_legacy_with_options(None, order, None, special)
         .map_err(|e| parse_err(&e))?;
     if new_meta.kind == Kind::Symlink {
         encode_symlink_acl(&mut bonus, order);
@@ -2234,6 +2257,8 @@ pub(super) fn stage_zpl_mutation(
         ZplMutation::CreateFile {
             parent_dir,
             name,
+            kind,
+            rdev,
             mode,
             uid,
             gid,
@@ -2268,23 +2293,18 @@ pub(super) fn stage_zpl_mutation(
                 &mut zpl_dirty_dnodes,
                 1,
             )?;
-            let kind = if symlink_target.is_some() {
-                Kind::Symlink
-            } else {
-                Kind::Regular
-            };
-            let clean_meta = Metadata {
+            let mut clean_meta = Metadata {
                 mode: (kind.to_tag() << 12) | u64::from((*mode) & 0o7777),
-                kind,
+                kind: *kind,
                 uid: *uid,
                 gid: *gid,
-                rdev: 0,
+                rdev: *rdev,
                 size: symlink_target
                     .as_ref()
                     .map_or(0, |target| target.len() as u64),
                 links: 1,
                 parent: *parent_dir,
-                flags: if kind == Kind::Symlink {
+                flags: if *kind == Kind::Symlink {
                     ZFS_ACL_TRIVIAL | ZFS_NO_EXECS_DENIED
                 } else {
                     0
@@ -2296,6 +2316,10 @@ pub(super) fn stage_zpl_mutation(
                     .filter(|target| target.len() <= MAX_INLINE_SYMLINK_BYTES)
                     .cloned(),
             };
+            if !matches!(kind, Kind::Regular | Kind::Symlink) {
+                let acl = NativeAcl::trivial(clean_meta.mode, false);
+                clean_meta.flags = acl.ownership_mode(*kind, clean_meta.mode, *uid, *gid).1;
+            }
             let NewZplBonus {
                 bonus_type,
                 nblkptr,
@@ -2378,7 +2402,7 @@ pub(super) fn stage_zpl_mutation(
                 objs_delta: 1,
             });
 
-            let ref_val = encode_directory_reference(new_obj, kind).map_err(|e| parse_err(&e))?;
+            let ref_val = encode_directory_reference(new_obj, *kind).map_err(|e| parse_err(&e))?;
             entries.push(RawZapEntry {
                 name: name.clone(),
                 integer_bytes: 8,
@@ -2611,11 +2635,6 @@ pub(super) fn stage_zpl_mutation(
                     errno: libc::EPERM,
                     detail: "ZPL directories cannot have user-created hard links".into(),
                 });
-            }
-            if !matches!(source.metadata.kind, Kind::Regular | Kind::Symlink) {
-                return Err(unsupported(
-                    "native hard links require a regular file or symbolic link",
-                ));
             }
             if source.metadata.links == 0 {
                 return Err(FfsError::NotFound("unlinked ZPL source object".into()));

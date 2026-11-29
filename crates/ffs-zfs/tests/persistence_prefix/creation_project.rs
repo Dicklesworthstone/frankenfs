@@ -358,6 +358,152 @@ fn native_acl_inheritance_preserves_named_denials_projects_and_descendants_after
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn special_nodes_inherit_native_acls_keep_default_project_and_survive_snapshot_retirement() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    for (order, spilled) in [(Endian::Little, false), (Endian::Big, true)] {
+        let built = build_clean_zfs_pool(&inherited_acl_spec(order, spilled));
+        let devices: Vec<_> = built
+            .members
+            .into_iter()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut engine = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(built.pool_guid, built.initial_slot),
+        )
+        .unwrap();
+        let (_, initial) = native_accounting_snapshot(&cx, &engine, &devices[0]);
+        let mut created = Vec::new();
+        for (name, kind, rdev) in [
+            (b"pipe".as_slice(), Kind::Fifo, 0),
+            (b"socket".as_slice(), Kind::Socket, 0),
+            (b"char".as_slice(), Kind::CharDevice, 0xfedc_ba98),
+            (b"block".as_slice(), Kind::BlockDevice, 0x0081_2345),
+        ] {
+            let mode = u16::try_from((kind.to_tag() << 12) | 0o600).unwrap();
+            let object = engine
+                .create_special_file(&cx, &dataset, 6, name, mode, rdev, 1000, 1000, TIME)
+                .into_result()
+                .unwrap()
+                .0;
+            let child = metadata(&cx, &engine, object);
+            assert_eq!(child.kind, kind);
+            assert_eq!(
+                (child.mode & 0o7777, child.rdev, child.size),
+                (0o644, rdev, 0)
+            );
+            assert_eq!(
+                (child.uid, child.gid, child.links, child.parent),
+                (1000, 1000, 1, 6)
+            );
+            assert_eq!(child.times, [TIME; 4]);
+            assert_eq!(child.flags & (INHERIT | PRESENT | 0x42), 0);
+            let (acl, has_spill) = stored_acl(
+                &cx,
+                &mut engine.open_read_objects(&cx).unwrap(),
+                &devices[0],
+                object,
+            );
+            assert_eq!(has_spill, spilled);
+            assert_eq!(acl.aces()[0].principal, Principal::User(77));
+            assert_eq!(acl.aces()[0].kind, AceKind::Deny);
+            assert_eq!(acl.aces()[0].access_mask, 0x22);
+            assert_eq!(acl.aces()[0].flags, 0x80);
+            assert!(!acl.has_inheritable_aces());
+            assert!(
+                acl.aces()
+                    .iter()
+                    .all(|ace| ace.principal != Principal::Group(99))
+            );
+            let node = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, object);
+            assert_eq!(node.object_type(), 19);
+            assert!(node.pointers().iter().all(BlockPointer::hole));
+            assert_eq!(node.spill().is_some(), spilled);
+            created.push((name, object, child, acl));
+        }
+        let (_, after) = native_accounting_snapshot(&cx, &engine, &devices[0]);
+        for owner in [0, 1] {
+            assert_eq!(
+                after[owner][b"obj-3e8".as_slice()],
+                initial[owner][b"obj-3e8".as_slice()] + 4
+            );
+        }
+        assert_eq!(
+            after[2][b"obj-0".as_slice()],
+            initial[2][b"obj-0".as_slice()] + 4
+        );
+        assert_eq!(
+            after[2][b"obj-2a".as_slice()],
+            initial[2][b"obj-2a".as_slice()]
+        );
+        let (_, token) = engine
+            .create_snapshot(&cx, &dataset, b"specials", TIME)
+            .into_result()
+            .unwrap();
+        drop(engine);
+        for device in &devices {
+            device.state.lock().unwrap().crash_drop_unsynced();
+        }
+        let fresh: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let mut engine = open_engine_on_devices(
+            &cx,
+            &fresh,
+            default_write_opts(built.pool_guid, token.published_slot()),
+        )
+        .unwrap();
+        for (name, object, expected, acl) in created {
+            assert_eq!(metadata(&cx, &engine, object), expected);
+            assert_eq!(
+                stored_acl(
+                    &cx,
+                    &mut engine.open_read_objects(&cx).unwrap(),
+                    &fresh[0],
+                    object
+                )
+                .0,
+                acl
+            );
+            engine
+                .unlink_entry(&cx, &dataset, 6, name, false, TIME)
+                .into_result()
+                .unwrap();
+            assert!(native_zpl_file_slot(&cx, &engine, &fresh[0], &dataset, object).is_none());
+            let mut snapshot = engine
+                .open_read_objects(&cx)
+                .unwrap()
+                .zpl(&cx, &dataset)
+                .unwrap()
+                .open_snapshot(&cx, b"specials")
+                .unwrap();
+            assert_eq!(snapshot.stat(&cx, object).unwrap().0, expected);
+        }
+        let (_, retired) = native_accounting_snapshot(&cx, &engine, &fresh[0]);
+        for owner in [0, 1] {
+            assert_eq!(
+                retired[owner][b"obj-3e8".as_slice()],
+                initial[owner][b"obj-3e8".as_slice()]
+            );
+        }
+        assert_eq!(
+            retired[2][b"obj-0".as_slice()],
+            initial[2][b"obj-0".as_slice()]
+        );
+        assert_eq!(retired[2][b"0".as_slice()], initial[2][b"0".as_slice()]);
+        engine
+            .destroy_snapshot(&cx, &dataset, b"specials", false)
+            .into_result()
+            .unwrap();
+        assert_pool_scrub_and_allocation_clean(&cx, &fresh, built.pool_guid, None);
+    }
+}
+
+#[test]
 fn native_acl_profiles_and_restricted_chmod_refuse_before_backing_writes() {
     let cx = Cx::for_testing();
     let dataset = [b"data".to_vec()];
@@ -400,6 +546,19 @@ fn native_acl_profiles_and_restricted_chmod_refuse_before_backing_writes() {
         });
         assert_native_write_refused(&mut engine, &devices, libc::EOPNOTSUPP, |writer| {
             writer.mkdir(&cx, &dataset, 6, b"blocked-dir", 0o777, 1000, 1000, TIME)
+        });
+        assert_native_write_refused(&mut engine, &devices, libc::EOPNOTSUPP, |writer| {
+            writer.create_special_file(
+                &cx,
+                &dataset,
+                6,
+                b"blocked-node",
+                0o020_600,
+                0x0010_0003,
+                1000,
+                1000,
+                TIME,
+            )
         });
     }
     let built = build_clean_zfs_pool(&PoolFixtureSpec {

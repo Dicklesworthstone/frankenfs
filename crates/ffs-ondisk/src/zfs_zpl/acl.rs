@@ -271,8 +271,8 @@ impl NativeAcl {
         }
     }
 
-    /// Apply native inheritance to a new regular file or directory. Requested
-    /// mode already includes caller/umask policy; passthrough may replace its
+    /// Apply native inheritance to a new non-symlink node. Requested mode
+    /// already includes caller/umask policy; passthrough may replace its
     /// permission bits, exactly as native `zfs_acl_ids_create` does.
     #[allow(clippy::too_many_arguments)]
     pub fn inherit(
@@ -284,10 +284,8 @@ impl NativeAcl {
         policy: AclInherit,
         aclmode: AclMode,
     ) -> Result<AppliedAcl, ParseError> {
-        if !matches!(kind, Kind::Regular | Kind::Directory) {
-            return Err(invalid(
-                "native ACL inheritance requires a regular file or directory",
-            ));
+        if kind == Kind::Symlink {
+            return Err(invalid("native symbolic links do not inherit ACEs"));
         }
         let directory = kind == Kind::Directory;
         let mut inherited = Vec::new();
@@ -305,8 +303,11 @@ impl NativeAcl {
                 }
                 if matches!(policy, AclInherit::Passthrough | AclInherit::PassthroughX)
                     && parent.principal.special()
-                    && (!directory || parent.flags & DIRECTORY_INHERIT != 0)
+                    && (kind == Kind::Regular
+                        || (directory && parent.flags & DIRECTORY_INHERIT != 0))
                 {
+                    // Native special nodes inherit file ACEs, but still need
+                    // mode shaping even under passthrough (zfs_acl_inherit).
                     need_chmod = false;
                 }
                 let mut ace = *parent;
@@ -641,6 +642,99 @@ mod tests {
                 .all(|a| !matches!(a.principal, Principal::Group(72) | Principal::User(73)))
         );
         assert_eq!(grandchild.mode, 0o100_640);
+    }
+
+    #[test]
+    fn special_nodes_inherit_file_aces_and_keep_native_passthrough_mode_shaping() {
+        let parent = NativeAcl::new(vec![
+            ace(
+                AceKind::Allow,
+                Principal::Everyone,
+                FILE_INHERIT | DIRECTORY_INHERIT,
+                READ_DATA,
+            ),
+            ace(
+                AceKind::Allow,
+                Principal::User(77),
+                FILE_INHERIT,
+                READ_DATA | WRITE_DATA,
+            ),
+            ace(
+                AceKind::Deny,
+                Principal::Group(88),
+                DIRECTORY_INHERIT,
+                EXECUTE,
+            ),
+        ])
+        .unwrap();
+        let regular = parent
+            .inherit(
+                Kind::Regular,
+                0o100_600,
+                1,
+                2,
+                AclInherit::Passthrough,
+                AclMode::Passthrough,
+            )
+            .unwrap();
+        assert_eq!(regular.mode, 0o100_444);
+        assert_eq!(regular.acl.aces().len(), 2);
+        for kind in [
+            Kind::Fifo,
+            Kind::Socket,
+            Kind::CharDevice,
+            Kind::BlockDevice,
+        ] {
+            let type_mode = kind.to_tag() << 12;
+            let child = parent
+                .inherit(
+                    kind,
+                    type_mode | 0o600,
+                    1,
+                    2,
+                    AclInherit::Passthrough,
+                    AclMode::Passthrough,
+                )
+                .unwrap();
+            // OpenZFS still applies zfs_acl_chmod to special nodes. Its mode
+            // entries retain the requested owner write bit after inheritance.
+            assert_eq!(child.mode, type_mode | 0o644);
+            assert_eq!(child.acl.aces().len(), 5);
+            assert_eq!(
+                child.acl.aces()[0],
+                ace(AceKind::Allow, Principal::Everyone, INHERITED, READ_DATA)
+            );
+            assert_eq!(
+                child.acl.aces()[1],
+                ace(
+                    AceKind::Allow,
+                    Principal::User(77),
+                    INHERITED,
+                    READ_DATA | WRITE_DATA
+                )
+            );
+            assert!(!child.acl.has_inheritable_aces());
+            assert_eq!(child.flags & (ZFS_INHERIT_ACE | ZFS_ACL_AUTO_INHERIT), 0);
+            assert!(
+                child
+                    .acl
+                    .aces()
+                    .iter()
+                    .all(|entry| entry.principal != Principal::Group(88))
+            );
+        }
+        assert!(
+            parent
+                .inherit(
+                    Kind::Symlink,
+                    0o120_777,
+                    1,
+                    2,
+                    AclInherit::Passthrough,
+                    AclMode::Passthrough,
+                )
+                .is_err()
+        );
     }
 
     #[test]

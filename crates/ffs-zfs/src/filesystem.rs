@@ -886,6 +886,49 @@ impl FsOps for ZfsFs {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn mknod(
+        &self,
+        cx: &Cx,
+        _scope: &mut RequestScope,
+        parent: InodeNumber,
+        name: &OsStr,
+        mode: u16,
+        rdev: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<InodeAttr> {
+        if !matches!(
+            mode & 0o170_000,
+            0o010_000 | 0o020_000 | 0o060_000 | 0o140_000
+        ) {
+            return Err(errno(libc::EINVAL));
+        }
+        let mut state = self.state(cx)?;
+        let parent_object = state.writable_parent(cx, parent, name.as_bytes())?;
+        let (permissions, gid) = state.creation_mode_gid(cx, parent, mode & 0o7777, gid, false)?;
+        state.reserve_identity()?;
+        let timestamp = native_timestamp(SystemTime::now())?;
+        let object = state.mutate(cx, |engine, dataset| {
+            engine.create_special_file(
+                cx,
+                dataset,
+                parent_object,
+                name.as_bytes(),
+                (mode & 0o170_000) | permissions,
+                native_device_number(rdev),
+                u64::from(uid),
+                u64::from(gid),
+                timestamp,
+            )
+        })?;
+        state.publish_committed(cx, |state| {
+            state.refresh_head(cx)?;
+            let ino = state.head.remember_object(cx, object)?;
+            self.attributes(cx, state, ino)
+        })
+    }
+
     fn symlink(
         &self,
         cx: &Cx,
@@ -1620,6 +1663,14 @@ fn device_number(metadata: &Metadata) -> Result<u32> {
     Ok((minor & 0xff) | (major << 8) | ((minor & !0xff) << 12))
 }
 
+fn native_device_number(encoded: u32) -> u64 {
+    // Inverse of new_encode_dev: FUSE puts the major between the low eight
+    // and high twelve minor bits; native Linux dev_t keeps the minor intact.
+    let major = (encoded >> 8) & 0x0fff;
+    let minor = (encoded & 0xff) | ((encoded >> 12) & 0x000f_ff00);
+    u64::from((major << 20) | minor)
+}
+
 fn system_time(time: Timestamp) -> Result<SystemTime> {
     // Native seconds are signed; nanoseconds are always a positive fraction.
     // For -1 + 0.5 seconds, subtract one second and then add the fraction.
@@ -1653,6 +1704,7 @@ mod tests {
         ] {
             metadata.rdev = native;
             assert_eq!(device_number(&metadata).unwrap(), expected);
+            assert_eq!(native_device_number(expected), native);
         }
         metadata.rdev = 1_u64 << 32;
         assert_eq!(
