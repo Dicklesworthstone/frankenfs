@@ -2,6 +2,43 @@
 
 Created by CC agent 2026-04-22. Import when bead database clears.
 
+## Current execution — 2026-11-28, native ZFS replication and legacy xattrs
+
+Started at `795985819931349107c99134f6736b6670a54a6a`. Read the comprehensive
+format plan and current issue graph before selecting concrete gaps in
+`bd-jbo9q` and `bd-jdned`. `br` is unavailable; broad acceptance remains open.
+
+- [x] Emit native UINT64 resume cursors, validate them against durable staging
+  before writes, and accumulate receive bytes using the native substream origin.
+- [x] Preserve nvlist scalar widths and existing permissive configuration reads.
+- [x] Add repeated-interruption, cold-reopen, malformed/stale cursor and raw
+  encrypted-envelope regressions; independently review against OpenZFS 2.4.0.
+- [x] Execute all 1048 `ffs-ondisk` library tests: zero failures/ignored tests.
+  The focused nvlist subset separately passes all eight tests, and owning-package
+  all-target strict Clippy passes. Workspace formatting and whitespace checks pass.
+- [x] Scan all nine replication/parser Rust files with unchanged UBS rules:
+  static-only exit 0, zero critical findings; Cargo phases explicitly not run.
+- [ ] Complete ZFS runtime, workspace compiler and strict-Clippy qualification.
+  Ordinary and one-worker workspace checks, a lower-pressure retry and strict
+  workspace Clippy were killed by SIGKILL in unchanged `asupersync 0.7.0` before
+  ZFS diagnostics. Owning ZFS tests require the same dependency feature set; no
+  ZFS test binary ran. Direct publication uses the documented gate exception,
+  preserving the distinction between authored regressions and executed evidence.
+- [x] Publish resume cursor/progress correction directly to main as
+  `42791ec6f2b1b8eb5b1e7a8f6244c3451a0a25d1` using the GitHub connector and an
+  expected-head lease; the unchanged gate script validates the exception trailer.
+- [x] Reconcile concurrent `d4792ec` legacy xattr implementation, preserving its
+  native writer helpers, mixed-format fixture and all legacy/SA regressions.
+- [x] Retain native private-directory SGID/ACL hints, refuse inherited-ACL and
+  recursive private-owner creation, and scope NOUNLINK to actual name removal.
+- [x] Add unique legacy-symlink owner accounting, SGID/snapshot/final-unlink and
+  zero-write admission controls alongside the upstream eighteen persistence cuts.
+- [x] Review the integration and preserve every upstream test/helper body.
+  Final workspace formatting/whitespace checks and the unchanged UBS static scan
+  of all three integrated Rust files pass with zero critical findings.
+- [ ] Execute legacy xattr regressions and native interchange/mount controls.
+  The dependency compiler blocker above applies; no xattr runtime pass is claimed.
+
 ## Current execution — 2026-11-24, native lifetime and protection integrity
 
 Started at `ddd6d94374a69c5e70b3b498d5ba2ffcb8583b4f`. Prioritize concrete

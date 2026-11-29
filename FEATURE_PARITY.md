@@ -4205,3 +4205,67 @@ thread, also failed when upstream `asupersync` rustc was killed by SIGKILL befor
 repository diagnostics. No completed compiler, Clippy or runtime result is
 claimed. Direct publication records the documented gate bypass. Broader writable
 ZFS/native interoperability qualification and the associated beads remain open.
+
+## ZFS native resume cursor and cumulative progress (2026-11-28)
+
+Resumed sends now include native UINT64 `resume_object` and `resume_offset`
+fields in the BEGIN nvlist, alongside `crypt_keydata` for raw encrypted streams.
+Receive admission requires both fields and matches them against the durable
+staging cursor before any writes. The shared nvlist parser preserves UINT32
+versus UINT64, allowing exact protocol checks while retaining permissive numeric
+configuration reads. Missing, mistyped, mismatched and stale cursors refuse
+without replacing the receiver's current checkpoint.
+
+Receive byte progress now accumulates across resumed invocations. Each invocation
+starts after its supplied BEGIN header and excludes outer compound framing and
+earlier substreams. Checked arithmetic prevents wrapped progress from being
+published. The new `resumed_receive_binds_native_begin_cursor_and_accumulates_durable_bytes`
+regression exercises three interruptions, durable-only reopen, eighteen malformed
+cursor cases, stale-stream refusal, completion, snapshots and allocation scrub.
+The raw encrypted resume regression also checks the combined cursor/key envelope.
+
+The full `ffs-ondisk` library suite passes: 1048 tests, zero failures or ignored
+tests, including the new scalar-width wire-format control. Its all-target strict
+Clippy, workspace formatting, whitespace checks and changed-file UBS static
+scans also pass. Workspace check and strict Clippy stop when the unchanged
+`asupersync 0.7.0` dependency compiler is killed by SIGKILL, including single-job,
+single-compiler-thread checks with debug information disabled. No ZFS test binary
+ran; the integration regressions remain authored, not executed. Direct publication
+records the documented gate exception. These controls do not establish native
+OpenZFS interchange qualification or close `bd-jbo9q`.
+
+## ZFS directory-backed legacy user xattr writes (2026-11-28)
+
+The native writer and existing FsOps adapter create, replace and remove `user.*`
+xattrs on legacy znodes, including legacy-format objects within ZPL v5. The
+private directory, value objects, owner pointer, allocation and quota deltas
+publish in one TXG. Empty values and the full 64 KiB boundary are supported;
+shrinking and removal retire old blocks through the existing deadlist so snapshots
+retain their contents. Replacement preserves the selected value object's native
+ownership, generation and ACL while removing stale compatibility aliases.
+
+This increment integrates with concurrent commit `d4792ec`, preserving its helper
+structure, mixed-format fixture and existing legacy/SA regressions. New private
+directories retain native 01777 permissions and inherit owner SGID and the native
+directory ACL hint. The current API has no caller credentials, so new private
+objects use the owner's UID/GID; replacements retain their existing IDs. New
+private directories requiring inherited native ACLs and recursive private xattr
+owners refuse before staging. NOUNLINK protects removal and alias renaming while
+allowing an otherwise admitted value overwrite that retains its canonical name.
+
+Regression coverage retains the upstream lifecycle, native modes, full-size/empty
+values, alias retirement, malformed ownership and eighteen persistence cuts.
+Additional controls cover legacy symlinks on v5, user/group/project object counts,
+SGID inheritance, snapshots taken after xattr creation, final owner unlink, and
+zero-write admission refusals. Focused entry points are
+`cargo test --locked -p ffs-zfs --test persistence_prefix legacy_xattr -- --nocapture --test-threads=1`
+and the same command with filter
+`postcommit_cancellation_returns_success_for_metadata_publication`.
+
+Independent source review, pinned workspace formatting, whitespace checks and
+UBS static scans of all three integrated Rust files pass with zero critical
+findings. The integration regressions remain authored, not executed. Workspace
+check and strict Clippy are blocked by SIGKILL in unchanged `asupersync 0.7.0`;
+no ZFS test binary ran. The direct commit records the documented gate exception.
+Native OpenZFS interchange and mounted-syscall qualification remain open, as does
+the complete `bd-jdned` acceptance contract.

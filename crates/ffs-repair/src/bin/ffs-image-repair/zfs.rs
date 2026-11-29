@@ -70,7 +70,12 @@ fn normal_vdev(tree: &NvList) -> bool {
         "resilver_defer",
     ]
     .iter()
-    .all(|&key| matches!(tree.fields.get(key), None | Some(Value::Unsigned(0))))
+    .all(|&key| {
+        matches!(
+            tree.fields.get(key),
+            None | Some(Value::Unsigned(0) | Value::Unsigned32(0))
+        )
+    })
 }
 
 impl Member {

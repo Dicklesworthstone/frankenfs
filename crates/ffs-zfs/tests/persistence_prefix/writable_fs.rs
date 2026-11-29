@@ -2742,9 +2742,6 @@ fn postcommit_cancellation_returns_success_for_metadata_publication() {
             "setxattr",
             "removexattr",
         ] {
-            if zpl_version == 4 && matches!(operation, "setxattr" | "removexattr") {
-                continue;
-            }
             let cx = Cx::for_testing();
             let request = Cx::for_testing();
             let (mut engine, devices) = writer_fixture(
@@ -5083,6 +5080,935 @@ fn private_xattr_root_aliases_refuse_killpriv_and_reclamation_before_writes() {
                 assert_eq!(device.durable_snapshot(), original, "{fault:?}");
             }
         }
+    }
+}
+
+#[test]
+fn legacy_xattr_lifecycle_preserves_native_objects_data_and_empty_values() {
+    use ffs_core::XattrSetMode;
+    use ffs_ondisk::zfs_zpl::XattrSources;
+    use ffs_zfs::ZfsXattrSetMode;
+
+    let cx = Cx::for_testing();
+    let dataset = vec![b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_720_200_100,
+        nanos: 42,
+    };
+    for (zpl_version, ashift) in [(4, 9), (5, 12)] {
+        let (mut engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                zpl_version,
+                legacy_hello: true,
+                ashift,
+                mirror_width: 2,
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let before = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 4);
+        assert_eq!(before.bonus_type(), 17);
+        engine
+            .set_xattr(
+                &cx,
+                &dataset,
+                4,
+                "user.legacy",
+                b"",
+                ZfsXattrSetMode::Create,
+                timestamp,
+            )
+            .into_result()
+            .unwrap();
+        let mut head = file_range_head(&cx, &engine);
+        assert_eq!(
+            head.getxattr(&cx, 4, "user.legacy").unwrap(),
+            Some(Vec::new())
+        );
+        let owner = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 4);
+        let directory = XattrSources::legacy(owner.bonus(), owner.order())
+            .unwrap()
+            .directory;
+        assert_ne!(directory, 0);
+        let dir = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, directory);
+        let dir_meta = Metadata::legacy(dir.bonus(), dir.order()).unwrap();
+        assert_eq!(
+            (
+                dir_meta.parent,
+                dir_meta.links,
+                dir_meta.size,
+                dir_meta.mode
+            ),
+            (4, 2, 3, 0o041_777)
+        );
+        assert_eq!(dir_meta.flags & 1, 1);
+        assert_eq!((dir_meta.uid, dir_meta.gid), (1000, 1000));
+        let pointer = &dir.pointers()[0];
+        let image = devices[0].durable_snapshot();
+        let start =
+            usize::try_from(DATA_OFFSET + pointer.regular_dvas().unwrap()[0].offset).unwrap();
+        let bytes = ffs_ondisk::zfs::decompress(
+            &image[start..start + pointer.physical_bytes()],
+            pointer.compression(),
+            pointer.logical_bytes(),
+        )
+        .unwrap();
+        let entries = ffs_ondisk::zfs_dmu::microzap(&bytes, pointer.payload_order()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, b"user.legacy");
+        let (value_object, kind) =
+            ffs_ondisk::zfs_zpl::directory_reference(entries[0].value).unwrap();
+        assert_eq!(kind, Some(Kind::Regular));
+        let original_value =
+            native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, value_object);
+        let original_metadata =
+            Metadata::legacy(original_value.bonus(), original_value.order()).unwrap();
+        assert_eq!(
+            (
+                original_metadata.parent,
+                original_metadata.links,
+                original_metadata.mode
+            ),
+            (directory, 1, 0o100_644)
+        );
+        assert_eq!(original_metadata.flags & 1, 1);
+        for value in [vec![0x5B; 65_536], b"short".to_vec(), Vec::new()] {
+            engine
+                .set_xattr(
+                    &cx,
+                    &dataset,
+                    4,
+                    "user.legacy",
+                    &value,
+                    ZfsXattrSetMode::Replace,
+                    timestamp,
+                )
+                .into_result()
+                .unwrap();
+            let mut view = file_range_head(&cx, &engine);
+            assert_eq!(
+                view.getxattr(&cx, 4, "user.legacy").unwrap(),
+                Some(value.clone())
+            );
+            assert_eq!(view.listxattr(&cx, 4).unwrap(), ["user.legacy"]);
+            assert_eq!(view.read(&cx, 4, 0, 8192).unwrap(), b"SNAPDATA".repeat(512));
+            let current = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, value_object);
+            let metadata = Metadata::legacy(current.bonus(), current.order()).unwrap();
+            assert_eq!(metadata.generation, original_metadata.generation);
+            assert_eq!(metadata.size, value.len() as u64);
+            assert_eq!(
+                &current.bonus()[176..264],
+                &original_value.bonus()[176..264]
+            );
+            let owner = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 4);
+            assert_eq!(owner.pointers(), before.pointers());
+            assert_eq!(&owner.bonus()[176..264], &before.bonus()[176..264]);
+        }
+        let fs = ZfsFs::with_writer(&cx, engine, dataset.clone()).unwrap();
+        let file = lookup(&fs, &cx, ROOT, "hello.txt");
+        let mut scope = RequestScope::empty();
+        let counts = io_counts(&devices);
+        assert_eq!(
+            fs.setxattr(
+                &cx,
+                &mut scope,
+                file.ino,
+                "user.legacy",
+                b"no",
+                XattrSetMode::Create
+            )
+            .unwrap_err()
+            .to_errno(),
+            libc::EEXIST
+        );
+        assert_eq!(
+            fs.setxattr(
+                &cx,
+                &mut scope,
+                file.ino,
+                "user.absent",
+                b"no",
+                XattrSetMode::Replace
+            )
+            .unwrap_err()
+            .to_errno(),
+            libc::ENODATA
+        );
+        assert_eq!(
+            fs.setxattr(
+                &cx,
+                &mut scope,
+                file.ino,
+                "user.bad/name",
+                b"no",
+                XattrSetMode::Set
+            )
+            .unwrap_err()
+            .to_errno(),
+            libc::EINVAL
+        );
+        assert_eq!(
+            fs.setxattr(
+                &cx,
+                &mut scope,
+                file.ino,
+                "user.large",
+                &vec![0; 65_537],
+                XattrSetMode::Set
+            )
+            .unwrap_err()
+            .to_errno(),
+            libc::E2BIG
+        );
+        assert_eq!(io_counts(&devices), counts);
+        fs.setxattr(
+            &cx,
+            &mut scope,
+            file.ino,
+            "user.fsops",
+            b"frontend",
+            XattrSetMode::Create,
+        )
+        .unwrap();
+        assert_eq!(
+            fs.getxattr(&cx, file.ino, "user.fsops").unwrap(),
+            Some(b"frontend".to_vec())
+        );
+        assert!(
+            fs.removexattr(&cx, &mut scope, file.ino, "user.legacy")
+                .unwrap()
+        );
+        assert!(
+            fs.removexattr(&cx, &mut scope, file.ino, "user.fsops")
+                .unwrap()
+        );
+        assert!(
+            !fs.removexattr(&cx, &mut scope, file.ino, "user.legacy")
+                .unwrap()
+        );
+        let token = fs.last_durable_token().unwrap().unwrap();
+        drop(fs);
+        let fresh: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened = open_engine_on_devices(
+            &cx,
+            &fresh,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        let owner = native_zpl_file_dnode(&cx, &reopened, &fresh[0], &dataset, 4);
+        assert_eq!(
+            XattrSources::legacy(owner.bonus(), owner.order())
+                .unwrap()
+                .directory,
+            directory
+        );
+        assert!(native_zpl_file_slot(&cx, &reopened, &fresh[0], &dataset, value_object).is_none());
+        let dir = native_zpl_file_dnode(&cx, &reopened, &fresh[0], &dataset, directory);
+        assert_eq!(Metadata::legacy(dir.bonus(), dir.order()).unwrap().size, 2);
+        let mut head = file_range_head(&cx, &reopened);
+        assert!(head.listxattr(&cx, 4).unwrap().is_empty());
+        let mut snapshot = head.open_snapshot(&cx, b"before").unwrap();
+        assert_eq!(snapshot.getxattr(&cx, 4, "user.legacy").unwrap(), None);
+        assert_eq!(
+            snapshot.read(&cx, 4, 0, 8192).unwrap(),
+            b"SNAPDATA".repeat(512)
+        );
+        assert_pool_scrub_and_allocation_clean(
+            &cx,
+            &fresh,
+            POOL_GUID,
+            Some(token.published_slot()),
+        );
+    }
+}
+
+#[test]
+fn legacy_xattr_alias_replacement_preserves_owners_and_snapshot_bytes() {
+    use ffs_zfs::ZfsXattrSetMode;
+
+    let cx = Cx::for_testing();
+    let dataset = vec![b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_720_200_101,
+        nanos: 8,
+    };
+    let (mut engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            legacy_hello: true,
+            project_accounting: true,
+            additional_write_features: vec![(b"org.zfsonlinux:project_quota", 1)],
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            auxiliary_ownership: Some((4, AuxiliaryOwnership::XattrDirectory)),
+            auxiliary_xattr_owner_ids: Some((2001, 3001)),
+            auxiliary_xattr_names: Some((b"retained", Some(b"user.retained"))),
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let before = native_accounting_snapshot(&cx, &engine, &devices[0]).1;
+    let first = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 14);
+    let preferred = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 15);
+    let original_meta = Metadata::legacy(preferred.bonus(), preferred.order()).unwrap();
+    let replacement = vec![0x6D; 65_536];
+    engine
+        .set_xattr(
+            &cx,
+            &dataset,
+            4,
+            "user.retained",
+            &replacement,
+            ZfsXattrSetMode::Replace,
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    let after = native_accounting_snapshot(&cx, &engine, &devices[0]).1;
+    assert!(native_zpl_file_slot(&cx, &engine, &devices[0], &dataset, 14).is_none());
+    let current = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 15);
+    let current_meta = Metadata::legacy(current.bonus(), current.order()).unwrap();
+    assert_eq!(
+        (current_meta.uid, current_meta.gid, current_meta.generation),
+        (2001, 3001, original_meta.generation)
+    );
+    assert_eq!(&current.bonus()[176..264], &preferred.bonus()[176..264]);
+    let delta = i128::from(current.used_bytes())
+        - i128::from(preferred.used_bytes())
+        - i128::from(first.used_bytes())
+        - DNODE_BYTES as i128;
+    for (index, owner) in [(0, b"7d1".as_slice()), (1, b"bb9".as_slice())] {
+        let count = [b"obj-".as_slice(), owner].concat();
+        assert_eq!(
+            i128::from(after[index][owner]),
+            i128::from(before[index][owner]) + delta
+        );
+        assert_eq!(after[index][&count], before[index][&count] - 1);
+    }
+    let mut head = file_range_head(&cx, &engine);
+    assert_eq!(
+        head.getxattr(&cx, 4, "user.retained").unwrap(),
+        Some(replacement)
+    );
+    let mut snapshot = head.open_snapshot(&cx, b"before").unwrap();
+    assert_eq!(
+        snapshot.getxattr(&cx, 4, "user.retained").unwrap(),
+        Some(b"private value survives namespace changes".to_vec())
+    );
+    engine
+        .remove_xattr(&cx, &dataset, 4, "user.retained", timestamp)
+        .into_result()
+        .unwrap();
+    assert!(native_zpl_file_slot(&cx, &engine, &devices[0], &dataset, 15).is_none());
+    assert_eq!(
+        file_range_head(&cx, &engine)
+            .getxattr(&cx, 4, "user.retained")
+            .unwrap(),
+        None
+    );
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(engine.committed_slot()));
+}
+
+#[test]
+fn legacy_xattr_mutation_rejects_ambiguous_ownership_and_flags_without_writes() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_720_200_102,
+        nanos: 0,
+    };
+    for fault in [
+        XattrOwnershipFault::DirectoryRootAlias,
+        XattrOwnershipFault::ValueRootAlias,
+        XattrOwnershipFault::DirectoryParent,
+        XattrOwnershipFault::DirectorySize,
+        XattrOwnershipFault::ValueLinks,
+        XattrOwnershipFault::DuplicateValue,
+        XattrOwnershipFault::ValueExternalAcl,
+        XattrOwnershipFault::OversizedValue,
+    ] {
+        let (mut engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                legacy_hello: true,
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                auxiliary_ownership: Some((4, AuxiliaryOwnership::XattrDirectory)),
+                auxiliary_xattr_fault: Some(fault),
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let errno = if matches!(
+            fault,
+            XattrOwnershipFault::ValueExternalAcl | XattrOwnershipFault::OversizedValue
+        ) {
+            libc::EOPNOTSUPP
+        } else {
+            libc::EIO
+        };
+        assert_native_write_refused(&mut engine, &devices, errno, |writer| {
+            writer.set_xattr(
+                &cx,
+                &dataset,
+                4,
+                "user.retained",
+                b"replacement",
+                ffs_zfs::ZfsXattrSetMode::Replace,
+                timestamp,
+            )
+        });
+        assert_native_write_refused(&mut engine, &devices, errno, |writer| {
+            writer.remove_xattr(&cx, &dataset, 4, "user.retained", timestamp)
+        });
+    }
+    for flags in [
+        0x0000_0001_0000_0000,
+        0x0000_0010_0000_0000,
+        0x0000_0040_0000_0000,
+    ] {
+        let (mut engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                legacy_hello: true,
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                zpl_flags: BTreeMap::from([(4, flags)]),
+                ..PoolFixtureSpec::default()
+            },
+        );
+        assert_native_write_refused(&mut engine, &devices, libc::EPERM, |writer| {
+            writer.set_xattr(
+                &cx,
+                &dataset,
+                4,
+                "user.refused",
+                b"replacement",
+                ffs_zfs::ZfsXattrSetMode::Auto,
+                timestamp,
+            )
+        });
+    }
+}
+
+#[test]
+fn legacy_xattr_persistence_cuts_publish_the_complete_private_graph() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_720_200_103,
+        nanos: 19,
+    };
+    for operation in ["create", "replace", "remove"] {
+        let built = build_clean_zfs_pool(&PoolFixtureSpec {
+            legacy_hello: true,
+            mirror_width: 2,
+            ashift: 12,
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            auxiliary_ownership: (operation != "create")
+                .then_some((4, AuxiliaryOwnership::XattrDirectory)),
+            auxiliary_xattr_names: Some((b"retained", Some(b"user.retained"))),
+            ..PoolFixtureSpec::default()
+        });
+        for stage in 0..6_u8 {
+            let devices: Vec<_> = built
+                .members
+                .iter()
+                .cloned()
+                .map(FaultableMemberDevice::new)
+                .collect();
+            let mut engine = open_engine_on_devices(
+                &cx,
+                &devices,
+                default_write_opts(POOL_GUID, built.initial_slot),
+            )
+            .unwrap();
+            let tripped = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&tripped);
+            engine.with_fault_hook(move |event| {
+                if matches!(
+                    (stage, event.stage),
+                    (0, ZfsPersistenceStage::ChildBlocksWrite { .. })
+                        | (1, ZfsPersistenceStage::DatasetMetadataBarrier { .. })
+                        | (2, ZfsPersistenceStage::MosSpaceMapBarrier { .. })
+                        | (3, ZfsPersistenceStage::MosRootBarrier { .. })
+                        | (4, ZfsPersistenceStage::UberblockWrite { label: 2, .. })
+                        | (5, ZfsPersistenceStage::BeforeAcknowledge)
+                ) {
+                    observed.store(true, Ordering::SeqCst);
+                    Err(FfsError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            let outcome = if operation == "remove" {
+                engine.remove_xattr(&cx, &dataset, 4, "user.retained", timestamp)
+            } else {
+                engine.set_xattr(
+                    &cx,
+                    &dataset,
+                    4,
+                    "user.retained",
+                    b"committed private value",
+                    ffs_zfs::ZfsXattrSetMode::Auto,
+                    timestamp,
+                )
+            };
+            assert!(
+                tripped.load(Ordering::SeqCst),
+                "missed {operation} xattr cut {stage}"
+            );
+            let committed = stage >= 4;
+            let slot = match outcome {
+                ZfsTxOutcome::NotCommitted(FfsError::Cancelled) if !committed => built.initial_slot,
+                ZfsTxOutcome::Uncertain {
+                    target_txg,
+                    target_slot,
+                    ..
+                } if stage == 4 => {
+                    assert_eq!(target_txg, INITIAL_TXG + 1);
+                    assert!(engine.requires_recovery());
+                    target_slot
+                }
+                ZfsTxOutcome::Committed { value: 4, token } if stage == 5 => token.published_slot(),
+                other => panic!("unexpected {operation} xattr cut {stage}: {other:?}"),
+            };
+            drop(engine);
+            let fresh: Vec<_> = devices
+                .iter()
+                .map(FaultableMemberDevice::fresh_from_durable)
+                .collect();
+            let mut options = default_write_opts(POOL_GUID, slot);
+            options.reconcile_torn_uberblocks = stage == 4;
+            let recovered = open_engine_on_devices(&cx, &fresh, options).unwrap();
+            assert_eq!(
+                recovered.committed_txg(),
+                INITIAL_TXG + u64::from(committed)
+            );
+            let mut head = file_range_head(&cx, &recovered);
+            let old = (operation != "create")
+                .then_some(b"private value survives namespace changes".to_vec());
+            let expected = if committed {
+                (operation != "remove").then_some(b"committed private value".to_vec())
+            } else {
+                old.clone()
+            };
+            assert_eq!(head.getxattr(&cx, 4, "user.retained").unwrap(), expected);
+            assert_eq!(
+                head.read(&cx, 4, 0, 8192).unwrap(),
+                built.snap_hello_expected
+            );
+            let mut snapshot = head.open_snapshot(&cx, b"before").unwrap();
+            assert_eq!(snapshot.getxattr(&cx, 4, "user.retained").unwrap(), old);
+            if operation != "create" {
+                assert_eq!(
+                    native_zpl_file_slot(&cx, &recovered, &fresh[0], &dataset, 14).is_some(),
+                    !committed
+                );
+                assert_eq!(
+                    native_zpl_file_slot(&cx, &recovered, &fresh[0], &dataset, 15).is_some(),
+                    !committed || operation == "replace"
+                );
+            }
+            assert_pool_scrub_and_allocation_clean(&cx, &fresh, POOL_GUID, Some(slot));
+        }
+    }
+}
+
+#[test]
+fn legacy_xattrs_on_v5_preserve_symlink_bytes_and_charge_private_object_owners() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_715_001_004,
+        nanos: 23,
+    };
+    let (mut engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            project_accounting: true,
+            additional_write_features: vec![(b"org.zfsonlinux:project_quota", 1)],
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let (object, _) = engine
+        .create_symlink(
+            &cx,
+            &dataset,
+            2,
+            b"legacy-symlink",
+            b"hello.txt",
+            1000,
+            1000,
+            timestamp,
+            ZfsDataChecksum::Inherit,
+        )
+        .into_result()
+        .unwrap();
+    let before = native_accounting_snapshot(&cx, &engine, &devices[0]).1;
+    let owner_node = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, object);
+    assert_eq!(
+        owner_node.bonus_type(),
+        17,
+        "v5 symlinks use native legacy znodes"
+    );
+    engine
+        .set_xattr(
+            &cx,
+            &dataset,
+            object,
+            "user.label",
+            b"native legacy node",
+            ffs_zfs::ZfsXattrSetMode::Create,
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    let after = native_accounting_snapshot(&cx, &engine, &devices[0]).1;
+    for (index, key) in [
+        (0, b"obj-3e8".as_slice()),
+        (1, b"obj-3e8".as_slice()),
+        (2, b"obj-0".as_slice()),
+    ] {
+        assert_eq!(after[index][key], before[index][key] + 2);
+    }
+    let node = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, object);
+    assert_eq!(&node.bonus()[264..], &owner_node.bonus()[264..]);
+    assert_eq!(
+        file_range_head(&cx, &engine).readlink(&cx, object).unwrap(),
+        b"hello.txt"
+    );
+    engine
+        .remove_xattr(&cx, &dataset, object, "user.label", timestamp)
+        .into_result()
+        .unwrap();
+    let after_remove = native_accounting_snapshot(&cx, &engine, &devices[0]).1;
+    for (index, key) in [
+        (0, b"obj-3e8".as_slice()),
+        (1, b"obj-3e8".as_slice()),
+        (2, b"obj-0".as_slice()),
+    ] {
+        assert_eq!(
+            after_remove[index][key],
+            before[index][key] + 1,
+            "empty private directory remains owned"
+        );
+    }
+    engine
+        .unlink_entry(&cx, &dataset, 2, b"legacy-symlink", false, timestamp)
+        .into_result()
+        .unwrap();
+    let after_unlink = native_accounting_snapshot(&cx, &engine, &devices[0]).1;
+    for (index, key) in [
+        (0, b"obj-3e8".as_slice()),
+        (1, b"obj-3e8".as_slice()),
+        (2, b"obj-0".as_slice()),
+    ] {
+        assert_eq!(after_unlink[index][key], before[index][key] - 1);
+    }
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, None);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn legacy_xattr_sgid_directory_and_snapshot_owners_survive_reopen_and_unlink() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_715_001_005,
+        nanos: 29,
+    };
+    let (mut engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            zpl_version: 4,
+            legacy_hello: true,
+            mirror_width: 2,
+            ashift: 12,
+            hello_mode: 0o2644,
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let original = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 4);
+    let large = vec![0x6b; 65_536];
+    for (object, name, value) in [
+        (4, "user.full", large.as_slice()),
+        (2, "user.directory", b"root metadata".as_slice()),
+    ] {
+        engine
+            .set_xattr(
+                &cx,
+                &dataset,
+                object,
+                name,
+                value,
+                ffs_zfs::ZfsXattrSetMode::Create,
+                timestamp,
+            )
+            .into_result()
+            .unwrap();
+    }
+    engine
+        .create_snapshot(&cx, &dataset, b"with-xattrs", timestamp)
+        .into_result()
+        .unwrap();
+    let (_, token) = engine
+        .set_xattr(
+            &cx,
+            &dataset,
+            4,
+            "user.full",
+            b"short",
+            ffs_zfs::ZfsXattrSetMode::Replace,
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    drop(engine);
+    let fresh: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let mut reopened = open_engine_on_devices(
+        &cx,
+        &fresh,
+        default_write_opts(POOL_GUID, token.published_slot()),
+    )
+    .unwrap();
+    let owner = native_zpl_file_dnode(&cx, &reopened, &fresh[0], &dataset, 4);
+    assert_eq!(owner.pointers(), original.pointers());
+    assert_eq!(&owner.bonus()[176..264], &original.bonus()[176..264]);
+    let xattrs = ffs_ondisk::zfs_zpl::XattrSources::legacy(owner.bonus(), owner.order()).unwrap();
+    let directory = native_zpl_file_dnode(&cx, &reopened, &fresh[0], &dataset, xattrs.directory);
+    let directory_metadata = Metadata::legacy(directory.bonus(), directory.order()).unwrap();
+    assert_eq!(directory_metadata.mode & 0o7777, 0o3777);
+    assert_eq!(directory_metadata.flags & (1 | 4 | 0x40), 1 | 4 | 0x40);
+    let pointer = &directory.pointers()[0];
+    let image = fresh[0].durable_snapshot();
+    let start = usize::try_from(DATA_OFFSET + pointer.regular_dvas().unwrap()[0].offset).unwrap();
+    let directory_bytes = ffs_ondisk::zfs::decompress(
+        &image[start..start + pointer.physical_bytes()],
+        pointer.compression(),
+        pointer.logical_bytes(),
+    )
+    .unwrap();
+    let entries = ffs_ondisk::zfs_dmu::microzap(&directory_bytes, pointer.payload_order()).unwrap();
+    let reference = entries
+        .iter()
+        .find(|entry| entry.name == b"user.full")
+        .unwrap()
+        .value;
+    let (value_object, _) = ffs_ondisk::zfs_zpl::directory_reference(reference).unwrap();
+    let value = native_zpl_file_dnode(&cx, &reopened, &fresh[0], &dataset, value_object);
+    let value_metadata = Metadata::legacy(value.bonus(), value.order()).unwrap();
+    assert_eq!(value_metadata.mode & 0o7777, 0o644);
+    assert_eq!(value_metadata.flags & 0x40, 0);
+    let mut head = file_range_head(&cx, &reopened);
+    assert_eq!(
+        head.getxattr(&cx, 4, "user.full").unwrap(),
+        Some(b"short".to_vec())
+    );
+    assert_eq!(
+        head.getxattr(&cx, 2, "user.directory").unwrap(),
+        Some(b"root metadata".to_vec())
+    );
+    assert_eq!(
+        head.open_snapshot(&cx, b"with-xattrs")
+            .unwrap()
+            .getxattr(&cx, 4, "user.full")
+            .unwrap(),
+        Some(large.clone())
+    );
+    reopened
+        .unlink_entry(&cx, &dataset, 2, b"hello.txt", false, timestamp)
+        .into_result()
+        .unwrap();
+    let mut head = file_range_head(&cx, &reopened);
+    assert!(matches!(
+        head.resolve(&cx, b"/hello.txt"),
+        Err(FfsError::NotFound(_))
+    ));
+    assert_eq!(
+        head.open_snapshot(&cx, b"with-xattrs")
+            .unwrap()
+            .getxattr(&cx, 4, "user.full")
+            .unwrap(),
+        Some(large)
+    );
+    assert_pool_scrub_and_allocation_clean(&cx, &fresh, POOL_GUID, None);
+}
+
+#[test]
+fn legacy_xattr_new_directory_refuses_nested_owner_inheritance_and_quota_without_writes() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_715_001_006,
+        nanos: 31,
+    };
+    for flags in [1, 2] {
+        let (mut engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                legacy_hello: true,
+                zpl_flags: BTreeMap::from([(4, flags)]),
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let before: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::durable_snapshot)
+            .collect();
+        assert_native_write_refused(&mut engine, &devices, libc::EOPNOTSUPP, |writer| {
+            writer.set_xattr(
+                &cx,
+                &dataset,
+                4,
+                "user.refused",
+                b"native admission",
+                ffs_zfs::ZfsXattrSetMode::Create,
+                timestamp,
+            )
+        });
+        if flags == 2 {
+            assert_native_write_refused(&mut engine, &devices, libc::ENODATA, |writer| {
+                writer.set_xattr(
+                    &cx,
+                    &dataset,
+                    4,
+                    "user.absent",
+                    b"no directory needed",
+                    ffs_zfs::ZfsXattrSetMode::Replace,
+                    timestamp,
+                )
+            });
+            assert_native_write_refused(&mut engine, &devices, libc::ENODATA, |writer| {
+                writer.remove_xattr(&cx, &dataset, 4, "user.absent", timestamp)
+            });
+        }
+        for (device, original) in devices.iter().zip(before) {
+            assert_eq!(device.durable_snapshot(), original);
+        }
+    }
+    let (mut engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            zpl_version: 4,
+            user_accounting: true,
+            owner_quota_objects: vec![(b"userobjquota@", 11)],
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let before: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::durable_snapshot)
+        .collect();
+    assert_native_write_refused(&mut engine, &devices, libc::EDQUOT, |writer| {
+        writer.set_xattr(
+            &cx,
+            &dataset,
+            4,
+            "user.new",
+            b"cannot allocate private owners",
+            ffs_zfs::ZfsXattrSetMode::Create,
+            timestamp,
+        )
+    });
+    for (device, original) in devices.iter().zip(before) {
+        assert_eq!(device.durable_snapshot(), original);
+    }
+}
+
+#[test]
+fn legacy_xattr_nounlink_allows_canonical_overwrite_but_refuses_name_removal() {
+    const XATTR_NOUNLINK: u64 = 1 | 0x0000_0020_0000_0000;
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_715_001_007,
+        nanos: 37,
+    };
+    for (first_name, second_name, canonical_only) in [
+        (b"user.retained".as_slice(), None, true),
+        (b"retained".as_slice(), None, false),
+        (
+            b"retained".as_slice(),
+            Some(b"user.retained".as_slice()),
+            false,
+        ),
+    ] {
+        let (mut engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                legacy_hello: true,
+                auxiliary_ownership: Some((4, AuxiliaryOwnership::XattrDirectory)),
+                auxiliary_xattr_names: Some((first_name, second_name)),
+                zpl_flags: BTreeMap::from([(14, XATTR_NOUNLINK)]),
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let original = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 14);
+        assert_eq!(
+            Metadata::legacy(original.bonus(), original.order())
+                .unwrap()
+                .flags,
+            XATTR_NOUNLINK
+        );
+        if canonical_only {
+            engine
+                .set_xattr(
+                    &cx,
+                    &dataset,
+                    4,
+                    "user.retained",
+                    b"same protected name",
+                    ffs_zfs::ZfsXattrSetMode::Replace,
+                    timestamp,
+                )
+                .into_result()
+                .unwrap();
+            let current = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 14);
+            let metadata = Metadata::legacy(current.bonus(), current.order()).unwrap();
+            assert_eq!(metadata.flags, XATTR_NOUNLINK);
+            assert_eq!(
+                metadata.generation,
+                Metadata::legacy(original.bonus(), original.order())
+                    .unwrap()
+                    .generation
+            );
+            assert_eq!(
+                file_range_head(&cx, &engine)
+                    .getxattr(&cx, 4, "user.retained")
+                    .unwrap(),
+                Some(b"same protected name".to_vec())
+            );
+        }
+        let before: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::durable_snapshot)
+            .collect();
+        if !canonical_only {
+            assert_native_write_refused(&mut engine, &devices, libc::EPERM, |writer| {
+                writer.set_xattr(
+                    &cx,
+                    &dataset,
+                    4,
+                    "user.retained",
+                    b"cannot rename or retire protected alias",
+                    ffs_zfs::ZfsXattrSetMode::Replace,
+                    timestamp,
+                )
+            });
+        }
+        assert_native_write_refused(&mut engine, &devices, libc::EPERM, |writer| {
+            writer.remove_xattr(&cx, &dataset, 4, "user.retained", timestamp)
+        });
+        for (device, original) in devices.iter().zip(before) {
+            assert_eq!(device.durable_snapshot(), original);
+        }
+        assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, None);
     }
 }
 

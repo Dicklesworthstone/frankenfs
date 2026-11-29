@@ -868,6 +868,309 @@ fn receive_outcome_distinguishes_checkpoint_cleanup_and_uncertain_cuts() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
+fn resumed_receive_binds_native_begin_cursor_and_accumulates_durable_bytes() {
+    use ffs_ondisk::zfs::nvlist::{NvList, Value};
+
+    let cx = Cx::for_testing();
+    let mut source_spec = send_recv_pool_spec(32 * 1024 * 1024);
+    // Keep enough independently checkpointed data records for repeated
+    // interruption; the native variable-block rule otherwise grows this
+    // initially small file into a single 32 KiB block.
+    source_spec.data_properties.push((b"recordsize", 4096));
+    let source = build_clean_zfs_pool(&source_spec);
+    let source_devices: Vec<_> = source
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut sender = open_engine_on_devices(
+        &cx,
+        &source_devices,
+        default_write_opts(source.pool_guid, source.initial_slot),
+    )
+    .unwrap();
+    let source_dataset = vec![b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_730_000_520,
+        nanos: 0,
+    };
+    let expected: Vec<u8> = (0..32_768)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    sender
+        .write_file_data(
+            &cx,
+            &source_dataset,
+            4,
+            0,
+            &expected,
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    sender
+        .create_snapshot(&cx, &source_dataset, b"resume", timestamp)
+        .into_result()
+        .unwrap();
+    let mut source_mos = sender.open_read_objects(&cx).unwrap();
+    let mut full = Vec::new();
+    send_stream(
+        &cx,
+        &mut source_mos,
+        &ZfsSendRequest::full(source_dataset.clone(), b"resume".to_vec()),
+        &mut full,
+    )
+    .unwrap();
+    let first_data_end = |stream: &[u8]| {
+        let (offset, _, payload) = checked_substream_records(stream, false)
+            .into_iter()
+            .find(|(_, record, _)| matches!(record, DrrRecord::Write(write) if write.object == 4))
+            .expect("the stream must contain another data block");
+        offset + DMU_REPLAY_RECORD_BYTES + payload.len()
+    };
+
+    let target = build_clean_zfs_pool(&send_recv_pool_spec(32 * 1024 * 1024));
+    let mut devices: Vec<_> = target
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut receiver = open_engine_on_devices(
+        &cx,
+        &devices,
+        default_write_opts(target.pool_guid, target.initial_slot),
+    )
+    .unwrap();
+    let destination = vec![b"data".to_vec(), b"resumed".to_vec()];
+    let mut request = ZfsRecvRequest::new(destination.clone());
+    request.resumable = true;
+    request.checkpoint_bytes = 512;
+    // Start inside a native compound package, then resume through standalone
+    // streams. Neither the package framing nor the already consumed BEGIN
+    // header belongs in the persisted native resume byte count.
+    let initial_stream = native_compound_package(&[], &full);
+    let first_cut = 2 * DMU_REPLAY_RECORD_BYTES + first_data_end(&full);
+    assert!(matches!(
+        receiver.receive_stream(
+            &cx,
+            &request,
+            &mut Cursor::new(&initial_stream[..first_cut])
+        ),
+        ZfsRecvOutcome::Interrupted {
+            cleanup_error: None,
+            ..
+        }
+    ));
+    let initial = receiver
+        .inspect_receive_resume_state(&cx, &destination)
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.object, 4);
+    assert!(initial.offset > 0 && initial.offset < expected.len() as u64);
+    assert_eq!(
+        initial.bytes,
+        (first_data_end(&full) - DMU_REPLAY_RECORD_BYTES) as u64
+    );
+
+    for interruption in 0..2 {
+        // Reopen only durable bytes, so admission must use persisted native
+        // resume metadata rather than a cursor retained by the old engine.
+        let slot = receiver.committed_slot();
+        devices = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        receiver =
+            open_engine_on_devices(&cx, &devices, default_write_opts(target.pool_guid, slot))
+                .unwrap();
+        let state = receiver
+            .inspect_receive_resume_state(&cx, &destination)
+            .unwrap()
+            .unwrap();
+        let mut send_request = ZfsSendRequest::full(source_dataset.clone(), Vec::new());
+        send_request.resume_token = Some(state.token.clone());
+        let mut resumed = Vec::new();
+        send_stream(&cx, &mut source_mos, &send_request, &mut resumed).unwrap();
+        let records = checked_substream_records(&resumed, false);
+        let DrrRecord::Begin(begin) = &records[0].1 else {
+            panic!("missing BEGIN")
+        };
+        assert!(
+            begin
+                .features
+                .contains(ffs_ondisk::zfs::send_stream::DMU_BACKUP_FEATURE_RESUMING)
+        );
+        let envelope = NvList::parse_exact(&records[0].2).unwrap();
+        assert_eq!(envelope.uint64("resume_object"), Some(state.object));
+        assert_eq!(envelope.uint64("resume_offset"), Some(state.offset));
+
+        let media = snapshot_media_bytes(&devices);
+        let writes = devices[0].write_calls();
+        for case in 0..9 {
+            let bad = restamp_substream(&resumed, false, |mut record, mut payload| {
+                if let DrrRecord::Begin(begin) = &mut record {
+                    let mut nvl = NvList::parse_exact(&payload).unwrap();
+                    match case {
+                        0 => payload.clear(),
+                        1 => {
+                            nvl.fields.remove("resume_object");
+                        }
+                        2 => {
+                            nvl.fields.remove("resume_offset");
+                        }
+                        3 => {
+                            nvl.fields.insert(
+                                "resume_object".into(),
+                                Value::String(state.object.to_string()),
+                            );
+                        }
+                        4 => {
+                            nvl.fields.insert(
+                                "resume_offset".into(),
+                                Value::UnsignedArray(vec![state.offset]),
+                            );
+                        }
+                        5 => {
+                            nvl.fields
+                                .insert("resume_object".into(), Value::Unsigned(state.object + 1));
+                        }
+                        6 => {
+                            nvl.fields.insert(
+                                "resume_offset".into(),
+                                Value::Unsigned(state.offset + 512),
+                            );
+                        }
+                        7 => {
+                            nvl.fields.insert(
+                                "resume_object".into(),
+                                Value::Unsigned32(u32::try_from(state.object).unwrap()),
+                            );
+                        }
+                        8 => {
+                            nvl.fields.insert(
+                                "resume_offset".into(),
+                                Value::Unsigned32(u32::try_from(state.offset).unwrap()),
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    if case != 0 {
+                        payload = nvl.encode_xdr().unwrap();
+                    }
+                    begin.payload_len = u32::try_from(payload.len()).unwrap();
+                }
+                Some((record, payload))
+            });
+            assert!(
+                matches!(
+                    receiver.receive_stream(&cx, &request, &mut Cursor::new(&bad)),
+                    ZfsRecvOutcome::NotCommitted(FfsError::Format(_))
+                ),
+                "interruption {interruption}, case {case}"
+            );
+            assert_eq!(devices[0].write_calls(), writes);
+            assert_media_unchanged(&devices, &media);
+            assert_eq!(
+                receiver
+                    .inspect_receive_resume_state(&cx, &destination)
+                    .unwrap(),
+                Some(state.clone())
+            );
+        }
+
+        let cut = first_data_end(&resumed);
+        assert!(matches!(
+            receiver.receive_stream(&cx, &request, &mut Cursor::new(&resumed[..cut])),
+            ZfsRecvOutcome::Interrupted {
+                cleanup_error: None,
+                ..
+            }
+        ));
+        let advanced = receiver
+            .inspect_receive_resume_state(&cx, &destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(advanced.object, state.object);
+        assert!(advanced.offset > state.offset);
+        assert_eq!(
+            advanced.bytes,
+            state.bytes + (cut - DMU_REPLAY_RECORD_BYTES) as u64
+        );
+
+        // An otherwise valid stream for the same GUIDs is stale once its
+        // resume cursor has advanced. Refusal must preserve the newer token.
+        let media = snapshot_media_bytes(&devices);
+        let writes = devices[0].write_calls();
+        assert!(matches!(
+            receiver.receive_stream(&cx, &request, &mut Cursor::new(&resumed)),
+            ZfsRecvOutcome::NotCommitted(FfsError::Format(_))
+        ));
+        assert_eq!(devices[0].write_calls(), writes);
+        assert_media_unchanged(&devices, &media);
+        assert_eq!(
+            receiver
+                .inspect_receive_resume_state(&cx, &destination)
+                .unwrap(),
+            Some(advanced)
+        );
+        let mut mos = receiver.open_read_objects(&cx).unwrap();
+        assert!(mos.zpl(&cx, &destination).is_err());
+    }
+
+    let state = receiver
+        .inspect_receive_resume_state(&cx, &destination)
+        .unwrap()
+        .unwrap();
+    let mut send_request = ZfsSendRequest::full(source_dataset, Vec::new());
+    send_request.resume_token = Some(state.token);
+    let mut remaining = Vec::new();
+    send_stream(&cx, &mut source_mos, &send_request, &mut remaining).unwrap();
+    let (_, token) = receiver
+        .receive_stream(&cx, &request, &mut Cursor::new(&remaining))
+        .into_result()
+        .unwrap();
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let fresh = open_engine_on_devices(
+        &cx,
+        &durable,
+        default_write_opts(target.pool_guid, token.published_slot()),
+    )
+    .unwrap();
+    assert!(
+        fresh
+            .inspect_receive_resume_state(&cx, &destination)
+            .unwrap()
+            .is_none()
+    );
+    let mut mos = fresh.open_read_objects(&cx).unwrap();
+    assert_eq!(
+        mos.zpl(&cx, &destination)
+            .unwrap()
+            .read(&cx, 4, 0, expected.len())
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        mos.zpl_snapshot(&cx, &destination, b"resume")
+            .unwrap()
+            .read(&cx, 4, 0, expected.len())
+            .unwrap(),
+        expected
+    );
+    assert_pool_scrub_and_allocation_clean(
+        &cx,
+        &durable,
+        target.pool_guid,
+        Some(token.published_slot()),
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
 fn compressed_zstd_receive_retains_native_blocks_and_owners_across_resume_and_abort() {
     const ZSTD: &[u8] = b"org.freebsd:zstd_compress";
     let cx = Cx::for_testing();
@@ -4050,6 +4353,12 @@ fn raw_encrypted_send_recv_is_keyless_and_verifies_macs_on_unlock() {
     resume.large_blocks = true;
     let mut resumed_e1 = Vec::new();
     send_stream(&cx, &mut keyless_src_mos, &resume, &mut resumed_e1).unwrap();
+    let resumed_records = checked_substream_records(&resumed_e1, true);
+    let resumed_envelope =
+        ffs_ondisk::zfs::nvlist::NvList::parse_exact(&resumed_records[0].2).unwrap();
+    assert_eq!(resumed_envelope.uint64("resume_object"), Some(state.object));
+    assert_eq!(resumed_envelope.uint64("resume_offset"), Some(state.offset));
+    assert!(resumed_envelope.list("crypt_keydata").is_some());
     assert_eq!(
         raw_stream_keydata(&resumed_e1).meta_dnode,
         keydata_e1.meta_dnode

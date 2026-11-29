@@ -13,6 +13,9 @@ const MAX_BYTE_ARRAY: usize = 65_536;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Boolean(bool),
+    /// Native DATA_TYPE_UINT32 (6), retained separately from UINT64.
+    Unsigned32(u32),
+    /// Native DATA_TYPE_UINT64 (8).
     Unsigned(u64),
     String(String),
     Bytes(Vec<u8>),
@@ -64,8 +67,19 @@ impl NvList {
         let list = cursor.list(0, &mut budget)?;
         Ok((list, cursor.at + 4))
     }
+    /// Read a numeric configuration field accepting either unsigned width.
+    /// Use [`Self::uint64`] when the native protocol requires UINT64 exactly.
     #[must_use]
     pub fn unsigned(&self, name: &str) -> Option<u64> {
+        match self.fields.get(name) {
+            Some(Value::Unsigned32(value)) => Some(u64::from(*value)),
+            Some(Value::Unsigned(value)) => Some(*value),
+            _ => None,
+        }
+    }
+    /// Read a native DATA_TYPE_UINT64 scalar without accepting another width.
+    #[must_use]
+    pub fn uint64(&self, name: &str) -> Option<u64> {
         match self.fields.get(name) {
             Some(Value::Unsigned(value)) => Some(*value),
             _ => None,
@@ -130,6 +144,12 @@ impl NvList {
                     pair.extend_from_slice(&21_u32.to_be_bytes());
                     pair.extend_from_slice(&1_u32.to_be_bytes());
                     pair.extend_from_slice(&0_u32.to_be_bytes());
+                    8_usize
+                }
+                Value::Unsigned32(v) => {
+                    pair.extend_from_slice(&6_u32.to_be_bytes());
+                    pair.extend_from_slice(&1_u32.to_be_bytes());
+                    pair.extend_from_slice(&v.to_be_bytes());
                     8_usize
                 }
                 Value::Unsigned(v) => {
@@ -345,7 +365,7 @@ impl<'a> Cursor<'a> {
                     }
                     Value::Boolean(value == 1)
                 }
-                (6, 1) => Value::Unsigned(u64::from(pair.word()?)),
+                (6, 1) => Value::Unsigned32(pair.word()?),
                 (8, 1) => Value::Unsigned(pair.wide()?),
                 (9, 1) => Value::String(pair.string()?),
                 (10, count) => {
@@ -501,6 +521,34 @@ mod tests {
         let mut bad = raw;
         bad[4] = 1;
         assert!(NvList::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn unsigned_scalar_width_survives_decode_and_reencode() {
+        // Build wire pairs independently of the encoder: UINT32 and UINT64
+        // must remain distinct even when they contain the same numeric value.
+        let raw = packed(&[
+            pair("narrow", 6, 1, &u32::MAX.to_be_bytes()),
+            pair("wide", 8, 1, &u64::from(u32::MAX).to_be_bytes()),
+        ]);
+        let list = NvList::parse_exact(&raw).unwrap();
+        assert_eq!(list.fields["narrow"], Value::Unsigned32(u32::MAX));
+        assert_eq!(list.fields["wide"], Value::Unsigned(u64::from(u32::MAX)));
+        assert_eq!(list.unsigned("narrow"), Some(u64::from(u32::MAX)));
+        assert_eq!(list.unsigned("wide"), Some(u64::from(u32::MAX)));
+        assert_eq!(list.uint64("narrow"), None);
+        assert_eq!(list.uint64("wide"), Some(u64::from(u32::MAX)));
+        assert_eq!(list.uint64("missing"), None);
+
+        let encoded = list.encode_xdr().unwrap();
+        assert_eq!(NvList::parse_exact(&encoded).unwrap(), list);
+        // The first pair has a six-byte name padded to eight bytes. Inspect
+        // the actual kind/count/value words, not just our round-trip parser.
+        assert_eq!(&encoded[32..36], &6_u32.to_be_bytes());
+        assert_eq!(&encoded[36..40], &1_u32.to_be_bytes());
+        assert_eq!(&encoded[40..44], &u32::MAX.to_be_bytes());
+        // Native decoded storage uses an eight-byte-aligned value allocation.
+        assert_eq!(&encoded[16..20], &32_u32.to_be_bytes());
     }
     #[test]
     fn nested_lists_cannot_escape_pair_spans_or_depth_budget() {

@@ -876,6 +876,9 @@ fn extract_compound_metadata(pkg_nvl: &NvList, source: &[u8]) -> Result<Compound
             continue;
         }
         match v {
+            Value::Unsigned32(n) => {
+                out.push((k.clone(), ZfsPropertySetValue::Number(u64::from(*n))));
+            }
             Value::Unsigned(n) => out.push((k.clone(), ZfsPropertySetValue::Number(*n))),
             Value::String(s) => {
                 out.push((k.clone(), ZfsPropertySetValue::Text(s.as_bytes().to_vec())));
@@ -1340,6 +1343,10 @@ impl ZfsTransactionEngine {
         reader: &mut StreamReader<'_, R>,
         attempt: &RefCell<RecvAttempt>,
     ) -> ZfsTxOutcome<ZfsRecvReport> {
+        // Native receive byte accounting starts after the BEGIN header,
+        // which its caller has already consumed. It also excludes earlier
+        // substreams and compound framing carried by this shared reader.
+        let substream_byte_origin = reader.bytes_read;
         // 1. Fail-closed admission of DRR_BEGIN header BEFORE allocating any block!
         let bad_feats = begin.features.unsupported_bits();
         if bad_feats != 0 {
@@ -1410,10 +1417,38 @@ impl ZfsTransactionEngine {
             return ZfsTxOutcome::NotCommitted(parse_err(&e));
         }
 
-        let keydata: Option<StreamCryptoKeydata> = if is_raw && !begin_payload.is_empty() {
-            match NvList::parse_exact(&begin_payload)
-                .and_then(|nvl| StreamCryptoKeydata::from_nvlist(&nvl))
-            {
+        let begin_nvlist = if begin_payload.is_empty() {
+            None
+        } else {
+            match NvList::parse_exact(&begin_payload) {
+                Ok(nvl) => Some(nvl),
+                Err(e) => return ZfsTxOutcome::NotCommitted(parse_err(&e)),
+            }
+        };
+        let resume_cursor = if is_resuming {
+            let Some(object) = begin_nvlist
+                .as_ref()
+                .and_then(|nvl| nvl.uint64("resume_object"))
+            else {
+                return ZfsTxOutcome::NotCommitted(FfsError::Format(
+                    "resuming DRR_BEGIN requires a uint64 resume_object".into(),
+                ));
+            };
+            let Some(offset) = begin_nvlist
+                .as_ref()
+                .and_then(|nvl| nvl.uint64("resume_offset"))
+            else {
+                return ZfsTxOutcome::NotCommitted(FfsError::Format(
+                    "resuming DRR_BEGIN requires a uint64 resume_offset".into(),
+                ));
+            };
+            Some((object, offset))
+        } else {
+            None
+        };
+
+        let keydata: Option<StreamCryptoKeydata> = if is_raw && let Some(nvl) = &begin_nvlist {
+            match StreamCryptoKeydata::from_nvlist(nvl) {
                 Ok(kd) => Some(kd),
                 Err(e) => return ZfsTxOutcome::NotCommitted(parse_err(&e)),
             }
@@ -1448,8 +1483,15 @@ impl ZfsTransactionEngine {
         }
 
         // 2. Stage begin TXG (or validate existing resumable staging dataset).
-        let (stage_meta, mut committed_progress) = if is_resuming {
-            match self.validate_resume_staging(cx, &req.target_dataset, begin, keydata.as_ref()) {
+        let (stage_meta, committed_progress) = if let Some((object, offset)) = resume_cursor {
+            match self.validate_resume_staging(
+                cx,
+                &req.target_dataset,
+                begin,
+                keydata.as_ref(),
+                object,
+                offset,
+            ) {
                 Ok(v) => v,
                 Err(e) => return ZfsTxOutcome::NotCommitted(e),
             }
@@ -1517,6 +1559,14 @@ impl ZfsTransactionEngine {
         let mut substream_object_ranges: BTreeMap<u64, ObjectRangeMeta> = BTreeMap::new();
         let mut pending_bytes = 0_u64;
         let checkpoint_limit = req.checkpoint_bytes.max(512);
+        // Native resume byte progress accumulates across invocations. Keep
+        // this base fixed: adding the previous checkpoint each time would
+        // count bytes from this invocation more than once.
+        let resume_bytes = if is_resuming {
+            committed_progress.bytes
+        } else {
+            0
+        };
 
         let mut last_obj = committed_progress.object;
         let mut last_offset = committed_progress.offset;
@@ -2007,10 +2057,17 @@ impl ZfsTransactionEngine {
             if (!pending_ops.is_empty() && pending_bytes >= checkpoint_limit)
                 || (saw_end && (!pending_ops.is_empty() || is_raw))
             {
+                let Some(bytes) = reader
+                    .bytes_read
+                    .checked_sub(substream_byte_origin)
+                    .and_then(|current| resume_bytes.checked_add(current))
+                else {
+                    return cleanup_on_abort(self, corrupt("receive resume byte count overflow"));
+                };
                 let next_prog = ChunkProgress {
                     object: last_obj,
                     offset: last_offset,
-                    bytes: reader.bytes_read,
+                    bytes,
                 };
                 match self.commit_recv_chunk_txg(
                     cx,
@@ -2023,7 +2080,6 @@ impl ZfsTransactionEngine {
                 ) {
                     ZfsTxOutcome::Committed { token, .. } => {
                         attempt.borrow_mut().record(token, ZfsRecvStage::Checkpoint);
-                        committed_progress = next_prog;
                         pending_ops.clear();
                         pending_bytes = 0;
                         checkpoint_txgs += 1;
@@ -2051,7 +2107,6 @@ impl ZfsTransactionEngine {
         }
 
         // 4. Atomic final promotion (`stage_recv_end`)!
-        let _ = committed_progress;
         match self.commit_recv_end_txg(cx, req, &stage_meta, begin, &snap_name, compound_props) {
             ZfsTxOutcome::Committed {
                 value: snap_guid,
@@ -2097,6 +2152,8 @@ impl ZfsTransactionEngine {
         target_dataset: &[Vec<u8>],
         begin: &DrrBegin,
         keydata: Option<&StreamCryptoKeydata>,
+        resume_object: u64,
+        resume_offset: u64,
     ) -> Result<(StagedSubstreamMeta, ChunkProgress)> {
         let mut mos = self.open_read_objects(cx)?;
         let Some(staging) = mos.find_recv_staging_dataset(cx, target_dataset)? else {
@@ -2105,6 +2162,11 @@ impl ZfsTransactionEngine {
             ));
         };
         let state = build_resume_state_from_staging(&staging)?;
+        if state.object != resume_object || state.offset != resume_offset {
+            return Err(FfsError::Format(
+                "resuming stream cursor disagrees with persisted receive state".into(),
+            ));
+        }
         if state.toguid != begin.toguid {
             return Err(FfsError::Format(
                 "resuming stream toguid disagrees with persisted receive state".into(),

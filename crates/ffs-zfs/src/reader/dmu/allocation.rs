@@ -528,7 +528,7 @@ impl Objects {
             if child
                 .fields
                 .get("nonallocating")
-                .is_some_and(|value| !matches!(value, Value::Unsigned(0)))
+                .is_some_and(|value| !matches!(value, Value::Unsigned(0) | Value::Unsigned32(0)))
             {
                 return Err(unsupported(
                     "nonallocating vdev state needs separate accounting",

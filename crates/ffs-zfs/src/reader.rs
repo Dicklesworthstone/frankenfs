@@ -198,7 +198,7 @@ fn admit_vdev_state_with_mode(tree: &NvList, allow_advanced: bool) -> Result<()>
     ];
     for name in strictly_refused {
         if let Some(value) = tree.fields.get(name)
-            && !matches!(value, Value::Unsigned(0))
+            && !matches!(value, Value::Unsigned(0) | Value::Unsigned32(0))
         {
             return Err(unsupported(format!(
                 "ZFS vdev state {name} is not admitted"
@@ -215,7 +215,7 @@ fn admit_vdev_state_with_mode(tree: &NvList, allow_advanced: bool) -> Result<()>
             "resilver_defer",
         ] {
             if let Some(value) = tree.fields.get(name)
-                && !matches!(value, Value::Unsigned(0))
+                && !matches!(value, Value::Unsigned(0) | Value::Unsigned32(0))
             {
                 return Err(unsupported(format!(
                     "ZFS vdev state {name} is not admitted"

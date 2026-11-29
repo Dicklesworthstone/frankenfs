@@ -1229,6 +1229,11 @@ impl FsOps for NtfsFs {
         new_name: &OsStr,
         flags: u32,
     ) -> Result<()> {
+        if flags == libc::RENAME_EXCHANGE {
+            let op = self.operation(cx, true)?;
+            self.exchange_locked(cx, parent, name, new_parent, new_name)?;
+            return op.complete(());
+        }
         if flags != 0 && flags != libc::RENAME_NOREPLACE {
             return Err(FfsError::Io(std::io::Error::from_raw_os_error(
                 libc::EINVAL,
