@@ -48928,10 +48928,11 @@ impl OpenFs {
     /// COW-shared — that is a space optimization, not a correctness gap.)
     fn btrfs_create_snapshot(
         &self,
-        _cx: &Cx,
+        cx: &Cx,
         parent: InodeNumber,
         name: &[u8],
     ) -> ffs_error::Result<u64> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         self.require_btrfs_rw_allowed("create_snapshot")?;
         let alloc_mutex = self.require_btrfs_alloc_state()?;
         let parent_oid = self.btrfs_canonical_inode(parent)?;
@@ -48939,10 +48940,17 @@ impl OpenFs {
 
         Self::validate_single_path_component(name)?;
 
+        let _namespace = self.begin_namespace_mutation();
+        clear_readdir_snapshot(&self.readdir_snapshot);
         let mut alloc = alloc_mutex.write();
-        if Self::btrfs_lookup_dir_entry(&alloc, parent_oid, name).is_ok() {
-            return Err(FfsError::Exists);
+        let parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        if parent_inode.flags & BTRFS_INODE_IMMUTABLE != 0 {
+            return Err(FfsError::RequestRejected {
+                errno: libc::EPERM,
+                detail: "immutable directory cannot contain a new snapshot".into(),
+            });
         }
+        Self::btrfs_create_dir_entry_check(&alloc, parent_oid, name)?;
         let snapshot_id = Self::btrfs_next_unused_root_id(&alloc)?;
 
         // Source is the mounted subvolume. Its uuid (ROOT_ITEM bytes offset
@@ -48986,6 +48994,7 @@ impl OpenFs {
             .map_err(|e| btrfs_mutation_to_ffs(&e))?
             .with_node_byte_budget((alloc.nodesize as usize).saturating_sub(101));
         for (key, data) in &source_items {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
             snap_tree
                 .insert(*key, data)
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
@@ -48998,44 +49007,59 @@ impl OpenFs {
         // refs N -> N+1 with no key collision. Inline extents store their bytes
         // in the item itself (copied verbatim) and own no shared extent; holes
         // (disk_bytenr == 0) reference nothing.
-        for (key, data) in &source_items {
-            if key.item_type != BTRFS_ITEM_EXTENT_DATA {
-                continue;
-            }
-            if let BtrfsExtentData::Regular {
-                disk_bytenr,
-                disk_num_bytes,
-                extent_offset,
-                ..
-            } = parse_extent_data(data).map_err(|e| parse_to_ffs_error(&e))?
-            {
-                if disk_bytenr == 0 {
+        // Registration rolls back its ROOT/FS-tree changes, but the shared
+        // extent references belong to the allocator. Retain its pre-request
+        // state until both the references and the new root are published, so a
+        // later parse error, cancellation or failed directory insertion cannot
+        // leave a back-reference to a snapshot that does not exist.
+        let extent_snapshot = alloc.extent_alloc.snapshot();
+        let result = (|| {
+            for (key, data) in &source_items {
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+                if key.item_type != BTRFS_ITEM_EXTENT_DATA {
                     continue;
                 }
-                let ref_offset = key.offset.wrapping_sub(extent_offset);
-                alloc
-                    .extent_alloc
-                    .add_data_extent_ref(
-                        disk_bytenr,
-                        disk_num_bytes,
-                        snapshot_id,
-                        key.objectid,
-                        ref_offset,
-                    )
-                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                if let BtrfsExtentData::Regular {
+                    disk_bytenr,
+                    disk_num_bytes,
+                    extent_offset,
+                    ..
+                } = parse_extent_data(data).map_err(|e| parse_to_ffs_error(&e))?
+                {
+                    if disk_bytenr == 0 {
+                        continue;
+                    }
+                    let ref_offset = key.offset.wrapping_sub(extent_offset);
+                    alloc
+                        .extent_alloc
+                        .add_data_extent_ref(
+                            disk_bytenr,
+                            disk_num_bytes,
+                            snapshot_id,
+                            key.objectid,
+                            ref_offset,
+                        )
+                        .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                }
             }
-        }
 
-        self.btrfs_register_subvolume_in_root(
-            &mut alloc,
-            parent_oid,
-            name,
-            snapshot_id,
-            snap_tree,
-            source_uuid,
-            secs,
-            nanos,
-        )?;
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            self.btrfs_register_subvolume_in_root(
+                &mut alloc,
+                parent_oid,
+                name,
+                snapshot_id,
+                snap_tree,
+                source_uuid,
+                secs,
+                nanos,
+            )
+        })();
+        if let Err(error) = result {
+            alloc.extent_alloc.restore(extent_snapshot);
+            return Err(error);
+        }
+        alloc.extent_alloc.release_snapshot(extent_snapshot);
         alloc.next_objectid = snapshot_id + 1;
         drop(alloc);
 
@@ -129052,6 +129076,263 @@ pub(crate) mod scrub;\n";
         assert!(
             ok,
             "btrfs check must accept a FrankenFS-created snapshot:\n{output}"
+        );
+    }
+
+    #[test]
+    fn btrfs_snapshot_refcount_rollback_and_retry() {
+        for failure in ["registration", "extent_parse", "extent_ref"] {
+            let Some((fs, dev, _tmp, image)) = open_writable_btrfs_mkfs(128) else {
+                oracle_unavailable("btrfs image formatter");
+                return;
+            };
+            let cx = Cx::for_testing();
+            let parent = InodeNumber(1);
+            let canonical = fs.btrfs_canonical_inode(parent).unwrap();
+            let first = fs
+                .create(&cx, parent, OsStr::new("first"), 0o644, 0, 0)
+                .unwrap();
+            let second = fs
+                .create(&cx, parent, OsStr::new("second"), 0o644, 0, 0)
+                .unwrap();
+            fs.write(&cx, first.ino, 0, &[0x31; 16_384]).unwrap();
+            fs.write(&cx, second.ino, 0, &[0x62; 16_384]).unwrap();
+
+            let low = BtrfsKey {
+                objectid: 0,
+                item_type: 0,
+                offset: 0,
+            };
+            let high = BtrfsKey {
+                objectid: u64::MAX,
+                item_type: u8::MAX,
+                offset: u64::MAX,
+            };
+            let snapshot = |alloc: &BtrfsAllocState| {
+                (
+                    alloc.root_tree.range(&low, &high).unwrap(),
+                    alloc.fs_tree.range(&low, &high).unwrap(),
+                    alloc.extent_alloc.extent_tree().range(&low, &high).unwrap(),
+                    alloc.next_objectid,
+                    alloc.dir_index_counters.clone(),
+                    alloc.btrfs_logged_dir_keys.clone(),
+                    alloc.extra_subvol_trees.len(),
+                )
+            };
+            let second_key = BtrfsKey {
+                objectid: second.ino.0,
+                item_type: BTRFS_ITEM_EXTENT_DATA,
+                offset: 0,
+            };
+            let (before, next_index, second_data, extent_key, extent_data) = {
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                let next_index = alloc.dir_index_counters[&canonical];
+                let second_data = alloc.fs_tree.get(&second_key).unwrap();
+                let BtrfsExtentData::Regular {
+                    disk_bytenr,
+                    disk_num_bytes,
+                    ..
+                } = parse_extent_data(&second_data).unwrap()
+                else {
+                    panic!("non-inline source extent is required");
+                };
+                let extent_key = BtrfsKey {
+                    objectid: disk_bytenr,
+                    item_type: ffs_btrfs::BTRFS_ITEM_EXTENT_ITEM,
+                    offset: disk_num_bytes,
+                };
+                let extent_data = alloc.extent_alloc.extent_tree().get(&extent_key).unwrap();
+                match failure {
+                    "registration" => {
+                        // Fail after both shared references and the new root
+                        // have been staged, when DIR_INDEX hits an existing key.
+                        alloc.dir_index_counters.insert(canonical, next_index - 1);
+                    }
+                    "extent_parse" => {
+                        // The first file's reference has already been added
+                        // when the next source extent fails to parse.
+                        alloc.fs_tree.update(&second_key, &[0]).unwrap();
+                    }
+                    "extent_ref" => {
+                        // A later reference overflow must undo earlier valid
+                        // additions and retain the exact caller-owned state.
+                        let mut overflow = extent_data.clone();
+                        overflow[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+                        alloc
+                            .extent_alloc
+                            .extent_tree_mut()
+                            .update(&extent_key, &overflow)
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                (
+                    snapshot(&alloc),
+                    next_index,
+                    second_data,
+                    extent_key,
+                    extent_data,
+                )
+            };
+
+            let error = fs
+                .create_snapshot(&cx, parent, b"retry-snapshot")
+                .expect_err(failure);
+            if failure == "registration" {
+                assert_eq!(error.to_errno(), libc::EEXIST);
+            }
+            {
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                assert_eq!(
+                    snapshot(&alloc),
+                    before,
+                    "{failure}: failed snapshot leaked state"
+                );
+                alloc.dir_index_counters.insert(canonical, next_index);
+                alloc.fs_tree.update(&second_key, &second_data).unwrap();
+                alloc
+                    .extent_alloc
+                    .extent_tree_mut()
+                    .update(&extent_key, &extent_data)
+                    .unwrap();
+            }
+
+            let before_listing = fs.readdir(&cx, parent, 0).unwrap();
+            assert!(
+                !before_listing
+                    .iter()
+                    .any(|entry| entry.name == b"retry-snapshot")
+            );
+            let id = fs
+                .create_snapshot(&cx, parent, b"retry-snapshot")
+                .expect("retry after restoring the failed precondition");
+            assert_eq!(
+                id, before.3,
+                "failure must not consume the snapshot root id"
+            );
+            assert!(
+                fs.readdir(&cx, parent, 0)
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.name == b"retry-snapshot"),
+                "successful snapshot must invalidate a cached directory listing"
+            );
+            fs.write(&cx, first.ino, 0, &[0xA7; 16_384]).unwrap();
+            fs.btrfs_full_transaction_commit(&cx, "snapshot-rollback-retry")
+                .unwrap();
+            let committed = dev.snapshot_bytes();
+            let reopened = OpenFs::from_device(
+                &cx,
+                Box::new(TestDevice::from_vec(committed.clone())),
+                &OpenOptions {
+                    btrfs_mount_selection: BtrfsMountSelection::Snapshot("retry-snapshot".into()),
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+            for (name, byte) in [("first", 0x31), ("second", 0x62)] {
+                let attr = reopened
+                    .lookup(&cx, InodeNumber(1), OsStr::new(name))
+                    .unwrap();
+                assert_eq!(
+                    reopened.read(&cx, attr.ino, 0, 16_384).unwrap(),
+                    vec![byte; 16_384]
+                );
+            }
+            assert_eq!(
+                fs.read(&cx, first.ino, 0, 16_384).unwrap(),
+                vec![0xA7; 16_384]
+            );
+            std::fs::write(&image, committed).unwrap();
+            let Some((ok, output)) = run_btrfs_check(&image) else {
+                oracle_unavailable("btrfs checker");
+                return;
+            };
+            assert!(
+                ok,
+                "{failure}: retried snapshot must remain checker-clean: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn btrfs_snapshot_rejects_invalid_parents_and_cancellation() {
+        let Some((fs, _dev, _tmp, _image)) = open_writable_btrfs_mkfs(128) else {
+            oracle_unavailable("btrfs image formatter");
+            return;
+        };
+        let cx = Cx::for_testing();
+        let root = InodeNumber(1);
+        let file = fs
+            .create(&cx, root, OsStr::new("source"), 0o644, 0, 0)
+            .unwrap();
+        fs.write(&cx, file.ino, 0, &[0x42; 16_384]).unwrap();
+        let locked = fs
+            .mkdir(&cx, root, OsStr::new("locked"), 0o755, 0, 0)
+            .unwrap();
+        FsOps::set_inode_flags(
+            &fs,
+            &cx,
+            &mut RequestScope::empty(),
+            locked.ino,
+            ffs_types::EXT4_IMMUTABLE_FL,
+        )
+        .unwrap();
+        let low = BtrfsKey {
+            objectid: 0,
+            item_type: 0,
+            offset: 0,
+        };
+        let high = BtrfsKey {
+            objectid: u64::MAX,
+            item_type: u8::MAX,
+            offset: u64::MAX,
+        };
+        let snapshot = |alloc: &BtrfsAllocState| {
+            (
+                alloc.root_tree.range(&low, &high).unwrap(),
+                alloc.fs_tree.range(&low, &high).unwrap(),
+                alloc.extent_alloc.extent_tree().range(&low, &high).unwrap(),
+                alloc.next_objectid,
+                alloc.dir_index_counters.clone(),
+                alloc.btrfs_logged_dir_keys.clone(),
+                alloc.extra_subvol_trees.len(),
+            )
+        };
+        let before = snapshot(&fs.require_btrfs_alloc_state().unwrap().read());
+        for (parent, expected) in [
+            (InodeNumber(10_000_000), libc::ENOENT),
+            (file.ino, libc::ENOTDIR),
+            (locked.ino, libc::EPERM),
+        ] {
+            assert_eq!(
+                fs.create_snapshot(&cx, parent, b"invalid")
+                    .unwrap_err()
+                    .to_errno(),
+                expected
+            );
+            assert_eq!(
+                snapshot(&fs.require_btrfs_alloc_state().unwrap().read()),
+                before
+            );
+        }
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        assert!(matches!(
+            fs.create_snapshot(&cancelled, root, b"cancelled"),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(
+            snapshot(&fs.require_btrfs_alloc_state().unwrap().read()),
+            before
+        );
+        assert!(matches!(
+            fs.create_snapshot(&cx, root, b"source"),
+            Err(FfsError::Exists)
+        ));
+        assert_eq!(
+            snapshot(&fs.require_btrfs_alloc_state().unwrap().read()),
+            before
         );
     }
 
