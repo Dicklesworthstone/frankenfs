@@ -2469,12 +2469,19 @@ pub trait FsOps: Send + Sync {
 
     /// Create a snapshot for `BTRFS_IOC_SNAP_CREATE_V2`.
     ///
-    /// Takes raw vol_args_v2 struct bytes containing source fd, flags, and name.
+    /// The transport resolves the caller's source fd on this filesystem and
+    /// authorizes write/search access to `parent`. The backend verifies that
+    /// `source` is a supported subvolume root owned by `uid` (or uid 0).
+    /// Raw vol_args_v2 bytes supply flags and the destination name; the backend
+    /// must never resolve their fd in the daemon's own descriptor table.
     /// Non-btrfs backends must return `FfsError::UnsupportedFeature`.
     fn btrfs_snap_create(
         &self,
         _cx: &Cx,
         _scope: &mut RequestScope,
+        _parent: InodeNumber,
+        _source: InodeNumber,
+        _uid: u32,
         _vol_args: &[u8],
     ) -> ffs_error::Result<()> {
         Err(FfsError::UnsupportedFeature(
@@ -3984,9 +3991,13 @@ impl<T: FsOps + ?Sized> FsOps for Arc<T> {
         &self,
         cx: &Cx,
         scope: &mut RequestScope,
+        parent: InodeNumber,
+        source: InodeNumber,
+        uid: u32,
         vol_args: &[u8],
     ) -> ffs_error::Result<()> {
-        self.as_ref().btrfs_snap_create(cx, scope, vol_args)
+        self.as_ref()
+            .btrfs_snap_create(cx, scope, parent, source, uid, vol_args)
     }
 
     fn btrfs_snap_destroy(
@@ -5269,9 +5280,12 @@ macro_rules! delegate_fs_ops {
             &$self,
             cx: &$crate::vfs::__delegate_support::Cx,
             scope: &mut $crate::vfs::__delegate_support::RequestScope,
+            parent: $crate::vfs::__delegate_support::InodeNumber,
+            source: $crate::vfs::__delegate_support::InodeNumber,
+            uid: u32,
             vol_args: &[u8],
         ) -> $crate::vfs::__delegate_support::Result<()> {
-            ($target).btrfs_snap_create(cx, scope, vol_args)
+            ($target).btrfs_snap_create(cx, scope, parent, source, uid, vol_args)
         }
 
         fn btrfs_snap_destroy(
@@ -7256,6 +7270,9 @@ mod fs_ops_wrapper_completeness_pins {
             &self,
             _cx: &Cx,
             _scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _source: InodeNumber,
+            _uid: u32,
             _vol_args: &[u8],
         ) -> ffs_error::Result<()> {
             self.record("btrfs_snap_create");
@@ -7922,7 +7939,7 @@ mod fs_ops_wrapper_completeness_pins {
         let _ = ops.btrfs_scrub_cancel(&cx, &mut s);
         let _ = ops.btrfs_scrub_progress(&cx, &mut s, 1);
         let _ = ops.btrfs_defrag_range(&cx, &mut s, 0, 0, 4096);
-        let _ = ops.btrfs_snap_create(&cx, &mut s, &[0; 4096]);
+        let _ = ops.btrfs_snap_create(&cx, &mut s, InodeNumber(1), InodeNumber(1), 0, &[0; 4096]);
         let _ = ops.btrfs_snap_destroy(&cx, &mut s, &[0; 4096]);
         let _ = ops.btrfs_encoded_write(&cx, &mut s, 256, &[0; 64]);
         let _ = ops.btrfs_defrag(&cx, &mut s, 256);

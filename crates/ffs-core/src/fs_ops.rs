@@ -3274,27 +3274,87 @@ impl FsOps for OpenFs {
 
     fn btrfs_snap_create(
         &self,
-        _cx: &Cx,
-        _scope: &mut RequestScope,
-        _vol_args: &[u8],
+        cx: &Cx,
+        scope: &mut RequestScope,
+        parent: InodeNumber,
+        source: InodeNumber,
+        uid: u32,
+        vol_args: &[u8],
     ) -> ffs_error::Result<()> {
-        match &self.flavor {
-            FsFlavor::Ext4(_) => Err(FfsError::UnsupportedFeature(
+        if !self.is_btrfs() {
+            return Err(FfsError::UnsupportedFeature(
                 "BTRFS_IOC_SNAP_CREATE_V2 is not supported on ext4 filesystems".to_owned(),
-            )),
-            FsFlavor::Btrfs(_) => {
-                // bd-tmwe8: OpenFs::create_snapshot exists but is not wired to
-                // this ioctl yet; EROFS only when the mount is read-only.
-                if self.is_writable() {
-                    Err(FfsError::UnsupportedFeature(
-                        "BTRFS_IOC_SNAP_CREATE_V2 is not implemented on FrankenFS btrfs mounts"
-                            .to_owned(),
-                    ))
-                } else {
-                    Err(FfsError::ReadOnly)
-                }
-            }
+            ));
         }
+        self.require_btrfs_rw_allowed("snap_create_v2")?;
+
+        // Parse only the fixed UAPI buffer. The transport has already resolved
+        // its signed source fd in the caller's process, never in the daemon.
+        // The qgroup union contains a caller pointer and is never dereferenced.
+        const ARGS_SIZE: usize = 4096;
+        const NAME_OFFSET: usize = 56;
+        const SUBVOL_QGROUP_INHERIT: u64 = 1 << 2;
+        let invalid = |detail: &str| FfsError::RequestRejected {
+            errno: libc::EINVAL,
+            detail: detail.to_owned(),
+        };
+        let args = vol_args
+            .get(..ARGS_SIZE)
+            .ok_or_else(|| invalid("short BTRFS_IOC_SNAP_CREATE_V2 request"))?;
+        let flags = u64::from_ne_bytes(args[16..24].try_into().expect("checked ioctl size"));
+        if flags & !(BTRFS_SUBVOL_RDONLY | SUBVOL_QGROUP_INHERIT) != 0 {
+            return Err(invalid("unknown BTRFS_IOC_SNAP_CREATE_V2 flags"));
+        }
+        if flags & SUBVOL_QGROUP_INHERIT != 0 {
+            return Err(FfsError::UnsupportedFeature(
+                "snapshot qgroup inheritance is not supported".into(),
+            ));
+        }
+        let name_bytes = &args[NAME_OFFSET..];
+        let name_end = name_bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or_else(|| invalid("snapshot name is not NUL terminated"))?;
+        let name = &name_bytes[..name_end];
+        Self::validate_single_path_component(name)?;
+
+        let _mutation = self.mutation_gate_guard_with_pressure(cx);
+        let _view = self.btrfs_semantic_view_guard()?;
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        let root_dirid = self
+            .btrfs_context()
+            .expect("checked btrfs flavor")
+            .subvol_root_dirid;
+        if source != InodeNumber(1) && source != InodeNumber(root_dirid) {
+            // The native snapshot engine copies the mounted fs-tree. Refuse
+            // ordinary directories and nested subvolume roots rather than
+            // silently taking a snapshot of a different source tree.
+            return Err(invalid(
+                "snapshot source must be the mounted subvolume root",
+            ));
+        }
+        let source_attr = FsOps::getattr(self, cx, scope, source)?;
+        if uid != 0 && uid != source_attr.uid {
+            return Err(FfsError::RequestRejected {
+                errno: libc::EPERM,
+                detail: "snapshot creation requires ownership of the source subvolume".into(),
+            });
+        }
+        self.reject_dir_entry_change(cx, scope, parent, false)?;
+        // Snapshot roots retain the source's metadata and ACLs; the parent's
+        // default ACL does not apply. Its access ACL still needs a permission
+        // evaluator before the transport's mode-bit authorization is sufficient.
+        if FsOps::getxattr(self, cx, parent, super::POSIX_ACL_ACCESS_XATTR)?.is_some() {
+            return Err(FfsError::UnsupportedFeature(
+                "snapshot creation beneath an access-ACL directory is not supported".into(),
+            ));
+        }
+        self.btrfs_create_snapshot(cx, parent, name, flags & BTRFS_SUBVOL_RDONLY != 0)?;
+        // Publish the copied tree and its extent references before success.
+        // Nested lookup opens committed roots; a staged bytenr=0 placeholder
+        // must never be exposed as an acknowledged snapshot.
+        self.btrfs_full_transaction_commit(cx, "snap-create-v2")?;
+        Ok(())
     }
 
     fn btrfs_snap_destroy(
