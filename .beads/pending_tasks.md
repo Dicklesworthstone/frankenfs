@@ -15,12 +15,22 @@ NTFS lifetime gaps; broad `bd-jdned` / `bd-3nf06` acceptance remains open.
   reference cleanup through removed ancestors.
 - [x] Add six directory lifetime/recovery regression groups, including both
   NTFS versions, malformed later candidates, native barriers and sync failures.
-- [ ] Execute the native directory regressions and finish workspace qualification.
+- [x] Recover the complete NTFS increment after the execution environment went
+  unavailable; verify uploaded blobs and preserve all existing tests. Publish
+  directly to main as `cb236934dd75de563e5e861a09ef7ce1dc4f1578` through GitHub.
+- [x] Implement native SA-to-directory xattr fallback through 64 KiB, bidirectional
+  migration, protected private retirement and inherited project quota accounting.
+- [x] Add eight SA fallback regression groups and twelve publication cuts; cover
+  immediate private-parent project differences and zero/disabled inheritance.
+- [x] Independently review native limits, ownership/flags, project accounting and
+  recovered file integrity against the pinned GitHub base.
+- [ ] Execute the native NTFS/ZFS regressions and finish workspace qualification.
   Restored pinned nightly and locked dependencies; both workspace check and
   strict Clippy were killed by SIGKILL inside unchanged `asupersync 0.7.0` under
   single-job/thread limits. No owning NTFS or ZFS test binary ran locally. The
-  execution environment subsequently became unavailable; recover changes from
-  the pinned GitHub base and retained manual patches before direct publication.
+  execution environment subsequently became unavailable; post-recovery runtime,
+  formatting and UBS execution remain pending. Direct commits record the gate
+  exception and do not close mounted/native interchange acceptance.
 
 ## Current execution — 2026-11-28, native ZFS replication and legacy xattrs
 

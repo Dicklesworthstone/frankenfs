@@ -858,9 +858,19 @@ and quota accounting publish in one TXG; snapshots retain their previous values.
 Replacement preserves existing private ownership and ACLs and removes stale
 compatibility aliases. New private objects use the owning object's UID/GID;
 caller-specific private-value ownership is outside the current API. Creating a
-private directory that requires native ACL inheritance remains refused. SA xattrs
-retain their existing layout and size admission. The new legacy regression suite
-is authored; runtime and native interchange qualification remain pending.
+private directory that requires native ACL inheritance remains refused.
+
+SA-formatted ZPL v5 owners also accept values through 64 KiB. Values up to the
+native 32 KiB entry limit use SA storage while the packed attribute list fits its
+native length field; larger values and aggregate overflow use private directory
+storage. Replacement can migrate in either direction, removing obsolete aliases
+and publishing the owner pointer, spill changes, allocation and quota deltas in
+one TXG. Existing private objects retain their actual owners and protected flags.
+New private objects inherit the immediate parent's native project policy and are
+charged to that project, including its object quota. Unsupported complete SA
+layouts still refuse; malformed metadata is never treated as a capacity fallback.
+The legacy and SA fallback regression suites are authored; runtime and native
+interchange qualification remain pending.
 
 Open and create requests retain backend handles. Final unlink or replacement of
 an admitted open regular file removes its name while preserving reads, writes

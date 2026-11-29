@@ -1703,17 +1703,41 @@ fn build_zpl_objectset(
                     Some(XattrOwnershipFault::DirectorySize) => directory_meta.size += 1,
                     _ => {}
                 }
-                let mut directory_bonus = directory_meta.encode_legacy(None, order).unwrap();
+                directory_meta.flags = spec
+                    .zpl_flags
+                    .get(&13)
+                    .copied()
+                    .unwrap_or(directory_meta.flags)
+                    | if spec.directory_projects.contains_key(&13) {
+                        0x0000_8000_0000_0000
+                    } else {
+                        0
+                    };
+                let (directory_bonus_type, mut directory_bonus, directory_spill) =
+                    if spec.directory_projects.contains_key(&13) {
+                        encode_directory_bonus_for_fixture(
+                            &directory_meta,
+                            spec,
+                            13,
+                            sa_reg.as_ref(),
+                            arena,
+                            birth,
+                            order,
+                        )
+                    } else {
+                        (17, directory_meta.encode_legacy(None, order).unwrap(), None)
+                    };
                 if fault == Some(XattrOwnershipFault::DirectoryNested) {
+                    assert_eq!(directory_bonus_type, 17);
                     directory_bonus[104..112].copy_from_slice(&order.encode(14));
                 }
                 let directory_node = make_dnode(
                     20,
                     entries.len(),
                     vec![directory_bp],
-                    17,
+                    directory_bonus_type,
                     directory_bonus,
-                    None,
+                    directory_spill,
                     acct_flags,
                     order,
                 );

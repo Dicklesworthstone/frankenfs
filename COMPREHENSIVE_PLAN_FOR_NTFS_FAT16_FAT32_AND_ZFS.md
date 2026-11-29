@@ -730,15 +730,20 @@ for objects in touched dnode blocks refuses mutation before backing writes.
 Dataset quotas, quota administration, native interchange and broader lifecycle
 qualification remain separate work; this does not close the writer milestone.
 
-User xattr replacement and removal on SA-formatted ZPL v5 objects also handle
-existing private directory values. The transaction recognizes native prefixed
-names and the reader's admitted compatibility aliases, migrates replacement
-values into SA storage, and retires obsolete private values together with the
-owner update. Private ownership, quota deltas and snapshot/deadlist retention
-use the same checked paths as object reclamation; unrelated xattrs remain
-attached. Create/replace-only semantics are checked across both stores before
-publication. This increment does not add generic legacy-ZPL xattr creation or
-qualify native OpenZFS interchange.
+User xattr creation, replacement and removal support both legacy znodes and
+SA-formatted ZPL v5 owners through the full 64 KiB value boundary. SA values use
+the native 32 KiB per-entry limit and the packed list's u16 length admission;
+values that do not fit use native private directory/value objects. Replacement
+migrates in either direction while retiring obsolete canonical or compatibility
+aliases in the same TXG. The owner pointer, spill, allocations, quota deltas and
+snapshot/deadlist retention publish together; unrelated values remain attached.
+Create/replace-only semantics are checked across both stores before staging.
+Existing private objects preserve actual ownership and native protection flags;
+new objects inherit the immediate parent's project policy and charge that
+project's quota. New private directories needing native ACL inheritance and
+unsupported complete SA layouts remain refused. The regressions are authored;
+this increment does not qualify native OpenZFS interchange or close the writer
+milestone.
 
 Native mutation now checks the actual payload order of every committed DNODE
 leaf being replaced, in both ordinary COW and final fixed-DVA MOS replay. An

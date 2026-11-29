@@ -4297,3 +4297,42 @@ compilation disabled. No NTFS test binary ran locally. The execution environment
 subsequently became unavailable; the complete changes were recovered from the
 pinned GitHub base and retained manual patches. Broader `bd-3nf06` native
 interchange and lifecycle acceptance remains open.
+
+## ZFS full-size SA xattr storage fallback (2026-11-29)
+
+SA-formatted owners now share the native private-directory writer with legacy
+znodes. An explicit preflight checks the native 32,768-byte entry threshold and
+prospective XDR list length; valid values through 65,536 bytes and aggregate SA
+overflow use private storage. The owner remains SA-formatted. Replacement can
+move between SA and private storage without exposing stale compatibility aliases;
+create/replace-only admission spans both stores. Owner metadata, private values,
+spill changes, allocation, quota usage and snapshot deadlists publish in one TXG.
+
+Private value identities, actual owner IDs, generations and ACLs survive an
+in-place overwrite. User-requested retirement respects native directory/value
+flags, including NOUNLINK, while mandatory capability-clearing behavior retains
+its existing policy. New private objects inherit project metadata from their
+immediate native parent. Inherited nodes use SA encoding with native quota-reader
+field order and charge the same project persisted on disk. Existing private
+directories keep their own inheritance policy even when it differs from the
+owning file; complete active project accounting is required before inheritance.
+
+Eight added regression groups cover 32,768/32,769/65,536/65,537-byte values,
+the exact 65,532/65,536-byte packed-list boundary, both migration directions,
+actual private ownership, alias cleanup, protected flags, zero-write quota and
+inheritance refusals, nonzero and zero inherited projects, cold reopen, snapshots,
+final reclamation and twelve modeled publication cuts. The existing malformed
+private-graph controls now exercise both SA and large-value fallback. Run the
+owning corpus with
+`cargo test --locked -p ffs-zfs --test persistence_prefix sa_xattr_fallback -- --nocapture --test-threads=1`.
+
+Independent source review checked native OpenZFS 2.4.0 limits, project inheritance,
+quota accounting and retirement flags. Recovered blobs were fetched back and
+compared exactly; the original test corpus is preserved except its intended
+small/large refusal expansion. These are authored regressions, not executed
+runtime evidence. Local workspace check and strict Clippy were killed inside
+unchanged `asupersync 0.7.0`; the execution environment then became unavailable,
+preventing post-recovery compilation, formatting and UBS. CI remains required.
+New private directories requiring native ACL inheritance and complete SA layouts
+outside the encoder's capacity still refuse. Native interchange, mounted
+qualification and broader `bd-jdned` acceptance remain open.

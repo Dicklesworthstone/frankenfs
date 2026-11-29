@@ -48,6 +48,9 @@ const MAX_PATH_DEPTH: usize = 256;
 // One 512-byte dnode, minus its 64-byte header, one 128-byte data pointer,
 // and the 264-byte legacy znode. Longer targets use ordinary file data.
 const MAX_INLINE_SYMLINK_BYTES: usize = 56;
+// OpenZFS zfs-2.4.0 zfs_sa.h / zpl_xattr_set_sa: larger values use
+// private value objects even when their owner has an SA bonus.
+const MAX_SA_XATTR_ENTRY_BYTES: usize = 32 * 1024;
 const DMU_OT_UNLINKED_SET: u8 = 22;
 #[allow(dead_code)]
 const DMU_OT_ACL: u8 = 33;
@@ -1080,6 +1083,7 @@ fn file_capability_xattr_update(
         source.directory,
         source.inline.len(),
         &[b"security.capability"],
+        false,
         timestamp,
         alloc,
         acct_flags,
@@ -1100,7 +1104,8 @@ fn file_capability_xattr_update(
 /// Retire every selected native name, including compatibility aliases, in the
 /// same TXG as the owner's SA update. A shadow in either store must not reappear
 /// after replacement/removal, and shared or malformed private objects cannot
-/// authorize reclamation.
+/// authorize reclamation. User-requested retirement respects private flags;
+/// file-privilege clearing retains its separate mandatory removal policy.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn remove_directory_xattrs(
     cx: &Cx,
@@ -1113,6 +1118,7 @@ fn remove_directory_xattrs(
     directory: u64,
     inline_count: usize,
     names: &[&[u8]],
+    respect_native_flags: bool,
     timestamp: Timestamp,
     alloc: &mut PoolSpaceAllocator,
     acct_flags: u8,
@@ -1160,6 +1166,21 @@ fn remove_directory_xattrs(
         .pop()
         .ok_or_else(|| corrupt("missing validated private xattr directory"))?;
     let mut private: BTreeMap<_, _> = private.into_iter().collect();
+    if respect_native_flags {
+        reject_flags(
+            &dir_loaded.metadata,
+            ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY,
+        )?;
+        for object in &removed {
+            let value = private
+                .get(object)
+                .ok_or_else(|| corrupt("xattr value is outside its validated private graph"))?;
+            reject_flags(
+                &value.metadata,
+                ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY | ZFS_NOUNLINK,
+            )?;
+        }
+    }
     let mut metadata = dir_loaded.metadata.clone();
     metadata.size = entries.len() as u64 + 2;
     metadata.times[1] = timestamp;
@@ -1217,6 +1238,7 @@ fn encode_updated_zpl_bonus_with_options(
     rebuild_trivial_acl: bool,
     native_acl: Option<&NativeAcl>,
     inline_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
+    xattr_dir_override: Option<u64>,
     alloc: &mut PoolSpaceAllocator,
     order: Endian,
     new_txg: u64,
@@ -1251,7 +1273,7 @@ fn encode_updated_zpl_bonus_with_options(
                 .encode_legacy_with_options(
                     Some(loaded.dnode.bonus()),
                     order,
-                    None,
+                    xattr_dir_override,
                     rebuild_trivial_acl,
                 )
                 .map_err(|e| parse_err(&e))?;
@@ -1293,7 +1315,7 @@ fn encode_updated_zpl_bonus_with_options(
                     rebuild_trivial_acl,
                     native_acl,
                     inline_xattrs,
-                    None,
+                    xattr_dir_override,
                     max_bonus_no_spill,
                     max_bonus_with_spill,
                 )
@@ -3024,6 +3046,7 @@ pub(super) fn stage_zpl_mutation(
                 false,
                 None,
                 inline_xattrs.as_ref(),
+                None,
                 alloc,
                 order,
                 new_txg,
@@ -3157,6 +3180,7 @@ pub(super) fn stage_zpl_mutation(
                     false,
                     None,
                     inline_xattrs.as_ref(),
+                    None,
                     alloc,
                     order,
                     new_txg,
@@ -3424,6 +3448,7 @@ pub(super) fn stage_zpl_mutation(
                 rebuild_trivial_acl && native_acl.is_none(),
                 native_acl.as_ref(),
                 inline_xattrs.as_ref(),
+                None,
                 alloc,
                 order,
                 new_txg,
@@ -3521,6 +3546,7 @@ pub(super) fn stage_zpl_mutation(
                 zpl_ceiling,
                 &mut zpl_dirty_dnodes,
                 &mut ds_ctx,
+                &features.write_features,
                 *target_obj,
                 name,
                 Some((value.as_slice(), *mode)),
@@ -3548,6 +3574,7 @@ pub(super) fn stage_zpl_mutation(
                 zpl_ceiling,
                 &mut zpl_dirty_dnodes,
                 &mut ds_ctx,
+                &features.write_features,
                 *target_obj,
                 name,
                 None,
@@ -4714,7 +4741,27 @@ fn is_reserved_xattr_prefix(name: &[u8]) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
-#[allow(clippy::too_many_arguments)]
+fn sa_xattr_fits(inline: &BTreeMap<String, Vec<u8>>, name: &str, value: &[u8]) -> bool {
+    if value.len() > MAX_SA_XATTR_ENTRY_BYTES {
+        return false;
+    }
+    // NV_ENCODE_XDR uses a 12-byte header, two terminating words and five
+    // words plus aligned name/value bytes per byte-array nvpair. Check the
+    // prospective list, including replacement, before staging either store.
+    // The native SA header has a u16 length even in a 128 KiB spill block.
+    inline
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_slice()))
+        .chain(std::iter::once((name, value)))
+        .try_fold(20_usize, |bytes, (name, value)| {
+            bytes.checked_add(
+                20 + name.len().next_multiple_of(4) + value.len().next_multiple_of(4),
+            )
+        })
+        .is_some_and(|bytes| u16::try_from(bytes).is_ok())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn stage_xattr_mutation(
     cx: &Cx,
     os_view: &mut Objects,
@@ -4722,6 +4769,7 @@ fn stage_xattr_mutation(
     zpl_ceiling: u64,
     zpl_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
     ds_ctx: &mut DatasetContext,
+    write_features: &BTreeMap<String, u64>,
     target_obj: u64,
     name: &str,
     set_op: Option<(&[u8], ZfsXattrSetMode)>,
@@ -4772,45 +4820,26 @@ fn stage_xattr_mutation(
         &loaded.metadata,
         ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY,
     )?;
-    if loaded.dnode.bonus_type() == DMU_OT_ZNODE {
-        return stage_legacy_xattr_mutation(
-            cx,
-            os_view,
-            zpl_meta_base,
-            zpl_ceiling,
-            zpl_dirty_dnodes,
-            ds_ctx,
-            target_obj,
-            &loaded,
-            name,
-            suffix,
-            set_op,
-            timestamp,
-            alloc,
-            order,
-            new_txg,
-            staged_writes,
-            zpl_born,
-            zpl_retired,
-            quota_deltas,
-        );
-    }
-    if loaded.dnode.bonus_type() != DMU_OT_SA || ds_ctx.zpl_version < 5 {
-        return Err(unsupported(
-            "native ZPL xattr writes require a ZPL v5 SA-formatted object",
-        ));
-    }
-
+    let sa_owner = loaded.dnode.bonus_type() == DMU_OT_SA;
     let XattrSources {
         directory: xattr_dir,
         mut inline,
-    } = ds_ctx
-        .sa_registry
-        .as_ref()
-        .ok_or_else(|| corrupt("missing SA registry"))?
-        .decode(loaded.dnode.bonus(), loaded.spill_bytes.as_deref())
-        .and_then(|attrs| attrs.xattrs())
-        .map_err(|e| parse_err(&e))?;
+    } = match loaded.dnode.bonus_type() {
+        DMU_OT_ZNODE => {
+            if loaded.dnode.spill().is_some() {
+                return Err(unsupported("legacy xattr owner has a spill block"));
+            }
+            XattrSources::legacy(loaded.dnode.bonus(), loaded.dnode.order())
+        }
+        DMU_OT_SA if ds_ctx.zpl_version >= 5 => ds_ctx
+            .sa_registry
+            .as_ref()
+            .ok_or_else(|| corrupt("missing SA registry"))?
+            .decode(loaded.dnode.bonus(), loaded.spill_bytes.as_deref())
+            .and_then(|attrs| attrs.xattrs()),
+        _ => return Err(unsupported("unsupported native ZPL xattr owner")),
+    }
+    .map_err(|error| parse_err(&error))?;
 
     let directory_entries = if xattr_dir == 0 {
         Vec::new()
@@ -4827,59 +4856,82 @@ fn stage_xattr_mutation(
         .count();
     let existed =
         inline.contains_key(name) || inline.contains_key(suffix) || directory_matches != 0;
-    if let Some((val, mode)) = set_op {
-        match mode {
-            ZfsXattrSetMode::Create if existed => return Err(FfsError::Exists),
-            ZfsXattrSetMode::Replace if !existed => {
-                return Err(FfsError::RequestRejected {
-                    errno: libc::ENODATA,
-                    detail: "ZPL user xattr not found".into(),
-                });
-            }
-            _ => {}
-        }
-        inline.remove(suffix);
-        inline.insert(name.to_owned(), val.to_vec());
-        if inline.len() + directory_entries.len() - directory_matches > XATTR_COUNT {
-            return Err(FfsError::NoSpace);
-        }
-    } else {
-        let removed_prefixed = inline.remove(name).is_some();
-        let removed_compat = inline.remove(suffix).is_some();
-        if !removed_prefixed && !removed_compat && directory_matches == 0 {
+    match set_op {
+        Some((_, ZfsXattrSetMode::Create)) if existed => return Err(FfsError::Exists),
+        Some((_, ZfsXattrSetMode::Replace)) | None if !existed => {
             return Err(FfsError::RequestRejected {
                 errno: libc::ENODATA,
                 detail: "ZPL user xattr not found".into(),
             });
         }
+        _ => {}
     }
-
-    // The public user namespace gives SA entries priority over directory
-    // fallbacks, including unprefixed compatibility names. Publish one new SA
-    // value (or no value) and retire every old private alias in the same TXG;
-    // a later SA removal must never reveal stale native bytes.
-    let acct_flags = objectset_user_accounting_flags(&ds_ctx.os, order)?;
-    remove_directory_xattrs(
-        cx,
-        os_view,
-        ds_ctx,
-        zpl_meta_base,
-        zpl_ceiling,
-        zpl_dirty_dnodes,
-        target_obj,
-        xattr_dir,
-        inline_count,
-        &[name.as_bytes(), suffix.as_bytes()],
-        timestamp,
-        alloc,
-        acct_flags,
-        order,
-        new_txg,
-        staged_writes,
-        zpl_born,
-        zpl_retired,
-        quota_deltas,
-    )?;
+    inline.remove(name);
+    inline.remove(suffix);
+    let value = set_op.map(|(value, _)| value);
+    if inline.len() + directory_entries.len() - directory_matches + usize::from(value.is_some())
+        > XATTR_COUNT
+    {
+        return Err(FfsError::NoSpace);
+    }
+    let use_sa = sa_owner && value.is_none_or(|value| sa_xattr_fits(&inline, name, value));
+    let xattr_dir_override = if use_sa {
+        if let Some(value) = value {
+            inline.insert(name.to_owned(), value.to_vec());
+        }
+        // Publish one SA value (or none) and retire every obsolete private
+        // alias. A later removal must never expose stale bytes in either store.
+        let acct_flags = objectset_user_accounting_flags(&ds_ctx.os, order)?;
+        remove_directory_xattrs(
+            cx,
+            os_view,
+            ds_ctx,
+            zpl_meta_base,
+            zpl_ceiling,
+            zpl_dirty_dnodes,
+            target_obj,
+            xattr_dir,
+            inline_count,
+            &[name.as_bytes(), suffix.as_bytes()],
+            true,
+            timestamp,
+            alloc,
+            acct_flags,
+            order,
+            new_txg,
+            staged_writes,
+            zpl_born,
+            zpl_retired,
+            quota_deltas,
+        )?;
+        None
+    } else {
+        let directory = stage_directory_xattr_mutation(
+            cx,
+            os_view,
+            zpl_meta_base,
+            zpl_ceiling,
+            zpl_dirty_dnodes,
+            ds_ctx,
+            write_features,
+            target_obj,
+            &loaded,
+            xattr_dir,
+            directory_entries,
+            name,
+            suffix,
+            value,
+            timestamp,
+            alloc,
+            order,
+            new_txg,
+            staged_writes,
+            zpl_born,
+            zpl_retired,
+            quota_deltas,
+        )?;
+        (directory != xattr_dir).then_some(directory)
+    };
 
     let mut new_meta = loaded.metadata.clone();
     new_meta.times[2] = timestamp;
@@ -4890,7 +4942,8 @@ fn stage_xattr_mutation(
         ds_ctx,
         false,
         None,
-        Some(&inline),
+        sa_owner.then_some(&inline),
+        xattr_dir_override,
         alloc,
         order,
         new_txg,
@@ -4922,23 +4975,27 @@ fn stage_xattr_mutation(
     )
 }
 
-/// Legacy znodes keep xattrs in a private directory. Publish that directory,
-/// its value objects and the owner's pointer together, using the same native
-/// COW/deadlist and quota path as ordinary files. Existing values retain their
-/// generation, ACL and actual owners; new private objects use the file owner.
+/// Stage native private directory/value storage for legacy owners or SA size
+/// fallback. The caller checks existence across both stores and publishes the
+/// returned directory reference with any SA alias removals in the same TXG.
+/// Existing values retain their generation, ACL and actual owners; new private
+/// objects use the file owner and ordinary COW/deadlist/quota accounting.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn stage_legacy_xattr_mutation(
+fn stage_directory_xattr_mutation(
     cx: &Cx,
     view: &mut Objects,
     meta: &Dnode,
     ceiling: u64,
     dirty: &mut BTreeMap<u64, Vec<u8>>,
     context: &mut DatasetContext,
+    write_features: &BTreeMap<String, u64>,
     owner: u64,
     loaded: &LoadedZplNode,
+    directory: u64,
+    mut entries: Vec<RawZapEntry>,
     name: &str,
     suffix: &str,
-    set_op: Option<(&[u8], ZfsXattrSetMode)>,
+    value: Option<&[u8]>,
     timestamp: Timestamp,
     alloc: &mut PoolSpaceAllocator,
     order: Endian,
@@ -4947,7 +5004,7 @@ fn stage_legacy_xattr_mutation(
     born: &mut SpaceDelta,
     retired: &mut Vec<BlockPointer>,
     quota_deltas: &mut Vec<QuotaDelta>,
-) -> Result<()> {
+) -> Result<u64> {
     if name.contains('/') {
         return Err(FfsError::Format("invalid private xattr name".into()));
     }
@@ -4956,11 +5013,6 @@ fn stage_legacy_xattr_mutation(
             "nested private xattr ownership is not supported",
         ));
     }
-    if loaded.dnode.spill().is_some() {
-        return Err(unsupported("legacy xattr owner has a spill block"));
-    }
-    let source = XattrSources::legacy(loaded.dnode.bonus(), loaded.dnode.order())
-        .map_err(|error| parse_err(&error))?;
     let mut private = private_xattr_ownership(
         cx,
         view,
@@ -4970,7 +5022,7 @@ fn stage_legacy_xattr_mutation(
         context.sa_registry.as_ref(),
         context.root_dir,
         owner,
-        source.directory,
+        directory,
         order,
     )?;
     let directory_loaded = private.pop().map(|(_, node)| node);
@@ -4981,37 +5033,21 @@ fn stage_legacy_xattr_mutation(
         )?;
     }
     let mut private: BTreeMap<_, _> = private.into_iter().collect();
-    let mut entries = if source.directory == 0 {
-        Vec::new()
-    } else {
-        view.zap_values(cx, source.directory)?
-    };
     let selected = entries
         .iter()
         .filter(|entry| entry.name == name.as_bytes() || entry.name == suffix.as_bytes())
         .collect::<Vec<_>>();
-    let existed = !selected.is_empty();
-    match set_op {
-        Some((_, ZfsXattrSetMode::Create)) if existed => return Err(FfsError::Exists),
-        Some((_, ZfsXattrSetMode::Replace)) | None if !existed => {
-            return Err(FfsError::RequestRejected {
-                errno: libc::ENODATA,
-                detail: "ZPL user xattr not found".into(),
-            });
-        }
-        _ => {}
-    }
-    if entries.len() - selected.len() + usize::from(set_op.is_some()) > XATTR_COUNT {
-        return Err(FfsError::NoSpace);
-    }
-    if source.directory == 0 && loaded.metadata.flags & ZFS_INHERIT_ACE != 0 {
+    if directory == 0 && loaded.metadata.flags & ZFS_INHERIT_ACE != 0 {
         return Err(unsupported(
-            "creating a private xattr directory requires legacy ACL inheritance",
+            "creating a private xattr directory requires native ACL inheritance",
         ));
+    }
+    if directory == 0 {
+        admit_directory_add(loaded, context, write_features)?;
     }
     // Preserve the native prefixed value when both admitted aliases exist;
     // otherwise normalize the compatibility name without changing its object.
-    let retained = if set_op.is_some() {
+    let retained = if value.is_some() {
         selected
             .iter()
             .find(|entry| entry.name == name.as_bytes())
@@ -5052,18 +5088,26 @@ fn stage_legacy_xattr_mutation(
         }
     }
     entries.retain(|entry| entry.name != name.as_bytes() && entry.name != suffix.as_bytes());
-    let directory = if source.directory == 0 {
+    let directory = if directory == 0 {
         allocate_object_id(cx, view, meta, ceiling, dirty, 1)?
     } else {
-        source.directory
+        directory
     };
     let min_blk = (1_usize << alloc.ashift).max(512);
-    if let Some((value, _)) = set_op {
+    if let Some(value) = value {
         let object = match retained {
             Some(object) => object,
             None => allocate_object_id(cx, view, meta, ceiling, dirty, 1)?,
         };
         let existing = private.remove(&object);
+        // Native zfs_mknode inherits from the immediate private directory.
+        // A new directory inherits the owner first, so its project is identical
+        // until it has a committed node of its own. Existing directories retain
+        // their actual project and inheritance policy, even if the owner differs.
+        let project_parent = directory_loaded.as_ref().unwrap_or(loaded);
+        if existing.is_none() {
+            admit_directory_add(project_parent, context, write_features)?;
+        }
         let mut metadata = existing.as_ref().map_or_else(
             || {
                 new_private_xattr_metadata(
@@ -5096,6 +5140,7 @@ fn stage_legacy_xattr_mutation(
             context,
             object,
             existing.as_ref(),
+            (project_parent.metadata.flags & ZFS_PROJINHERIT != 0).then_some(project_parent),
             &metadata,
             data_bytes,
             &BTreeMap::from([(0, payload)]),
@@ -5148,6 +5193,7 @@ fn stage_legacy_xattr_mutation(
         context,
         directory,
         directory_loaded.as_ref(),
+        (loaded.metadata.flags & ZFS_PROJINHERIT != 0).then_some(loaded),
         &directory_meta,
         data_bytes,
         &directory_dirty,
@@ -5159,16 +5205,7 @@ fn stage_legacy_xattr_mutation(
         retired,
         quota_deltas,
     )?;
-
-    let mut metadata = loaded.metadata.clone();
-    metadata.times[2] = timestamp;
-    let bonus = metadata
-        .encode_legacy_with_options(Some(loaded.dnode.bonus()), order, Some(directory), false)
-        .map_err(|error| parse_err(&error))?;
-    let out = update_metadata_only_dnode(loaded, bonus, None, order)?;
-    // The owner remains a legacy znode with identical data, ACL and dnode
-    // allocation. Only its ctime and private-directory pointer have changed.
-    put_dnode_in_table(cx, view, meta, ceiling, dirty, owner, &out.dnode)
+    Ok(directory)
 }
 
 fn new_private_xattr_metadata(
@@ -5219,6 +5256,7 @@ fn stage_private_xattr_node(
     context: &mut DatasetContext,
     object: u64,
     existing: Option<&LoadedZplNode>,
+    project_parent: Option<&LoadedZplNode>,
     metadata: &Metadata,
     data_bytes: usize,
     data: &BTreeMap<u64, Option<Vec<u8>>>,
@@ -5230,8 +5268,8 @@ fn stage_private_xattr_node(
     retired: &mut Vec<BlockPointer>,
     quota_deltas: &mut Vec<QuotaDelta>,
 ) -> Result<()> {
-    let (bonus, spill) = if let Some(node) = existing {
-        encode_updated_zpl_bonus(
+    let (bonus_type, bonus, spill, project_id) = if let Some(node) = existing {
+        let (bonus, spill) = encode_updated_zpl_bonus(
             node,
             object,
             metadata,
@@ -5242,13 +5280,39 @@ fn stage_private_xattr_node(
             context.compression,
             context.write_crypto.as_mut(),
             staged_writes,
-        )?
+        )?;
+        (node.dnode.bonus_type(), bonus, spill, node.project_id)
+    } else if let Some(parent) = project_parent {
+        let mut metadata = metadata.clone();
+        metadata.flags |= ZFS_PROJID | ZFS_PROJINHERIT;
+        let registry = context
+            .sa_registry
+            .as_mut()
+            .ok_or_else(|| corrupt("private project inheritance lacks an SA registry"))?;
+        let registry_len = context.sa_reg_entries.len();
+        let layouts_len = context.sa_lay_entries.len();
+        // Private value files deliberately receive a trivial ACL. Native
+        // zfs_acl_ids_create skips ACL inheritance when the parent is an xattr.
+        let bonus = registry
+            .encode_new_with_project(
+                &mut context.sa_reg_entries,
+                &mut context.sa_lay_entries,
+                parent.dnode.bonus(),
+                &metadata,
+                Some(parent.project_id),
+            )
+            .map_err(|error| parse_err(&error))?;
+        context.sa_reg_dirty |= context.sa_reg_entries.len() != registry_len;
+        context.sa_lay_dirty |= context.sa_lay_entries.len() != layouts_len;
+        (DMU_OT_SA, bonus, None, parent.project_id)
     } else {
         (
+            DMU_OT_ZNODE,
             metadata
                 .encode_legacy_with_options(None, order, None, true)
                 .map_err(|error| parse_err(&error))?,
             None,
+            0,
         )
     };
     let directory = metadata.kind == Kind::Directory;
@@ -5263,7 +5327,7 @@ fn stage_private_xattr_node(
             } else {
                 DMU_OT_PLAIN_FILE_CONTENTS
             },
-            bonus_type: existing.map_or(DMU_OT_ZNODE, |node| node.dnode.bonus_type()),
+            bonus_type,
             checksum_type: if directory {
                 7
             } else {
@@ -5295,7 +5359,7 @@ fn stage_private_xattr_node(
     quota_deltas.push(QuotaDelta {
         uid: metadata.uid,
         gid: metadata.gid,
-        projid: Some(existing.map_or(0, |node| node.project_id)),
+        projid: Some(project_id),
         bytes_delta: signed_bytes_delta(
             out.dnode.used_bytes(),
             existing.map_or(0, |node| node.dnode.used_bytes()),
