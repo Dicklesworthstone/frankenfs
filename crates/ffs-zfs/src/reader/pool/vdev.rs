@@ -167,7 +167,7 @@ impl ExpandedRaidzMeta {
         };
         let expanding = match tree.fields.get("raidz_expanding") {
             None => false,
-            Some(Value::Unsigned(1) | Value::Boolean(true)) => true,
+            Some(Value::Unsigned(1) | Value::Unsigned32(1) | Value::Boolean(true)) => true,
             Some(_) => {
                 return Err(unsupported(
                     "invalid or unsupported raidz_expanding metadata",

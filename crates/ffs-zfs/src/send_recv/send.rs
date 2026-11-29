@@ -1435,7 +1435,7 @@ pub fn send_stream(
             features = features.with(DMU_BACKUP_FEATURE_RESUMING);
         }
 
-        let begin_payload = if raw && is_encrypted {
+        let mut begin_nvlist = if raw && is_encrypted {
             let info = crypto_info
                 .as_ref()
                 .ok_or_else(|| corrupt("missing crypto info for raw encrypted send"))?;
@@ -1464,16 +1464,30 @@ pub fn send_stream(
                 to_ivset_guid,
                 from_ivset_guid,
             };
-            keydata
-                .to_nvlist()
-                .map_err(|e| parse_err(&e))?
-                .encode_xdr()
-                .map_err(|e| parse_err(&e))?
+            keydata.to_nvlist().map_err(|e| parse_err(&e))?
         } else {
+            NvList {
+                fields: BTreeMap::new(),
+            }
+        };
+        // OpenZFS binds a resumed stream to the receiver's exact persisted
+        // cursor using these BEGIN nvlist uint64 fields, including raw sends
+        // whose envelope also contains crypt_keydata.
+        if let Some(token) = &parsed_resume {
+            begin_nvlist
+                .fields
+                .insert("resume_object".into(), Value::Unsigned(token.object));
+            begin_nvlist
+                .fields
+                .insert("resume_offset".into(), Value::Unsigned(token.offset));
+        }
+        let begin_payload = if begin_nvlist.fields.is_empty() {
             Vec::new()
+        } else {
+            begin_nvlist.encode_xdr().map_err(|e| parse_err(&e))?
         };
         let payload_len = u32::try_from(begin_payload.len())
-            .map_err(|_| corrupt("DRR_BEGIN crypto payload exceeds u32"))?;
+            .map_err(|_| corrupt("DRR_BEGIN payload exceeds u32"))?;
 
         let objset_type = match os.kind {
             2 => DMU_OST_ZFS,

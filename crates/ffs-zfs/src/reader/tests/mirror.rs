@@ -241,6 +241,7 @@ pub(in crate::reader) fn repack(config: &NvList) -> Vec<u8> {
             .fields
             .iter()
             .map(|(name, value)| match value {
+                Value::Unsigned32(value) => pair(name, 6, &value.to_be_bytes()),
                 Value::Unsigned(value) => uint(name, *value),
                 Value::String(value) => pair(name, 9, &xstring(value)),
                 Value::Boolean(true) => presence(name),

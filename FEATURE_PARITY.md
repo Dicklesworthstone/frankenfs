@@ -4205,3 +4205,31 @@ thread, also failed when upstream `asupersync` rustc was killed by SIGKILL befor
 repository diagnostics. No completed compiler, Clippy or runtime result is
 claimed. Direct publication records the documented gate bypass. Broader writable
 ZFS/native interoperability qualification and the associated beads remain open.
+
+## ZFS native resume cursor and cumulative progress (2026-11-28)
+
+Resumed sends now include native UINT64 `resume_object` and `resume_offset`
+fields in the BEGIN nvlist, alongside `crypt_keydata` for raw encrypted streams.
+Receive admission requires both fields and matches them against the durable
+staging cursor before any writes. The shared nvlist parser preserves UINT32
+versus UINT64, allowing exact protocol checks while retaining permissive numeric
+configuration reads. Missing, mistyped, mismatched and stale cursors refuse
+without replacing the receiver's current checkpoint.
+
+Receive byte progress now accumulates across resumed invocations. Each invocation
+starts after its supplied BEGIN header and excludes outer compound framing and
+earlier substreams. Checked arithmetic prevents wrapped progress from being
+published. The new `resumed_receive_binds_native_begin_cursor_and_accumulates_durable_bytes`
+regression exercises three interruptions, durable-only reopen, eighteen malformed
+cursor cases, stale-stream refusal, completion, snapshots and allocation scrub.
+The raw encrypted resume regression also checks the combined cursor/key envelope.
+
+The full `ffs-ondisk` library suite passes: 1048 tests, zero failures or ignored
+tests, including the new scalar-width wire-format control. Its all-target strict
+Clippy, workspace formatting, whitespace checks and changed-file UBS static
+scans also pass. Workspace check and strict Clippy stop when the unchanged
+`asupersync 0.7.0` dependency compiler is killed by SIGKILL, including single-job,
+single-compiler-thread checks with debug information disabled. No ZFS test binary
+ran; the integration regressions remain authored, not executed. Direct publication
+records the documented gate exception. These controls do not establish native
+OpenZFS interchange qualification or close `bd-jbo9q`.
