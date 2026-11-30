@@ -14,12 +14,13 @@
 //! advisory locks cannot exclude kernel mounts or non-cooperating writers.
 
 use super::{
-    Archive, DIGEST_BYTES, GROUP_PREFIX_BYTES, HEADER_BYTES, Header, MemberProtectionBinding,
-    MemberRole, MemberSliceGeometry, MemoryGroup, NativeCommitBinding, ProtectedViewIdentity,
-    ProtectionInfo, ProvenanceAuth, SET_MANIFEST_PREFIX_BYTES, SET_PENDING_MAGIC, SidecarOptions,
-    SidecarReport, StorageSetManifest, StorageSetTopology, TrustPolicy, checkpoint, corrupt,
-    digest_parts, hash_image, load_source, parent_path, por_key_id, protect, publish_new,
-    source_digest, symbol_digest, tables_root_digest, verify,
+    Archive, DIGEST_BYTES, GROUP_PREFIX_BYTES, HEADER_BYTES, Header, MAX_SET_MANIFEST_PAYLOAD_BYTES,
+    MemberProtectionBinding, MemberRole, MemberSliceGeometry, MemoryGroup, NativeCommitBinding,
+    ProtectedViewIdentity, ProtectionInfo, ProvenanceAuth, SET_MANIFEST_PREFIX_BYTES,
+    SET_MANIFEST_TRAILER_BYTES, SET_PENDING_MAGIC, SidecarOptions, SidecarReport, StorageSetManifest,
+    StorageSetTopology, TrustPolicy, checkpoint, corrupt, digest_parts, hash_image, load_source,
+    parent_path, por_key_id, protect, publish_new, source_digest, symbol_digest, tables_root_digest,
+    verify,
 };
 use crate::codec::{decode_group_with_owned_repair_symbols, encode_group};
 use crate::decision::{
@@ -46,6 +47,47 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
 const PENDING_MAGIC: &[u8; 8] = b"FFSRQPD2";
+
+/// An inode lock protects the opened file, not a name later rebound by rename.
+/// Never fence an unlinked predecessor while leaving the published name sealed.
+fn require_named_inode(file: &File, path: &Path, mismatch: &str) -> Result<()> {
+    let owned = file.metadata()?;
+    let named = std::fs::metadata(path)?;
+    if (owned.dev(), owned.ino()) != (named.dev(), named.ino()) {
+        return Err(corrupt(mismatch));
+    }
+    Ok(())
+}
+
+/// Read only the descriptor whose lock the caller owns. The path is an identity
+/// witness, never a second source of manifest bytes.
+fn read_owned_manifest(cx: &Cx, file: &File, path: &Path) -> Result<Vec<u8>> {
+    checkpoint(cx)?;
+    require_named_inode(
+        file,
+        path,
+        "storage-set manifest path was replaced by another writer",
+    )?;
+    let length = file.metadata()?.len();
+    let maximum =
+        SET_MANIFEST_PREFIX_BYTES + MAX_SET_MANIFEST_PAYLOAD_BYTES + SET_MANIFEST_TRAILER_BYTES;
+    let length_usize = usize::try_from(length)
+        .ok()
+        .filter(|&length| length <= maximum)
+        .ok_or_else(|| corrupt("storage-set manifest file exceeds its bounded envelope"))?;
+    let mut raw = vec![0; length_usize];
+    file.read_exact_at(&mut raw, 0)?;
+    checkpoint(cx)?;
+    if file.metadata()?.len() != length {
+        return Err(corrupt("storage-set manifest length changed during admission"));
+    }
+    require_named_inode(
+        file,
+        path,
+        "storage-set manifest path was replaced by another writer",
+    )?;
+    Ok(raw)
+}
 
 fn now_unix_ns() -> u64 {
     SystemTime::now()
@@ -108,6 +150,7 @@ pub struct SidecarLiveOptions {
     pub require_trusted_root: bool,
     pub calibration: Option<RepairLossCalibration>,
     pub evidence_ledger: Option<SharedEvidenceLedger>,
+    pub(crate) external_identity_hook: Option<FenceHook>,
     pub(crate) external_fence_hook: Option<FenceHook>,
 }
 
@@ -138,6 +181,7 @@ impl Default for SidecarLiveOptions {
             require_trusted_root: false,
             calibration: Some(RepairLossCalibration::default_operator_exclusive()),
             evidence_ledger: None,
+            external_identity_hook: None,
             external_fence_hook: None,
         }
     }
@@ -470,6 +514,30 @@ impl SidecarImageDevice {
         Ok(())
     }
 
+    fn check_publication_identity(&self, cx: &Cx, state: &State) -> Result<()> {
+        require_named_inode(
+            &state.archive.file,
+            &self.sidecar_path,
+            "repair archive path was replaced by another writer",
+        )?;
+        if let Some(hook) = &self.options.external_identity_hook {
+            hook(cx)?;
+        }
+        Ok(())
+    }
+
+    fn check_writeback_identity(&self, cx: &Cx, state: &mut State) -> Result<()> {
+        let result = self.check_publication_identity(cx, state);
+        if let Err(error) = &result
+            && !matches!(error, FfsError::Cancelled)
+        {
+            // Restoring the old name later cannot revive lost publication
+            // authority on this handle. Reopening must revalidate the sources.
+            state.phase = Phase::Poisoned;
+        }
+        result
+    }
+
     fn table_digest(header: &Header, group: u32, hashes: &[[u8; 32]]) -> Result<[u8; 32]> {
         let (_, count) = header.group_geometry(group)?;
         if hashes.len() != count as usize {
@@ -576,7 +644,7 @@ impl SidecarImageDevice {
         }
     }
 
-    fn repair_group(&self, cx: &Cx, state: &State, group: u32) -> Result<GroupRepair> {
+    fn repair_group(&self, cx: &Cx, state: &mut State, group: u32) -> Result<GroupRepair> {
         let header = &state.archive.header;
         let record = state.archive.read_group(cx, group)?;
         Self::check_table(state, group, &record.hashes)?;
@@ -702,6 +770,11 @@ impl SidecarImageDevice {
                     .collect(),
             });
         }
+        // Repair restores the admitted generation, so it does not fence that
+        // generation. It still requires ownership of the published protection
+        // names, including the whole-set manifest when one is attached.
+        self.check_writeback_identity(cx, state)?;
+        let header = &state.archive.header;
         let preconditions = MandatoryRepairPreconditions {
             exclusive_ownership: !self.read_only && self.options.allow_automatic_repair,
             storage_set_identity_match: true,
@@ -827,8 +900,13 @@ impl SidecarImageDevice {
     }
 
     fn fence(&self, cx: &Cx, state: &mut State) -> Result<()> {
+        checkpoint(cx)?;
+        self.check_writeback_identity(cx, state)?;
         if let Some(hook) = &self.options.external_fence_hook {
             hook(cx)?;
+            // The manifest hook can wait for another owner. Revalidate this
+            // member's name after that interval, before either fence fast path.
+            self.check_writeback_identity(cx, state)?;
         }
         if matches!(state.phase, Phase::Dirty) {
             return Ok(());
@@ -900,12 +978,12 @@ impl SidecarImageDevice {
     fn load_refresh_group(
         &self,
         cx: &Cx,
-        state: &State,
+        state: &mut State,
         group: u32,
         admitted: &[[u8; 32]],
     ) -> Result<(MemoryGroup, Vec<[u8; 32]>)> {
-        let header = &state.archive.header;
-        let load = || {
+        let load = |state: &State| {
+            let header = &state.archive.header;
             checkpoint(cx)?;
             let (source, _) = match load_source(cx, &self.image, header, group, false) {
                 Ok(source) => source,
@@ -925,7 +1003,7 @@ impl SidecarImageDevice {
             }
             Ok(Some((source, hashes)))
         };
-        if let Some(verified) = load()? {
+        if let Some(verified) = load(state)? {
             return Ok(verified);
         }
         // This common entry point freshly checks the attested source table AND
@@ -934,7 +1012,7 @@ impl SidecarImageDevice {
         // Reconstructed bytes are synced and read back without publishing or
         // clearing this epoch. Never retry indefinitely on an unstable source.
         self.repair_group(cx, state, group)?;
-        load()?.ok_or_else(|| {
+        load(state)?.ok_or_else(|| {
             corrupt("source changed outside the write epoch; refusing to bless corruption")
         })
     }
@@ -943,6 +1021,7 @@ impl SidecarImageDevice {
         // Guard the common publication seam as well as public entry points:
         // a future maintenance caller must not give read-only I/O write power.
         self.require_writeback(cx)?;
+        self.check_writeback_identity(cx, state)?;
         self.check_image_len()?;
         self.image.sync_all()?;
         let mut header = state.archive.header.clone();
@@ -1013,13 +1092,7 @@ impl SidecarImageDevice {
         }
         drop(validation);
         checkpoint(cx)?;
-        let old = state.archive.file.metadata()?;
-        let named = std::fs::metadata(&self.sidecar_path)?;
-        if (old.dev(), old.ino()) != (named.dev(), named.ino()) {
-            return Err(corrupt(
-                "repair archive path was replaced by another writer",
-            ));
-        }
+        self.check_writeback_identity(cx, state)?;
         let parent = File::open(parent_path(&self.sidecar_path))?;
         let file = staged
             .persist(&self.sidecar_path)
@@ -1066,7 +1139,7 @@ impl SidecarImageDevice {
         let mut rebuild_archive = stored_header != state.archive.header.encode();
         let mut repaired = 0;
         for group in 0..state.archive.header.groups {
-            let outcome = self.repair_group(cx, &state, group)?;
+            let outcome = self.repair_group(cx, &mut state, group)?;
             repaired += outcome.recovered_blocks;
             rebuild_archive |= outcome.invalid_symbols != 0;
         }
@@ -1139,7 +1212,7 @@ impl SidecarImageDevice {
                 .checked_sub(first_byte)
                 .ok_or_else(|| corrupt("protection scrub group exceeds image"))?
                 .min(u64::from(count) * u64::from(header.options.block_size));
-            let outcome = self.repair_group(cx, &state, group)?;
+            let outcome = self.repair_group(cx, &mut state, group)?;
             checkpoint(cx)?;
             cursor.rebuild_archive |= outcome.invalid_symbols != 0;
             cursor.report.groups_verified += 1;
@@ -1309,6 +1382,9 @@ impl ByteDevice for SidecarImageDevice {
             return Ok(());
         }
         let mut state = self.lock(cx)?;
+        // Partial-write validation may itself repair preserved source bytes.
+        // Establish publication ownership before entering that read path.
+        self.check_writeback_identity(cx, &mut state)?;
         self.check_image_len()?;
         let size = u64::from(state.archive.header.options.block_size);
         let mut intended = Vec::new();
@@ -1357,6 +1433,7 @@ impl ByteDevice for SidecarImageDevice {
             self.check_image_len()?;
             return checkpoint(cx);
         }
+        self.check_writeback_identity(cx, &mut state)?;
         if state.defer_seal_depth > 0 {
             // Intermediate barrier inside a multi-sync native transaction:
             // flush physical backing storage ONLY, keeping `PENDING_MAGIC` on disk
@@ -1839,6 +1916,24 @@ struct ManifestFenceSlot {
 }
 
 impl ManifestFenceSlot {
+    fn check_published_identity(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(corrupt(
+                "storage-set manifest coordinator is poisoned after an I/O failure",
+            ));
+        }
+        let result = require_named_inode(
+            &self.file,
+            &self.manifest_path,
+            "storage-set manifest path was replaced by another writer",
+        );
+        if let Err(error) = &result {
+            self.poisoned = true;
+            self.post_commit_error = Some(error.to_string());
+        }
+        result
+    }
+
     fn fence(&mut self, cx: &Cx) -> Result<()> {
         checkpoint(cx)?;
         if self.poisoned {
@@ -1846,6 +1941,9 @@ impl ManifestFenceSlot {
                 "storage-set manifest coordinator is poisoned after an I/O failure",
             ));
         }
+        // Even an already-fenced epoch must still own the published name.
+        // Otherwise the next member write could leave a replacement sealed.
+        self.check_published_identity()?;
         if self.fenced {
             return Ok(());
         }
@@ -1915,6 +2013,7 @@ impl ProtectedStorageSet {
             require_trusted_root: false,
             calibration: options.calibration.clone(),
             evidence_ledger: options.evidence_ledger.clone(),
+            external_identity_hook: None,
             external_fence_hook: None,
         };
         let device = Arc::new(SidecarImageDevice::open_with_options(
@@ -1963,7 +2062,7 @@ impl ProtectedStorageSet {
         } else {
             manifest_file.try_lock().map_err(io::Error::from)?;
         }
-        let raw_manifest = std::fs::read(&manifest_path)?;
+        let raw_manifest = read_owned_manifest(cx, &manifest_file, &manifest_path)?;
         let manifest = StorageSetManifest::decode(&raw_manifest, options.trust_policy)?;
         if member_paths.len() != manifest.members.len() {
             return Err(corrupt(
@@ -2021,6 +2120,21 @@ impl ProtectedStorageSet {
                     "duplicate image, sidecar, or manifest inode across storage set",
                 ));
             }
+            let identity_slot = Arc::clone(&slot);
+            let identity_hook: Option<FenceHook> = if options.read_only {
+                None
+            } else {
+                Some(Arc::new(move |hook_cx: &Cx| {
+                    loop {
+                        checkpoint(hook_cx)?;
+                        if let Some(mut slot) = identity_slot.try_lock_for(Duration::from_millis(10))
+                        {
+                            checkpoint(hook_cx)?;
+                            return slot.check_published_identity();
+                        }
+                    }
+                }))
+            };
             let hook_slot = Arc::clone(&slot);
             let fence_hook: Option<FenceHook> = if options.read_only {
                 None
@@ -2039,6 +2153,7 @@ impl ProtectedStorageSet {
                 require_trusted_root,
                 calibration: options.calibration.clone(),
                 evidence_ledger: options.evidence_ledger.clone(),
+                external_identity_hook: identity_hook,
                 external_fence_hook: fence_hook,
             };
             let device = Arc::new(SidecarImageDevice::open_with_options(
@@ -2077,6 +2192,9 @@ impl ProtectedStorageSet {
             });
         }
 
+        // Member admission may scan substantial images. Recheck the same
+        // manifest inode after those reads, before granting live write authority.
+        slot.lock().check_published_identity()?;
         Ok(Self {
             members: handles,
             manifest_slot: Some(slot),
@@ -2344,13 +2462,7 @@ impl ProtectedStorageSet {
             staged.write_all(&encoded)?;
             staged.as_file().sync_all()?;
             checkpoint(cx)?;
-            let old_meta = slot.file.metadata()?;
-            let named_meta = std::fs::metadata(&slot.manifest_path)?;
-            if (old_meta.dev(), old_meta.ino()) != (named_meta.dev(), named_meta.ino()) {
-                return Err(corrupt(
-                    "storage-set manifest path was replaced by another writer",
-                ));
-            }
+            slot.check_published_identity()?;
             let parent = File::open(parent_path(&slot.manifest_path))?;
             let new_file = staged
                 .persist(&slot.manifest_path)
@@ -3325,8 +3437,8 @@ mod tests {
             // Exercise the common entry point directly: checking only a read's
             // target would wrongly allow recovery when its peer was written.
             {
-                let state = device.lock(&cx).expect("state");
-                assert!(device.repair_group(&cx, &state, 0).is_err());
+                let mut state = device.lock(&cx).expect("state");
+                assert!(device.repair_group(&cx, &mut state, 0).is_err());
             }
             let mut bytes = [0xa5; 512];
             let error = device
@@ -4040,6 +4152,186 @@ mod tests {
     }
 
     #[test]
+    fn live_writeback_refuses_rebound_archive_names_before_source_mutation() {
+        for dirty in [false, true] {
+            for replacement in [false, true] {
+                let fixture = Fixture::new();
+                let cx = Cx::for_testing();
+                let device = fixture.open();
+                if dirty {
+                    device
+                        .write_all_at(&cx, ByteOffset(512), &[0x21; 512])
+                        .unwrap();
+                }
+                let before_image = std::fs::read(&fixture.image).unwrap();
+                let before_archive = std::fs::read(&fixture.sidecar).unwrap();
+                let retained = fixture.sidecar.with_extension("retained");
+                std::fs::rename(&fixture.sidecar, &retained).unwrap();
+                if replacement {
+                    std::fs::copy(&retained, &fixture.sidecar).unwrap();
+                }
+
+                assert!(
+                    device
+                        .write_all_at(&cx, ByteOffset(0), &[0x79; 512])
+                        .is_err(),
+                    "dirty={dirty}, replacement={replacement}"
+                );
+                assert_eq!(std::fs::read(&fixture.image).unwrap(), before_image);
+                assert_eq!(std::fs::read(&retained).unwrap(), before_archive);
+                assert!(matches!(device.state.lock().phase, Phase::Poisoned));
+                assert!(device.sync(&cx).is_err());
+                if replacement {
+                    assert_eq!(std::fs::read(&fixture.sidecar).unwrap(), before_archive);
+                    std::fs::rename(
+                        &fixture.sidecar,
+                        fixture.sidecar.with_extension("replacement"),
+                    )
+                    .unwrap();
+                }
+                std::fs::rename(&retained, &fixture.sidecar).unwrap();
+                assert!(
+                    device
+                        .write_all_at(&cx, ByteOffset(0), &[0x79; 512])
+                        .is_err(),
+                    "restoring a name must not revive a poisoned writer"
+                );
+                assert_eq!(std::fs::read(&fixture.image).unwrap(), before_image);
+                drop(device);
+                let reopened = SidecarImageDevice::open(&cx, &fixture.image, &fixture.sidecar);
+                if dirty {
+                    assert!(reopened.is_err(), "the pending epoch needs reconciliation");
+                } else {
+                    drop(reopened.expect("unchanged clean generation can be readmitted"));
+                    assert!(
+                        verify(&cx, &fixture.image, &fixture.sidecar)
+                            .unwrap()
+                            .is_healthy()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_partial_write_and_repair_refuse_detached_archive_without_source_changes() {
+        for partial_write in [false, true] {
+            let fixture = Fixture::new();
+            let device = fixture.open();
+            let cx = Cx::for_testing();
+            fixture.damage(0, &[0xFE; 512]);
+            let before_image = std::fs::read(&fixture.image).unwrap();
+            let before_archive = std::fs::read(&fixture.sidecar).unwrap();
+            let retained = fixture.sidecar.with_extension("retained");
+            std::fs::rename(&fixture.sidecar, &retained).unwrap();
+            std::fs::copy(&retained, &fixture.sidecar).unwrap();
+
+            if partial_write {
+                assert!(
+                    device
+                        .write_all_at(&cx, ByteOffset(13), &[0x91; 3])
+                        .is_err()
+                );
+            } else {
+                let mut output = [0x99; 17];
+                assert!(
+                    device
+                        .read_exact_at(&cx, ByteOffset(13), &mut output)
+                        .is_err()
+                );
+                assert_eq!(output, [0x99; 17], "failed repair must not expose bytes");
+                assert!(device.scrub(&cx).is_err());
+            }
+            assert_eq!(std::fs::read(&fixture.image).unwrap(), before_image);
+            assert_eq!(std::fs::read(&fixture.sidecar).unwrap(), before_archive);
+            assert_eq!(std::fs::read(&retained).unwrap(), before_archive);
+            assert!(matches!(device.state.lock().phase, Phase::Poisoned));
+            assert!(!device.ack_status().protected_durable);
+            std::fs::rename(
+                &fixture.sidecar,
+                fixture.sidecar.with_extension("replacement"),
+            )
+            .unwrap();
+            std::fs::rename(&retained, &fixture.sidecar).unwrap();
+            assert!(device.sync(&cx).is_err());
+            assert!(
+                device
+                    .write_all_at(&cx, ByteOffset(0), &[0x79; 512])
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&fixture.image).unwrap(), before_image);
+        }
+    }
+
+    #[test]
+    fn live_fence_rechecks_archive_identity_after_external_hook() {
+        let fixture = Fixture::new();
+        let mut device = fixture.open();
+        let archive = fixture.sidecar.clone();
+        let retained = archive.with_extension("retained");
+        let hook_retained = retained.clone();
+        device.options.external_fence_hook = Some(Arc::new(move |_cx| {
+            std::fs::rename(&archive, &hook_retained)?;
+            std::fs::copy(&hook_retained, &archive)?;
+            Ok(())
+        }));
+        let before_archive = std::fs::read(&fixture.sidecar).unwrap();
+        assert!(
+            device
+                .write_all_at(&Cx::for_testing(), ByteOffset(0), &[0x79; 512])
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&fixture.image).unwrap(), fixture.original);
+        assert_eq!(std::fs::read(&fixture.sidecar).unwrap(), before_archive);
+        assert_eq!(std::fs::read(&retained).unwrap(), before_archive);
+        assert!(matches!(device.state.lock().phase, Phase::Poisoned));
+    }
+
+    #[test]
+    fn live_clean_sync_refuses_detached_archive_without_acknowledging_protection() {
+        let fixture = Fixture::new();
+        let device = fixture.open();
+        let cx = Cx::for_testing();
+        let before_archive = std::fs::read(&fixture.sidecar).unwrap();
+        let retained = fixture.sidecar.with_extension("retained");
+        std::fs::rename(&fixture.sidecar, &retained).unwrap();
+        std::fs::copy(&retained, &fixture.sidecar).unwrap();
+        assert!(device.sync(&cx).is_err());
+        assert!(!device.ack_status().protected_durable);
+        assert_eq!(std::fs::read(&fixture.image).unwrap(), fixture.original);
+        assert_eq!(std::fs::read(&fixture.sidecar).unwrap(), before_archive);
+        assert_eq!(std::fs::read(&retained).unwrap(), before_archive);
+    }
+
+    #[test]
+    fn live_cancelled_identity_check_preserves_clean_retry_authority() {
+        let fixture = Fixture::new();
+        let mut device = fixture.open();
+        let cx = Cx::for_testing();
+        let before_archive = std::fs::read(&fixture.sidecar).unwrap();
+        device.options.external_identity_hook = Some(Arc::new(|_| Err(FfsError::Cancelled)));
+        assert!(matches!(
+            device.write_all_at(&cx, ByteOffset(0), &[0x79; 512]),
+            Err(FfsError::Cancelled)
+        ));
+        assert!(matches!(device.state.lock().phase, Phase::Clean));
+        assert_eq!(std::fs::read(&fixture.image).unwrap(), fixture.original);
+        assert_eq!(std::fs::read(&fixture.sidecar).unwrap(), before_archive);
+        device.options.external_identity_hook = None;
+        device
+            .write_all_at(&cx, ByteOffset(0), &[0x79; 512])
+            .unwrap();
+        device.sync(&cx).unwrap();
+        drop(device);
+        assert!(
+            verify(&cx, &fixture.image, &fixture.sidecar)
+                .unwrap()
+                .is_healthy()
+        );
+        drop(fixture.open());
+    }
+
+    #[test]
     fn lifetime_locks_cover_image_aliases_and_replaced_archive_inode() {
         let fixture = Fixture::new();
         let alias = fixture.image.with_extension("alias");
@@ -4295,6 +4587,213 @@ mod tests {
         )
         .unwrap();
         (dir, manifest_path, members, set)
+    }
+
+    #[test]
+    fn storage_set_writeback_refuses_rebound_manifest_names_before_member_mutation() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        for dirty in [false, true] {
+            for replacement in [false, true] {
+                let (_dir, manifest_path, members, set) = manifest_lock_fixture();
+                let cx = Cx::for_testing();
+                if dirty {
+                    set.members[0]
+                        .device
+                        .write_all_at(&cx, ByteOffset(512), &[0x21; 512])
+                        .unwrap();
+                }
+                let before_manifest = std::fs::read(&manifest_path).unwrap();
+                let before_members: Vec<_> = members
+                    .iter()
+                    .map(|(image, archive)| {
+                        (std::fs::read(image).unwrap(), std::fs::read(archive).unwrap())
+                    })
+                    .collect();
+                let retained = manifest_path.with_extension("retained");
+                std::fs::rename(&manifest_path, &retained).unwrap();
+                if replacement {
+                    std::fs::copy(&retained, &manifest_path).unwrap();
+                }
+                for member in &set.members {
+                    assert!(
+                        member
+                            .device
+                            .write_all_at(&cx, ByteOffset(0), &[0x79; 512])
+                            .is_err(),
+                        "dirty={dirty}, replacement={replacement}"
+                    );
+                }
+                assert!(set.manifest_slot.as_ref().unwrap().lock().poisoned);
+                assert!(!set.ack_status().protected_durable);
+                assert_eq!(std::fs::read(&retained).unwrap(), before_manifest);
+                for ((image, archive), (before_image, before_archive)) in
+                    members.iter().zip(&before_members)
+                {
+                    assert_eq!(&std::fs::read(image).unwrap(), before_image);
+                    assert_eq!(&std::fs::read(archive).unwrap(), before_archive);
+                }
+                if replacement {
+                    assert_eq!(std::fs::read(&manifest_path).unwrap(), before_manifest);
+                    std::fs::rename(
+                        &manifest_path,
+                        manifest_path.with_extension("replacement"),
+                    )
+                    .unwrap();
+                }
+                std::fs::rename(&retained, &manifest_path).unwrap();
+                assert!(set.fence_before_mutation(&cx).is_err());
+                drop(set);
+                let reopened = ProtectedStorageSet::open_manifest(
+                    &cx,
+                    &manifest_path,
+                    &members,
+                    &StorageSetOpenOptions::default(),
+                );
+                if dirty {
+                    assert!(reopened.is_err());
+                } else {
+                    assert!(reopened.unwrap().ack_status().protected_durable);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn storage_set_partial_write_and_repair_refuse_detached_manifest_without_source_changes() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        for partial_write in [false, true] {
+            let (_dir, manifest_path, members, set) = manifest_lock_fixture();
+            let cx = Cx::for_testing();
+            File::options()
+                .write(true)
+                .open(&members[0].0)
+                .unwrap()
+                .write_all_at(&[0xFE; 512], 0)
+                .unwrap();
+            let before_members: Vec<_> = members
+                .iter()
+                .map(|(image, archive)| {
+                    (std::fs::read(image).unwrap(), std::fs::read(archive).unwrap())
+                })
+                .collect();
+            let before_manifest = std::fs::read(&manifest_path).unwrap();
+            let retained = manifest_path.with_extension("retained");
+            std::fs::rename(&manifest_path, &retained).unwrap();
+            std::fs::copy(&retained, &manifest_path).unwrap();
+            let device = &set.members[0].device;
+            if partial_write {
+                assert!(
+                    device
+                        .write_all_at(&cx, ByteOffset(13), &[0x91; 3])
+                        .is_err()
+                );
+            } else {
+                let mut output = [0x99; 17];
+                assert!(
+                    device
+                        .read_exact_at(&cx, ByteOffset(13), &mut output)
+                        .is_err()
+                );
+                assert_eq!(output, [0x99; 17]);
+                assert!(device.scrub(&cx).is_err());
+            }
+            assert!(set.manifest_slot.as_ref().unwrap().lock().poisoned);
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), before_manifest);
+            assert_eq!(std::fs::read(&retained).unwrap(), before_manifest);
+            for ((image, archive), (before_image, before_archive)) in
+                members.iter().zip(before_members)
+            {
+                assert_eq!(std::fs::read(image).unwrap(), before_image);
+                assert_eq!(std::fs::read(archive).unwrap(), before_archive);
+            }
+        }
+    }
+
+    #[test]
+    fn storage_set_same_inode_rebinding_still_seals_and_reopens() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        let (_dir, manifest_path, members, set) = manifest_lock_fixture();
+        let cx = Cx::for_testing();
+        for path in [&manifest_path, &members[0].1] {
+            let retained = path.with_extension("retained");
+            std::fs::rename(path, &retained).unwrap();
+            std::fs::hard_link(&retained, path).unwrap();
+        }
+        for (index, member) in set.members.iter().enumerate() {
+            member
+                .device
+                .write_all_at(&cx, ByteOffset(0), &[0x70 + u8::try_from(index).unwrap(); 512])
+                .unwrap();
+        }
+        let binding = zfs_mirror_binding(21, 1, 0x42);
+        set.seal_committed(&cx, binding.clone()).unwrap();
+        assert!(set.ack_status().protected_durable);
+        assert_eq!(set.manifest().unwrap().native_binding, binding);
+        drop(set);
+        let verified =
+            verify_storage_set(&cx, &manifest_path, &members, TrustPolicy::AllowUnauthenticated)
+                .unwrap();
+        assert!(verified.is_healthy());
+        assert_eq!(verified.manifest.native_binding, binding);
+        let reopened = ProtectedStorageSet::open_manifest(
+            &cx,
+            &manifest_path,
+            &members,
+            &StorageSetOpenOptions::default(),
+        )
+        .unwrap();
+        for (index, member) in reopened.members.iter().enumerate() {
+            let mut output = [0; 512];
+            member
+                .device
+                .read_exact_at(&cx, ByteOffset(0), &mut output)
+                .unwrap();
+            assert_eq!(output, [0x70 + u8::try_from(index).unwrap(); 512]);
+        }
+    }
+
+    #[test]
+    fn owned_manifest_read_refuses_rebound_paths_and_oversized_envelopes() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        let (_dir, manifest_path, _members, set) = manifest_lock_fixture();
+        let cx = Cx::for_testing();
+        let file = set
+            .manifest_slot
+            .as_ref()
+            .unwrap()
+            .lock()
+            .file
+            .try_clone()
+            .unwrap();
+        let original = std::fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            read_owned_manifest(&cx, &file, &manifest_path).unwrap(),
+            original
+        );
+        let retained = manifest_path.with_extension("retained");
+        std::fs::rename(&manifest_path, &retained).unwrap();
+        std::fs::copy(&retained, &manifest_path).unwrap();
+        assert!(read_owned_manifest(&cx, &file, &manifest_path).is_err());
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), original);
+        assert_eq!(std::fs::read(&retained).unwrap(), original);
+
+        let oversized = NamedTempFile::new().unwrap();
+        oversized.as_file().try_lock().unwrap();
+        oversized
+            .as_file()
+            .set_len(
+                (SET_MANIFEST_PREFIX_BYTES
+                    + MAX_SET_MANIFEST_PAYLOAD_BYTES
+                    + SET_MANIFEST_TRAILER_BYTES
+                    + 1) as u64,
+            )
+            .unwrap();
+        assert!(
+            read_owned_manifest(&cx, oversized.as_file(), oversized.path())
+                .unwrap_err()
+                .to_string()
+                .contains("bounded envelope")
+        );
     }
 
     fn wait_for_manifest_seal_contention(set: &ProtectedStorageSet) -> bool {
