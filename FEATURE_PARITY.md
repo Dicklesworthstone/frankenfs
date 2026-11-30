@@ -1,5 +1,19 @@
 # FEATURE_PARITY
 
+> **Automatic protection token/generation binding (2026-11-29):**
+> Automatic whole-storage-set sealing captures every clean member's publication
+> identity before extracting the native token, then revalidates the complete
+> view under the member serializers held through manifest publication. The
+> extractor remains free to read through protected devices. A concurrent write
+> or refresh, including a same-byte refresh, returns EAGAIN before any stale
+> native-token acknowledgment or manifest replacement. Poisoned members remain
+> errors and cancellation cannot acknowledge an unvalidated extracted token.
+> Two authored real-sidecar regression groups cover both members, same-byte
+> generation changes, pending/aborted writes, cancellation, retry and reopen.
+> This advances the `bd-tqrnc` automatic-binding contract; explicit caller-owned
+> `seal_committed` still requires a stable native commit boundary. Runtime,
+> formatting and compiler/Clippy qualification remain pending after executor loss.
+
 > **ZFS directory lifetime after removal (2026-11-29):**
 > Writable FsOps retain referenced empty directories after rmdir or rename
 > replacement in the native generation-bound unlinked set. The FUSE lookup
