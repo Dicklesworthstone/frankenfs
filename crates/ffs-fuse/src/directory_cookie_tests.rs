@@ -12,10 +12,70 @@ const LAST_COOKIE: u64 = u64::MAX >> 1;
 const READDIR: u32 = 28;
 const READDIRPLUS: u32 = 44;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryFailurePoint {
+    Getattr,
+    Admission,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EntryFailure {
+    ino: u64,
+    point: EntryFailurePoint,
+    errno: i32,
+}
+
+#[derive(Default)]
+struct DirectoryState {
+    offsets: Mutex<Vec<u64>>,
+    failure: Mutex<Option<EntryFailure>>,
+    pending_pins: Mutex<Vec<std::sync::Weak<()>>>,
+}
+
+impl DirectoryState {
+    fn check_entry(
+        &self,
+        cx: &Cx,
+        ino: InodeNumber,
+        point: EntryFailurePoint,
+    ) -> ffs_error::Result<()> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        let failure = *self.failure.lock().unwrap();
+        if let Some(failure) = failure
+            && failure.ino == ino.0
+            && failure.point == point
+        {
+            if failure.errno == libc::EINTR {
+                // Attribute prefetch may inspect a later entry before any
+                // prefix is published. Inject the request cancellation at
+                // admission; getters independently preserve Cancelled errors.
+                if point == EntryFailurePoint::Admission {
+                    cx.set_cancel_requested(true);
+                }
+                return Err(FfsError::Cancelled);
+            }
+            return Err(FfsError::Io(std::io::Error::from_raw_os_error(
+                failure.errno,
+            )));
+        }
+        Ok(())
+    }
+
+    fn active_pins(&self) -> usize {
+        self.pending_pins
+            .lock()
+            .unwrap()
+            .iter()
+            .map(std::sync::Weak::strong_count)
+            .sum()
+    }
+}
+
 struct CookieFs {
     entries: Vec<FfsDirEntry>,
-    offsets: Arc<Mutex<Vec<u64>>>,
+    state: Arc<DirectoryState>,
     name_aliases: bool,
+    page_size: usize,
 }
 
 impl FsOps for CookieFs {
@@ -31,10 +91,12 @@ impl FsOps for CookieFs {
 
     fn getattr(
         &self,
-        _cx: &Cx,
+        cx: &Cx,
         _scope: &mut RequestScope,
         ino: InodeNumber,
     ) -> ffs_error::Result<InodeAttr> {
+        self.state
+            .check_entry(cx, ino, EntryFailurePoint::Getattr)?;
         Ok(InodeAttr {
             ino,
             size: 0,
@@ -58,6 +120,22 @@ impl FsOps for CookieFs {
         })
     }
 
+    fn pin_lookup_inode(
+        &self,
+        cx: &Cx,
+        attr: &InodeAttr,
+    ) -> ffs_error::Result<ffs_core::vfs::LookupPin> {
+        self.state
+            .check_entry(cx, attr.ino, EntryFailurePoint::Admission)?;
+        let pin = Arc::new(());
+        self.state
+            .pending_pins
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&pin));
+        Ok(ffs_core::vfs::LookupPin::new(pin))
+    }
+
     fn lookup(
         &self,
         _cx: &Cx,
@@ -76,14 +154,16 @@ impl FsOps for CookieFs {
         offset: u64,
     ) -> ffs_error::Result<ReaddirPage> {
         assert_eq!(ino, InodeNumber(1));
-        self.offsets.lock().unwrap().push(offset);
+        self.state.offsets.lock().unwrap().push(offset);
         Ok(ReaddirPage::new(
             self.entries
                 .iter()
                 .filter(|entry| entry.offset > offset)
+                .take(self.page_size)
                 .cloned()
                 .collect(),
-        ))
+        )
+        .with_end_cookie(self.entries.last().map(|entry| entry.offset)))
     }
 
     fn read(
@@ -194,7 +274,24 @@ fn with_directory_cache_policy(
     read_only: bool,
     run: impl FnOnce(&mut Wire, &LookupRefcounts, &Mutex<Vec<u64>>),
 ) {
-    let offsets = Arc::new(Mutex::new(Vec::new()));
+    with_directory_backend(
+        cookies,
+        name_aliases,
+        read_only,
+        usize::MAX,
+        |wire, inner, state| run(wire, &inner.lookup_refcounts, &state.offsets),
+    );
+}
+
+fn with_directory_backend(
+    cookies: &[u64],
+    name_aliases: bool,
+    read_only: bool,
+    page_size: usize,
+    run: impl FnOnce(&mut Wire, &FuseInner, &DirectoryState),
+) {
+    assert!(page_size > 0);
+    let state = Arc::new(DirectoryState::default());
     let entries = cookies
         .iter()
         .enumerate()
@@ -205,18 +302,21 @@ fn with_directory_cache_policy(
             name: format!("f{index}").into_bytes(),
         })
         .collect();
-    let fuse = FrankenFuse::with_options(
+    let mut fuse = FrankenFuse::with_options(
         Box::new(CookieFs {
             entries,
-            offsets: Arc::clone(&offsets),
+            state: Arc::clone(&state),
             name_aliases,
+            page_size,
         }),
         &MountOptions {
             read_only,
             ..MountOptions::default()
         },
     );
-    let lookups = fuse.inner.lookup_refcounts.clone();
+    Arc::get_mut(&mut fuse.inner).unwrap().readdirplus_attr_memo =
+        ReaddirplusAttrMemo::with_slots(16, true);
+    let inner = Arc::clone(&fuse.inner);
     std::thread::scope(|scope| {
         // The peer closes during assertion unwind before the scoped join, so
         // a failed reply assertion cannot strand the session's blocking read.
@@ -236,7 +336,7 @@ fn with_directory_cache_policy(
             handle: 0,
         };
         wire.initialize();
-        run(&mut wire, &lookups, &offsets);
+        run(&mut wire, &inner, &state);
         wire.release();
         drop(wire);
         worker.join().unwrap().unwrap();
@@ -383,5 +483,137 @@ fn wire_readdirplus_cannot_reintroduce_cached_aliases_on_writable_mounts() {
                 );
             }
         });
+    }
+}
+
+#[test]
+fn wire_directory_small_buffer_is_an_error_until_an_entry_fits() {
+    for opcode in [READDIR, READDIRPLUS] {
+        let one_entry = if opcode == READDIRPLUS { 160 } else { 32 };
+        with_directory_backend(&[1, 2], false, false, 2, |wire, inner, state| {
+            for size in [0, one_entry - 1] {
+                let response = wire.readdir(opcode, 0, size);
+                assert_eq!(response.error, -libc::EINVAL);
+                assert_eq!(response.body.len(), 0);
+                assert_eq!(state.active_pins(), 0);
+                for ino in [2, 3] {
+                    assert_eq!(inner.lookup_refcounts.count(ino), 0);
+                    assert!(inner.readdirplus_attr_memo.take(InodeNumber(ino)).is_none());
+                }
+            }
+            // A full buffer after a valid entry still publishes that prefix.
+            assert_eq!(
+                entries(&wire.readdir(opcode, 0, one_entry), opcode),
+                vec![(2, 1, b"f0".to_vec())]
+            );
+            assert_eq!(
+                entries(&wire.readdir(opcode, 1, one_entry), opcode),
+                vec![(3, 2, b"f1".to_vec())]
+            );
+            let eof = wire.readdir(opcode, 2, 0);
+            assert_eq!(eof.error, 0);
+            assert_eq!(eof.body.len(), 0);
+            assert_eq!(*state.offsets.lock().unwrap(), vec![0, 0, 0, 1, 2]);
+            assert_eq!(state.active_pins(), 0);
+            for ino in [2, 3] {
+                assert_eq!(
+                    inner.lookup_refcounts.count(ino),
+                    u64::from(opcode == READDIRPLUS)
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn wire_readdirplus_failed_page_is_not_eof_and_retries_the_same_cookie() {
+    for point in [EntryFailurePoint::Getattr, EntryFailurePoint::Admission] {
+        for errno in [libc::EIO, libc::ENOENT, libc::ESTALE, libc::EINTR] {
+            with_directory_backend(&[1, 2, 3], false, false, 1, |wire, inner, state| {
+                *state.failure.lock().unwrap() = Some(EntryFailure {
+                    ino: 2,
+                    point,
+                    errno,
+                });
+                let failed = wire.readdir(READDIRPLUS, 0, 4096);
+                assert_eq!(failed.error, -errno, "{point:?}");
+                assert_eq!(failed.body.len(), 0);
+                assert_eq!(*state.offsets.lock().unwrap(), vec![0]);
+                assert_eq!(state.active_pins(), 0);
+                for ino in [2, 3, 4] {
+                    assert_eq!(inner.lookup_refcounts.count(ino), 0);
+                    assert!(inner.readdirplus_attr_memo.take(InodeNumber(ino)).is_none());
+                }
+
+                // No cookie was published on failure. Retrying it after repair
+                // must still enumerate this page and the valid later pages.
+                *state.failure.lock().unwrap() = None;
+                for (offset, ino, cookie, name) in
+                    [(0, 2, 1, b"f0"), (1, 3, 2, b"f1"), (2, 4, 3, b"f2")]
+                {
+                    assert_eq!(
+                        entries(&wire.readdir(READDIRPLUS, offset, 4096), READDIRPLUS),
+                        vec![(ino, cookie, name.to_vec())]
+                    );
+                }
+                let eof = wire.readdir(READDIRPLUS, 3, 4096);
+                assert_eq!(eof.error, 0);
+                assert_eq!(eof.body.len(), 0);
+                assert_eq!(*state.offsets.lock().unwrap(), vec![0, 0, 1, 2, 3]);
+                assert_eq!(state.active_pins(), 0);
+                for ino in [2, 3, 4] {
+                    assert_eq!(inner.lookup_refcounts.count(ino), 1);
+                    assert!(inner.readdirplus_attr_memo.take(InodeNumber(ino)).is_some());
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn wire_readdirplus_preserves_prefix_before_attribute_or_admission_error() {
+    for point in [EntryFailurePoint::Getattr, EntryFailurePoint::Admission] {
+        for errno in [libc::EIO, libc::ENOENT, libc::ESTALE, libc::EINTR] {
+            with_directory_backend(&[1, 2, 3], false, false, 3, |wire, inner, state| {
+                *state.failure.lock().unwrap() = Some(EntryFailure {
+                    ino: 3,
+                    point,
+                    errno,
+                });
+                assert_eq!(
+                    entries(&wire.readdir(READDIRPLUS, 0, 4096), READDIRPLUS),
+                    vec![(2, 1, b"f0".to_vec())]
+                );
+                assert_eq!(inner.lookup_refcounts.count(2), 1);
+                assert!(inner.readdirplus_attr_memo.take(InodeNumber(2)).is_some());
+                assert_eq!(state.active_pins(), 0);
+                for ino in [3, 4] {
+                    assert_eq!(inner.lookup_refcounts.count(ino), 0);
+                    assert!(inner.readdirplus_attr_memo.take(InodeNumber(ino)).is_none());
+                }
+
+                // Resume from the prefix's actual cookie, exposing the exact
+                // error when it is now the first entry instead of skipping it.
+                let failed = wire.readdir(READDIRPLUS, 1, 4096);
+                assert_eq!(failed.error, -errno, "{point:?}");
+                assert_eq!(failed.body.len(), 0);
+                assert_eq!(inner.lookup_refcounts.count(2), 1);
+                assert_eq!(state.active_pins(), 0);
+
+                *state.failure.lock().unwrap() = None;
+                assert_eq!(
+                    entries(&wire.readdir(READDIRPLUS, 1, 4096), READDIRPLUS),
+                    vec![(3, 2, b"f1".to_vec()), (4, 3, b"f2".to_vec())]
+                );
+                let eof = wire.readdir(READDIRPLUS, 3, 4096);
+                assert_eq!(eof.error, 0);
+                assert_eq!(eof.body.len(), 0);
+                assert_eq!(*state.offsets.lock().unwrap(), vec![0, 1, 1, 3]);
+                assert_eq!(state.active_pins(), 0);
+                for ino in [2, 3, 4] {
+                    assert_eq!(inner.lookup_refcounts.count(ino), 1);
+                }
+            });
+        }
     }
 }

@@ -7250,6 +7250,10 @@ impl Filesystem for FrankenFuse {
                         name,
                     );
                     if full {
+                        if !has_entries {
+                            reply.error(libc::EINVAL);
+                            return;
+                        }
                         break;
                     }
                     has_entries = true;
@@ -8680,8 +8684,8 @@ impl FrankenFuse {
                     // bd-xfe7z: time the whole loop body so loop_ns - scope_ns -
                     // reply_ns attributes the 46.2% that is neither the attribute
                     // fetch nor the reply. Declared first so it covers every path
-                    // out of the iteration, including the `continue` on a failed
-                    // fetch and the `break` on a full reply buffer.
+                    // out of the iteration, including a failed attribute fetch
+                    // or a full reply buffer.
                     let _loop_timer =
                         crossings::LoopTimer::start(crossings::CrossingOp::Readdirplus);
                     let Ok(next_offset) = i64::try_from(entry.offset) else {
@@ -8704,23 +8708,43 @@ impl FrankenFuse {
 
                     // Get attributes for each entry: served free from a filled
                     // prefetch slot, inline bounded scope past the bound, plain
-                    // scope on the OFF arm. None means skip the entry because
-                    // its fetch failed.
-                    let Some(inode_attr) = self.readdirplus_entry_attr(
-                        &cx,
-                        &mut prefetched,
-                        entry,
-                        index,
-                        &mut census_served,
-                        &mut census_inline,
-                    ) else {
-                        continue;
-                    };
+                    // scope on the OFF arm. Preserve the final fetch or admission
+                    // error instead of turning a failed nonempty page into EOF.
+                    let admitted = self
+                        .readdirplus_entry_attr(
+                            &cx,
+                            &mut prefetched,
+                            entry,
+                            index,
+                            &mut census_served,
+                            &mut census_inline,
+                        )
+                        .and_then(|attr| {
+                            let pin = self.inner.ops.pin_lookup_inode(&cx, &attr)?;
+                            Ok((attr, pin))
+                        });
                     // Prefetched attributes may outlive their native object.
                     // Keep the identity pinned until its kernel reference is
                     // published, or drop the pin if the reply buffer is full.
-                    let Ok(_lookup_pin) = self.inner.ops.pin_lookup_inode(&cx, &inode_attr) else {
-                        continue;
+                    let (inode_attr, _lookup_pin) = match admitted {
+                        Ok(admitted) => admitted,
+                        Err(error) => {
+                            let errno = FuseErrorContext {
+                                error: &error,
+                                operation: "readdirplus",
+                                ino: entry.ino.0,
+                                offset: Some(entry.offset),
+                            }
+                            .log_and_errno();
+                            if !has_entries {
+                                reply.error(errno);
+                                return;
+                            }
+                            // The accepted prefix owns lookup references. Send it
+                            // unchanged; its last cookie retries this failed entry
+                            // instead of skipping it or losing the prefix's refs.
+                            break;
+                        }
                     };
                     let attr = to_file_attr(&inode_attr);
 
@@ -8750,6 +8774,12 @@ impl FrankenFuse {
                     );
                     emitted += 1;
                     if full {
+                        // A nonempty page is not EOF just because its first
+                        // entry cannot fit the caller's buffer.
+                        if !has_entries {
+                            reply.error(libc::EINVAL);
+                            return;
+                        }
                         break;
                     }
                     has_entries = true;
@@ -8803,10 +8833,8 @@ impl FrankenFuse {
     /// an empty slot pays an inline bounded getattr scope, and the
     /// no-prefetch arm pays the plain scope it always paid.
     ///
-    /// Returns `None` only when the entry must be SKIPPED -- its inline or
-    /// default getattr failed -- never merely for an unfilled slot beyond the
-    /// bound, which falls through to the inline path here exactly as the emit
-    /// loop did before this was extracted verbatim.
+    /// An unfilled slot falls back to an inline fetch. Preserve that fetch's
+    /// error so the caller can distinguish a failed entry from directory EOF.
     fn readdirplus_entry_attr(
         &self,
         cx: &Cx,
@@ -8815,7 +8843,7 @@ impl FrankenFuse {
         index: usize,
         census_served: &mut u64,
         census_inline: &mut u64,
-    ) -> Option<ffs_core::vfs::InodeAttr> {
+    ) -> ffs_error::Result<ffs_core::vfs::InodeAttr> {
         let Some(slots) = prefetched.as_mut() else {
             // bd-xfe7z: the DEFAULT path, with no prefetch at all.
             // It was the only getattr in readdirplus without an
@@ -8825,12 +8853,10 @@ impl FrankenFuse {
             // any lever arm. Timing it is what makes the
             // scope-collapse A/B measurable against the real
             // baseline rather than against another lever.
-            return self
-                .with_request_scope(cx, RequestOp::Getattr, |cx, scope| {
-                    let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
-                    self.inner.ops.getattr(cx, scope, entry.ino)
-                })
-                .ok();
+            return self.with_request_scope(cx, RequestOp::Getattr, |cx, scope| {
+                let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
+                self.inner.ops.getattr(cx, scope, entry.ino)
+            });
         };
         // A filled slot was prefetched in inode order. An empty one means
         // either past the prefetch bound or a failed fetch, and both fall
@@ -8841,7 +8867,7 @@ impl FrankenFuse {
             // bd-xfe7z census: served from the prefetch, so this entry
             // cost no scope of its own.
             *census_served += 1;
-            return Some(attr);
+            return Ok(attr);
         }
         // Census: past the bound OR a failed prefetch -- this entry pays
         // its own scope after all, which is exactly what a bounded-short
@@ -8853,7 +8879,6 @@ impl FrankenFuse {
             let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
             self.inner.ops.getattr(cx, scope, entry.ino)
         })
-        .ok()
     }
 
     /// The `setxattr` handler body, minus the `Request` it never reads.
@@ -10603,10 +10628,10 @@ mod tests {
     }
 
     /// An entry can disappear after readdir has supplied its name but before
-    /// readdirplus fetches attributes. It must be skipped rather than emitted
-    /// with a stale or fabricated attribute reply.
+    /// readdirplus fetches attributes. Preserve its error rather than emit stale
+    /// attributes or make a failed page look like the end of the directory.
     #[test]
-    fn readdirplus_skips_an_entry_unlinked_during_listing() {
+    fn readdirplus_preserves_error_for_an_entry_unlinked_during_listing() {
         let fuse = FrankenFuse::with_options(Box::new(MinimalTestFs), &MountOptions::default());
         let entry = FfsDirEntry {
             ino: InodeNumber(71),
@@ -10614,22 +10639,21 @@ mod tests {
             kind: FfsFileType::RegularFile,
             name: b"unlinked-before-attr".to_vec(),
         };
-        let mut prefetched = None;
-        let mut census_served = 0;
-        let mut census_inline = 0;
-
-        assert!(
-            fuse.readdirplus_entry_attr(
-                &Cx::for_testing(),
-                &mut prefetched,
-                &entry,
-                0,
-                &mut census_served,
-                &mut census_inline,
-            )
-            .is_none(),
-            "an unlink racing readdirplus must skip the vanished entry"
-        );
+        for mut prefetched in [None, Some(vec![None])] {
+            let mut census_served = 0;
+            let mut census_inline = 0;
+            let error = fuse
+                .readdirplus_entry_attr(
+                    &Cx::for_testing(),
+                    &mut prefetched,
+                    &entry,
+                    0,
+                    &mut census_served,
+                    &mut census_inline,
+                )
+                .expect_err("a vanished entry must preserve its attribute error");
+            assert!(matches!(error, FfsError::NotFound(_)));
+        }
     }
 
     /// THE BATCHING HALF OF THE readdir+stat STRUCTURAL BOUND (bd-2s8zy).
@@ -10688,7 +10712,7 @@ mod tests {
                     &mut served,
                     &mut inline,
                 )
-                .is_some(),
+                .is_ok(),
                 "a fully prefetched batch must answer entry {index} from the batch"
             );
         }
@@ -12727,16 +12751,16 @@ mod tests {
 
     #[test]
     fn readdirplus_admission_rejects_retired_or_cancelled_attributes() {
-        for (end, attempts) in [
-            (LookupAdmissionEnd::Retire, 1),
-            (LookupAdmissionEnd::Cancel, 1),
-            (LookupAdmissionEnd::Fail, 0),
+        for (end, errno, attempts) in [
+            (LookupAdmissionEnd::Retire, libc::ESTALE, 1),
+            (LookupAdmissionEnd::Cancel, libc::EINTR, 1),
+            (LookupAdmissionEnd::Fail, libc::EIO, 0),
         ] {
             let (fuse, state) =
                 lookup_admission_fuse(end, vec![lookup_admission_entry(7, b"snapshot", 1)]);
             let sender = RecordingSender::default();
             fuse.readdirplus_impl(1, 0, 0, ReplyDirectoryPlus::new(0x73, sender.clone(), 4096));
-            assert_eq!(sender.errno(), None);
+            assert_eq!(sender.errno(), Some(errno));
             assert_eq!(sender.bytes().len(), 16, "{end:?}: no stale entry payload");
             assert_eq!(state.attempts.load(Ordering::SeqCst), attempts);
             assert_eq!(state.active_pins(), 0);
@@ -12774,7 +12798,7 @@ mod tests {
                 0,
                 ReplyDirectoryPlus::new(0x74, sender.clone(), capacity),
             );
-            assert_eq!(sender.errno(), None);
+            assert_eq!(sender.errno(), (capacity == 0).then_some(libc::EINVAL));
             assert_eq!(sender.bytes().len(), 16 + capacity);
             assert_eq!(state.active_pins(), 0);
             assert_eq!(state.attempts.load(Ordering::SeqCst), expected_attempts);
