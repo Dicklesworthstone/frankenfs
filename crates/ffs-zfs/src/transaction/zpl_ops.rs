@@ -102,6 +102,9 @@ fn admit_directory_add(
     context: &DatasetContext,
     write_features: &BTreeMap<String, u64>,
 ) -> Result<()> {
+    if parent.metadata.links == 0 {
+        return Err(FfsError::NotFound("unlinked ZPL parent directory".into()));
+    }
     // Append-only directories may gain new names, but immutable directories
     // cannot. A project tree needs already active native accounting; creating
     // entries must never silently enable a pool feature or incomplete counters.
@@ -2030,13 +2033,67 @@ fn read_unlinked_set(
     Ok((object, node, ceiling, entries))
 }
 
-fn admit_unlinked_file(loaded: &LoadedZplNode, registry: Option<&SaRegistry>) -> Result<u64> {
-    if loaded.metadata.kind != Kind::Regular {
+fn admit_unlinked_object(loaded: &LoadedZplNode, registry: Option<&SaRegistry>) -> Result<u64> {
+    if !matches!(loaded.metadata.kind, Kind::Regular | Kind::Directory) {
         return Err(unsupported(
-            "native orphan reclamation currently requires a regular file",
+            "native orphan reclamation requires a regular file or empty directory",
         ));
     }
+    if loaded.metadata.kind == Kind::Directory
+        && (loaded.metadata.size != 2 || !matches!(loaded.metadata.links, 0 | 2))
+    {
+        return Err(corrupt("unlinked ZPL directory is not natively empty"));
+    }
     admit_zpl_reclamation(loaded, registry)
+}
+
+fn validate_unlinked_directory(
+    cx: &Cx,
+    view: &mut Objects,
+    object: u64,
+    loaded: &LoadedZplNode,
+) -> Result<()> {
+    if loaded.metadata.kind == Kind::Directory
+        && (loaded.metadata.parent == object || !view.zap_values(cx, object)?.is_empty())
+    {
+        return Err(corrupt(
+            "native unlinked directory contains entries or has a self parent",
+        ));
+    }
+    Ok(())
+}
+
+/// A removed child still owns its native `..` edge. All callers run this
+/// against the committed dataset before staging any namespace or queue change.
+fn reject_unlinked_directory_children(
+    cx: &Cx,
+    view: &mut Objects,
+    context: &DatasetContext,
+    target: u64,
+) -> Result<()> {
+    if context.unlinked_set.is_none() {
+        return Ok(());
+    }
+    let (_, _, _, entries) = read_unlinked_set(cx, view, context.unlinked_set)?;
+    let dirty = BTreeMap::new();
+    for entry in entries.iter().filter(|entry| entry.values[0] != target) {
+        let child = load_zpl_node(
+            cx,
+            view,
+            &context.os.meta,
+            context.old_os_bp.birth(),
+            &dirty,
+            context.sa_registry.as_ref(),
+            entry.values[0],
+            context.os.meta.order(),
+        )?;
+        if child.metadata.kind == Kind::Directory && child.metadata.parent == target {
+            return Err(FfsError::Io(std::io::Error::from_raw_os_error(
+                libc::EBUSY,
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn admit_zpl_reclamation(loaded: &LoadedZplNode, registry: Option<&SaRegistry>) -> Result<u64> {
@@ -2209,8 +2266,8 @@ fn retain_unlinked_target(
             "directory entry refers to an already unlinked file",
         ));
     }
-    admit_unlinked_file(loaded, registry)?;
-    Ok(loaded.metadata.links == 1)
+    admit_unlinked_object(loaded, registry)?;
+    Ok(loaded.metadata.kind == Kind::Directory || loaded.metadata.links == 1)
 }
 
 /// Inspect the native queue before mount ownership is exposed to callers.
@@ -2228,7 +2285,8 @@ pub(super) fn pending_unlinks(
         return Ok(Vec::new());
     }
     let (_, _, _, entries) = read_unlinked_set(cx, &mut view, context.unlinked_set)?;
-    let mut pending = Vec::with_capacity(entries.len());
+    let mut pending = BTreeMap::new();
+    let mut parents = BTreeMap::new();
     for entry in entries {
         let object = entry.values[0];
         let loaded = load_zpl_node(
@@ -2244,7 +2302,11 @@ pub(super) fn pending_unlinks(
         if loaded.metadata.links != 0 || object == context.root_dir {
             return Err(corrupt("native unlinked set references a live ZPL object"));
         }
-        admit_unlinked_file(&loaded, context.sa_registry.as_ref())?;
+        admit_unlinked_object(&loaded, context.sa_registry.as_ref())?;
+        validate_unlinked_directory(cx, &mut view, object, &loaded)?;
+        if loaded.metadata.kind == Kind::Directory {
+            parents.insert(object, loaded.metadata.parent);
+        }
         private_xattr_reclamation(
             cx,
             &mut view,
@@ -2257,12 +2319,57 @@ pub(super) fn pending_unlinks(
             &loaded,
             context.os.meta.order(),
         )?;
-        pending.push(ZfsUnlinkedObject {
+        pending.insert(
             object,
-            generation: loaded.metadata.generation,
-        });
+            ZfsUnlinkedObject {
+                object,
+                generation: loaded.metadata.generation,
+            },
+        );
     }
-    Ok(pending)
+    order_pending_unlinks(cx, pending, &parents)
+}
+
+/// Reclaim removed children before their former parents. Preflight the complete
+/// graph before the first cleanup TXG, so a corrupt cycle cannot cause a partial
+/// drain. Regular-file parent hints do not create directory ownership edges.
+fn order_pending_unlinks(
+    cx: &Cx,
+    mut pending: BTreeMap<u64, ZfsUnlinkedObject>,
+    parents: &BTreeMap<u64, u64>,
+) -> Result<Vec<ZfsUnlinkedObject>> {
+    let mut children = BTreeMap::<u64, usize>::new();
+    for parent in parents.values().filter(|parent| pending.contains_key(*parent)) {
+        if !parents.contains_key(parent) {
+            return Err(corrupt("unlinked directory parent is not a directory"));
+        }
+        *children.entry(*parent).or_default() += 1;
+    }
+    let mut ready: BTreeSet<_> = pending
+        .keys()
+        .copied()
+        .filter(|object| !children.contains_key(object))
+        .collect();
+    let mut ordered = Vec::with_capacity(pending.len());
+    while let Some(object) = ready.pop_first() {
+        checkpoint(cx)?;
+        let identity = pending
+            .remove(&object)
+            .ok_or_else(|| corrupt("unlinked-object ordering lost an identity"))?;
+        ordered.push(identity);
+        if let Some(parent) = parents.get(&object)
+            && let Some(count) = children.get_mut(parent)
+        {
+            *count -= 1;
+            if *count == 0 {
+                ready.insert(*parent);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(corrupt("native unlinked directories contain a parent cycle"));
+    }
+    Ok(ordered)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3824,6 +3931,9 @@ pub(super) fn stage_zpl_mutation(
                     *retain_replaced,
                     ds_ctx.sa_registry.as_ref(),
                 )?;
+                if target_is_dir && !retain {
+                    reject_unlinked_directory_children(cx, &mut os_view, &ds_ctx, target_obj)?;
+                }
                 if retain {
                     stage_unlinked_set_change(
                         cx,
@@ -4487,6 +4597,9 @@ pub(super) fn stage_zpl_mutation(
                 *retain,
                 ds_ctx.sa_registry.as_ref(),
             )?;
+            if target_is_dir && !retain {
+                reject_unlinked_directory_children(cx, &mut os_view, &ds_ctx, target_obj)?;
+            }
             if retain {
                 stage_unlinked_set_change(
                     cx,
@@ -4594,7 +4707,11 @@ pub(super) fn stage_zpl_mutation(
             if loaded.metadata.links != 0 || identity.object == ds_ctx.root_dir {
                 return Err(corrupt("native unlinked set references a live ZPL object"));
             }
-            admit_unlinked_file(&loaded, ds_ctx.sa_registry.as_ref())?;
+            admit_unlinked_object(&loaded, ds_ctx.sa_registry.as_ref())?;
+            validate_unlinked_directory(cx, &mut os_view, identity.object, &loaded)?;
+            if loaded.metadata.kind == Kind::Directory {
+                reject_unlinked_directory_children(cx, &mut os_view, &ds_ctx, identity.object)?;
+            }
             retire_or_decrement_zpl_target(
                 cx,
                 &mut os_view,
@@ -4603,7 +4720,7 @@ pub(super) fn stage_zpl_mutation(
                 &mut zpl_dirty_dnodes,
                 identity.object,
                 &loaded,
-                false,
+                loaded.metadata.kind == Kind::Directory,
                 false,
                 ds_ctx.root_dir,
                 ds_ctx.sa_registry.as_ref(),

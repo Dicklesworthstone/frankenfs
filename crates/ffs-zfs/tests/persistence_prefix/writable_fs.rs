@@ -1,6 +1,9 @@
 //! FsOps integration using the parent's native-layout/faultable-storage fixtures.
 //! These fixtures exercise the storage model, not native OpenZFS or FUSE mounts.
 
+#[path = "directory_lifetime.rs"]
+mod directory_lifetime;
+
 #[path = "setid.rs"]
 mod setid;
 
@@ -3520,8 +3523,18 @@ fn removed_directory_references_cannot_operate_on_a_reused_native_object() {
         .mkdir(&cx, &mut scope, ROOT, OsStr::new("old"), 0o700, 0, 0)
         .unwrap();
     fs.readdir(&cx, &mut scope, old.ino, 0).unwrap();
-    fs.install_open_handle_oracle(Arc::new(|_| 1));
+    let pinned = Arc::new(AtomicBool::new(true));
+    let observed = Arc::clone(&pinned);
+    let old_ino = old.ino;
+    fs.install_open_handle_oracle(Arc::new(move |ino| {
+        u64::from(ino == old_ino && observed.load(Ordering::SeqCst))
+    }));
     fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("old")).unwrap();
+    assert_eq!(fs.getattr(&cx, &mut scope, old.ino).unwrap().nlink, 0);
+    assert_eq!(fs.readdir(&cx, &mut scope, old.ino, 0).unwrap().len(), 2);
+    assert_eq!(lookup(&fs, &cx, old.ino, "..").ino, ROOT);
+    pinned.store(false, Ordering::SeqCst);
+    assert!(fs.finalize_unlinked_inode(&cx, &mut scope, old.ino).unwrap());
     let new = fs
         .mkdir(&cx, &mut scope, ROOT, OsStr::new("new"), 0o750, 0, 0)
         .unwrap();

@@ -4,8 +4,9 @@
 //! Writable heads retain the single pool transaction owner and publish each
 //! mutation through its native TXG boundary. Snapshots stay read-only; native
 //! object generations and mount-local identities prevent reuse through stale
-//! inodes. Open regular files survive final unlink or replacement through the
-//! native unlinked set and are reclaimed after the last backend handle closes.
+//! inodes. Referenced files and empty directories survive removal through the
+//! native unlinked set. Reclamation waits for backend handles, transport
+//! references and removed children that still depend on a directory's `..`.
 //! Native ACL evaluation and reclamation of external ownership remain unsupported.
 
 mod writable;
@@ -1327,12 +1328,9 @@ impl FsOps for ZfsFs {
                     return Ok(());
                 }
                 let metadata = state.head.metadata(cx, target)?.0;
-                if metadata.kind == Kind::Directory {
-                    state.reject_pinned_reclamation(target)?;
-                }
-                (metadata.kind == Kind::Regular
-                    && metadata.links <= 1
-                    && state.has_open_handles(target))
+                ((metadata.kind == Kind::Directory
+                    || (metadata.kind == Kind::Regular && metadata.links <= 1))
+                    && state.has_lifetime_references(target))
                 .then(|| {
                     (
                         target,
@@ -1340,6 +1338,7 @@ impl FsOps for ZfsFs {
                             object: state.head.nodes[&target].object,
                             generation: metadata.generation,
                         },
+                        (metadata.kind == Kind::Directory).then_some(new_parent),
                     )
                 })
             }
@@ -1364,12 +1363,12 @@ impl FsOps for ZfsFs {
                     target_parent,
                     new_name.as_bytes(),
                     Some(object),
-                    retained.map(|(_, identity)| identity),
+                    retained.map(|(_, identity, _)| identity),
                     owner,
                     flags & libc::RENAME_NOREPLACE != 0,
                     timestamp,
                 )
-            } else if let Some((_, identity)) = retained {
+            } else if let Some((_, identity, _)) = retained {
                 engine.rename_retaining_open_target(
                     cx,
                     dataset,
@@ -1394,8 +1393,8 @@ impl FsOps for ZfsFs {
                 )
             }
         })?;
-        if let Some((ino, identity)) = retained {
-            state.remember_unlinked(ino, identity);
+        if let Some((ino, identity, parent)) = retained {
+            state.remember_unlinked(ino, identity, parent);
         }
         Ok(())
     }
@@ -1585,6 +1584,10 @@ impl FsOps for ZfsFs {
             return state.sync(cx);
         }
         checkpoint(cx)
+    }
+
+    fn install_open_handle_oracle(&self, oracle: ffs_core::vfs::OpenHandleOracle) {
+        self.install_lifetime_oracle(oracle);
     }
 
     fn finalize_unlinked_inode(

@@ -6,7 +6,7 @@ use super::{
     decode_snap_idx, unsupported,
 };
 use crate::{ZfsDurableToken, ZfsTransactionEngine, ZfsTxOutcome, ZfsUnlinkedObject};
-use ffs_core::vfs::ReleaseRequest;
+use ffs_core::vfs::{OpenHandleOracle, ReleaseRequest};
 use ffs_ondisk::zfs_zpl::Kind;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -53,6 +53,14 @@ pub(super) struct MutableView {
     revision: u32,
 }
 
+#[derive(Clone, Copy)]
+struct RetainedObject {
+    identity: ZfsUnlinkedObject,
+    // Retain the original mount identity for a removed directory's `..`.
+    // The native znode parent is unchanged, including if that parent moves.
+    directory_parent: Option<InodeNumber>,
+}
+
 pub(super) struct WriterState {
     pub(super) engine: ZfsTransactionEngine,
     pub(super) dataset: Vec<Vec<u8>>,
@@ -62,7 +70,8 @@ pub(super) struct WriterState {
     snapshot_refresh_needed: bool,
     handles: BTreeMap<u64, InodeNumber>,
     counts: BTreeMap<InodeNumber, u64>,
-    orphans: BTreeMap<InodeNumber, ZfsUnlinkedObject>,
+    orphans: BTreeMap<InodeNumber, RetainedObject>,
+    lifetime_oracle: Option<OpenHandleOracle>,
     next_handle: u64,
 }
 
@@ -78,8 +87,9 @@ impl ZfsFs {
     /// frontends may remove it through a clearing-only `setattr` for other callers.
     /// SA and directory-backed file capabilities are removed in that same TXG.
     /// Private values require validated, exclusive native ownership.
-    /// Open regular files survive final unlink in the native unlinked set. A
-    /// fresh owner drains pending regular-file reclamation before exposing the
+    /// Referenced regular files and empty directories survive removal in the
+    /// native unlinked set. Removed directories keep their former parents alive
+    /// for `..`. A fresh owner drains pending reclamation before exposing the
     /// mount. Snapshot and control-directory operations remain read-only.
     pub fn with_writer(
         cx: &Cx,
@@ -185,6 +195,7 @@ impl ZfsFs {
                     handles: BTreeMap::new(),
                     counts: BTreeMap::new(),
                     orphans: BTreeMap::new(),
+                    lifetime_oracle: None,
                     next_handle: 1,
                 }),
                 recovery_required: false,
@@ -192,6 +203,18 @@ impl ZfsFs {
             uid,
             gid,
         })
+    }
+
+    pub(super) fn install_lifetime_oracle(&self, oracle: OpenHandleOracle) {
+        // FUSE reports kernel LOOKUP/FORGET references, including inodes used
+        // by transport-owned directory handles. Its count lock is released
+        // before finalize_unlinked_inode enters this state mutex.
+        if let Ok(mut state) = self.state.lock()
+            && let Some(writer) = &mut state.writer
+            && writer.lifetime_oracle.is_none()
+        {
+            writer.lifetime_oracle = Some(oracle);
+        }
     }
 
     /// Create an atomic snapshot of this mounted dataset and immediately refresh `.zfs/snapshot`.
@@ -357,27 +380,35 @@ impl ZfsFs {
                 FfsError::IsDirectory
             });
         }
-        if directory {
-            state.reject_pinned_reclamation(ino)?;
-        }
-        let retained =
-            (!directory && metadata.links <= 1 && state.has_open_handles(ino)).then(|| {
-                ZfsUnlinkedObject {
-                    object: state.head.nodes[&ino].object,
-                    generation: metadata.generation,
-                }
-            });
+        let retained = ((directory
+            || (metadata.kind == Kind::Regular && metadata.links <= 1))
+            && state.has_lifetime_references(ino))
+        .then(|| ZfsUnlinkedObject {
+            object: state.head.nodes[&ino].object,
+            generation: metadata.generation,
+        });
         let timestamp = native_timestamp(SystemTime::now())?;
         state.mutate(cx, |engine, dataset| {
             if let Some(identity) = retained {
-                engine.unlink_open_file(
-                    cx,
-                    dataset,
-                    parent_object,
-                    name.as_bytes(),
-                    identity,
-                    timestamp,
-                )
+                if directory {
+                    engine.unlink_open_directory(
+                        cx,
+                        dataset,
+                        parent_object,
+                        name.as_bytes(),
+                        identity,
+                        timestamp,
+                    )
+                } else {
+                    engine.unlink_open_file(
+                        cx,
+                        dataset,
+                        parent_object,
+                        name.as_bytes(),
+                        identity,
+                        timestamp,
+                    )
+                }
             } else {
                 engine.unlink_entry(
                     cx,
@@ -390,7 +421,7 @@ impl ZfsFs {
             }
         })?;
         if let Some(identity) = retained {
-            state.remember_unlinked(ino, identity);
+            state.remember_unlinked(ino, identity, directory.then_some(parent));
         }
         Ok(())
     }
@@ -567,6 +598,9 @@ impl State {
         if metadata.kind != Kind::Directory {
             return Err(FfsError::NotDirectory);
         }
+        if metadata.links == 0 {
+            return Err(FfsError::NotFound("unlinked ZPL parent directory".into()));
+        }
         if name.len() > 255 {
             return Err(FfsError::NameTooLong);
         }
@@ -672,17 +706,6 @@ impl State {
         Ok(value)
     }
 
-    pub(super) fn reject_pinned_reclamation(&self, ino: InodeNumber) -> Result<()> {
-        self.writer.as_ref().ok_or(FfsError::ReadOnly)?;
-        // FUSE OPEN and CREATE both hold real backend handles for this writer.
-        // LOOKUP references alone must not prevent ordinary closed-file unlink;
-        // the generation registry prevents them from naming a reused object.
-        if self.has_open_handles(ino) {
-            return Err(errno(libc::EBUSY));
-        }
-        Ok(())
-    }
-
     fn reject_pinned_snapshot_reclamation(&mut self, cx: &Cx, name: &[u8]) -> Result<()> {
         self.writer.as_ref().ok_or(FfsError::ReadOnly)?;
         // Read the committed catalog, not snapshot_dir: a rename can be
@@ -719,31 +742,64 @@ impl State {
             .is_some_and(|writer| writer.counts.contains_key(&ino))
     }
 
-    pub(super) fn remember_unlinked(&mut self, ino: InodeNumber, identity: ZfsUnlinkedObject) {
+    pub(super) fn has_lifetime_references(&self, ino: InodeNumber) -> bool {
+        self.has_open_handles(ino)
+            || self.writer.as_ref().is_some_and(|writer| {
+                writer
+                    .orphans
+                    .values()
+                    .any(|orphan| orphan.directory_parent == Some(ino))
+                    || writer
+                        .lifetime_oracle
+                        .as_ref()
+                        .is_some_and(|oracle| oracle(ino) != 0)
+            })
+    }
+
+    pub(super) fn remember_unlinked(
+        &mut self,
+        ino: InodeNumber,
+        identity: ZfsUnlinkedObject,
+        directory_parent: Option<InodeNumber>,
+    ) {
         if let Some(writer) = &mut self.writer {
-            writer.orphans.insert(ino, identity);
+            writer.orphans.insert(
+                ino,
+                RetainedObject {
+                    identity,
+                    directory_parent,
+                },
+            );
         }
     }
 
     pub(super) fn reap_closed_orphan(&mut self, cx: &Cx, ino: InodeNumber) -> Result<bool> {
-        if self.has_open_handles(ino) {
-            return Ok(false);
+        let mut next = Some(ino);
+        let mut reclaimed = false;
+        // Every successful iteration removes an orphan before following its
+        // former parent. No recursive stack or unbounded retry is needed.
+        while let Some(current) = next {
+            if self.has_lifetime_references(current) {
+                break;
+            }
+            let Some(orphan) = self
+                .writer
+                .as_ref()
+                .and_then(|writer| writer.orphans.get(&current))
+                .copied()
+            else {
+                break;
+            };
+            self.mutate(cx, |engine, dataset| {
+                engine.reap_unlinked_file(cx, dataset, orphan.identity)
+            })?;
+            if let Some(writer) = &mut self.writer {
+                writer.orphans.remove(&current);
+            }
+            reclaimed = true;
+            next = orphan.directory_parent;
         }
-        let Some(identity) = self
-            .writer
-            .as_ref()
-            .and_then(|writer| writer.orphans.get(&ino))
-            .copied()
-        else {
-            return Ok(false);
-        };
-        self.mutate(cx, |engine, dataset| {
-            engine.reap_unlinked_file(cx, dataset, identity)
-        })?;
-        if let Some(writer) = &mut self.writer {
-            writer.orphans.remove(&ino);
-        }
-        Ok(true)
+        Ok(reclaimed)
     }
 
     pub(super) fn reap_closed_orphans(&mut self, cx: &Cx) -> Result<()> {

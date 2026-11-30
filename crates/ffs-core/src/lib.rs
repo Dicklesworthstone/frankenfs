@@ -2419,6 +2419,89 @@ impl BtrfsCommitSnapshot {
     }
 }
 
+/// Roll back the whole namespace operation if any constituent COW update fails.
+///
+/// The allocation lock stays held until this guard is committed or dropped.
+/// Rename writes no MVCC data blocks, but replacing an inode can retire data
+/// extents, checksums and delayed references. Its rollback therefore covers the
+/// allocation/commit state as well as the FS tree and namespace counters.
+struct BtrfsRenameTransaction<'a> {
+    fs: &'a OpenFs,
+    alloc: &'a mut BtrfsAllocState,
+    snapshot: Option<(ffs_btrfs::CowCheckpoint, BtrfsCommitSnapshot)>,
+    directory_indices: [(u64, Option<u64>); 2],
+    next_objectid: u64,
+    new_orphan: Option<u64>,
+}
+
+impl<'a> BtrfsRenameTransaction<'a> {
+    fn begin(
+        fs: &'a OpenFs,
+        alloc: &'a mut BtrfsAllocState,
+        parents: [u64; 2],
+        victim: Option<u64>,
+    ) -> Self {
+        let directory_indices =
+            parents.map(|parent| (parent, alloc.dir_index_counters.get(&parent).copied()));
+        let next_objectid = alloc.next_objectid;
+        // Final-reference cleanup can remove unrelated pending orphans before
+        // acquiring the allocation lock. Only undo this operation's insertion.
+        let new_orphan = victim.filter(|ino| !fs.btrfs_pending_orphans.lock().contains(ino));
+        let fs_tree = alloc.fs_tree.checkpoint();
+        let snapshot = BtrfsCommitSnapshot::take(alloc, fs);
+        Self {
+            fs,
+            alloc,
+            snapshot: Some((fs_tree, snapshot)),
+            directory_indices,
+            next_objectid,
+            new_orphan,
+        }
+    }
+
+    fn commit(mut self) {
+        if let Some((_, snapshot)) = self.snapshot.take() {
+            self.alloc.fs_tree.release_checkpoint();
+            snapshot.release(self.alloc);
+        }
+    }
+}
+
+impl std::ops::Deref for BtrfsRenameTransaction<'_> {
+    type Target = BtrfsAllocState;
+
+    fn deref(&self) -> &Self::Target {
+        self.alloc
+    }
+}
+
+impl std::ops::DerefMut for BtrfsRenameTransaction<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.alloc
+    }
+}
+
+impl Drop for BtrfsRenameTransaction<'_> {
+    fn drop(&mut self) {
+        let Some((fs_tree, snapshot)) = self.snapshot.take() else {
+            return;
+        };
+        self.alloc.fs_tree.rollback_to(fs_tree);
+        snapshot.restore(self.alloc, self.fs);
+        for (parent, previous) in self.directory_indices {
+            if let Some(index) = previous {
+                self.alloc.dir_index_counters.insert(parent, index);
+            } else {
+                self.alloc.dir_index_counters.remove(&parent);
+            }
+        }
+        self.alloc.next_objectid = self.next_objectid;
+        if let Some(ino) = self.new_orphan {
+            self.fs.btrfs_pending_orphans.lock().remove(&ino);
+        }
+    }
+}
+
 /// Mutable btrfs allocation state for write operations.
 ///
 /// Mirrors `Ext4AllocState` for the btrfs path: an in-memory COW tree that
@@ -49794,8 +49877,13 @@ impl OpenFs {
         // would remove the source name and decrement the shared inode's nlink,
         // silently destroying a hard link (bd-f7q6k). A directory cannot be
         // hard-linked, so this only fires for regular files.
-        if let Ok(existing_target) = Self::btrfs_lookup_dir_entry(&alloc, new_parent_oid, new_name)
-            && existing_target.child_objectid == child.child_objectid
+        let existing_target = match Self::btrfs_lookup_dir_entry(&alloc, new_parent_oid, new_name) {
+            Ok(entry) => Some(entry),
+            Err(FfsError::NotFound(_)) => None,
+            Err(err) => return Err(err),
+        };
+        if let Some(ref target) = existing_target
+            && target.child_objectid == child.child_objectid
         {
             return Ok(());
         }
@@ -49827,7 +49915,7 @@ impl OpenFs {
         if src_inode.flags & (BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND) != 0 {
             return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
         }
-        if let Ok(victim) = Self::btrfs_lookup_dir_entry(&alloc, new_parent_oid, new_name) {
+        if let Some(ref victim) = existing_target {
             let victim_inode = self.btrfs_read_inode_from_tree(&alloc, victim.child_objectid)?;
             if victim_inode.flags & (BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND) != 0 {
                 return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
@@ -49867,6 +49955,12 @@ impl OpenFs {
             secs,
             nanos,
         };
+        let mut alloc = BtrfsRenameTransaction::begin(
+            self,
+            &mut alloc,
+            [parent_oid, new_parent_oid],
+            existing_target.as_ref().map(|entry| entry.child_objectid),
+        );
         match rename_batch_keys {
             Some((old_dir_item_key, new_dir_item_key, ref_key)) => {
                 self.btrfs_apply_same_dir_rename_batch(
@@ -49884,7 +49978,7 @@ impl OpenFs {
         // The renamed inode's directory linkage changed, so its ctime moves, as
         // kernel btrfs does (xfstests generic/003 "after changing file1").
         self.btrfs_touch_inode_ctime(&mut alloc, child.child_objectid, secs, nanos)?;
-        drop(alloc);
+        alloc.commit();
 
         Ok(())
     }
@@ -49989,6 +50083,12 @@ impl OpenFs {
         )?;
         Self::btrfs_preflight_inode_ref_insert(&alloc, src.child_objectid, new_parent_oid)?;
 
+        let mut alloc = BtrfsRenameTransaction::begin(
+            self,
+            &mut alloc,
+            [parent_oid, new_parent_oid],
+            None,
+        );
         // Remove both entries and their INODE_REFs, then reinsert each name
         // pointing at the other entry's inode. Removing both before inserting
         // keeps a same-parent swap from colliding on the in-flight names.
@@ -50042,7 +50142,7 @@ impl OpenFs {
         if cross_parent {
             self.btrfs_touch_inode_times(&mut alloc, new_parent_oid, secs, nanos)?;
         }
-        drop(alloc);
+        alloc.commit();
 
         Ok(())
     }
@@ -50143,6 +50243,12 @@ impl OpenFs {
             secs,
             nanos,
         };
+        let mut alloc = BtrfsRenameTransaction::begin(
+            self,
+            &mut alloc,
+            [parent_oid, new_parent_oid],
+            existing_target.as_ref().map(|entry| entry.child_objectid),
+        );
         self.btrfs_apply_rename_per_op(&mut alloc, &ctx, target_will_be_purged)?;
         self.btrfs_touch_inode_ctime(&mut alloc, child.child_objectid, secs, nanos)?;
 
@@ -50192,7 +50298,7 @@ impl OpenFs {
             whiteout_dir_index,
         )?;
         self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
-        drop(alloc);
+        alloc.commit();
 
         Ok(())
     }
@@ -52421,9 +52527,17 @@ impl OpenFs {
         let alloc_mutex = self.require_btrfs_alloc_state()?;
         let mut alloc = alloc_mutex.write();
         let inode = self.btrfs_read_inode_from_tree(&alloc, ino.0)?;
+        let orphan_key = Self::btrfs_orphan_item_key(ino.0);
+        // A rename may have inserted this orphan, then rolled back while we
+        // waited for the allocation lock. Its restored linked inode needs no
+        // reclamation. Still remove a present marker after a real relink, and
+        // require the marker strictly when the inode remains unlinked.
+        if inode.nlink != 0 && alloc.fs_tree.get(&orphan_key).is_none() {
+            return Ok(false);
+        }
         alloc
             .fs_tree
-            .delete(&Self::btrfs_orphan_item_key(ino.0))
+            .delete(&orphan_key)
             .map_err(|e| btrfs_mutation_to_ffs(&e))?;
         if inode.nlink != 0 {
             return Ok(false);
@@ -145579,6 +145693,563 @@ pub(crate) mod scrub;\n";
             )
             .expect("occupied entry remains intact");
         assert_eq!(occupied_lookup.ino, occupied.ino);
+    }
+
+    #[derive(Debug)]
+    struct BtrfsRenameFailAllocator {
+        inner: ffs_btrfs::InMemoryBtrfsAllocator,
+        remaining: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ffs_btrfs::BtrfsAllocator for BtrfsRenameFailAllocator {
+        fn alloc_block(&mut self) -> Result<u64, BtrfsMutationError> {
+            let remaining = self.remaining.load(Ordering::Relaxed);
+            if remaining == 0 {
+                return Err(BtrfsMutationError::NoSpace);
+            }
+            if remaining != usize::MAX {
+                self.remaining.store(remaining - 1, Ordering::Relaxed);
+            }
+            ffs_btrfs::BtrfsAllocator::alloc_block(&mut self.inner)
+        }
+
+        fn defer_free(&mut self, block: u64) {
+            ffs_btrfs::BtrfsAllocator::defer_free(&mut self.inner, block);
+        }
+    }
+
+    fn btrfs_rename_inject_allocator(fs: &OpenFs) -> Arc<std::sync::atomic::AtomicUsize> {
+        let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        btrfs_rename_install_allocator(
+            fs,
+            Box::new(BtrfsRenameFailAllocator {
+                inner: ffs_btrfs::InMemoryBtrfsAllocator::with_start(2),
+                remaining: Arc::clone(&remaining),
+            }),
+        );
+        remaining
+    }
+
+    fn btrfs_rename_install_allocator(fs: &OpenFs, allocator: Box<dyn ffs_btrfs::BtrfsAllocator>) {
+        let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+        // Rebuild before the first commit: no on-disk block mapping may refer
+        // to the old tree's in-memory allocation IDs.
+        assert!(alloc.written_tree_blocks.is_empty());
+        let mut tree = InMemoryCowBtrfsTree::with_allocator(8, allocator)
+            .unwrap()
+            .with_node_byte_budget((alloc.nodesize as usize).saturating_sub(101));
+        for (key, value) in BtrfsReflinkModel::tree_items(&alloc.fs_tree) {
+            tree.insert(key, &value).unwrap();
+        }
+        tree.validate_invariants().unwrap();
+        alloc.fs_tree = tree;
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct BtrfsRenameObserved {
+        storage: (BtrfsReflinkCheckpoint, Vec<[u8; 32]>),
+        directory_indices: std::collections::HashMap<u64, u64>,
+        next_objectid: u64,
+        pending_orphans: BTreeSet<u64>,
+        logged_inodes: BTreeSet<u64>,
+        logged_dir_keys: BTreeSet<(u64, u8, u64)>,
+        tree_log_has_deletions: bool,
+        tree_nodes: Vec<(u64, u64, u64)>,
+    }
+
+    fn btrfs_rename_observed(model: &BtrfsReflinkModel) -> BtrfsRenameObserved {
+        let storage = model.checkpoint();
+        let alloc = model.fs.require_btrfs_alloc_state().unwrap().read();
+        BtrfsRenameObserved {
+            storage,
+            directory_indices: alloc.dir_index_counters.clone(),
+            next_objectid: alloc.next_objectid,
+            pending_orphans: model
+                .fs
+                .btrfs_pending_orphans
+                .lock()
+                .iter()
+                .copied()
+                .collect(),
+            logged_inodes: alloc.btrfs_logged_inodes.clone(),
+            logged_dir_keys: alloc.btrfs_logged_dir_keys.clone(),
+            tree_log_has_deletions: alloc.btrfs_tree_log_has_deletions,
+            tree_nodes: [
+                &alloc.root_tree,
+                &alloc.fs_tree,
+                &alloc.csum_tree,
+                &alloc.chunk_tree,
+                &alloc.dev_tree,
+                alloc.extent_alloc.extent_tree(),
+            ]
+            .into_iter()
+            .map(|tree| {
+                (
+                    tree.root_block(),
+                    tree.pending_allocated_node_count(),
+                    tree.dirty_live_node_count(),
+                )
+            })
+            .collect(),
+        }
+    }
+
+    fn btrfs_rename_atomic_failure_sweep(
+        flags: u32,
+        cross_parent: bool,
+        replace: bool,
+        open_target: bool,
+        shared_target: bool,
+    ) {
+        let mut failures = 0;
+        // Refuse every allocation prefix, including the last inode timestamp
+        // update after all directory entries and victim extents have changed.
+        for allowed in 0..128 {
+            let model = BtrfsReflinkModel::new();
+            model.fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let source = model.inos[0];
+            let victim = model.inos[1];
+            let peer = model.inos[2];
+            let source_bytes = vec![0x35; 12_288];
+            let victim_bytes = vec![0xAC; 8192];
+            model.fs.write(&model.cx, source, 0, &source_bytes).unwrap();
+            model.fs.write(&model.cx, victim, 0, &victim_bytes).unwrap();
+            if shared_target {
+                model
+                    .fs
+                    .clone_file(&model.cx, &mut RequestScope::empty(), peer, victim)
+                    .unwrap();
+            }
+            let destination = if cross_parent {
+                let directory = model
+                    .fs
+                    .mkdir(&model.cx, root, OsStr::new("destination"), 0o755, 0, 0)
+                    .unwrap()
+                    .ino;
+                model
+                    .fs
+                    .rename(
+                        &model.cx,
+                        root,
+                        OsStr::new("rl1.bin"),
+                        directory,
+                        OsStr::new("rl1.bin"),
+                    )
+                    .unwrap();
+                directory
+            } else {
+                root
+            };
+            if open_target {
+                model
+                    .fs
+                    .install_open_handle_oracle(Arc::new(move |ino| u64::from(ino == victim)));
+            }
+            let target_name = OsStr::new(if replace { "rl1.bin" } else { "new-name" });
+            let remaining = btrfs_rename_inject_allocator(&model.fs);
+            let rename = || {
+                model.fs.rename2_with_owner(
+                    &model.cx,
+                    &mut RequestScope::empty(),
+                    root,
+                    OsStr::new("rl0.bin"),
+                    destination,
+                    target_name,
+                    flags,
+                    (123, 456),
+                )
+            };
+            let before = btrfs_rename_observed(&model);
+            remaining.store(allowed, Ordering::Relaxed);
+            let result = rename();
+            remaining.store(usize::MAX, Ordering::Relaxed);
+            let failed = result.is_err();
+            if let Err(error) = result {
+                assert_eq!(error.to_errno(), libc::ENOSPC, "prefix {allowed}: {error}");
+                assert_eq!(
+                    btrfs_rename_observed(&model),
+                    before,
+                    "failed rename changed state after {allowed} allocations"
+                );
+                assert_eq!(
+                    model
+                        .fs
+                        .lookup(&model.cx, root, OsStr::new("rl0.bin"))
+                        .unwrap()
+                        .ino,
+                    source
+                );
+                assert_eq!(
+                    model
+                        .fs
+                        .lookup(&model.cx, destination, OsStr::new("rl1.bin"))
+                        .unwrap()
+                        .ino,
+                    victim
+                );
+                assert_eq!(
+                    model.fs.read(&model.cx, source, 0, 12_288).unwrap(),
+                    source_bytes
+                );
+                assert_eq!(
+                    model.fs.read(&model.cx, victim, 0, 8192).unwrap(),
+                    victim_bytes
+                );
+                failures += 1;
+                rename().expect("a refused rename must remain retryable");
+            }
+            assert_eq!(
+                model
+                    .fs
+                    .lookup(&model.cx, destination, target_name)
+                    .unwrap()
+                    .ino,
+                source
+            );
+            assert_eq!(
+                model.fs.read(&model.cx, source, 0, 12_288).unwrap(),
+                source_bytes
+            );
+            if flags & libc::RENAME_EXCHANGE != 0 {
+                assert_eq!(
+                    model
+                        .fs
+                        .lookup(&model.cx, root, OsStr::new("rl0.bin"))
+                        .unwrap()
+                        .ino,
+                    victim
+                );
+                assert_eq!(
+                    model.fs.read(&model.cx, victim, 0, 8192).unwrap(),
+                    victim_bytes
+                );
+            } else if flags & libc::RENAME_WHITEOUT != 0 {
+                let whiteout = model
+                    .fs
+                    .lookup(&model.cx, root, OsStr::new("rl0.bin"))
+                    .unwrap();
+                assert_eq!(whiteout.kind, FileType::CharDevice);
+                assert_eq!((whiteout.uid, whiteout.gid, whiteout.rdev), (123, 456, 0));
+            } else {
+                assert!(matches!(
+                    model.fs.lookup(&model.cx, root, OsStr::new("rl0.bin")),
+                    Err(FfsError::NotFound(_))
+                ));
+            }
+            if replace && flags & libc::RENAME_EXCHANGE == 0 {
+                if open_target {
+                    assert_eq!(model.fs.getattr(&model.cx, victim).unwrap().nlink, 0);
+                    assert!(model.fs.btrfs_pending_orphans.lock().contains(&victim.0));
+                    assert_eq!(
+                        model.fs.read(&model.cx, victim, 0, 8192).unwrap(),
+                        victim_bytes
+                    );
+                } else {
+                    assert!(matches!(
+                        model.fs.getattr(&model.cx, victim),
+                        Err(FfsError::NotFound(_))
+                    ));
+                }
+            }
+            if shared_target {
+                assert_eq!(
+                    model.fs.read(&model.cx, peer, 0, 8192).unwrap(),
+                    victim_bytes
+                );
+            }
+            model
+                .fs
+                .require_btrfs_alloc_state()
+                .unwrap()
+                .read()
+                .fs_tree
+                .validate_invariants()
+                .unwrap();
+            if !failed {
+                assert!(failures > 1, "must exercise errors after partial COW progress");
+                return;
+            }
+        }
+        panic!("rename never completed within the allocation-fault sweep");
+    }
+
+    #[test]
+    fn btrfs_rename_atomic_same_directory_batch() {
+        btrfs_rename_atomic_failure_sweep(0, false, false, false, false);
+    }
+
+    #[test]
+    fn btrfs_rename_atomic_replacement_restores_extent_ownership() {
+        for shared in [false, true] {
+            btrfs_rename_atomic_failure_sweep(0, true, true, false, shared);
+        }
+    }
+
+    #[test]
+    fn btrfs_rename_atomic_replacement_restores_open_orphan() {
+        btrfs_rename_atomic_failure_sweep(0, true, true, true, false);
+    }
+
+    #[test]
+    fn btrfs_rename_atomic_exchange() {
+        for cross_parent in [false, true] {
+            btrfs_rename_atomic_failure_sweep(
+                libc::RENAME_EXCHANGE,
+                cross_parent,
+                true,
+                false,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn btrfs_rename_atomic_whiteout() {
+        for open_target in [false, true] {
+            btrfs_rename_atomic_failure_sweep(
+                libc::RENAME_WHITEOUT,
+                true,
+                true,
+                open_target,
+                false,
+            );
+        }
+        btrfs_rename_atomic_failure_sweep(
+            libc::RENAME_WHITEOUT | libc::RENAME_NOREPLACE,
+            false,
+            false,
+            false,
+            false,
+        );
+    }
+
+    #[test]
+    fn btrfs_rename_atomic_reopen_preserves_old_then_new_views() {
+        let Some((fs, device, _tmp, image)) = open_writable_btrfs_mkfs(128) else {
+            oracle_unavailable("btrfs image formatter for rename failure durability");
+            return;
+        };
+        let cx = Cx::for_testing();
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        let root = InodeNumber(1);
+        let source = fs
+            .create(&cx, root, OsStr::new("source"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
+        let destination = fs
+            .mkdir(&cx, root, OsStr::new("destination"), 0o755, 0, 0)
+            .unwrap()
+            .ino;
+        let victim = fs
+            .create(&cx, destination, OsStr::new("target"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
+        let source_bytes = vec![0x35; 12_288];
+        let victim_bytes = vec![0xAC; 8192];
+        fs.write(&cx, source, 0, &source_bytes).unwrap();
+        fs.write(&cx, victim, 0, &victim_bytes).unwrap();
+        let remaining = btrfs_rename_inject_allocator(&fs);
+        let rename = || {
+            fs.rename2_with_owner(
+                &cx,
+                &mut RequestScope::empty(),
+                root,
+                OsStr::new("source"),
+                destination,
+                OsStr::new("target"),
+                libc::RENAME_WHITEOUT,
+                (123, 456),
+            )
+        };
+        let assert_names = |view: &OpenFs, moved: bool| {
+            let old = view.lookup(&cx, root, OsStr::new("source")).unwrap();
+            let target = view
+                .lookup(&cx, destination, OsStr::new("target"))
+                .unwrap();
+            if moved {
+                assert_eq!(old.kind, FileType::CharDevice);
+                assert_eq!((old.uid, old.gid, old.rdev), (123, 456, 0));
+                assert_eq!(target.ino, source);
+                assert_eq!(view.read(&cx, target.ino, 0, 12_288).unwrap(), source_bytes);
+            } else {
+                assert_eq!(old.ino, source);
+                assert_eq!(target.ino, victim);
+                assert_eq!(view.read(&cx, old.ino, 0, 12_288).unwrap(), source_bytes);
+                assert_eq!(view.read(&cx, target.ino, 0, 8192).unwrap(), victim_bytes);
+            }
+        };
+        // This cross-parent replacement/whiteout requires many separate COW
+        // updates. Refuse after successful mutations, not at admission.
+        remaining.store(12, Ordering::Relaxed);
+        let error = rename().expect_err("injected late COW allocation refusal");
+        remaining.store(usize::MAX, Ordering::Relaxed);
+        assert_eq!(error.to_errno(), libc::ENOSPC);
+        assert_names(&fs, false);
+        fs.btrfs_full_transaction_commit(&cx, "rename-refusal-old-view")
+            .unwrap();
+        let reopened =
+            OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default()).unwrap();
+        assert_names(&reopened, false);
+        drop(reopened);
+
+        rename().expect("retry after the refused operation was committed");
+        assert_names(&fs, true);
+        fs.btrfs_full_transaction_commit(&cx, "rename-retry-new-view")
+            .unwrap();
+        let reopened =
+            OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default()).unwrap();
+        assert_names(&reopened, true);
+        std::fs::write(&image, device.snapshot_bytes()).unwrap();
+        let (clean, output) = run_btrfs_check(&image).expect("btrfs check oracle");
+        assert!(clean, "rename rollback/retry damaged the native image: {output}");
+    }
+
+    #[derive(Debug)]
+    struct BtrfsRenameOrphanRaceAllocator {
+        inner: ffs_btrfs::InMemoryBtrfsAllocator,
+        fs: std::sync::Weak<OpenFs>,
+        victim: u64,
+        reclaim: u64,
+        start: std::sync::mpsc::Sender<()>,
+        fired: bool,
+    }
+
+    impl ffs_btrfs::BtrfsAllocator for BtrfsRenameOrphanRaceAllocator {
+        fn alloc_block(&mut self) -> Result<u64, BtrfsMutationError> {
+            let fs = self.fs.upgrade().expect("rename test filesystem");
+            let victim_is_orphan = fs.btrfs_pending_orphans.lock().contains(&self.victim);
+            if !self.fired && victim_is_orphan {
+                self.fired = true;
+                self.start.send(()).unwrap();
+                // The real finalizer removes its pending entry before waiting
+                // for the allocation lock held by rename. Wait for that exact
+                // state, then fail; no timing-based interleaving is assumed.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while fs.btrfs_pending_orphans.lock().contains(&self.reclaim) {
+                    assert!(Instant::now() < deadline, "finalizer did not reach the lock");
+                    std::thread::yield_now();
+                }
+                return Err(BtrfsMutationError::NoSpace);
+            }
+            ffs_btrfs::BtrfsAllocator::alloc_block(&mut self.inner)
+        }
+
+        fn defer_free(&mut self, block: u64) {
+            ffs_btrfs::BtrfsAllocator::defer_free(&mut self.inner, block);
+        }
+    }
+
+    #[test]
+    fn btrfs_rename_atomic_rollback_coexists_with_final_reference_cleanup() {
+        for finalize_victim in [false, true] {
+            let (fs, cx) = open_writable_btrfs();
+            fs.set_btrfs_dirty_bytes_threshold(0);
+            let fs = Arc::new(fs);
+            let root = InodeNumber(1);
+            let source = fs
+                .create(&cx, root, OsStr::new("source"), 0o644, 0, 0)
+                .unwrap()
+                .ino;
+            let victim = fs
+                .create(&cx, root, OsStr::new("target"), 0o644, 0, 0)
+                .unwrap()
+                .ino;
+            let unrelated = fs
+                .create(&cx, root, OsStr::new("unrelated"), 0o644, 0, 0)
+                .unwrap()
+                .ino;
+            fs.write(&cx, source, 0, b"source payload").unwrap();
+            fs.write(&cx, victim, 0, b"victim payload").unwrap();
+            let closed = Arc::new(AtomicU64::new(0));
+            let oracle_closed = Arc::clone(&closed);
+            fs.install_open_handle_oracle(Arc::new(move |ino| {
+                u64::from(
+                    (ino == victim || ino == unrelated)
+                        && oracle_closed.load(Ordering::Acquire) != ino.0,
+                )
+            }));
+            fs.unlink(&cx, root, OsStr::new("unrelated")).unwrap();
+            assert!(fs.btrfs_pending_orphans.lock().contains(&unrelated.0));
+            let reclaim = if finalize_victim { victim } else { unrelated };
+            let (start, ready) = std::sync::mpsc::channel();
+            btrfs_rename_install_allocator(
+                &fs,
+                Box::new(BtrfsRenameOrphanRaceAllocator {
+                    inner: ffs_btrfs::InMemoryBtrfsAllocator::with_start(2),
+                    fs: Arc::downgrade(&fs),
+                    victim: victim.0,
+                    reclaim: reclaim.0,
+                    start,
+                    fired: false,
+                }),
+            );
+            let finalizer_fs = Arc::clone(&fs);
+            let finalizer = std::thread::spawn(move || {
+                ready.recv_timeout(Duration::from_secs(10)).unwrap();
+                closed.store(reclaim.0, Ordering::Release);
+                finalizer_fs.finalize_unlinked_inode_public(&Cx::for_testing(), reclaim)
+            });
+            let error = fs
+                .rename(&cx, root, OsStr::new("source"), root, OsStr::new("target"))
+                .expect_err("rename must fail after orphan publication");
+            assert_eq!(error.to_errno(), libc::ENOSPC);
+            assert_eq!(
+                finalizer.join().unwrap().expect("last-reference cleanup"),
+                !finalize_victim
+            );
+            assert_eq!(
+                fs.lookup(&cx, root, OsStr::new("source")).unwrap().ino,
+                source
+            );
+            assert_eq!(
+                fs.lookup(&cx, root, OsStr::new("target")).unwrap().ino,
+                victim
+            );
+            assert_eq!(fs.getattr(&cx, victim).unwrap().nlink, 1);
+            assert_eq!(fs.read(&cx, source, 0, 64).unwrap(), b"source payload");
+            assert_eq!(fs.read(&cx, victim, 0, 64).unwrap(), b"victim payload");
+            let pending = fs.btrfs_pending_orphans.lock();
+            assert!(!pending.contains(&victim.0));
+            assert_eq!(pending.contains(&unrelated.0), finalize_victim);
+            drop(pending);
+            let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+            assert!(
+                alloc
+                    .fs_tree
+                    .get(&OpenFs::btrfs_orphan_item_key(victim.0))
+                    .is_none()
+            );
+            drop(alloc);
+            if !finalize_victim {
+                assert!(matches!(
+                    fs.getattr(&cx, unrelated),
+                    Err(FfsError::NotFound(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn btrfs_rename_atomic_finalizer_requires_marker_for_unlinked_inode() {
+        let (fs, cx) = open_writable_btrfs();
+        let root = InodeNumber(1);
+        let victim = fs
+            .create(&cx, root, OsStr::new("orphan"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
+        fs.write(&cx, victim, 0, b"retained orphan").unwrap();
+        fs.install_open_handle_oracle(Arc::new(move |ino| u64::from(ino == victim)));
+        fs.unlink(&cx, root, OsStr::new("orphan")).unwrap();
+        fs.require_btrfs_alloc_state()
+            .unwrap()
+            .write()
+            .fs_tree
+            .delete(&OpenFs::btrfs_orphan_item_key(victim.0))
+            .unwrap();
+        assert!(fs.finalize_unlinked_inode_public(&cx, victim).is_err());
+        assert_eq!(fs.getattr(&cx, victim).unwrap().nlink, 0);
+        assert_eq!(fs.read(&cx, victim, 0, 64).unwrap(), b"retained orphan");
     }
 
     #[test]
