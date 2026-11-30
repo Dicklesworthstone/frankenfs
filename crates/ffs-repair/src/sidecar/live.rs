@@ -1841,16 +1841,19 @@ impl ByteDevice for MemberAccessDevice {
     }
 
     fn sync(&self, cx: &Cx) -> Result<()> {
+        checkpoint(cx)?;
+        if !self.writable {
+            return Ok(());
+        }
         self.inner.sync(cx)?;
-        if self.writable
-            && let Some((set, extractor)) = &self.auto_seal
-        {
+        if let Some((set, extractor)) = &self.auto_seal {
             set.seal_manifest_when_members_clean(cx, extractor)?;
         }
         Ok(())
     }
 
     fn begin_durability_commit(&self, cx: &Cx) -> Result<()> {
+        checkpoint(cx)?;
         if !self.writable {
             return Err(FfsError::ReadOnly);
         }
@@ -1858,11 +1861,15 @@ impl ByteDevice for MemberAccessDevice {
     }
 
     fn complete_durability_commit(&self) {
-        self.inner.complete_durability_commit();
+        if self.writable {
+            self.inner.complete_durability_commit();
+        }
     }
 
     fn abort_durability_commit(&self) {
-        self.inner.abort_durability_commit();
+        if self.writable {
+            self.inner.abort_durability_commit();
+        }
     }
 }
 
@@ -5934,5 +5941,258 @@ mod tests {
         let mut expected = fixture.original.clone();
         expected[512..1024].fill(0x6D);
         assert_eq!(std::fs::read(&fixture.image).unwrap(), expected);
+    }
+
+    fn assert_read_only_member_preserves_pending_commit(
+        set: &ProtectedStorageSet,
+        manifest_path: &Path,
+        members: &[(PathBuf, PathBuf)],
+        observer: &dyn ByteDevice,
+    ) {
+        let device = &set.members[0].device;
+        let (depth, writes, epoch, changed) = {
+            let state = device.state.lock();
+            assert!(matches!(state.phase, Phase::Dirty));
+            (
+                state.defer_seal_depth,
+                state.writes_during_defer,
+                Arc::clone(&state.protection_epoch),
+                state.changed.clone(),
+            )
+        };
+        let stable_ack = || {
+            let mut member = device.ack_status();
+            let mut storage_set = set.ack_status();
+            // Elapsed time is observational; all authority and timestamps
+            // must remain unchanged while the writer owns this pending epoch.
+            member.unprotected_interval_ns = 0;
+            storage_set.unprotected_interval_ns = 0;
+            (member, storage_set)
+        };
+        let expected_ack = stable_ack();
+        let manifest_state = || {
+            let slot = set.manifest_slot.as_ref().unwrap().lock();
+            (
+                slot.manifest.generation,
+                slot.fenced,
+                slot.fenced_at_ns,
+                slot.poisoned,
+                slot.post_commit_error.clone(),
+            )
+        };
+        let expected_manifest = manifest_state();
+        let mut paths = vec![manifest_path.to_path_buf()];
+        for (image, sidecar) in members {
+            paths.push(image.clone());
+            paths.push(sidecar.clone());
+        }
+        let files: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = std::fs::metadata(path).unwrap();
+                (
+                    path,
+                    std::fs::read(path).unwrap(),
+                    (metadata.dev(), metadata.ino()),
+                )
+            })
+            .collect();
+        let assert_unchanged = || {
+            let state = device.state.lock();
+            assert!(matches!(state.phase, Phase::Dirty));
+            assert_eq!(state.defer_seal_depth, depth);
+            assert_eq!(state.writes_during_defer, writes);
+            assert!(Arc::ptr_eq(&state.protection_epoch, &epoch));
+            assert_eq!(state.changed, changed);
+            drop(state);
+            assert_eq!(stable_ack(), expected_ack);
+            assert_eq!(manifest_state(), expected_manifest);
+            for (path, bytes, identity) in &files {
+                let metadata = std::fs::metadata(path).unwrap();
+                assert_eq!((metadata.dev(), metadata.ino()), *identity);
+                assert_eq!(std::fs::read(path).unwrap(), *bytes);
+            }
+        };
+        let cx = Cx::for_testing();
+        observer.sync(&cx).unwrap();
+        assert_unchanged();
+        observer.complete_durability_commit();
+        assert_unchanged();
+        observer.abort_durability_commit();
+        assert_unchanged();
+        assert!(matches!(
+            observer.begin_durability_commit(&cx),
+            Err(FfsError::ReadOnly)
+        ));
+        assert_unchanged();
+
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        assert!(matches!(
+            observer.sync(&cancelled),
+            Err(FfsError::Cancelled)
+        ));
+        assert_unchanged();
+        assert!(matches!(
+            observer.begin_durability_commit(&cancelled),
+            Err(FfsError::Cancelled)
+        ));
+        assert_unchanged();
+    }
+
+    #[test]
+    fn read_only_member_cannot_seal_or_release_another_writers_commit() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        for sliced in [false, true] {
+            for nested in [false, true] {
+                let cx = Cx::for_testing();
+                let (_dir, manifest_path, members, set) = manifest_lock_fixture();
+                let mut handle = set.members[0].clone();
+                if sliced {
+                    handle.offset = 512;
+                    handle.length = 1024;
+                }
+                let writer = handle.open_bounded_device(true).unwrap();
+                let observer = handle.open_bounded_device(false).unwrap();
+                if nested {
+                    writer.begin_durability_commit(&cx).unwrap();
+                    writer.begin_durability_commit(&cx).unwrap();
+                }
+                writer
+                    .write_all_at(&cx, ByteOffset(0), &[0x6D; 512])
+                    .unwrap();
+                let mut expected = vec![1; 16 * 512];
+                let start = usize::try_from(handle.offset).unwrap();
+                expected[start..start + 512].fill(0x6D);
+                assert_eq!(std::fs::read(&members[0].0).unwrap(), expected);
+                let pending_archive = std::fs::read(&members[0].1).unwrap();
+                let pending_manifest = std::fs::read(&manifest_path).unwrap();
+                assert_eq!(&pending_archive[..8], PENDING_MAGIC);
+                assert_eq!(&pending_manifest[..8], SET_PENDING_MAGIC);
+                assert!(!handle.device.ack_status().native_durable);
+                assert!(!set.ack_status().protected_durable);
+
+                // Full-image handles expose MemberAccessDevice directly;
+                // bounded handles add VolumeDevice with the same authority.
+                assert_read_only_member_preserves_pending_commit(
+                    &set,
+                    &manifest_path,
+                    &members,
+                    observer.as_ref(),
+                );
+
+                if nested {
+                    writer.complete_durability_commit();
+                    writer.sync(&cx).unwrap();
+                    let state = handle.device.state.lock();
+                    assert_eq!(state.defer_seal_depth, 1);
+                    assert!(state.writes_during_defer);
+                    assert!(!state.native_durable);
+                    assert!(matches!(state.phase, Phase::Dirty));
+                    drop(state);
+                    assert_eq!(std::fs::read(&members[0].1).unwrap(), pending_archive);
+                    assert_eq!(std::fs::read(&manifest_path).unwrap(), pending_manifest);
+                    writer.complete_durability_commit();
+                    assert!(handle.device.ack_status().native_durable);
+                    assert!(!handle.device.ack_status().protected_durable);
+                }
+                writer.sync(&cx).unwrap();
+                assert!(handle.device.ack_status().protected_durable);
+                assert!(!set.ack_status().protected_durable);
+                let committed = zfs_mirror_binding(21, 0, 0x42);
+                set.seal_committed(&cx, committed.clone()).unwrap();
+                assert!(set.ack_status().native_durable);
+                assert!(set.ack_status().protected_durable);
+                assert_eq!(set.manifest().unwrap().generation, 2);
+                drop(observer);
+                drop(writer);
+                drop(handle);
+                drop(set);
+
+                let report = verify_storage_set(
+                    &cx,
+                    &manifest_path,
+                    &members,
+                    TrustPolicy::AllowUnauthenticated,
+                )
+                .unwrap();
+                assert!(report.is_healthy());
+                assert_eq!(report.manifest.native_binding, committed);
+                let reopened = ProtectedStorageSet::open_manifest(
+                    &cx,
+                    &manifest_path,
+                    &members,
+                    &StorageSetOpenOptions {
+                        read_only: true,
+                        ..StorageSetOpenOptions::default()
+                    },
+                )
+                .unwrap();
+                let reader = reopened.members[0].open_bounded_device(false).unwrap();
+                let mut readback = vec![0; expected.len()];
+                reader
+                    .read_exact_at(&cx, ByteOffset(0), &mut readback)
+                    .unwrap();
+                assert_eq!(readback, expected);
+                assert_eq!(std::fs::read(&members[0].0).unwrap(), expected);
+                assert_eq!(std::fs::read(&members[1].0).unwrap(), vec![2; 16 * 512]);
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_member_cannot_hide_escaped_writes_from_the_owners_abort() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        for sliced in [false, true] {
+            let cx = Cx::for_testing();
+            let (_dir, manifest_path, members, set) = manifest_lock_fixture();
+            let mut handle = set.members[0].clone();
+            if sliced {
+                handle.offset = 512;
+                handle.length = 1024;
+            }
+            let writer = handle.open_bounded_device(true).unwrap();
+            let observer = handle.open_bounded_device(false).unwrap();
+            writer.begin_durability_commit(&cx).unwrap();
+            writer
+                .write_all_at(&cx, ByteOffset(0), &[0xAB; 512])
+                .unwrap();
+            let pending_archive = std::fs::read(&members[0].1).unwrap();
+            let pending_manifest = std::fs::read(&manifest_path).unwrap();
+            let expected_image = std::fs::read(&members[0].0).unwrap();
+
+            // An observer must not end the writer's epoch and seal its bytes
+            // before the real owner reports that the native commit failed.
+            observer.complete_durability_commit();
+            observer.sync(&cx).unwrap();
+            writer.abort_durability_commit();
+            let state = handle.device.state.lock();
+            assert_eq!(state.defer_seal_depth, 0);
+            assert!(matches!(state.phase, Phase::Poisoned));
+            drop(state);
+            assert!(writer.sync(&cx).is_err());
+            assert!(!handle.device.ack_status().native_durable);
+            assert!(!set.ack_status().protected_durable);
+            assert_eq!(std::fs::read(&members[0].1).unwrap(), pending_archive);
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), pending_manifest);
+            assert_eq!(std::fs::read(&members[0].0).unwrap(), expected_image);
+            drop(observer);
+            drop(writer);
+            drop(handle);
+            drop(set);
+
+            assert!(
+                ProtectedStorageSet::open_manifest(
+                    &cx,
+                    &manifest_path,
+                    &members,
+                    &StorageSetOpenOptions::default(),
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&members[0].1).unwrap(), pending_archive);
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), pending_manifest);
+            assert_eq!(std::fs::read(&members[0].0).unwrap(), expected_image);
+        }
     }
 }
