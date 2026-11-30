@@ -1,5 +1,33 @@
 # FEATURE_PARITY
 
+> **ZFS snapshot destruction with kernel references (2026-11-29):**
+> Normal and deferred snapshot destruction now consult the installed transport
+> lifetime oracle for the synthetic snapshot root and admitted descendant
+> identities, alongside backend handle counts. Published references follow the
+> stable snapshot GUID through rename and do not pin a later snapshot that
+> reuses its name. Three authored native integration tests cover root and
+> directory pins, partial/final release, cancelled backend release, unrelated
+> snapshots, immutable media on refusal, reclamation and cold reopen.
+> This protects already-published references; atomic admission of a new FUSE
+> lookup reply against concurrent administrative destruction remains separate.
+> Source review completed. Runtime and compiler qualification remain unexecuted
+> after renewed executor loss; the user explicitly authorized publication.
+> Mounted concurrency and the broader bd-jdned acceptance remain open.
+
+> **Automatic protection token/generation binding (2026-11-29):**
+> Automatic whole-storage-set sealing captures every clean member's publication
+> identity before extracting the native token, then revalidates the complete
+> view under the member serializers held through manifest publication. The
+> extractor remains free to read through protected devices. A concurrent write
+> or refresh, including a same-byte refresh, returns EAGAIN before any stale
+> native-token acknowledgment or manifest replacement. Poisoned members remain
+> errors and cancellation cannot acknowledge an unvalidated extracted token.
+> Two authored real-sidecar regression groups cover both members, same-byte
+> generation changes, pending/aborted writes, cancellation, retry and reopen.
+> This advances the `bd-tqrnc` automatic-binding contract; explicit caller-owned
+> `seal_committed` still requires a stable native commit boundary. Runtime,
+> formatting and compiler/Clippy qualification remain pending after executor loss.
+
 > **ZFS directory lifetime after removal (2026-11-29):**
 > Writable FsOps retain referenced empty directories after rmdir or rename
 > replacement in the native generation-bound unlinked set. The FUSE lookup

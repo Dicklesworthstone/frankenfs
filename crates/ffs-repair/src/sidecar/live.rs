@@ -1197,6 +1197,10 @@ impl SidecarImageDevice {
     /// external parity may still be awaiting its seal barrier.
     pub fn record_native_commit(&self, token: &NativeCommitBinding) {
         let mut state = self.state.lock();
+        self.record_native_commit_locked(&mut state, token);
+    }
+
+    fn record_native_commit_locked(&self, state: &mut State, token: &NativeCommitBinding) {
         state.native_durable = true;
         let now = now_unix_ns();
         state.native_durable_at_ns = Some(now);
@@ -1205,7 +1209,7 @@ impl SidecarImageDevice {
         }
         state.native_token_summary = Some(token.summary());
         if !matches!(state.phase, Phase::Clean) {
-            self.emit_commit_ack_evidence(&state);
+            self.emit_commit_ack_evidence(state);
         }
     }
 
@@ -1763,10 +1767,8 @@ impl ByteDevice for MemberAccessDevice {
         self.inner.sync(cx)?;
         if self.writable
             && let Some((set, extractor)) = &self.auto_seal
-            && set.all_members_clean_and_manifest_fenced()
         {
-            let binding = extractor(cx)?;
-            set.seal_manifest_when_members_clean(cx, binding)?;
+            set.seal_manifest_when_members_clean(cx, extractor)?;
         }
         Ok(())
     }
@@ -2138,6 +2140,9 @@ impl ProtectedStorageSet {
 
     /// Construct a bounded [`ByteDevice`] for `member_index` that automatically
     /// seals the [`StorageSetManifest`] once all members reach `Phase::Clean`.
+    /// The extractor may read through member devices. An intervening member
+    /// publication or pending write rejects the extracted token; a later sync
+    /// retries extraction against the current clean generation.
     pub fn open_member_device_with_auto_seal(
         self: &Arc<Self>,
         member_index: usize,
@@ -2156,29 +2161,62 @@ impl ProtectedStorageSet {
         handle.open_bounded_device_internal(writable, auto_seal)
     }
 
-    fn all_members_clean_and_manifest_fenced(&self) -> bool {
-        let Some(slot) = &self.manifest_slot else {
-            return false;
-        };
-        if !slot.lock().fenced {
-            return false;
-        }
-        self.members
-            .iter()
-            .all(|m| m.device.ack_status().protected_durable)
-    }
-
     fn seal_manifest_when_members_clean(
         &self,
         cx: &Cx,
-        native_binding: NativeCommitBinding,
+        extractor: &BindingExtractor,
     ) -> Result<()> {
-        self.record_native_commit(&native_binding);
-        self.seal_manifest_inner(cx, native_binding)
+        let Some(slot_arc) = &self.manifest_slot else {
+            return Ok(());
+        };
+        let epochs = {
+            let member_states = self
+                .members
+                .iter()
+                .map(|member| member.device.lock(cx))
+                .collect::<Result<Vec<_>>>()?;
+            let slot = loop {
+                checkpoint(cx)?;
+                if let Some(slot) = slot_arc.try_lock_for(Duration::from_millis(10)) {
+                    checkpoint(cx)?;
+                    break slot;
+                }
+            };
+            if slot.poisoned {
+                return Err(corrupt(
+                    "storage-set manifest coordinator is poisoned after an I/O failure",
+                ));
+            }
+            if member_states
+                .iter()
+                .any(|state| matches!(state.phase, Phase::Poisoned))
+            {
+                return Err(corrupt("storage-set member is poisoned after an I/O failure"));
+            }
+            if !slot.fenced
+                || member_states
+                    .iter()
+                    .any(|state| !matches!(state.phase, Phase::Clean))
+            {
+                return checkpoint(cx);
+            }
+            member_states
+                .iter()
+                .map(|state| Arc::clone(&state.protection_epoch))
+                .collect::<Vec<_>>()
+        };
+        // The extractor reads through member devices, so it must run without
+        // their serializers. Retain allocation-identity witnesses across that
+        // interval: even a same-byte rewrite and refresh changes the epoch.
+        let native_binding = extractor(cx)?;
+        checkpoint(cx)?;
+        self.seal_manifest_inner(cx, native_binding, Some(&epochs))
     }
 
     /// Seal every member archive FIRST, then atomically publish the updated
     /// [`StorageSetManifest`] (`FFSRQSM3`, `generation + 1`) LAST with directory sync.
+    /// The native owner must keep source writes quiescent from extraction of
+    /// the caller-supplied token through completion of this call.
     pub fn seal_committed(&self, cx: &Cx, native_binding: NativeCommitBinding) -> Result<()> {
         self.record_native_commit(&native_binding);
         for member in &self.members {
@@ -2189,10 +2227,15 @@ impl ProtectedStorageSet {
                 return Err(err);
             }
         }
-        self.seal_manifest_inner(cx, native_binding)
+        self.seal_manifest_inner(cx, native_binding, None)
     }
 
-    fn seal_manifest_inner(&self, cx: &Cx, native_binding: NativeCommitBinding) -> Result<()> {
+    fn seal_manifest_inner(
+        &self,
+        cx: &Cx,
+        native_binding: NativeCommitBinding,
+        expected_epochs: Option<&[Arc<()>]>,
+    ) -> Result<()> {
         let Some(slot_arc) = &self.manifest_slot else {
             return Ok(());
         };
@@ -2200,7 +2243,7 @@ impl ProtectedStorageSet {
         // every member in manifest order BEFORE the manifest lock, both to avoid
         // the inverse lock order and to retain one stable set of archive digests
         // until the new manifest and its parent directory are durable.
-        let member_states = self
+        let mut member_states = self
             .members
             .iter()
             .map(|member| member.device.lock(cx))
@@ -2216,6 +2259,24 @@ impl ProtectedStorageSet {
             return Err(corrupt(
                 "storage-set manifest coordinator is poisoned after an I/O failure",
             ));
+        }
+        if member_states
+            .iter()
+            .any(|state| matches!(state.phase, Phase::Poisoned))
+        {
+            return Err(corrupt("storage-set member is poisoned after an I/O failure"));
+        }
+        if expected_epochs.is_some_and(|epochs| {
+            epochs.len() != member_states.len()
+                || member_states.iter().zip(epochs).any(|(state, epoch)| {
+                    !matches!(state.phase, Phase::Clean)
+                        || !Arc::ptr_eq(&state.protection_epoch, epoch)
+                })
+        }) {
+            return Err(FfsError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "storage-set member generation changed during native token extraction; retry sync",
+            )));
         }
         let mut bindings = Vec::with_capacity(self.members.len());
         let mut any_digest_changed = false;
@@ -2244,6 +2305,16 @@ impl ProtectedStorageSet {
                 snapshot_digest: digests.snapshot_digest,
                 tables_root: digests.tables_root,
             });
+        }
+        checkpoint(cx)?;
+        if expected_epochs.is_some() {
+            // Only a fully validated clean view may acknowledge this token.
+            // Keep the same guards through the subsequent manifest publication.
+            for (member, state) in self.members.iter().zip(&mut member_states) {
+                member
+                    .device
+                    .record_native_commit_locked(state, &native_binding);
+            }
         }
         let binding_changed = native_binding != slot.manifest.native_binding;
         if !slot.fenced && !any_digest_changed && !binding_changed {
@@ -4279,7 +4350,7 @@ mod tests {
         let worker_cx = Arc::clone(&seal_cx);
         let sealing_set = Arc::clone(&set);
         let sealer = std::thread::spawn(move || {
-            sealing_set.seal_manifest_inner(&worker_cx, zfs_mirror_binding(20, 0, 0x41))
+            sealing_set.seal_manifest_inner(&worker_cx, zfs_mirror_binding(20, 0, 0x41), None)
         });
         let observed_wait = wait_for_manifest_seal_contention(&set);
         release_writer.wait();
@@ -4361,7 +4432,8 @@ mod tests {
         let worker_set = Arc::clone(&set);
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let result = worker_set.seal_manifest_inner(&worker_cx, zfs_mirror_binding(21, 1, 0x42));
+            let result =
+                worker_set.seal_manifest_inner(&worker_cx, zfs_mirror_binding(21, 1, 0x42), None);
             finished_tx.send(()).unwrap();
             result
         });
@@ -4388,6 +4460,272 @@ mod tests {
         set.seal_committed(&Cx::for_testing(), zfs_mirror_binding(20, 0, 0x41))
             .unwrap();
         assert_eq!(std::fs::read(&manifest_path).unwrap(), before_manifest);
+    }
+
+    #[test]
+    fn storage_set_auto_seal_rejects_changed_member_epochs_including_same_byte_refresh() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        for changed_member in 0..2 {
+            for same_bytes in [false, true] {
+                let (_dir, manifest_path, paths, set) = manifest_lock_fixture();
+                let set = Arc::new(set);
+                let cx = Cx::for_testing();
+                set.fence_before_mutation(&cx).unwrap();
+                for member in set.members() {
+                    member.device.sync(&cx).unwrap();
+                }
+                let pending_manifest = std::fs::read(&manifest_path).unwrap();
+                let previous_manifest = set.manifest().unwrap();
+                let previous_tokens: Vec<_> = set
+                    .members()
+                    .iter()
+                    .map(|member| member.device.ack_status().native_token_summary)
+                    .collect();
+                let previous_epoch = Arc::clone(
+                    &set.members()[changed_member]
+                        .device
+                        .state
+                        .lock()
+                        .protection_epoch,
+                );
+                let (_, previous_digests) = set.members()[changed_member]
+                    .device
+                    .clean_binding_digests(&cx)
+                    .unwrap();
+                let mut expected_sources: Vec<_> = paths
+                    .iter()
+                    .map(|(image, _)| std::fs::read(image).unwrap())
+                    .collect();
+                if !same_bytes {
+                    expected_sources[changed_member][..512].fill(0x59);
+                }
+
+                let fresh = zfs_mirror_binding(22, 2, 0x43);
+                let extracted_fresh = fresh.clone();
+                let source_set = Arc::clone(&set);
+                let first = AtomicBool::new(true);
+                let extractor: BindingExtractor = Arc::new(move |extract_cx| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        let member = &source_set.members()[changed_member].device;
+                        let mut observed = [0_u8; 512];
+                        // The real extractor reads through these serializers.
+                        // Force an intervening writer after that token's read.
+                        member.read_exact_at(extract_cx, ByteOffset(0), &mut observed)?;
+                        if !same_bytes {
+                            observed.fill(0x59);
+                        }
+                        member.write_all_at(extract_cx, ByteOffset(0), &observed)?;
+                        member.sync(extract_cx)?;
+                        return Ok(zfs_mirror_binding(21, 1, 0x42));
+                    }
+                    Ok(extracted_fresh.clone())
+                });
+                let device = set
+                    .open_member_device_with_auto_seal(0, true, extractor)
+                    .unwrap();
+                let error = device.sync(&cx).expect_err("stale extracted token");
+                assert!(matches!(
+                    error,
+                    FfsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock
+                ));
+                assert_eq!(std::fs::read(&manifest_path).unwrap(), pending_manifest);
+                let unchanged = set.manifest().unwrap();
+                assert_eq!(unchanged.generation, previous_manifest.generation);
+                assert_eq!(unchanged.native_binding, previous_manifest.native_binding);
+                assert!(!set.ack_status().protected_durable);
+                for (index, member) in set.members().iter().enumerate() {
+                    assert_eq!(
+                        member.device.ack_status().native_token_summary,
+                        previous_tokens[index],
+                        "a stale token must not acknowledge any member"
+                    );
+                }
+                let current_epoch = Arc::clone(
+                    &set.members()[changed_member]
+                        .device
+                        .state
+                        .lock()
+                        .protection_epoch,
+                );
+                assert!(!Arc::ptr_eq(&previous_epoch, &current_epoch));
+                let (_, current_digests) = set.members()[changed_member]
+                    .device
+                    .clean_binding_digests(&cx)
+                    .unwrap();
+                if same_bytes {
+                    assert_eq!(current_digests.header_blake3, previous_digests.header_blake3);
+                    assert_eq!(
+                        current_digests.snapshot_digest,
+                        previous_digests.snapshot_digest
+                    );
+                    assert_eq!(current_digests.tables_root, previous_digests.tables_root);
+                }
+                for ((image, _), expected) in paths.iter().zip(&expected_sources) {
+                    assert_eq!(&std::fs::read(image).unwrap(), expected);
+                }
+
+                device.sync(&cx).expect("fresh extraction retry");
+                let sealed = set.manifest().unwrap();
+                assert_eq!(sealed.generation, previous_manifest.generation + 1);
+                assert_eq!(sealed.native_binding, fresh);
+                assert!(set.ack_status().protected_durable);
+                for member in set.members() {
+                    assert_eq!(
+                        member.device.ack_status().native_token_summary,
+                        Some(fresh.summary())
+                    );
+                }
+                drop(device);
+                drop(set);
+                assert!(
+                    verify_storage_set(
+                        &cx,
+                        &manifest_path,
+                        &paths,
+                        TrustPolicy::AllowUnauthenticated,
+                    )
+                    .unwrap()
+                    .is_healthy()
+                );
+                let reopened = ProtectedStorageSet::open_manifest(
+                    &cx,
+                    &manifest_path,
+                    &paths,
+                    &StorageSetOpenOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(reopened.manifest().unwrap().native_binding, fresh);
+                for (member, expected) in reopened.members().iter().zip(&expected_sources) {
+                    let mut actual = vec![0; expected.len()];
+                    member
+                        .device
+                        .read_exact_at(&cx, ByteOffset(0), &mut actual)
+                        .unwrap();
+                    assert_eq!(&actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn storage_set_auto_seal_never_acknowledges_interrupted_token_extraction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Interruption {
+            PendingWrite,
+            AbortedWrite,
+            Cancellation,
+        }
+
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        for interruption in [
+            Interruption::PendingWrite,
+            Interruption::AbortedWrite,
+            Interruption::Cancellation,
+        ] {
+            let (_dir, manifest_path, paths, set) = manifest_lock_fixture();
+            let set = Arc::new(set);
+            let cx = Cx::for_testing();
+            set.fence_before_mutation(&cx).unwrap();
+            for member in set.members() {
+                member.device.sync(&cx).unwrap();
+            }
+            let pending_manifest = std::fs::read(&manifest_path).unwrap();
+            let previous_acks: Vec<_> = set
+                .members()
+                .iter()
+                .map(|member| member.device.ack_status())
+                .collect();
+            let fresh = zfs_mirror_binding(22, 2, 0x43);
+            let extracted_fresh = fresh.clone();
+            let source_set = Arc::clone(&set);
+            let first = AtomicBool::new(true);
+            let extractor: BindingExtractor = Arc::new(move |extract_cx| {
+                if first.swap(false, Ordering::SeqCst) {
+                    let member = &source_set.members()[1].device;
+                    match interruption {
+                        Interruption::PendingWrite => {
+                            member.write_all_at(extract_cx, ByteOffset(0), &[0x63; 512])?;
+                        }
+                        Interruption::AbortedWrite => {
+                            member.begin_durability_commit(extract_cx)?;
+                            member.write_all_at(extract_cx, ByteOffset(0), &[0x63; 512])?;
+                            member.abort_durability_commit();
+                        }
+                        Interruption::Cancellation => {
+                            extract_cx.set_cancel_requested(true);
+                        }
+                    }
+                    return Ok(zfs_mirror_binding(21, 1, 0x42));
+                }
+                Ok(extracted_fresh.clone())
+            });
+            let device = set
+                .open_member_device_with_auto_seal(0, true, extractor)
+                .unwrap();
+            let error = device.sync(&cx).expect_err("interrupted extracted token");
+            match interruption {
+                Interruption::PendingWrite => assert!(matches!(
+                    error,
+                    FfsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock
+                )),
+                Interruption::AbortedWrite => assert!(error.to_string().contains("poisoned")),
+                Interruption::Cancellation => assert!(matches!(error, FfsError::Cancelled)),
+            }
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), pending_manifest);
+            assert!(!set.ack_status().protected_durable);
+            for (member, before) in set.members().iter().zip(&previous_acks) {
+                let after = member.device.ack_status();
+                assert_eq!(after.native_token_summary, before.native_token_summary);
+                if matches!(interruption, Interruption::Cancellation) {
+                    assert_eq!(&after, before);
+                }
+            }
+            let retry_cx = Cx::for_testing();
+            if matches!(interruption, Interruption::AbortedWrite) {
+                let ack = set.members()[1].device.ack_status();
+                assert!(!ack.native_durable);
+                assert!(ack.native_durable_at_ns.is_none());
+                assert!(device.sync(&retry_cx).is_err());
+                assert_eq!(std::fs::read(&manifest_path).unwrap(), pending_manifest);
+                drop(device);
+                drop(set);
+                assert!(
+                    ProtectedStorageSet::open_manifest(
+                        &retry_cx,
+                        &manifest_path,
+                        &paths,
+                        &StorageSetOpenOptions::default(),
+                    )
+                    .is_err()
+                );
+                continue;
+            }
+            if matches!(interruption, Interruption::PendingWrite) {
+                let ack = set.members()[1].device.ack_status();
+                assert!(!ack.native_durable);
+                assert!(ack.native_durable_at_ns.is_none());
+                set.members()[1].device.sync(&retry_cx).unwrap();
+            }
+            device.sync(&retry_cx).expect("fresh extraction retry");
+            assert_eq!(set.manifest().unwrap().native_binding, fresh);
+            assert!(set.ack_status().protected_durable);
+            drop(device);
+            drop(set);
+            assert!(
+                verify_storage_set(
+                    &retry_cx,
+                    &manifest_path,
+                    &paths,
+                    TrustPolicy::AllowUnauthenticated,
+                )
+                .unwrap()
+                .is_healthy()
+            );
+        }
     }
 
     #[test]

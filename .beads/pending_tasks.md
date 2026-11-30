@@ -2,6 +2,29 @@
 
 Created by CC agent 2026-04-22. Import when bead database clears.
 
+## Continuation — 2026-11-29, data-copy recovery and stable native protection
+
+Reconcile current source at `0c7f266` with the comprehensive plans and existing
+beads before selecting further implementation. Older receive-outcome and native
+ACL/capability notes already have working implementations; preserve that work.
+
+- [x] Bind automatic storage-set token extraction to all members' clean
+  publication identities, retaining every member guard during final validation
+  and manifest publication. Changed or dirty epochs return EAGAIN before native
+  acknowledgment; poison and cancellation remain errors. Same-byte refresh
+  cannot evade the allocation-identity witness.
+- [x] Author two real-sidecar regression groups with seven forced extraction
+  interleavings, unchanged pending-manifest/stale-token refusal, and successful
+  retry/reopen controls. These use constructed native tokens, not native-engine
+  or mounted interoperability evidence.
+- [ ] Execute `cargo test -p ffs-repair --lib storage_set_auto_seal`, the full
+  storage-set suite, pinned formatting, workspace check and strict Clippy.
+  The execution host briefly returned for read-only inspection and fetch, then
+  disconnected again before any new build or test started. No Rust, formatting
+  or UBS result is claimed for the continuation's changes.
+- [ ] Retain full `bd-tqrnc` native/mounted/power-loss qualification. The explicit
+  caller-supplied `seal_committed` API retains its owner-serialization contract.
+
 ## Current execution — 2026-11-29, data integrity and native recovery
 
 Read the comprehensive format plan, canonical porting plan and current JSONL
