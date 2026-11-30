@@ -2558,6 +2558,292 @@ fn rename_rejects_case_folded_directory_ancestry_without_writes() {
 }
 
 #[test]
+fn reference_directory_rename_refuses_unproven_ancestry_before_replacement() {
+    #[derive(Clone, Copy, Debug)]
+    enum Damage {
+        ParentCycle,
+        MissingParent,
+        DosOnlyParent,
+        AmbiguousParents,
+        NonDirectoryParent,
+        StaleRoot,
+        MissingRecord,
+    }
+
+    let cx = Cx::for_testing();
+    let image = build_clean_ntfs_image(512, 64, 0x7A11_C1C1_E000_0002);
+    let length = image.len() as u64 - SECTOR_BYTES as u64;
+    let seed = FaultInjectingNtfsDevice::new(image);
+    let mut seed_engine = NtfsTransactionEngine::from_device(
+        &cx,
+        Arc::clone(&seed) as Arc<dyn ByteDevice>,
+        0,
+        length,
+        write_options_clean(),
+    )
+    .unwrap();
+    let root_record = seed_engine
+        .volume_view(&cx)
+        .unwrap()
+        .record(&cx, 5, None)
+        .unwrap();
+    let root = NtfsReference {
+        record: 5,
+        sequence: root_record.sequence,
+    };
+    let (source, _) = seed_engine.mkdir(&cx, "/", "source").into_result().unwrap();
+    seed_engine
+        .create_file(&cx, "/source", "keep", b"preserved subtree payload")
+        .into_result()
+        .unwrap();
+    let (outer, _) = seed_engine.mkdir(&cx, "/", "outer").into_result().unwrap();
+    let (branch, _) = seed_engine
+        .mkdir(&cx, "/outer", "branch")
+        .into_result()
+        .unwrap();
+    let (destination, _) = seed_engine
+        .mkdir(&cx, "/outer/branch", "destination")
+        .into_result()
+        .unwrap();
+    seed_engine
+        .mkdir(&cx, "/outer/branch/destination", "victim")
+        .into_result()
+        .unwrap();
+    let (regular_file, _) = seed_engine
+        .create_file(&cx, "/", "regular", b"not a directory")
+        .into_result()
+        .unwrap();
+    seed_engine.check_clean_consistency(&cx).unwrap();
+    let clean = seed.snapshot_durable_only();
+    drop(seed_engine);
+    let source_name: Vec<_> = "source".encode_utf16().collect();
+    let victim_name: Vec<_> = "victim".encode_utf16().collect();
+
+    for damage in [
+        Damage::ParentCycle,
+        Damage::MissingParent,
+        Damage::DosOnlyParent,
+        Damage::AmbiguousParents,
+        Damage::NonDirectoryParent,
+        Damage::StaleRoot,
+        Damage::MissingRecord,
+    ] {
+        let device = FaultInjectingNtfsDevice::new(clean.clone());
+        let mut engine = NtfsTransactionEngine::from_device(
+            &cx,
+            Arc::clone(&device) as Arc<dyn ByteDevice>,
+            0,
+            length,
+            write_options_clean(),
+        )
+        .unwrap();
+        let offset = CLUSTER_BYTES + usize::try_from(outer.record).unwrap() * RECORD_BYTES;
+        let mut attributes = copied_test_record_attributes(&clean[offset..offset + RECORD_BYTES]);
+        let position = attributes
+            .iter()
+            .position(|attribute| u32::from_le_bytes(attribute[..4].try_into().unwrap()) == 0x30)
+            .unwrap();
+        let mut links = 1;
+        match damage {
+            Damage::MissingParent => {
+                attributes.remove(position);
+                links = 0;
+            }
+            Damage::DosOnlyParent => {
+                let name = &mut attributes[position];
+                let at = usize::from(u16::from_le_bytes([name[20], name[21]]));
+                name[at + 65] = 2;
+            }
+            Damage::AmbiguousParents => {
+                let alternate = NtfsFileName {
+                    parent: root,
+                    namespace: 1,
+                    name: "alternate".encode_utf16().collect(),
+                }
+                .encode(0, 0, 0, 0, 0, 0, 0x1000_0000, 0)
+                .unwrap();
+                attributes.push(build_resident_attr(0x30, 42, &[], true, &alternate));
+                links = 2;
+            }
+            Damage::ParentCycle
+            | Damage::NonDirectoryParent
+            | Damage::StaleRoot
+            | Damage::MissingRecord => {
+                let parent = match damage {
+                    Damage::ParentCycle => branch,
+                    Damage::NonDirectoryParent => regular_file,
+                    Damage::StaleRoot => NtfsReference {
+                        sequence: root.sequence + 1,
+                        ..root
+                    },
+                    Damage::MissingRecord => NtfsReference {
+                        record: 31,
+                        sequence: 1,
+                    },
+                    _ => unreachable!(),
+                };
+                let name = &mut attributes[position];
+                let at = usize::from(u16::from_le_bytes([name[20], name[21]]));
+                name[at..at + 8].copy_from_slice(&parent.encode().unwrap().to_le_bytes());
+            }
+        }
+        attributes.sort_by_key(|attribute| u32::from_le_bytes(attribute[..4].try_into().unwrap()));
+        let changed = build_file_record(
+            outer.record as u32,
+            outer.sequence,
+            links,
+            true,
+            &attributes,
+        );
+        // Inject a damaged intermediate ancestor after admission. The immediate
+        // destination, replacement directory, source and payload remain intact.
+        device
+            .write_all_at(&cx, ByteOffset(offset as u64), &changed)
+            .unwrap();
+        device.sync(&cx).unwrap();
+        let before = device.snapshot_durable_only();
+        let writes = device.write_bytes_total();
+        let events = engine.persistence_trace().len();
+        for public_dispatch in [false, true] {
+            let result = if public_dispatch {
+                engine
+                    .rename_at(
+                        &cx,
+                        root,
+                        &source_name,
+                        destination,
+                        &victim_name,
+                        source,
+                        false,
+                    )
+                    .into_result()
+                    .map(|_| ())
+            } else {
+                engine
+                    .rename_entry_at(
+                        &cx,
+                        root,
+                        &source_name,
+                        destination,
+                        &victim_name,
+                        false,
+                        None,
+                        DEFAULT_FILETIME,
+                    )
+                    .into_result()
+                    .map(|_| ())
+            };
+            assert!(
+                result.is_err(),
+                "unproven ancestor must refuse before replacing the destination: {damage:?}, public={public_dispatch}"
+            );
+            assert_eq!(device.write_bytes_total(), writes, "{damage:?}");
+            assert_eq!(engine.persistence_trace().len(), events, "{damage:?}");
+            assert!(!engine.requires_recovery(), "{damage:?}");
+            assert_eq!(device.snapshot_live(), before, "{damage:?}");
+            assert_eq!(device.snapshot_durable_only(), before, "{damage:?}");
+        }
+    }
+}
+
+#[test]
+fn reference_directory_rename_accepts_proven_deep_ancestry_and_root_after_reopen() {
+    let cx = Cx::for_testing();
+    let image = build_clean_ntfs_image(512, 64, 0x7A11_C1C1_E000_0003);
+    let length = image.len() as u64 - SECTOR_BYTES as u64;
+    let device = FaultInjectingNtfsDevice::new(image);
+    let mut engine = NtfsTransactionEngine::from_device(
+        &cx,
+        Arc::clone(&device) as Arc<dyn ByteDevice>,
+        0,
+        length,
+        write_options_clean(),
+    )
+    .unwrap();
+    let record = engine
+        .volume_view(&cx)
+        .unwrap()
+        .record(&cx, 5, None)
+        .unwrap();
+    let root = NtfsReference {
+        record: 5,
+        sequence: record.sequence,
+    };
+    let (source, _) = engine.mkdir(&cx, "/", "source").into_result().unwrap();
+    let payload = b"reachable through the complete moved subtree";
+    engine
+        .create_file(&cx, "/source", "keep", payload)
+        .into_result()
+        .unwrap();
+    let mut path = String::from("/");
+    let mut parent = root;
+    for depth in 0..20 {
+        let name = format!("level{depth}");
+        (parent, _) = engine.mkdir(&cx, &path, &name).into_result().unwrap();
+        path.push_str(&name);
+        path.push('/');
+    }
+    let source_name: Vec<_> = "source".encode_utf16().collect();
+    let moved_name: Vec<_> = "moved".encode_utf16().collect();
+    let (outcome, token) = engine
+        .rename_entry_at(
+            &cx,
+            root,
+            &source_name,
+            parent,
+            &moved_name,
+            false,
+            None,
+            DEFAULT_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(outcome.moved_reference, source);
+    assert!(token.matches_engine(&engine));
+    engine.check_clean_consistency(&cx).unwrap();
+    let tree = read_all_files_from_clean_volume(&device.snapshot_durable_only());
+    assert_eq!(
+        tree.get(&format!("{path}moved/keep")).map(Vec::as_slice),
+        Some(payload.as_slice())
+    );
+    assert!(!tree.contains_key("/source/keep"));
+
+    drop(engine);
+    let reopened_device = FaultInjectingNtfsDevice::new(device.snapshot_durable_only());
+    let mut reopened = NtfsTransactionEngine::from_device(
+        &cx,
+        Arc::clone(&reopened_device) as Arc<dyn ByteDevice>,
+        0,
+        length,
+        write_options_clean(),
+    )
+    .unwrap();
+    // The root is a valid zero-edge ancestry only after its actual FILE
+    // sequence/type has been loaded. Moving back must retain the same identity.
+    let (outcome, _) = reopened
+        .rename_entry_at(
+            &cx,
+            parent,
+            &moved_name,
+            root,
+            &source_name,
+            false,
+            None,
+            DEFAULT_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(outcome.moved_reference, source);
+    reopened.check_clean_consistency(&cx).unwrap();
+    let tree = read_all_files_from_clean_volume(&reopened_device.snapshot_durable_only());
+    assert_eq!(
+        tree.get("/source/keep").map(Vec::as_slice),
+        Some(payload.as_slice())
+    );
+    assert!(!tree.contains_key(&format!("{path}moved/keep")));
+}
+
+#[test]
 fn rename_uses_native_source_spelling_and_sequence_identity() {
     let cx = Cx::for_testing();
     let image = build_clean_ntfs_image(512, 64, 0x7A11_C1C1_E000_0002);

@@ -4322,7 +4322,7 @@ impl NtfsTransactionEngine {
                 (&destination_catalog, src_parent),
             ] {
                 if catalog.is_directory {
-                    validate_exchange_ancestry(self, cx, &mut ws, catalog.base_ref, parent)?;
+                    validate_directory_move_ancestry(self, cx, &mut ws, catalog.base_ref, parent)?;
                 }
             }
 
@@ -4492,23 +4492,7 @@ impl NtfsTransactionEngine {
             }
 
             if src_ro.is_directory && src_parent_ref != dst_parent_ref {
-                let mut cursor = dst_parent_ref;
-                for _ in 0..4096 {
-                    if cursor == src_ref {
-                        return Err(FfsError::RequestRejected {
-                            errno: libc::EINVAL,
-                            detail: "cannot rename NTFS directory into its own subtree".into(),
-                        });
-                    }
-                    if cursor.record == 5 {
-                        break;
-                    }
-                    let cur_cat = ws.load_catalog(self, cx, cursor)?;
-                    let Some(first_fn) = cur_cat.file_names.first() else {
-                        break;
-                    };
-                    cursor = first_fn.file_name.parent;
-                }
+                validate_directory_move_ancestry(self, cx, &mut ws, src_ref, dst_parent_ref)?;
             }
 
             let mut overwritten_ref = None;
@@ -4837,34 +4821,24 @@ impl NtfsTransactionEngine {
     }
 }
 
-/// Validate the complete destination ancestry before exchanging directory links.
+/// Validate the complete destination ancestry before moving directory links.
 /// A missing parent, ambiguous directory hard link, cycle or exhausted walk is
 /// corruption/refusal, never evidence that the proposed move is safe.
-fn validate_exchange_ancestry(
+fn validate_directory_move_ancestry(
     engine: &NtfsTransactionEngine,
     cx: &Cx,
     ws: &mut TxWorkspace,
     moved: NtfsReference,
-    mut parent: NtfsReference,
+    parent: NtfsReference,
 ) -> Result<()> {
-    let mut seen = BTreeSet::new();
-    for _ in 0..4096 {
-        checkpoint(cx)?;
-        if parent == moved {
-            return Err(FfsError::RequestRejected {
-                errno: libc::EINVAL,
-                detail: "cannot exchange an NTFS directory with its own subtree".into(),
-            });
-        }
-        if !seen.insert((parent.record, parent.sequence)) {
-            return Err(corrupt(0, "NTFS exchange ancestry contains a cycle"));
-        }
-        let catalog = ws.load_catalog(engine, cx, parent)?;
+    walk_directory_ancestry(cx, moved, parent, |reference| {
+        let catalog = ws.load_catalog(engine, cx, reference)?;
         if !catalog.is_directory {
-            return Err(corrupt(0, "NTFS exchange ancestor is not a directory"));
+            return Err(corrupt(0, "NTFS move ancestor is not a directory"));
         }
-        if parent.record == 5 {
-            return Ok(());
+        if reference.record == 5 {
+            // Loading the catalog above validates the root's sequence too.
+            return Ok(None);
         }
         let mut names = catalog
             .file_names
@@ -4872,18 +4846,43 @@ fn validate_exchange_ancestry(
             .filter(|name| name.file_name.namespace != 2);
         let next = names
             .next()
-            .ok_or_else(|| corrupt(0, "NTFS exchange ancestor has no native parent"))?;
+            .ok_or_else(|| corrupt(0, "NTFS move ancestor has no native parent"))?;
         if names.next().is_some() {
             return Err(corrupt(
                 0,
-                "NTFS exchange ancestor has ambiguous native parents",
+                "NTFS move ancestor has ambiguous native parents",
             ));
         }
-        parent = next.file_name.parent;
+        Ok(Some(next.file_name.parent))
+    })
+}
+
+/// Follow sequence-bound identities until the native catalog loader proves a
+/// root. Exhausting the work budget must never authorize an unproven move.
+fn walk_directory_ancestry(
+    cx: &Cx,
+    moved: NtfsReference,
+    mut parent: NtfsReference,
+    mut next_parent: impl FnMut(NtfsReference) -> Result<Option<NtfsReference>>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for _ in 0..4096 {
+        checkpoint(cx)?;
+        if parent == moved {
+            return Err(FfsError::RequestRejected {
+                errno: libc::EINVAL,
+                detail: "cannot move an NTFS directory into its own subtree".into(),
+            });
+        }
+        if !seen.insert((parent.record, parent.sequence)) {
+            return Err(corrupt(0, "NTFS move ancestry contains a cycle"));
+        }
+        let Some(next) = next_parent(parent)? else {
+            return Ok(());
+        };
+        parent = next;
     }
-    Err(unsupported(
-        "NTFS exchange ancestry exceeds 4096 directories",
-    ))
+    Err(unsupported("NTFS move ancestry exceeds 4096 directories"))
 }
 
 fn remove_link_from_workspace(
@@ -5391,7 +5390,123 @@ impl NtfsTransactionEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_ntfs_component_utf16, validate_ntfs_stream_name_utf16};
+    use super::{
+        validate_ntfs_component_utf16, validate_ntfs_stream_name_utf16, walk_directory_ancestry,
+    };
+    use asupersync::Cx;
+    use ffs_error::FfsError;
+    use ffs_ondisk::ntfs::NtfsReference;
+
+    #[test]
+    fn directory_ancestry_requires_a_validated_root_within_the_walk_budget() {
+        let cx = Cx::for_testing();
+        let moved = NtfsReference {
+            record: 100_000,
+            sequence: 7,
+        };
+        for depth in [1_u64, 32, 4096, 4097] {
+            let mut visited = Vec::new();
+            let result = walk_directory_ancestry(
+                &cx,
+                moved,
+                NtfsReference {
+                    record: depth,
+                    sequence: 3,
+                },
+                |reference| {
+                    visited.push(reference);
+                    Ok((reference.record > 1).then_some(NtfsReference {
+                        record: reference.record - 1,
+                        sequence: reference.sequence,
+                    }))
+                },
+            );
+            assert_eq!(result.is_ok(), depth <= 4096, "depth={depth}");
+            assert_eq!(visited.len(), depth.min(4096) as usize);
+            if depth > 4096 {
+                assert!(matches!(result, Err(FfsError::UnsupportedFeature(_))));
+            }
+        }
+
+        // A descendant located beyond the work budget is still a refusal,
+        // even though the walk cannot yet reach the moved directory.
+        let mut visits = 0;
+        assert!(matches!(
+            walk_directory_ancestry(
+                &cx,
+                NtfsReference {
+                    record: 4097,
+                    sequence: 3,
+                },
+                NtfsReference {
+                    record: 1,
+                    sequence: 3,
+                },
+                |reference| {
+                    visits += 1;
+                    Ok(Some(NtfsReference {
+                        record: reference.record + 1,
+                        sequence: reference.sequence,
+                    }))
+                },
+            ),
+            Err(FfsError::UnsupportedFeature(_))
+        ));
+        assert_eq!(visits, 4096);
+
+        // Reaching a root-shaped identity alone is not permission to stop:
+        // the native loader must confirm that identity and its directory type.
+        assert!(matches!(
+            walk_directory_ancestry(
+                &cx,
+                moved,
+                NtfsReference {
+                    record: 5,
+                    sequence: 6,
+                },
+                |_| Err(FfsError::NotFound("stale root identity".into())),
+            ),
+            Err(FfsError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn directory_ancestry_refuses_cycles_descendants_and_cancelled_walks() {
+        let cx = Cx::for_testing();
+        let first = NtfsReference {
+            record: 24,
+            sequence: 3,
+        };
+        let second = NtfsReference {
+            record: 25,
+            sequence: 4,
+        };
+        let moved = NtfsReference {
+            record: 26,
+            sequence: 5,
+        };
+        for (tail, expected_errno) in [(first, libc::EIO), (moved, libc::EINVAL)] {
+            let mut visits = 0;
+            let error = walk_directory_ancestry(&cx, moved, first, |reference| {
+                visits += 1;
+                Ok(Some(if reference == first { second } else { tail }))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_errno(), expected_errno);
+            assert_eq!(visits, 2);
+        }
+
+        let cancelled = Cx::for_testing();
+        let mut visits = 0;
+        let error = walk_directory_ancestry(&cancelled, moved, first, |_| {
+            visits += 1;
+            cancelled.set_cancel_requested(true);
+            Ok(Some(second))
+        })
+        .unwrap_err();
+        assert!(matches!(error, FfsError::Cancelled));
+        assert_eq!(visits, 1);
+    }
 
     #[test]
     fn component_validation_preserves_native_units_and_rejects_ambiguous_paths() {
