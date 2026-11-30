@@ -82,11 +82,39 @@ jobs:
           git diff --check
           test -z "$(git status --porcelain)"
 
+      - name: Verify formatting in an isolated source copy
+        if: ${{ !cancelled() && matrix.lane == 'gates' }}
+        run: |
+          set -euo pipefail
+          format_copy="$RUNNER_TEMP/ffs-format-copy"
+          format_log="$RUNNER_TEMP/ffs-storage-logs/fmt-copy.log"
+          test ! -e "$format_copy"
+          git clone --local --no-hardlinks --no-checkout "$GITHUB_WORKSPACE" "$format_copy"
+          git -C "$format_copy" checkout --detach "$GITHUB_SHA"
+          test "$(git -C "$format_copy" rev-parse HEAD)" = "$GITHUB_SHA"
+          format_status=0
+          (cd "$format_copy" && cargo fmt --all) 2>&1 | tee "$format_log" || format_status=$?
+          git -C "$format_copy" --no-pager diff --no-ext-diff --stat | tee "$RUNNER_TEMP/ffs-storage-logs/fmt-copy.stat.log"
+          diff_status=0
+          git -C "$format_copy" --no-pager diff --no-ext-diff --exit-code 2>&1 | tee "$RUNNER_TEMP/ffs-storage-logs/fmt-copy.diff.log" || diff_status=$?
+          crash_status=0
+          grep -Ein 'memory allocation of [0-9]+ bytes failed|out of memory|fatal runtime error|panicked at|SIG(ABRT|KILL|SEGV|BUS)|core dumped|(^|[[:space:]])(Aborted|Killed|Segmentation fault)([[:space:]]|$)' "$format_log" || crash_status=$?
+          printf 'FORMAT_COPY_STATUS|formatter=%s|diff=%s|crash_scan=%s\n' "$format_status" "$diff_status" "$crash_status"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)"
+          test "$format_status" -eq 0
+          test "$diff_status" -eq 0
+          test "$crash_status" -eq 1
+          test -z "$(git -C "$format_copy" status --porcelain)"
+
       - name: Workspace formatting
         if: ${{ !cancelled() && matrix.lane == 'gates' }}
         run: |
           set -euo pipefail
           cargo fmt --check 2>&1 | tee "$RUNNER_TEMP/ffs-storage-logs/fmt.log"
+          crash_status=0
+          grep -Ein 'memory allocation of [0-9]+ bytes failed|out of memory|fatal runtime error|panicked at|SIG(ABRT|KILL|SEGV|BUS)|core dumped|(^|[[:space:]])(Aborted|Killed|Segmentation fault)([[:space:]]|$)' "$RUNNER_TEMP/ffs-storage-logs/fmt.log" || crash_status=$?
+          test "$crash_status" -eq 1
 
       - name: Workspace compiler check
         if: ${{ !cancelled() && matrix.lane == 'gates' }}
@@ -139,6 +167,12 @@ jobs:
                 tests::native_freshness_shared_device_deferral_holds_protection_until_native_completion
                 tests::native_freshness_shared_and_format_guards_share_one_abortable_epoch
               )
+              ;;
+            core-btrfs-rename)
+              required=(tests::btrfs_rename_atomic_rollback_coexists_with_final_reference_cleanup)
+              ;;
+            core-btrfs-remove)
+              required=(tests::btrfs_remove_atomic_failed_finalizer_preserves_unrelated_cleanup)
               ;;
             core-crash)
               required=(
@@ -212,6 +246,13 @@ jobs:
       - name: Native repair freshness and cancellation suite
         if: ${{ !cancelled() && matrix.lane == 'tests' }}
         run: bash "$RUNNER_TEMP/ffs-run-storage-suite.sh" core cargo test --locked -p ffs-core --lib native_freshness_
+
+      - name: Btrfs rollback and final-reference cleanup regressions
+        if: ${{ !cancelled() && matrix.lane == 'tests' }}
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/ffs-run-storage-suite.sh" core-btrfs-rename cargo test --locked -p ffs-core --lib btrfs_rename_atomic_rollback_coexists_with_final_reference_cleanup
+          bash "$RUNNER_TEMP/ffs-run-storage-suite.sh" core-btrfs-remove cargo test --locked -p ffs-core --lib btrfs_remove_atomic_failed_finalizer_preserves_unrelated_cleanup
 
       - name: Native repair crash cuts, healing, and native image checks
         if: ${{ !cancelled() && matrix.lane == 'tests' }}
