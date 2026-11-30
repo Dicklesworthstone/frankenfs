@@ -2,6 +2,28 @@
 
 Created by CC agent 2026-04-22. Import when bead database clears.
 
+## Current execution — 2026-11-29, data integrity and native recovery
+
+Read the comprehensive format plan, canonical porting plan and current JSONL
+beads at `6190733`, then reconciled source against concurrent main `d1fdaa3`.
+Prioritize working I/O and recovery behavior; no broad acceptance bead closes
+from authored tests or source review.
+
+- [x] Fix the `bd-tqrnc` storage-set member/manifest lock inversion and retain
+  all member digest views through manifest publication and directory sync.
+- [x] Author two real-sidecar concurrency/cancellation regressions, including
+  bounded teardown of the old deadlock, dirty-generation refusal and healthy
+  refresh/reopen. Independent review found no production type/lock-order defect.
+- [ ] Execute `cargo test -p ffs-repair --lib storage_set_`, pinned formatting,
+  workspace check and strict Clippy. Baseline formatting had pre-existing ZFS
+  differences; baseline checking was SIGKILLed in `ffs-ondisk`. A single-job,
+  single-thread, no-debug retry failed ENOSPC compiling `cc`; the final temporary
+  target retry has no observed outcome because the executor became unavailable.
+  All source changes after disconnection use pinned GitHub blobs and expected-head
+  publication. No post-change Rust test, compiler, rustfmt or UBS pass is claimed.
+- [ ] Retain the complete native-token/whole-storage-set and mounted/restart
+  acceptance in `bd-tqrnc`; this lock-order increment does not establish it.
+
 ## Current execution — 2026-11-29, native storage and directory lifetime gaps
 
 Continued from `ed188d21c8cc81db5d878e5b7cac9c7849bb2171` after reading the

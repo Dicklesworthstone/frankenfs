@@ -1234,6 +1234,13 @@ impl SidecarImageDevice {
         cx: &Cx,
     ) -> Result<(MemberSliceGeometry, ArchiveDigests)> {
         let state = self.lock(cx)?;
+        self.clean_binding_digests_locked(&state)
+    }
+
+    fn clean_binding_digests_locked(
+        &self,
+        state: &State,
+    ) -> Result<(MemberSliceGeometry, ArchiveDigests)> {
         if !matches!(state.phase, Phase::Clean) {
             return Err(corrupt(
                 "cannot extract sealed member binding during an unsealed write epoch",
@@ -2189,7 +2196,22 @@ impl ProtectedStorageSet {
         let Some(slot_arc) = &self.manifest_slot else {
             return Ok(());
         };
-        let mut slot = slot_arc.lock();
+        // Writers hold their member state while fencing the manifest. Acquire
+        // every member in manifest order BEFORE the manifest lock, both to avoid
+        // the inverse lock order and to retain one stable set of archive digests
+        // until the new manifest and its parent directory are durable.
+        let member_states = self
+            .members
+            .iter()
+            .map(|member| member.device.lock(cx))
+            .collect::<Result<Vec<_>>>()?;
+        let mut slot = loop {
+            checkpoint(cx)?;
+            if let Some(slot) = slot_arc.try_lock_for(Duration::from_millis(10)) {
+                checkpoint(cx)?;
+                break slot;
+            }
+        };
         if slot.poisoned {
             return Err(corrupt(
                 "storage-set manifest coordinator is poisoned after an I/O failure",
@@ -2197,8 +2219,13 @@ impl ProtectedStorageSet {
         }
         let mut bindings = Vec::with_capacity(self.members.len());
         let mut any_digest_changed = false;
-        for (member, prev) in self.members.iter().zip(&slot.manifest.members) {
-            let (mut geo, digests) = member.device.clean_binding_digests(cx)?;
+        for ((member, state), prev) in self
+            .members
+            .iter()
+            .zip(&member_states)
+            .zip(&slot.manifest.members)
+        {
+            let (mut geo, digests) = member.device.clean_binding_digests_locked(state)?;
             geo.offset = member.offset;
             geo.length = member.length;
             if digests.header_blake3 != prev.header_blake3
@@ -2270,6 +2297,8 @@ impl ProtectedStorageSet {
         if let Err(ref err) = publish_res {
             slot.post_commit_error = Some(err.to_string());
         }
+        drop(slot);
+        drop(member_states);
         publish_res
     }
 
@@ -4139,6 +4168,226 @@ mod tests {
             cut_members.push((dst_img, dst_rq));
         }
         (cut_dir, cut_manifest, cut_members)
+    }
+
+    fn manifest_lock_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        Vec<(PathBuf, PathBuf)>,
+        ProtectedStorageSet,
+    ) {
+        let cx = Cx::for_testing();
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("mirror.ffsrqset");
+        let members: Vec<_> = (0_u8..2)
+            .map(|index| {
+                let image = dir.path().join(format!("m{index}.img"));
+                let archive = dir.path().join(format!("m{index}.ffsrq"));
+                std::fs::write(&image, vec![index + 1; 16 * 512]).unwrap();
+                (image, archive)
+            })
+            .collect();
+        protect_storage_set(
+            &cx,
+            &StorageSetProtectRequest {
+                manifest_path: manifest_path.clone(),
+                filesystem: "zfs".to_owned(),
+                topology: StorageSetTopology::ZfsMirror { width: 2 },
+                view: ProtectedViewIdentity::default(),
+                native_binding: zfs_mirror_binding(20, 0, 0x41),
+                members: members
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (image, archive))| StorageSetMemberSpec {
+                        role: MemberRole::Data,
+                        image_path: image.clone(),
+                        sidecar_path: archive.clone(),
+                        native_member_id: [u8::try_from(index + 1).unwrap(); 16],
+                        offset: 0,
+                        length: None,
+                    })
+                    .collect(),
+                options: SidecarOptions {
+                    block_size: 512,
+                    group_blocks: 8,
+                    repair_symbols: 4,
+                },
+                signing_key: None,
+            },
+        )
+        .unwrap();
+        let set = ProtectedStorageSet::open_manifest(
+            &cx,
+            &manifest_path,
+            &members,
+            &StorageSetOpenOptions::default(),
+        )
+        .unwrap();
+        (dir, manifest_path, members, set)
+    }
+
+    fn wait_for_manifest_seal_contention(set: &ProtectedStorageSet) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            // The fixed sealer retains member zero while waiting for member
+            // one. The former implementation instead retained the manifest.
+            // Accept either signal here so the behavioral regression below
+            // also reaches its deliberately planted deadlock on the old code.
+            if set.members[0].device.state.try_lock().is_none()
+                || set.manifest_slot.as_ref().unwrap().try_lock().is_none()
+            {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn storage_set_seal_does_not_deadlock_a_writer_fencing_its_member() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        let (_dir, manifest_path, members, mut set) = manifest_lock_fixture();
+        let release_writer = Arc::new(std::sync::Barrier::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let hook = set.members[1]
+            .device
+            .options
+            .external_fence_hook
+            .clone()
+            .unwrap();
+        let release_hook = Arc::clone(&release_writer);
+        let member = Arc::get_mut(&mut set.members[1].device).unwrap();
+        member.options.external_fence_hook = Some(Arc::new(move |cx| {
+            // write_all_at already holds member one's serializer here.
+            entered_tx.send(()).unwrap();
+            release_hook.wait();
+            hook(cx)
+        }));
+        let set = Arc::new(set);
+        let writer_device = Arc::clone(&set.members[1].device);
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let result = writer_device.write_all_at(&Cx::for_testing(), ByteOffset(0), &[0x79; 512]);
+            finished_tx.send(()).unwrap();
+            result
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let seal_cx = Arc::new(Cx::for_testing());
+        let worker_cx = Arc::clone(&seal_cx);
+        let sealing_set = Arc::clone(&set);
+        let sealer = std::thread::spawn(move || {
+            sealing_set.seal_manifest_inner(&worker_cx, zfs_mirror_binding(20, 0, 0x41))
+        });
+        let observed_wait = wait_for_manifest_seal_contention(&set);
+        release_writer.wait();
+        let writer_progressed = finished_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        if !writer_progressed {
+            // Break the old lock cycle before joining/asserting, so a failing
+            // regression never strands either worker or hangs the test binary.
+            seal_cx.set_cancel_requested(true);
+        }
+        let write_result = writer.join().unwrap();
+        let seal_result = sealer.join().unwrap();
+        assert!(observed_wait, "sealer never reached the contended member");
+        assert!(
+            writer_progressed,
+            "manifest sealing blocked a writer that must fence its member"
+        );
+        write_result.unwrap();
+        assert!(
+            seal_result
+                .unwrap_err()
+                .to_string()
+                .contains("unsealed write epoch"),
+            "the concurrent write must invalidate the proposed manifest seal"
+        );
+        assert_eq!(
+            &std::fs::read(&manifest_path).unwrap()[..8],
+            SET_PENDING_MAGIC
+        );
+        assert_eq!(set.manifest().unwrap().generation, 1);
+        assert!(!set.ack_status().protected_durable);
+
+        // An explicit commit acknowledgment and archive refresh can now seal
+        // the new generation. Reopen/verification must bind the changed member, not a
+        // digest observed before the concurrent source write.
+        let binding = zfs_mirror_binding(21, 1, 0x42);
+        set.seal_committed(&Cx::for_testing(), binding.clone())
+            .unwrap();
+        assert!(set.ack_status().protected_durable);
+        assert_eq!(set.manifest().unwrap().generation, 2);
+        drop(set);
+        let verified = verify_storage_set(
+            &Cx::for_testing(),
+            &manifest_path,
+            &members,
+            TrustPolicy::AllowUnauthenticated,
+        )
+        .unwrap();
+        assert!(verified.is_healthy());
+        assert_eq!(verified.manifest.native_binding, binding);
+        assert_eq!(std::fs::read(&members[0].0).unwrap(), vec![1; 16 * 512]);
+        let changed = std::fs::read(&members[1].0).unwrap();
+        assert_eq!(&changed[..512], &[0x79; 512]);
+        assert!(changed[512..].iter().all(|byte| *byte == 2));
+        let reopened = ProtectedStorageSet::open_manifest(
+            &Cx::for_testing(),
+            &manifest_path,
+            &members,
+            &StorageSetOpenOptions::default(),
+        )
+        .unwrap();
+        assert!(reopened.ack_status().protected_durable);
+    }
+
+    #[test]
+    fn storage_set_cancelled_seal_releases_all_members_without_publication() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        let (_dir, manifest_path, members, set) = manifest_lock_fixture();
+        let before_manifest = std::fs::read(&manifest_path).unwrap();
+        let before_members: Vec<_> = members
+            .iter()
+            .map(|(image, archive)| {
+                (std::fs::read(image).unwrap(), std::fs::read(archive).unwrap())
+            })
+            .collect();
+        let set = Arc::new(set);
+        let held_member = set.members[1].device.state.lock();
+        let seal_cx = Arc::new(Cx::for_testing());
+        let worker_cx = Arc::clone(&seal_cx);
+        let worker_set = Arc::clone(&set);
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = worker_set.seal_manifest_inner(&worker_cx, zfs_mirror_binding(21, 1, 0x42));
+            finished_tx.send(()).unwrap();
+            result
+        });
+        let observed_wait = wait_for_manifest_seal_contention(&set);
+        seal_cx.set_cancel_requested(true);
+        let cancelled_while_contended = finished_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(held_member);
+        let result = worker.join().unwrap();
+        assert!(observed_wait);
+        assert!(
+            cancelled_while_contended,
+            "seal ignored cancellation while waiting"
+        );
+        assert!(matches!(result, Err(FfsError::Cancelled)));
+        assert!(set.members[0].device.state.try_lock().is_some());
+        assert!(set.manifest_slot.as_ref().unwrap().try_lock().is_some());
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), before_manifest);
+        for ((image, archive), (before_image, before_archive)) in members.iter().zip(before_members) {
+            assert_eq!(std::fs::read(image).unwrap(), before_image);
+            assert_eq!(std::fs::read(archive).unwrap(), before_archive);
+        }
+        assert_eq!(set.manifest().unwrap().generation, 1);
+        assert!(set.ack_status().protected_durable);
+        set.seal_committed(&Cx::for_testing(), zfs_mirror_binding(20, 0, 0x41))
+            .unwrap();
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), before_manifest);
     }
 
     #[test]

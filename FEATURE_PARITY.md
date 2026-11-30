@@ -1,5 +1,19 @@
 # FEATURE_PARITY
 
+> **Storage-set manifest publication serialization (2026-11-29):**
+> Manifest sealing now acquires every member serializer in manifest order before
+> taking the manifest fence lock, and retains those member guards through the
+> replacement manifest's directory sync. This removes the inverse lock order
+> against source writes and prevents member digests from changing during
+> publication. Cancellation releases the complete acquired prefix without
+> publishing a replacement. Two authored real-sidecar regressions coordinate
+> a writer paused at its fence with a concurrent seal, verify dirty-generation
+> refusal and subsequent reopen, and check cancellation without byte changes.
+> Independent source review is complete; these new tests, formatting and
+> compiler/Clippy gates could not execute after the shared host exhausted disk
+> and disconnected. Native-token extraction still relies on the owning native
+> engine's serialization; broader `bd-tqrnc` qualification remains open.
+
 > **NTFS USN journal publication boundaries (2026-11-24):**
 > `$UsnJrnl:$J` append now COWs from the old logical EOF, preserving initialized
 > records while zeroing the padding exposed by a new USN page. Sparse-head
