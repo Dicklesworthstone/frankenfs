@@ -1586,6 +1586,10 @@ impl FsOps for ZfsFs {
         checkpoint(cx)
     }
 
+    fn pin_lookup_inode(&self, cx: &Cx, attr: &InodeAttr) -> Result<ffs_core::vfs::LookupPin> {
+        self.pin_snapshot_lookup(cx, attr)
+    }
+
     fn install_open_handle_oracle(&self, oracle: ffs_core::vfs::OpenHandleOracle) {
         self.install_lifetime_oracle(oracle);
     }

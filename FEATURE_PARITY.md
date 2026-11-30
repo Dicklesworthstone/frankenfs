@@ -1,5 +1,21 @@
 # FEATURE_PARITY
 
+> **ZFS snapshot lookup-reference admission (2026-11-30):**
+> The FUSE lookup and directory-plus reply paths now acquire a backend lifetime
+> pin before publishing a new kernel reference. ZFS revalidates the snapshot
+> inode and generation under the same state lock as administrative destruction.
+> Destruction that wins the race causes stale admission to fail; an admitted
+> reply prevents normal and deferred destruction until the transport count is
+> visible or the unused reply pin is dropped. Pins follow stable snapshot
+> identity through rename and name reuse, and cancellation cannot strand them.
+> Three native-layout regression groups cover both race orderings, directories,
+> files, multiple pins, transport handoff, immutable-media refusal and cold
+> reopen. FUSE wire tests cover lookup, directory-plus, buffer exhaustion and
+> refused admission; wrapper tests cover delegation and guard lifetime.
+> These are focused source and fixture/wire regressions, not a native OpenZFS
+> or mounted-kernel qualification. The broader bd-jdned acceptance stays open.
+>
+
 > **ZVOL pending writeback lifecycle protection (2026-11-29):**
 > The volume manager tracks pending data and hole edits per dataset GUID under
 > its existing serialization lock. Resize, including same-size resize, and

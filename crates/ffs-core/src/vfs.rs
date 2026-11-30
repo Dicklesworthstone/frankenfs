@@ -24,6 +24,27 @@ use std::time::SystemTime;
 /// nothing; [`FsOps::unlink`] then keeps its immediate-reclaim behavior.
 pub type OpenHandleOracle = Arc<dyn Fn(InodeNumber) -> u64 + Send + Sync>;
 
+/// Keeps a backend object alive while a transport publishes its lookup reference.
+///
+/// The backend acquires the token under the same serialization boundary as
+/// administrative reclamation. The transport holds this pin until its own
+/// reference count is visible to the backend's lifetime oracle. Dropping an
+/// unpublished reply releases the pin without creating a kernel reference.
+#[derive(Debug, Default)]
+#[must_use = "hold the pin until the lookup reference has been published"]
+pub struct LookupPin {
+    _token: Option<Arc<()>>,
+}
+
+impl LookupPin {
+    /// Hold a token whose live strong references prevent backend reclamation.
+    pub fn new(token: Arc<()>) -> Self {
+        Self {
+            _token: Some(token),
+        }
+    }
+}
+
 // ── VFS semantics layer ─────────────────────────────────────────────────────
 
 const COPY_FILE_RANGE_CHUNK_BYTES: u32 = 1024 * 1024;
@@ -3146,6 +3167,21 @@ pub trait FsOps: Send + Sync {
     /// implementations have no handle lifetimes to report).
     fn install_open_handle_oracle(&self, _oracle: OpenHandleOracle) {}
 
+    /// Admit an observed inode before publishing a new transport lookup reference.
+    ///
+    /// Backends with concurrent administrative reclamation must revalidate the
+    /// inode identity and generation and acquire the pin atomically against
+    /// reclamation. If reclamation won the race after the attribute read, return
+    /// an error instead of admitting the stale reply. The transport must keep
+    /// the returned pin until its lookup count is visible to the lifetime
+    /// oracle, or drop it without publishing a reference when the reply fails.
+    ///
+    /// The default needs no additional backend lifetime token.
+    fn pin_lookup_inode(&self, cx: &Cx, _attr: &InodeAttr) -> ffs_error::Result<LookupPin> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        Ok(LookupPin::default())
+    }
+
     /// Reclaim storage for an inode whose last directory link was dropped
     /// while open handles still pinned it (POSIX orphan-on-unlink).
     ///
@@ -3323,6 +3359,10 @@ impl<T: FsOps + ?Sized> FsOps for Arc<T> {
     // client still held open (xfstests generic/035: fstat on the fd ENOENT).
     fn install_open_handle_oracle(&self, oracle: OpenHandleOracle) {
         (**self).install_open_handle_oracle(oracle);
+    }
+
+    fn pin_lookup_inode(&self, cx: &Cx, attr: &InodeAttr) -> ffs_error::Result<LookupPin> {
+        (**self).pin_lookup_inode(cx, attr)
     }
 
     fn finalize_unlinked_inode(
@@ -4543,8 +4583,8 @@ impl<T: FsOps + ?Sized> FsOps for Arc<T> {
 pub mod __delegate_support {
     pub use super::{
         BtrfsQgroupLimitRequest, BtrfsTreeSearchKey, FiemapExtent, FsStat, FsxattrInfo, InodeAttr,
-        OpenHandleOracle, QuotaInfo, ReaddirPage, ReleaseRequest, RequestOp, RequestScope,
-        SeekWhence, SetAttrRequest, XattrPresence, XattrSetMode,
+        LookupPin, OpenHandleOracle, QuotaInfo, ReaddirPage, ReleaseRequest, RequestOp,
+        RequestScope, SeekWhence, SetAttrRequest, XattrPresence, XattrSetMode,
     };
     pub use asupersync::Cx;
     pub use ffs_error::Result;
@@ -4581,6 +4621,14 @@ macro_rules! delegate_fs_ops {
             oracle: $crate::vfs::__delegate_support::OpenHandleOracle,
         ) {
             ($target).install_open_handle_oracle(oracle);
+        }
+
+        fn pin_lookup_inode(
+            &$self,
+            cx: &$crate::vfs::__delegate_support::Cx,
+            attr: &$crate::vfs::__delegate_support::InodeAttr,
+        ) -> $crate::vfs::__delegate_support::Result<$crate::vfs::__delegate_support::LookupPin> {
+            ($target).pin_lookup_inode(cx, attr)
         }
 
         fn finalize_unlinked_inode(
@@ -6538,6 +6586,7 @@ mod fs_ops_wrapper_completeness_pins {
     #[derive(Default)]
     struct SpyFsOps {
         calls: Mutex<Vec<&'static str>>,
+        lookup_token: Mutex<std::sync::Weak<()>>,
     }
 
     impl SpyFsOps {
@@ -6586,6 +6635,17 @@ mod fs_ops_wrapper_completeness_pins {
         }
         fn install_open_handle_oracle(&self, _oracle: OpenHandleOracle) {
             self.record("install_open_handle_oracle");
+        }
+        fn pin_lookup_inode(&self, _cx: &Cx, attr: &InodeAttr) -> ffs_error::Result<LookupPin> {
+            self.record("pin_lookup_inode");
+            if attr.generation != 1 {
+                return Err(FfsError::Io(std::io::Error::from_raw_os_error(
+                    libc::ESTALE,
+                )));
+            }
+            let token = Arc::new(());
+            *self.lookup_token.lock().expect("lookup token mutex") = Arc::downgrade(&token);
+            Ok(LookupPin::new(token))
         }
         fn finalize_unlinked_inode(
             &self,
@@ -7855,6 +7915,7 @@ mod fs_ops_wrapper_completeness_pins {
         let _ = ops.getattr_batch(&cx, &mut s, &[ino]);
         let _ = ops.xattr_presence(&cx);
         ops.install_open_handle_oracle(Arc::new(|_| 0));
+        let _ = ops.pin_lookup_inode(&cx, &SpyFsOps::dummy_attr(ino));
         let _ = ops.finalize_unlinked_inode(&cx, &mut s, ino);
         let _ = ops.getattr(&cx, &mut s, ino);
         assert!(ops.directory_has_name_aliases(&cx, &mut s, ino).unwrap());
@@ -8013,6 +8074,53 @@ mod fs_ops_wrapper_completeness_pins {
         let _ = ops.default_commit_interval();
         let _ = ops.periodic_commit(&cx);
         let _ = ops.flush_on_destroy(&cx);
+    }
+
+    #[test]
+    fn lookup_pins_preserve_backend_lifetime_and_stale_errors_through_wrappers() {
+        let cx = Cx::for_testing();
+        let spy = Arc::new(SpyFsOps::default());
+        let boxed_arc: Box<dyn FsOps> = Box::new(Arc::clone(&spy));
+        let delegated = DelegatedSpyFsOps {
+            inner: SpyFsOps::default(),
+        };
+        for (ops, backend) in [
+            (boxed_arc.as_ref(), spy.as_ref()),
+            (&delegated as &dyn FsOps, &delegated.inner),
+        ] {
+            let mut attr = SpyFsOps::dummy_attr(InodeNumber(2));
+            let pin = ops.pin_lookup_inode(&cx, &attr).expect("admitted lookup");
+            let token = backend
+                .lookup_token
+                .lock()
+                .expect("lookup token mutex")
+                .clone();
+            assert_eq!(
+                token.strong_count(),
+                1,
+                "wrapper must return the backend pin"
+            );
+            drop(pin);
+            assert!(
+                token.upgrade().is_none(),
+                "abandoned reply must release its pin"
+            );
+
+            attr.generation += 1;
+            let error = ops
+                .pin_lookup_inode(&cx, &attr)
+                .expect_err("stale attribute generation must be refused");
+            assert_eq!(error.to_errno(), libc::ESTALE);
+            assert!(
+                backend
+                    .lookup_token
+                    .lock()
+                    .expect("lookup token mutex")
+                    .upgrade()
+                    .is_none(),
+                "refusal must not recreate a pin"
+            );
+        }
     }
 
     #[test]
