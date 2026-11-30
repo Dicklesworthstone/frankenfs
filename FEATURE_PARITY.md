@@ -1,5 +1,19 @@
 # FEATURE_PARITY
 
+> **ZFS snapshot destruction with kernel references (2026-11-29):**
+> Normal and deferred snapshot destruction now consult the installed transport
+> lifetime oracle for the synthetic snapshot root and admitted descendant
+> identities, alongside backend handle counts. Published references follow the
+> stable snapshot GUID through rename and do not pin a later snapshot that
+> reuses its name. Three authored native integration tests cover root and
+> directory pins, partial/final release, cancelled backend release, unrelated
+> snapshots, immutable media on refusal, reclamation and cold reopen.
+> This protects already-published references; atomic admission of a new FUSE
+> lookup reply against concurrent administrative destruction remains separate.
+> Source review completed. Runtime and compiler qualification remain unexecuted
+> after renewed executor loss; the user explicitly authorized publication.
+> Mounted concurrency and the broader bd-jdned acceptance remain open.
+
 > **Automatic protection token/generation binding (2026-11-29):**
 > Automatic whole-storage-set sealing captures every clean member's publication
 > identity before extracting the native token, then revalidates the complete

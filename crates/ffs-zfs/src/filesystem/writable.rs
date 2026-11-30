@@ -3,7 +3,7 @@
 use super::{
     CTL_FLAG, Cx, FfsError, Identity, InodeAttr, InodeNumber, MAX_NODES, Metadata, ROOT, Result,
     State, SystemTime, Timestamp, UNIX_EPOCH, ViewState, ZfsFs, checkpoint, corrupt,
-    decode_snap_idx, unsupported,
+    decode_snap_idx, snap_root_ino, unsupported,
 };
 use crate::{ZfsDurableToken, ZfsTransactionEngine, ZfsTxOutcome, ZfsUnlinkedObject};
 use ffs_core::vfs::{OpenHandleOracle, ReleaseRequest};
@@ -233,9 +233,10 @@ impl ZfsFs {
 
     /// Destroy (or defer-destroy) a snapshot on this mounted dataset and immediately prune `.zfs/snapshot`.
     ///
-    /// An open file pins its snapshot until its final handle is released. Both
-    /// destruction modes return `EBUSY` before publication while such a pin
-    /// exists; native deferred destruction does not account for mount handles.
+    /// Backend handles and transport lookup references pin their snapshot until
+    /// their final release. Both destruction modes return `EBUSY` before
+    /// publication while a pin exists; native deferred destruction does not
+    /// account for mount references, including transport-owned directory handles.
     pub fn destroy_snapshot(&self, cx: &Cx, snap_name: &[u8], defer: bool) -> Result<u64> {
         let mut state = self.state(cx)?;
         state.reject_pinned_snapshot_reclamation(cx, snap_name)?;
@@ -727,12 +728,21 @@ impl State {
                 .counts
                 .keys()
                 .any(|ino| decode_snap_idx(*ino) == Some(index))
+                || writer.lifetime_oracle.as_ref().is_some_and(|oracle| {
+                    // Catalog readdir can expose the synthetic root before
+                    // snapshot_view materializes its node registry.
+                    oracle(snap_root_ino(index)) != 0
+                        || self.snapshots.get(&index).is_some_and(|view| {
+                            view.nodes.keys().any(|ino| oracle(*ino) != 0)
+                        })
+                })
         }) {
             return Err(errno(libc::EBUSY));
         }
-        // OPEN, RELEASE, rename and this check/commit hold the same state
-        // mutex, so another caller cannot acquire a pin after this preflight
-        // and before native block reclamation.
+        // Backend reads/opens and catalog admission hold this state mutex.
+        // The oracle also preserves kernel references between requests, including
+        // directories that never acquire a backend file handle. FORGET drops
+        // its count-map lock before calling into this backend.
         Ok(())
     }
 
