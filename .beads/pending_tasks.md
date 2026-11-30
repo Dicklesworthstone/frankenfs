@@ -23,6 +23,22 @@ from authored tests or source review.
 - [x] Author six ZFS parser/replay regression groups across both byte orders,
   both log algorithms and claimed/unclaimed chains, including namespace identity,
   invalid-later-record refusal, special-node data rejection and host rdev bounds.
+- [x] Publish the ZFS special-node recovery increment directly to main as
+  `922d412208b98f9d1ab519d4b8b5dae7a1f2cb4a`.
+- [x] Verify recorded Btrfs checksums before mutation preserves source bytes,
+  including compressed disk data, regardless of the optional read policy.
+  Reuse the held allocator view and preserve native NODATASUM, complete overwrite
+  and unrelated-sector behavior. Wholly discarded collapse extents require no
+  source read; retained prefix and tail extents still undergo verification.
+- [x] Author four Btrfs regression groups: a 32-case raw/zlib mutation matrix,
+  NODATASUM/full-overwrite controls, unrelated-sector isolation, and corrupt
+  retained-versus-discarded collapse extents. Include refusal-state/backing-byte
+  identity and clean cold-reopen checks. Independent final-blob review completed.
+- [ ] Execute `cargo test -p ffs-core --lib btrfs_retained_data -- --nocapture
+  --test-threads=1` and the owning Btrfs suites when execution is available.
+  No Rust test/compiler/formatting result is claimed for these authored changes.
+  Missing checksum records still follow the existing skip-missing behavior;
+  complete checksum-coverage admission remains a separate functional gap.
 - [ ] Execute `cargo test -p ffs-zfs native_special_node`,
   `cargo test -p ffs-zfs plain_create` and the complete ZIL/relevant owning suites.
   These are authored regressions only; no native OpenZFS or mounted pass is claimed.

@@ -19915,6 +19915,16 @@ impl OpenFs {
             return self.btrfs_read_csum_items(cx);
         };
         let alloc = alloc_mutex.read();
+        Self::btrfs_csum_items_covering(&alloc, ranges)
+    }
+
+    /// Gather checksums from an already-held allocator view. Mutation paths
+    /// must verify retained bytes against this same view without reacquiring
+    /// the allocator lock they already hold exclusively.
+    fn btrfs_csum_items_covering(
+        alloc: &BtrfsAllocState,
+        ranges: &[(u64, u64)],
+    ) -> ffs_error::Result<std::sync::Arc<BtrfsCsumItems>> {
         let csum_key = |offset| BtrfsKey {
             objectid: ffs_btrfs::BTRFS_EXTENT_CSUM_OBJECTID,
             item_type: ffs_btrfs::BTRFS_ITEM_EXTENT_CSUM,
@@ -41706,6 +41716,8 @@ impl OpenFs {
     fn btrfs_materialize_extent(
         &self,
         cx: &Cx,
+        alloc: &BtrfsAllocState,
+        canonical: u64,
         extent: &BtrfsExtentData,
     ) -> ffs_error::Result<Vec<u8>> {
         match extent {
@@ -41761,7 +41773,13 @@ impl OpenFs {
                         ));
                     }
                     let mut compressed = vec![0_u8; compressed_len];
-                    self.btrfs_read_logical_into(cx, *disk_bytenr, &mut compressed)?;
+                    self.btrfs_read_existing_data_into(
+                        cx,
+                        alloc,
+                        canonical,
+                        *disk_bytenr,
+                        &mut compressed,
+                    )?;
                     let ram_bytes_usize = usize::try_from(*ram_bytes).map_err(|_| {
                         FfsError::InvalidGeometry("compressed extent ram_bytes overflow".into())
                     })?;
@@ -41786,10 +41804,42 @@ impl OpenFs {
                 let source = disk_bytenr
                     .checked_add(*extent_offset)
                     .ok_or_else(|| FfsError::InvalidGeometry("extent source overflow".into()))?;
-                self.btrfs_read_logical_into(cx, source, &mut buf)?;
+                self.btrfs_read_existing_data_into(cx, alloc, canonical, source, &mut buf)?;
                 Ok(buf)
             }
         }
+    }
+
+    /// Read bytes that a mutation will preserve into newly checksummed data.
+    /// A raw read here would turn latent corruption into valid replacement
+    /// checksums. This is write admission, independent of the optional public
+    /// read-verification policy; native NODATASUM inodes retain their raw reads.
+    fn btrfs_read_existing_data_into(
+        &self,
+        cx: &Cx,
+        alloc: &BtrfsAllocState,
+        canonical: u64,
+        logical: u64,
+        out: &mut [u8],
+    ) -> ffs_error::Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let inode = self.btrfs_read_inode_from_tree(alloc, canonical)?;
+        if inode.flags & BTRFS_INODE_NODATASUM != 0 {
+            return self.btrfs_read_logical_into(cx, logical, out);
+        }
+        let sectorsize = usize::try_from(alloc.sectorsize)
+            .ok()
+            .filter(|&size| size != 0)
+            .ok_or_else(|| FfsError::Format("invalid btrfs sectorsize".into()))?;
+        let length = u64::try_from(out.len())
+            .map_err(|_| FfsError::InvalidGeometry("retained data length overflow".into()))?;
+        logical
+            .checked_add(length)
+            .ok_or_else(|| FfsError::InvalidGeometry("retained data end overflow".into()))?;
+        let csums = Self::btrfs_csum_items_covering(alloc, &[(logical, length)])?;
+        self.btrfs_read_checksummed_into(cx, &csums, sectorsize, logical, out)
     }
 
     /// Fill `buf` with the file's *current* bytes for the logical range
@@ -41862,13 +41912,39 @@ impl OpenFs {
             if Self::btrfs_extent_is_hole(&extent) || Self::btrfs_extent_is_prealloc(&extent) {
                 continue;
             }
-            let materialized = self.btrfs_materialize_extent(cx, &extent)?;
             let src_off = usize::try_from(ov_start - key.offset)
                 .map_err(|_| FfsError::InvalidGeometry("rmw src offset overflow".into()))?;
             let dst_off = usize::try_from(ov_start - range_start)
                 .map_err(|_| FfsError::InvalidGeometry("rmw dst offset overflow".into()))?;
             let want = usize::try_from(ov_end - ov_start)
                 .map_err(|_| FfsError::InvalidGeometry("rmw copy length overflow".into()))?;
+            if let BtrfsExtentData::Regular {
+                extent_type: BTRFS_FILE_EXTENT_REG,
+                compression: 0,
+                disk_bytenr,
+                extent_offset,
+                ..
+            } = &extent
+            {
+                let source = disk_bytenr
+                    .checked_add(*extent_offset)
+                    .and_then(|start| start.checked_add(ov_start - key.offset))
+                    .ok_or_else(|| {
+                        FfsError::InvalidGeometry("rmw source offset overflow".into())
+                    })?;
+                // Retain only the needed window. Reading the whole extent
+                // wastes memory and would reject an unrelated corrupt sector
+                // that this operation neither reads nor preserves anew.
+                self.btrfs_read_existing_data_into(
+                    cx,
+                    alloc,
+                    canonical,
+                    source,
+                    &mut buf[dst_off..dst_off + want],
+                )?;
+                continue;
+            }
+            let materialized = self.btrfs_materialize_extent(cx, alloc, canonical, &extent)?;
             let avail = materialized.len().saturating_sub(src_off);
             let n = want.min(avail);
             buf[dst_off..dst_off + n].copy_from_slice(&materialized[src_off..src_off + n]);
@@ -41911,7 +41987,8 @@ impl OpenFs {
                     && Self::btrfs_extent_logical_len(&extent)? < gap_end
                 {
                     if gap_end < ss {
-                        let mut data = self.btrfs_materialize_extent(cx, &extent)?;
+                        let mut data =
+                            self.btrfs_materialize_extent(cx, alloc, canonical, &extent)?;
                         data.resize(
                             usize::try_from(gap_end).map_err(|_| {
                                 FfsError::InvalidGeometry("inline EOF growth overflow".into())
@@ -43327,7 +43404,7 @@ impl OpenFs {
             let materialized = if is_prealloc || reference_split {
                 Vec::new()
             } else {
-                self.btrfs_materialize_extent(cx, &extent)?
+                self.btrfs_materialize_extent(cx, alloc, canonical, &extent)?
             };
             alloc
                 .fs_tree
@@ -43802,13 +43879,19 @@ impl OpenFs {
                 .offset
                 .checked_add(logical_len)
                 .ok_or_else(|| FfsError::InvalidGeometry("extent logical end overflow".into()))?;
+            let left_end = logical_end.min(offset);
+            let right_start = key.offset.max(remove_end);
+            if key.offset >= left_end && right_start >= logical_end {
+                // No bytes survive from this item. Keep it in the deletion
+                // list, but do not require discarded data to be readable.
+                continue;
+            }
             let materialized = if Self::btrfs_extent_is_prealloc(extent) {
                 Vec::new()
             } else {
-                self.btrfs_materialize_extent(cx, extent)?
+                self.btrfs_materialize_extent(cx, alloc, canonical, extent)?
             };
 
-            let left_end = logical_end.min(offset);
             if key.offset < left_end {
                 Self::btrfs_push_rewrite_segment(
                     &mut segments,
@@ -43820,7 +43903,6 @@ impl OpenFs {
                 )?;
             }
 
-            let right_start = key.offset.max(remove_end);
             if right_start < logical_end {
                 let shifted_offset = right_start.checked_sub(length).ok_or_else(|| {
                     FfsError::InvalidGeometry("collapse shifted offset underflow".into())
@@ -43859,7 +43941,7 @@ impl OpenFs {
             let materialized = if Self::btrfs_extent_is_prealloc(extent) {
                 Vec::new()
             } else {
-                self.btrfs_materialize_extent(cx, extent)?
+                self.btrfs_materialize_extent(cx, alloc, canonical, extent)?
             };
 
             let left_end = logical_end.min(offset);
@@ -50415,7 +50497,8 @@ impl OpenFs {
                             let extent =
                                 parse_extent_data(bytes).map_err(|e| parse_to_ffs_error(&e))?;
                             if matches!(extent, BtrfsExtentData::Inline { .. }) {
-                                let mut data = self.btrfs_materialize_extent(cx, &extent)?;
+                                let mut data =
+                                    self.btrfs_materialize_extent(cx, &alloc, canonical, &extent)?;
                                 data.truncate(usize::try_from(size).map_err(|_| {
                                     FfsError::InvalidGeometry("inline shrink size overflow".into())
                                 })?);
@@ -50750,7 +50833,8 @@ impl OpenFs {
                 // a regular extent before inserting any prealloc extents. btrfs
                 // cannot mix inline and regular file extent items for one inode.
                 if let Some(inline_extent) = &inline {
-                    let prev_data = self.btrfs_materialize_extent(cx, inline_extent)?;
+                    let prev_data =
+                        self.btrfs_materialize_extent(cx, &alloc, canonical, inline_extent)?;
                     let sectorsize = u64::from(alloc.sectorsize);
                     if prev_data.is_empty() {
                         alloc
@@ -75183,6 +75267,431 @@ mod tests {
             .read(&cx, &mut RequestScope::empty(), InodeNumber(257), 0, 22)
             .expect("read with verify off returns data unverified");
         assert_eq!(data_off.len(), 22);
+    }
+
+    fn btrfs_rewrite_integrity_image(compressed: bool) -> (Vec<u8>, usize, Vec<u8>) {
+        let cx = Cx::for_testing();
+        let dev = TestDevice::from_vec(build_btrfs_csum_image());
+        let opts = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).unwrap();
+        fs.enable_writes(&cx).unwrap();
+        let payload: Vec<u8> = (0..3 * 4096).map(|i| 0x31 + (i / 4096) as u8).collect();
+        fs.write(&cx, InodeNumber(257), 0, &payload).unwrap();
+        let disk_bytenr = {
+            let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+            if compressed {
+                fs.btrfs_remove_overlapping_extent_data(
+                    &cx,
+                    &mut alloc,
+                    257,
+                    0,
+                    payload.len() as u64,
+                )
+                .unwrap();
+                let mut blob = btrfs_test_zlib_compress(&payload);
+                assert!(blob.len() < 4095, "leave checksum-covered codec padding");
+                blob.resize(4096, 0);
+                let allocation = alloc.extent_alloc.alloc_data(4096).unwrap();
+                fs.btrfs_write_logical(&cx, allocation.bytenr, &blob)
+                    .unwrap();
+                let extent = BtrfsExtentData::Regular {
+                    generation: alloc.generation,
+                    ram_bytes: payload.len() as u64,
+                    extent_type: BTRFS_FILE_EXTENT_REG,
+                    compression: ffs_btrfs::BTRFS_COMPRESS_ZLIB,
+                    disk_bytenr: allocation.bytenr,
+                    disk_num_bytes: 4096,
+                    extent_offset: 0,
+                    num_bytes: payload.len() as u64,
+                };
+                alloc
+                    .fs_tree
+                    .insert(
+                        BtrfsKey {
+                            objectid: 257,
+                            item_type: BTRFS_ITEM_EXTENT_DATA,
+                            offset: 0,
+                        },
+                        &extent.to_bytes(),
+                    )
+                    .unwrap();
+                OpenFs::btrfs_register_data_extent_backref(
+                    &mut alloc,
+                    allocation.bytenr,
+                    4096,
+                    257,
+                    0,
+                )
+                .unwrap();
+                fs.btrfs_capture_data_extent_csums(
+                    &cx,
+                    &mut alloc,
+                    allocation.bytenr,
+                    4096,
+                    Some(&blob),
+                )
+                .unwrap();
+            }
+            match &OpenFs::btrfs_extent_data_items(&alloc, 257).unwrap()[0].1 {
+                BtrfsExtentData::Regular { disk_bytenr, .. } => *disk_bytenr,
+                other => panic!("expected regular extent, got {other:?}"),
+            }
+        };
+        assert_eq!(fs.read(&cx, InodeNumber(257), 0, 3 * 4096).unwrap(), payload);
+        fs.btrfs_verify_file_data_csums(&cx, InodeNumber(257))
+            .unwrap();
+        fs.flush_mvcc_to_device(&cx).unwrap();
+        fs.btrfs_full_transaction_commit(&cx, "rewrite-integrity-fixture")
+            .unwrap();
+        let physical = map_logical_to_physical(&fs.btrfs_context().unwrap().chunks, disk_bytenr)
+            .unwrap()
+            .unwrap()
+            .physical;
+        (dev.snapshot_bytes(), physical as usize, payload)
+    }
+
+    #[test]
+    fn btrfs_retained_data_checksums_reject_corrupt_mutations() {
+        const BS: usize = 4096;
+        for compressed in [false, true] {
+            let (base, physical, payload) = btrfs_rewrite_integrity_image(compressed);
+            for verify_reads in [false, true] {
+                for operation in ["partial_write", "grow", "collapse", "insert"] {
+                    for corrupt in [false, true] {
+                        let context = format!(
+                            "compressed={compressed}, verify_reads={verify_reads}, {operation}, corrupt={corrupt}"
+                        );
+                        let mut image = base.clone();
+                        if corrupt {
+                            let damage = if compressed {
+                                // Zlib ignores sector padding; only the native
+                                // checksum can detect this on the compressed path.
+                                BS - 1
+                            } else if operation == "grow" {
+                                BS + 5
+                            } else {
+                                5
+                            };
+                            image[physical + damage] ^= 0x80;
+                        }
+                        let cx = Cx::for_testing();
+                        let dev = TestDevice::from_vec(image.clone());
+                        let mut fs = OpenFs::from_device(
+                            &cx,
+                            Box::new(dev.clone()),
+                            &OpenOptions {
+                                btrfs_rw_ephemeral_ok: true,
+                                btrfs_verify_data_on_read: verify_reads,
+                                ..OpenOptions::default()
+                            },
+                        )
+                        .unwrap();
+                        fs.enable_writes(&cx).unwrap();
+                        let ino = InodeNumber(257);
+                        let mut expected = payload.clone();
+                        if operation == "grow" {
+                            // Native shrink retains the partial EOF sector;
+                            // growing it must not bless corrupted retained bytes.
+                            fs.setattr(
+                                &cx,
+                                ino,
+                                &SetAttrRequest {
+                                    size: Some((BS + 37) as u64),
+                                    ..SetAttrRequest::default()
+                                },
+                            )
+                            .unwrap();
+                            expected.truncate(BS + 37);
+                        }
+                        let snapshot = || {
+                            let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                            let lo = BtrfsKey {
+                                objectid: 0,
+                                item_type: 0,
+                                offset: 0,
+                            };
+                            let hi = BtrfsKey {
+                                objectid: u64::MAX,
+                                item_type: u8::MAX,
+                                offset: u64::MAX,
+                            };
+                            (
+                                alloc.fs_tree.range(&lo, &hi).unwrap(),
+                                alloc.csum_tree.range(&lo, &hi).unwrap(),
+                                alloc.extent_alloc.extent_tree().range(&lo, &hi).unwrap(),
+                                alloc.extent_alloc.space_info(),
+                                alloc.extent_alloc.pinned_bytes_in(BTRFS_BLOCK_GROUP_DATA),
+                                fs.mvcc_store.current_snapshot().high.0,
+                            )
+                        };
+                        let before = snapshot();
+                        let result = match operation {
+                            "partial_write" => {
+                                expected[17] = 0xA5;
+                                fs.write(&cx, ino, 17, &[0xA5]).map(|_| ())
+                            }
+                            "grow" => {
+                                expected.resize(2 * BS, 0);
+                                fs.setattr(
+                                    &cx,
+                                    ino,
+                                    &SetAttrRequest {
+                                        size: Some((2 * BS) as u64),
+                                        ..SetAttrRequest::default()
+                                    },
+                                )
+                                .map(|_| ())
+                            }
+                            "collapse" => {
+                                expected.drain(BS..2 * BS);
+                                fs.fallocate(
+                                    &cx,
+                                    ino,
+                                    BS as u64,
+                                    BS as u64,
+                                    libc::FALLOC_FL_COLLAPSE_RANGE,
+                                )
+                            }
+                            "insert" => {
+                                expected.splice(BS..BS, std::iter::repeat_n(0, BS));
+                                fs.fallocate(
+                                    &cx,
+                                    ino,
+                                    BS as u64,
+                                    BS as u64,
+                                    libc::FALLOC_FL_INSERT_RANGE,
+                                )
+                            }
+                            _ => unreachable!(),
+                        };
+                        if corrupt {
+                            let error = result.expect_err(&context);
+                            assert!(
+                                matches!(error, FfsError::Corruption { .. }),
+                                "{context}: {error}"
+                            );
+                            assert_eq!(
+                                snapshot(),
+                                before,
+                                "{context}: refused mutation changed state"
+                            );
+                            assert_eq!(dev.snapshot_bytes(), image, "{context}: backing writes");
+                            assert!(
+                                matches!(
+                                    fs.btrfs_verify_file_data_csums(&cx, ino),
+                                    Err(FfsError::Corruption { .. })
+                                ),
+                                "{context}: corruption must remain detectable"
+                            );
+                        } else {
+                            result.unwrap_or_else(|error| panic!("{context}: {error}"));
+                            assert_eq!(
+                                fs.read(&cx, ino, 0, (4 * BS) as u32).unwrap(),
+                                expected,
+                                "{context}"
+                            );
+                            fs.btrfs_verify_file_data_csums(&cx, ino).unwrap();
+                            fs.flush_mvcc_to_device(&cx).unwrap();
+                            fs.btrfs_full_transaction_commit(&cx, "rewrite-integrity-result")
+                                .unwrap();
+                            let reopened = OpenFs::from_device(
+                                &cx,
+                                Box::new(TestDevice::from_vec(dev.snapshot_bytes())),
+                                &OpenOptions::default(),
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                reopened.read(&cx, ino, 0, (4 * BS) as u32).unwrap(),
+                                expected,
+                                "{context}: reopen"
+                            );
+                            reopened.btrfs_verify_file_data_csums(&cx, ino).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn btrfs_retained_data_verification_preserves_nodatasum_and_complete_overwrite() {
+        const BS: usize = 4096;
+        let (base, physical, payload) = btrfs_rewrite_integrity_image(false);
+        for nodatasum in [false, true] {
+            let cx = Cx::for_testing();
+            let mut image = base.clone();
+            image[physical + 5] ^= 0x80;
+            let mut fs = OpenFs::from_device(
+                &cx,
+                Box::new(TestDevice::from_vec(image)),
+                &OpenOptions {
+                    btrfs_rw_ephemeral_ok: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+            fs.enable_writes(&cx).unwrap();
+            let ino = InodeNumber(257);
+            let mut expected = payload.clone();
+            if nodatasum {
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                let mut inode = fs.btrfs_read_inode_from_tree(&alloc, 257).unwrap();
+                inode.flags |= BTRFS_INODE_NODATASUM;
+                alloc
+                    .fs_tree
+                    .update(
+                        &BtrfsKey {
+                            objectid: 257,
+                            item_type: BTRFS_ITEM_INODE_ITEM,
+                            offset: 0,
+                        },
+                        &inode.to_bytes(),
+                    )
+                    .unwrap();
+                drop(alloc);
+                expected[5] ^= 0x80;
+                expected[17] = 0xA5;
+                fs.write(&cx, ino, 17, &[0xA5])
+                    .expect("NODATASUM has no checksum admission");
+            } else {
+                // No old bytes survive a complete replacement. Damage in
+                // the replaced sectors must not prevent replacing them.
+                expected.fill(0xA5);
+                fs.write(&cx, ino, 0, &[0xA5; 3 * BS])
+                    .expect("complete overwrite needs no source read");
+                fs.btrfs_verify_file_data_csums(&cx, ino).unwrap();
+            }
+            assert_eq!(fs.read(&cx, ino, 0, (3 * BS) as u32).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn btrfs_retained_data_verification_is_limited_to_preserved_sectors() {
+        const BS: usize = 4096;
+        let (mut image, physical, payload) = btrfs_rewrite_integrity_image(false);
+        image[physical + 2 * BS + 5] ^= 0x80;
+        let cx = Cx::for_testing();
+        let mut fs = OpenFs::from_device(
+            &cx,
+            Box::new(TestDevice::from_vec(image)),
+            &OpenOptions {
+                btrfs_rw_ephemeral_ok: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        fs.enable_writes(&cx).unwrap();
+        let ino = InodeNumber(257);
+        fs.write(&cx, ino, 17, &[0xA5])
+            .expect("unrelated sector corruption is outside this rewrite");
+        let mut expected = payload[..BS].to_vec();
+        expected[17] = 0xA5;
+        assert_eq!(fs.read(&cx, ino, 0, BS as u32).unwrap(), expected);
+        assert!(matches!(
+            fs.read(&cx, ino, (2 * BS) as u64, BS as u32),
+            Err(FfsError::Corruption { .. })
+        ));
+        assert!(matches!(
+            fs.btrfs_verify_file_data_csums(&cx, ino),
+            Err(FfsError::Corruption { .. })
+        ));
+    }
+
+    #[test]
+    fn btrfs_retained_data_collapse_checks_survivors_and_discards_corrupt_middle() {
+        const BS: usize = 4096;
+        let cx = Cx::for_testing();
+        let dev = TestDevice::from_vec(build_btrfs_csum_image());
+        let opts = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).unwrap();
+        fs.enable_writes(&cx).unwrap();
+        let ino = InodeNumber(257);
+        for index in 0..3 {
+            fs.write(&cx, ino, (index * BS) as u64, &[0x31 + index as u8; BS])
+                .unwrap();
+        }
+        let physical = {
+            let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+            let extents = OpenFs::btrfs_extent_data_items(&alloc, 257).unwrap();
+            assert_eq!(extents.len(), 3, "three independently written extents");
+            extents
+                .iter()
+                .enumerate()
+                .map(|(index, (key, extent))| {
+                    assert_eq!(key.offset, (index * BS) as u64);
+                    let BtrfsExtentData::Regular {
+                        disk_bytenr,
+                        disk_num_bytes,
+                        extent_offset: 0,
+                        ..
+                    } = extent
+                    else {
+                        panic!("expected independently allocated regular extent");
+                    };
+                    assert_eq!(*disk_num_bytes, BS as u64);
+                    map_logical_to_physical(&fs.btrfs_context().unwrap().chunks, *disk_bytenr)
+                        .unwrap()
+                        .unwrap()
+                        .physical as usize
+                })
+                .collect::<Vec<_>>()
+        };
+        fs.flush_mvcc_to_device(&cx).unwrap();
+        fs.btrfs_full_transaction_commit(&cx, "collapse-discard-fixture")
+            .unwrap();
+        let base = dev.snapshot_bytes();
+        for damaged_extent in 0..3 {
+            let mut image = base.clone();
+            image[physical[damaged_extent] + 17] ^= 0x80;
+            let dev = TestDevice::from_vec(image.clone());
+            let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).unwrap();
+            fs.enable_writes(&cx).unwrap();
+            assert!(matches!(
+                fs.btrfs_verify_file_data_csums(&cx, ino),
+                Err(FfsError::Corruption { .. })
+            ));
+            let before = fs.getattr(&cx, ino).unwrap();
+            let result = fs.fallocate(
+                &cx,
+                ino,
+                BS as u64,
+                BS as u64,
+                libc::FALLOC_FL_COLLAPSE_RANGE,
+            );
+            if damaged_extent != 1 {
+                assert!(
+                    matches!(result, Err(FfsError::Corruption { .. })),
+                    "a retained extent must still be verified"
+                );
+                assert_eq!(fs.getattr(&cx, ino).unwrap(), before);
+                assert_eq!(dev.snapshot_bytes(), image);
+                continue;
+            }
+            result.expect("discarded data needs no source read");
+            let expected = [vec![0x31; BS], vec![0x33; BS]].concat();
+            assert_eq!(fs.read(&cx, ino, 0, (3 * BS) as u32).unwrap(), expected);
+            fs.btrfs_verify_file_data_csums(&cx, ino).unwrap();
+            fs.flush_mvcc_to_device(&cx).unwrap();
+            fs.btrfs_full_transaction_commit(&cx, "collapse-discard-result")
+                .unwrap();
+            let reopened = OpenFs::from_device(
+                &cx,
+                Box::new(TestDevice::from_vec(dev.snapshot_bytes())),
+                &OpenOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                reopened.read(&cx, ino, 0, (3 * BS) as u32).unwrap(),
+                expected
+            );
+            reopened.btrfs_verify_file_data_csums(&cx, ino).unwrap();
+        }
     }
 
     #[test]

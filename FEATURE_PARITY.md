@@ -1,5 +1,20 @@
 # FEATURE_PARITY
 
+> **Btrfs retained-data checksum admission (2026-11-29):**
+> Partial writes, retained EOF growth and collapse/insert rewrites now verify
+> recorded data checksums before carrying old bytes into new extents. Compressed
+> storage is checked before decompression, including its checksummed padding.
+> Mutation admission applies even when optional public read verification is off
+> and uses the already-held allocator view without recursively locking it.
+> Native NODATASUM behavior, complete overwrites, unrelated-sector isolation and
+> collapse of wholly discarded extents retain their existing semantics. Four
+> authored regressions include a 32-case raw/zlib mutation matrix, unchanged-media
+> refusal, native controls and cold-reopen checks. Independent source review
+> found and corrected the discarded-extent edge case. Runtime, compiler and
+> formatting qualification remain unexecuted after executor loss. This enforces
+> recorded checksum mismatches; absent checksum entries retain the existing
+> compatibility behavior and complete checksum coverage is not established.
+
 > **ZFS special-node intent-log replay (2026-11-29):**
 > Plain native TX_CREATE replay now retains FIFO, socket, character-device and
 > block-device objects, including the full native 64-bit device number. Exact
