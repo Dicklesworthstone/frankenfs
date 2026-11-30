@@ -2065,6 +2065,32 @@ impl ZfsTransactionEngine {
         )
     }
 
+    /// Remove an empty directory while retaining its generation-bound object in
+    /// the native unlinked set. The owner must keep its former parent alive
+    /// while transport references can still resolve `..`, then reclaim it with
+    /// `reap_unlinked_file` after the last dependent reference disappears.
+    pub fn unlink_open_directory(
+        &mut self,
+        cx: &Cx,
+        dataset_components: &[Vec<u8>],
+        parent_dir: u64,
+        name: &[u8],
+        identity: ZfsUnlinkedObject,
+        timestamp: Timestamp,
+    ) -> ZfsTxOutcome<u64> {
+        self.execute_zpl_txg(
+            cx,
+            dataset_components,
+            &ZplMutation::UnlinkEntry {
+                parent_dir,
+                name: name.to_vec(),
+                rmdir: true,
+                retain: Some(identity),
+                timestamp,
+            },
+        )
+    }
+
     /// Atomically replace a name while preserving its open target in the native
     /// unlinked set. Source publication and target retention share one TXG.
     #[allow(clippy::too_many_arguments)]
@@ -2097,7 +2123,8 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Inspect pending regular-file reclamation without mutating storage.
+    /// Inspect pending file and empty-directory reclamation without mutating
+    /// storage. Queued directories precede their queued former ancestors.
     /// Owners may drain this set when opening a fresh mount, before exposing
     /// any handles. Never reap it while another dataset consumer holds pins.
     pub fn pending_unlinks(
@@ -2113,9 +2140,10 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Reclaim one generation-bound, zero-link regular file and remove its
-    /// native queue entry in the same TXG. The caller must ensure no live handles
-    /// remain; stale identities, live links, and unsupported ownership are refused.
+    /// Reclaim one generation-bound, zero-link file or empty directory and
+    /// remove its native queue entry in the same TXG. The caller must ensure no
+    /// live handles or retained child directories depend on it. Stale identities,
+    /// live links, nonempty directories and unsupported ownership are refused.
     pub fn reap_unlinked_file(
         &mut self,
         cx: &Cx,

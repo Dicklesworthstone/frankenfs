@@ -1065,8 +1065,16 @@ impl Zpl {
         };
         let valid_zero_links = metadata.links == 0
             && !private_xattr
-            && metadata.kind == Kind::Regular
+            && matches!(metadata.kind, Kind::Regular | Kind::Directory)
             && self.is_in_delete_queue(cx, number)?;
+        if valid_zero_links
+            && metadata.kind == Kind::Directory
+            && (number == self.root
+                || metadata.size != 2
+                || !self.objects.zap(cx, number)?.is_empty())
+        {
+            return Err(corrupt("queued zero-link ZPL directory is not empty"));
+        }
         // Note: OpenZFS `dmu_recv_stream` (and keyless raw `-w` encrypted streams,
         // whose AEAD-encrypted dnode bonuses are immutable) preserve `ZPL_GEN`
         // verbatim from the sending pool, so valid cross-pool received objects

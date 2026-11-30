@@ -1,5 +1,24 @@
 # FEATURE_PARITY
 
+> **ZFS directory lifetime after removal (2026-11-29):**
+> Writable FsOps retain referenced empty directories after rmdir or rename
+> replacement in the native generation-bound unlinked set. The FUSE lookup
+> reference oracle joins backend handle counts; retained directories keep
+> their former parents alive for dot-dot traversal. Final reference release
+> reclaims children before ancestors, and a fresh writer preflights and drains
+> that order after restart. Native unlink, rename replacement and orphan reaping
+> refuse immediate parent reclamation while queued children still depend on it.
+> Removed directories remain readable but refuse new namespace entries before
+> media writes. Existing native shape, private ownership and corruption checks
+> remain enforced. Five authored integration regressions cover ZPL v4/v5,
+> mirrors, nested parents, stale identities, rename replacement, private xattrs,
+> snapshots, restart cleanup and every retain/reap persistence event under
+> volatile-write loss and reordering. The existing stale-directory reuse test
+> also verifies retention before its original stale-generation assertions.
+> Runtime and complete compiler/Clippy qualification were pending when this
+> entry was authored. Native OpenZFS interchange, mounted-syscall qualification
+> and the broader bd-jdned acceptance remain open.
+
 > **Btrfs atomic rename failure handling (2026-11-29):**
 > Ordinary rename, exchange and whiteout now hold an operation-wide COW
 > checkpoint through their final metadata update. Failure restores directory
