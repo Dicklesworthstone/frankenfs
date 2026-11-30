@@ -295,7 +295,7 @@ impl NtfsFs {
     }
 
     pub(super) fn pinned(&self, ino: InodeNumber) -> Result<bool> {
-        let (own, oracle) = {
+        let (own, oracle, candidates) = {
             let state = locked(&self.lifetime)?;
             let mut candidates = vec![ino];
             if !is_ads_ino(ino) {
@@ -318,14 +318,17 @@ impl NtfsFs {
                     break;
                 }
             }
-            let oracle = (!is_ads_ino(ino)).then(|| state.oracle.clone()).flatten();
-            (own, oracle)
+            (own, state.oracle.clone(), candidates)
         };
         // The callback may reenter transport state; invoke outside our mutex.
-        // Note: FrankenFuse's oracle reports kernel dentry lookup refcounts
-        // (`LOOKUP`/`CREATE` minus `FORGET`), which apply to base object
-        // retention, including directories, never to ADS open-handle checks.
-        Ok(own || oracle.is_some_and(|oracle| oracle(ino) != 0))
+        // An ADS lookup publishes its own inode to the kernel without a lookup
+        // reference on the base FILE. Both identities therefore retain the
+        // FILE and its streams until their last FORGET. Stream removal still
+        // uses its separate open-handle admission rather than this FILE check.
+        Ok(own
+            || oracle.is_some_and(|oracle| {
+                candidates.into_iter().any(|candidate| oracle(candidate) != 0)
+            }))
     }
 
     pub(super) fn rename_ads_identity(&self, ino: InodeNumber, new_name: &[u16]) -> Result<()> {

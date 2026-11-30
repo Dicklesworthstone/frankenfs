@@ -1806,3 +1806,334 @@ fn ntfs_directory_orphan_cleanup_recovers_at_barriers_and_failed_syncs() {
         assert_eq!(crashed.snapshot_durable_only(), before);
     }
 }
+
+fn seed_ads_lookup_files(
+    cx: &Cx,
+    engine: &mut NtfsTransactionEngine,
+) -> (NtfsReference, NtfsReference) {
+    let victim = engine
+        .create_file(cx, "/", "victim", &[0x61; 9000])
+        .into_result()
+        .unwrap()
+        .0;
+    engine
+        .create_stream_at(
+            cx,
+            victim,
+            &utf16("first"),
+            b"first stream",
+            DEFAULT_NTFS_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .create_stream_at(
+            cx,
+            victim,
+            &utf16("second"),
+            &[0x42; 6000],
+            DEFAULT_NTFS_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    let source = engine
+        .create_file(cx, "/", "source", b"source bytes")
+        .into_result()
+        .unwrap()
+        .0;
+    engine
+        .create_stream_at(
+            cx,
+            source,
+            &utf16("first"),
+            b"source stream",
+            DEFAULT_NTFS_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    (victim, source)
+}
+
+#[test]
+fn ntfs_ads_lookup_references_retain_files_until_final_forget_or_release() {
+    for replace in [false, true] {
+        for release_last in [false, true] {
+            let cx = Cx::for_testing();
+            let device = synthetic_device();
+            let mut engine = engine_for(&cx, &device);
+            let (victim, source) = seed_ads_lookup_files(&cx, &mut engine);
+            let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+            let pins = install_lookup_pins(&fs);
+            let mut scope = RequestScope::empty();
+            let base = fs
+                .lookup(&cx, &mut scope, ROOT, OsStr::new("victim"))
+                .unwrap();
+            let first = fs
+                .lookup(&cx, &mut scope, ROOT, OsStr::new("victim:first"))
+                .unwrap();
+            let second = fs
+                .lookup(&cx, &mut scope, ROOT, OsStr::new("victim:second"))
+                .unwrap();
+            let unrelated = fs
+                .lookup(&cx, &mut scope, ROOT, OsStr::new("source:first"))
+                .unwrap();
+            // Model already-published ADS lookup replies, with neither a base
+            // FILE lookup reference nor a local open handle at removal time.
+            pins.lock()
+                .unwrap()
+                .extend([first.ino, second.ino, unrelated.ino]);
+            assert_ne!(first.ino, base.ino);
+            assert_ne!(first.ino, unrelated.ino);
+            if replace {
+                fs.rename(
+                    &cx,
+                    &mut scope,
+                    ROOT,
+                    OsStr::new("source"),
+                    ROOT,
+                    OsStr::new("victim"),
+                )
+                .unwrap();
+                let new = fs
+                    .lookup(&cx, &mut scope, ROOT, OsStr::new("victim:first"))
+                    .unwrap();
+                assert_eq!(new.ino, unrelated.ino);
+                assert_eq!(
+                    fs.read(&cx, &mut scope, new.ino, 0, 64).unwrap(),
+                    b"source stream"
+                );
+            } else {
+                fs.unlink(&cx, &mut scope, ROOT, OsStr::new("victim"))
+                    .unwrap();
+                assert!(matches!(
+                    fs.lookup(&cx, &mut scope, ROOT, OsStr::new("victim")),
+                    Err(FfsError::NotFound(_))
+                ));
+            }
+            assert_eq!(fs.getattr(&cx, &mut scope, base.ino).unwrap().nlink, 0);
+            assert_eq!(fs.getattr(&cx, &mut scope, first.ino).unwrap().nlink, 0);
+            assert_eq!(
+                fs.read(&cx, &mut scope, base.ino, 0, 9000).unwrap(),
+                vec![0x61; 9000]
+            );
+            assert_eq!(
+                fs.read(&cx, &mut scope, first.ino, 0, 64).unwrap(),
+                b"first stream"
+            );
+            assert_eq!(
+                fs.read(&cx, &mut scope, second.ino, 0, 8192).unwrap(),
+                vec![0x42; 6000]
+            );
+            assert!(
+                fs.readdir(&cx, &mut scope, ROOT, 0)
+                    .unwrap()
+                    .iter()
+                    .all(|entry| !entry.name.starts_with(PREFIX.as_bytes()))
+            );
+
+            let handle = release_last.then(|| {
+                fs.open(&cx, &mut scope, first.ino, libc::O_RDWR)
+                    .unwrap()
+                    .0
+            });
+            let before = device.snapshot_durable_only();
+            let writes = device.write_bytes_total();
+            pins.lock().unwrap().remove(&first.ino);
+            assert!(
+                !fs.finalize_unlinked_inode(&cx, &mut scope, first.ino)
+                    .unwrap()
+            );
+            assert!(
+                !fs.finalize_unlinked_inode(&cx, &mut scope, base.ino)
+                    .unwrap()
+            );
+            assert_eq!(device.write_bytes_total(), writes);
+            assert_eq!(device.snapshot_live(), before);
+            assert_eq!(
+                fs.read(&cx, &mut scope, second.ino, 0, 8192).unwrap(),
+                vec![0x42; 6000]
+            );
+
+            pins.lock().unwrap().remove(&second.ino);
+            let cancelled = Cx::for_testing();
+            cancelled.set_cancel_requested(true);
+            if let Some(handle) = handle {
+                assert!(
+                    !fs.finalize_unlinked_inode(&cx, &mut scope, second.ino)
+                        .unwrap()
+                );
+                assert_eq!(device.write_bytes_total(), writes);
+                assert_eq!(device.snapshot_live(), before);
+                // RELEASE must retire an existing handle despite cancellation;
+                // final FORGET must not override that still-open local pin.
+                release(&fs, &cancelled, &mut scope, first.ino, handle);
+            } else {
+                assert!(matches!(
+                    fs.finalize_unlinked_inode(&cancelled, &mut scope, second.ino),
+                    Err(FfsError::Cancelled)
+                ));
+                assert_eq!(device.write_bytes_total(), writes);
+                assert_eq!(device.snapshot_live(), before);
+                assert!(
+                    fs.finalize_unlinked_inode(&cx, &mut scope, second.ino)
+                        .unwrap()
+                );
+            }
+            assert!(cancelled.checkpoint().is_err());
+            for retired in [base.ino, first.ino, second.ino] {
+                assert!(fs.getattr(&cx, &mut scope, retired).is_err());
+                assert!(fs.read(&cx, &mut scope, retired, 0, 16).is_err());
+            }
+            assert!(
+                !fs.finalize_unlinked_inode(&cx, &mut scope, base.ino)
+                    .unwrap()
+            );
+            // An identically named stream belonging to another FILE must not
+            // keep the victim alive, and must survive the victim's reclamation.
+            assert!(pins.lock().unwrap().contains(&unrelated.ino));
+            assert_eq!(
+                fs.read(&cx, &mut scope, unrelated.ino, 0, 64).unwrap(),
+                b"source stream"
+            );
+            drop(fs);
+
+            let engine = engine_for(&cx, &device);
+            engine.check_clean_consistency(&cx).unwrap();
+            assert_eq!(
+                owned_files(&cx, &engine),
+                [] as [(NtfsReference, Vec<u16>); 0]
+            );
+            let volume = engine.volume_view(&cx).unwrap();
+            assert!(
+                volume
+                    .record(&cx, victim.record, Some(victim.sequence))
+                    .is_err()
+            );
+            assert_eq!(
+                engine
+                    .resolve_path_reference(&cx, if replace { "/victim" } else { "/source" })
+                    .unwrap(),
+                source
+            );
+            assert_eq!(native_stream(&cx, &volume, source, ""), b"source bytes");
+            assert_eq!(native_stream(&cx, &volume, source, "first"), b"source stream");
+            assert_eq!(
+                volume
+                    .check_allocations(&cx, AllocationLimits::default())
+                    .unwrap()
+                    .allocated_without_reference,
+                Some(0)
+            );
+        }
+    }
+}
+
+#[test]
+fn ntfs_ads_lookup_retention_is_durable_and_reaped_after_cold_reopen() {
+    for version in [NtfsFormatVersion::V3_0, NtfsFormatVersion::V3_1] {
+        for replace in [false, true] {
+            let cx = Cx::for_testing();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("ads-lookup-orphan.img");
+            let mut options = NtfsFormatOptions::new_image(path.clone(), 16);
+            options.version = version;
+            options.cluster_bytes = Some(4096);
+            options.logfile_bytes = Some(256 * 1024);
+            assert!(format_image_file(&cx, &options, None).unwrap().check_clean);
+            let device = FaultInjectingNtfsDevice::new(std::fs::read(path).unwrap());
+            let mut engine = engine_for(&cx, &device);
+            let (victim, source) = seed_ads_lookup_files(&cx, &mut engine);
+            let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+            let pins = install_lookup_pins(&fs);
+            let mut scope = RequestScope::empty();
+            let ads = fs
+                .lookup(&cx, &mut scope, ROOT, OsStr::new("victim:second"))
+                .unwrap();
+            pins.lock().unwrap().insert(ads.ino);
+            if replace {
+                fs.rename(
+                    &cx,
+                    &mut scope,
+                    ROOT,
+                    OsStr::new("source"),
+                    ROOT,
+                    OsStr::new("victim"),
+                )
+                .unwrap();
+            } else {
+                fs.unlink(&cx, &mut scope, ROOT, OsStr::new("victim"))
+                    .unwrap();
+            }
+            assert_eq!(
+                fs.read(&cx, &mut scope, ads.ino, 0, 8192).unwrap(),
+                vec![0x42; 6000]
+            );
+            // Lose the mount-local lookup table without a normal destroy flush.
+            drop(fs);
+            let before = device.snapshot_durable_only();
+            let crashed = FaultInjectingNtfsDevice::new(before.clone());
+            let engine = engine_for(&cx, &crashed);
+            engine.check_clean_consistency(&cx).unwrap();
+            let retained = owned_files(&cx, &engine);
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].0, victim);
+            let volume = engine.volume_view(&cx).unwrap();
+            assert_eq!(native_stream(&cx, &volume, victim, ""), vec![0x61; 9000]);
+            assert_eq!(native_stream(&cx, &volume, victim, "first"), b"first stream");
+            assert_eq!(
+                native_stream(&cx, &volume, victim, "second"),
+                vec![0x42; 6000]
+            );
+            let name = String::from_utf16(&retained[0].1).unwrap();
+            let read_only = NtfsFs::new(&cx, volume, 1000, 1000).unwrap();
+            let visible = read_only
+                .lookup(&cx, &mut scope, ROOT, OsStr::new(&format!("{name}:second")))
+                .unwrap();
+            assert_eq!(
+                read_only
+                    .read(&cx, &mut scope, visible.ino, 0, 8192)
+                    .unwrap(),
+                vec![0x42; 6000]
+            );
+            drop(read_only);
+            assert_eq!(crashed.write_bytes_total(), 0);
+            assert_eq!(crashed.snapshot_live(), before);
+
+            let reopened = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+            assert!(reopened.last_durable_token().unwrap().is_some());
+            drop(reopened);
+            let engine = engine_for(&cx, &crashed);
+            engine.check_clean_consistency(&cx).unwrap();
+            assert_eq!(
+                owned_files(&cx, &engine),
+                [] as [(NtfsReference, Vec<u16>); 0]
+            );
+            let volume = engine.volume_view(&cx).unwrap();
+            assert!(
+                volume
+                    .record(&cx, victim.record, Some(victim.sequence))
+                    .is_err()
+            );
+            assert_eq!(
+                engine
+                    .resolve_path_reference(&cx, if replace { "/victim" } else { "/source" })
+                    .unwrap(),
+                source
+            );
+            assert_eq!(native_stream(&cx, &volume, source, ""), b"source bytes");
+            assert_eq!(native_stream(&cx, &volume, source, "first"), b"source stream");
+            assert_eq!(
+                volume
+                    .check_allocations(&cx, AllocationLimits::default())
+                    .unwrap()
+                    .allocated_without_reference,
+                Some(0)
+            );
+            let after = crashed.snapshot_durable_only();
+            let writes = crashed.write_bytes_total();
+            drop(NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap());
+            assert_eq!(crashed.write_bytes_total(), writes);
+            assert_eq!(crashed.snapshot_durable_only(), after);
+        }
+    }
+}
