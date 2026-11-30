@@ -146176,7 +146176,8 @@ pub(crate) mod scrub;\n";
         for finalize_victim in [false, true] {
             let (fs, cx) = open_writable_btrfs();
             fs.set_btrfs_dirty_bytes_threshold(0);
-            let fs = Arc::new(fs);
+            let shared_fs = Arc::new(fs);
+            let fs = shared_fs.as_ref();
             let root = InodeNumber(1);
             let source = fs
                 .create(&cx, root, OsStr::new("source"), 0o644, 0, 0)
@@ -146205,10 +146206,10 @@ pub(crate) mod scrub;\n";
             let reclaim = if finalize_victim { victim } else { unrelated };
             let (start, ready) = std::sync::mpsc::channel();
             btrfs_rename_install_allocator(
-                &fs,
+                fs,
                 Box::new(BtrfsRenameOrphanRaceAllocator {
                     inner: ffs_btrfs::InMemoryBtrfsAllocator::with_start(2),
-                    fs: Arc::downgrade(&fs),
+                    fs: Arc::downgrade(&shared_fs),
                     victim: victim.0,
                     reclaim: reclaim.0,
                     start,
@@ -146216,7 +146217,7 @@ pub(crate) mod scrub;\n";
                     fired: false,
                 }),
             );
-            let finalizer_fs = Arc::clone(&fs);
+            let finalizer_fs = Arc::clone(&shared_fs);
             let finalizer = std::thread::spawn(move || {
                 ready.recv_timeout(Duration::from_secs(10)).unwrap();
                 closed.store(reclaim.0, Ordering::Release);
@@ -146618,7 +146619,8 @@ pub(crate) mod scrub;\n";
     fn btrfs_remove_atomic_failed_finalizer_preserves_unrelated_cleanup() {
         let (fs, cx) = open_writable_btrfs();
         fs.set_btrfs_dirty_bytes_threshold(0);
-        let fs = Arc::new(fs);
+        let shared_fs = Arc::new(fs);
+        let fs = shared_fs.as_ref();
         let root = InodeNumber(1);
         let victim = fs.create(&cx, root, OsStr::new("victim"), 0o644, 0, 0).unwrap().ino;
         let unrelated = fs.create(&cx, root, OsStr::new("unrelated"), 0o644, 0, 0).unwrap().ino;
@@ -146637,10 +146639,10 @@ pub(crate) mod scrub;\n";
         let (start, ready) = std::sync::mpsc::channel();
         let armed = Arc::new(AtomicBool::new(false));
         btrfs_rename_install_allocator(
-            &fs,
+            fs,
             Box::new(BtrfsRenameOrphanRaceAllocator {
                 inner: ffs_btrfs::InMemoryBtrfsAllocator::with_start(2),
-                fs: Arc::downgrade(&fs),
+                fs: Arc::downgrade(&shared_fs),
                 // The victim's pending entry is already removed when its
                 // finalizer locks allocation. Wait for the unrelated cleanup
                 // to remove its own entry before failing the victim's COW.
@@ -146652,7 +146654,7 @@ pub(crate) mod scrub;\n";
             }),
         );
         armed.store(true, Ordering::Release);
-        let other_fs = Arc::clone(&fs);
+        let other_fs = Arc::clone(&shared_fs);
         let worker = std::thread::spawn(move || {
             ready.recv_timeout(Duration::from_secs(10)).unwrap();
             other_fs.finalize_unlinked_inode_public(&Cx::for_testing(), unrelated)
