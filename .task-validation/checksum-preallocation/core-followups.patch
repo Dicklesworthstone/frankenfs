@@ -1,0 +1,66 @@
+diff --git a/crates/ffs-core/src/lib.rs b/crates/ffs-core/src/lib.rs
+--- a/crates/ffs-core/src/lib.rs
++++ b/crates/ffs-core/src/lib.rs
+@@ -20051,6 +20051,7 @@
+     /// missing integrity metadata cannot become a successful read.
+     fn btrfs_require_data_csum_coverage(
+         &self,
++        cx: &Cx,
+         csum_items: &[(BtrfsKey, Vec<u8>)],
+         sectorsize: usize,
+         ranges: &[(u64, u64)],
+@@ -20082,6 +20083,7 @@
+             let mut bytenr = logical - logical % sector_len;
+             loop {
++                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+                 if lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size).is_none() {
+                     return Err(FfsError::Corruption {
+                         block: bytenr,
+                         detail: format!("missing btrfs data checksum at logical {bytenr}"),
+@@ -21238,6 +21240,7 @@
+         if should_verify && !csum_disk_ranges.is_empty() {
+             self.btrfs_require_data_csum_coverage(
++                cx,
+                 load_csums()?,
+                 verify_sectorsize,
+                 &csum_disk_ranges,
+             )?;
+@@ -74900,7 +74903,7 @@
+         // block — and remain byte-identical. `read_contiguous_into` reads the
+         // whole contiguous run in one ranged `read_exact_at` straight into the
+         // output buffer (no per-block buffer allocation, no vectored scatter).
+-        let mut image = build_btrfs_fsops_image();
++        let mut image = build_btrfs_csum_image();
+         let expected: Vec<u8> = (0..16_384)
+             .map(|i| u8::try_from(i % 251).expect("value should fit in u8"))
+             .collect();
+@@ -74910,6 +74913,29 @@
+         set_btrfs_test_extent_lengths(&mut image, expected.len() as u64);
+         write_btrfs_test_file_data(&mut image, &expected);
+ 
++        // Cache hits require verified bytes. Supply native checksum coverage
++        // for the replacement payload rather than using the generic NODATASUM
++        // fixture, so the unchanged warm-hit and cold-coalescing assertions
++        // continue to exercise the production verified-data cache.
++        let csum_leaf = 0x16_000;
++        let checksums: Vec<u8> = expected
++            .chunks_exact(BTRFS_TEST_NODESIZE)
++            .flat_map(|sector| ffs_types::crc32c(sector).to_le_bytes())
++            .collect();
++        write_btrfs_leaf_item(
++            &mut image,
++            csum_leaf,
++            0,
++            ffs_btrfs::BTRFS_EXTENT_CSUM_OBJECTID,
++            ffs_btrfs::BTRFS_ITEM_EXTENT_CSUM,
++            BTRFS_TEST_FILE_DATA_LOGICAL as u64,
++            4000,
++            checksums.len() as u32,
++        );
++        image[csum_leaf + 4000..csum_leaf + 4000 + checksums.len()]
++            .copy_from_slice(&checksums);
++        stamp_btrfs_test_tree_block_crc32c(&mut image, csum_leaf);
++
+         let dev = VectoredCountingDevice::new(TestDevice::from_vec(image));
+         let scalar = Arc::clone(&dev.scalar_reads);
+         let vectored = Arc::clone(&dev.vectored_reads);

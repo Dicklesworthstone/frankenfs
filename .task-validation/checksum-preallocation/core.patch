@@ -1,0 +1,804 @@
+diff --git a/crates/ffs-core/src/lib.rs b/crates/ffs-core/src/lib.rs
+index fab007e..e9b6c2a 100644
+--- a/crates/ffs-core/src/lib.rs
++++ b/crates/ffs-core/src/lib.rs
+@@ -20047,6 +20047,52 @@ impl OpenFs {
+         Ok(std::sync::Arc::new(items.into_values().collect()))
+     }
+ 
++    /// Cached bytes alone do not establish the current inode's checksum
++    /// coverage. Require every referenced sector before using either cache so
++    /// missing integrity metadata cannot become a successful read.
++    fn btrfs_require_data_csum_coverage(
++        &self,
++        csum_items: &[(BtrfsKey, Vec<u8>)],
++        sectorsize: usize,
++        ranges: &[(u64, u64)],
++    ) -> ffs_error::Result<()> {
++        let sector_len = u64::try_from(sectorsize)
++            .ok()
++            .filter(|&size| size != 0)
++            .ok_or_else(|| FfsError::Format("invalid btrfs sectorsize".into()))?;
++        let csum_type = self
++            .btrfs_context()
++            .map_or(ffs_types::BTRFS_CSUM_TYPE_CRC32C, |ctx| ctx.csum_type);
++        let csum_size = ffs_btrfs::btrfs_data_csum_size(csum_type).ok_or_else(|| {
++            FfsError::UnsupportedFeature(format!(
++                "btrfs checksum algorithm {csum_type} is not implemented"
++            ))
++        })?;
++        for &(logical, length) in ranges {
++            if length == 0 {
++                continue;
++            }
++            let end = logical.checked_add(length).ok_or_else(|| FfsError::Corruption {
++                block: logical,
++                detail: "btrfs checksummed data range overflow".into(),
++            })?;
++            let mut bytenr = logical - logical % sector_len;
++            loop {
++                if lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size).is_none() {
++                    return Err(FfsError::Corruption {
++                        block: bytenr,
++                        detail: format!("missing btrfs data checksum at logical {bytenr}"),
++                    });
++                }
++                if end - bytenr <= sector_len {
++                    break;
++                }
++                bytenr += sector_len;
++            }
++        }
++        Ok(())
++    }
++
+     fn btrfs_verify_aligned_sectors(
+         &self,
+         csum_items: &[(BtrfsKey, Vec<u8>)],
+@@ -20062,10 +20108,11 @@ impl OpenFs {
+             let bytenr = sector_floor
+                 .checked_add(delta)
+                 .ok_or_else(|| FfsError::Format("btrfs csum sector bytenr overflow".into()))?;
+-            let Some(expected) = lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size)
+-            else {
+-                continue;
+-            };
++            let expected = lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size)
++                .ok_or_else(|| FfsError::Corruption {
++                    block: bytenr,
++                    detail: format!("missing btrfs data checksum at logical {bytenr}"),
++                })?;
+             if !ffs_btrfs::btrfs_data_csum_matches(csum_type, sector_bytes, expected) {
+                 let devid = self
+                     .btrfs_context()
+@@ -20191,15 +20238,14 @@ impl OpenFs {
+             let within = usize::try_from(logical - sector_start)
+                 .map_err(|_| FfsError::Format("btrfs sector offset overflow".into()))?;
+             let count = out.len().min(sectorsize - within);
+-            let Some(expected) =
++            let expected =
+                 lookup_data_block_csum(csum_items, sector_start, sectorsize, csum_size)
+-            else {
+-                self.btrfs_read_logical_into(cx, logical, &mut out[..count])?;
+-                logical += u64::try_from(count)
+-                    .map_err(|_| FfsError::Format("btrfs read length overflow".into()))?;
+-                out = &mut out[count..];
+-                continue;
+-            };
++                    .ok_or_else(|| FfsError::Corruption {
++                        block: sector_start,
++                        detail: format!(
++                            "missing btrfs data checksum at logical {sector_start}"
++                        ),
++                    })?;
+             let mapping = ffs_ondisk::map_logical_to_stripes(&ctx.chunks, sector_start)
+                 .map_err(|error| parse_to_ffs_error(&error))?
+                 .ok_or_else(|| FfsError::Corruption {
+@@ -20289,7 +20335,8 @@ impl OpenFs {
+     /// exactly what btrfs checksums) and compares its digest to the recorded
+     /// `EXTENT_CSUM`, returning [`FfsError::Corruption`] on the first mismatch.
+     /// Holes (`disk_bytenr == 0`) and preallocated extents carry no checksum
+-    /// and are skipped, as are sectors with no recorded checksum.
++    /// and are skipped. Every sector in a live regular-data range must have
++    /// a recorded checksum; missing coverage is corruption.
+     ///
+     /// The digest and the csum-array stride both come from the filesystem's own
+     /// `csum_type`. Hardcoding crc32c here would report EVERY sector of a valid
+@@ -20328,8 +20375,8 @@ impl OpenFs {
+         // sector. `btrfs_read_logical_into`'s `while !out.is_empty()` loop fills
+         // the whole slice or returns Err, so the reused buffer holds exactly the
+         // current sector's bytes at each crc32c — byte-identical to a fresh
+-        // allocation (a sector with no recorded csum is skipped before any read,
+-        // and never checksummed, so stale bytes are never observed). Eliminates
++        // allocation (a sector with no recorded csum fails before any read,
++        // so stale bytes are never observed). Eliminates
+         // N-1 heap allocs + memsets on the multi-sector data-csum verify path
+         // (bd-tkv2n btrfs_verify_data_on_read).
+         let mut sector = vec![0_u8; sectorsize];
+@@ -20339,10 +20386,11 @@ impl OpenFs {
+             let bytenr = disk_bytenr
+                 .checked_add(delta)
+                 .ok_or_else(|| FfsError::Format("btrfs csum sector bytenr overflow".into()))?;
+-            let Some(expected) = lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size)
+-            else {
+-                continue; // no checksum recorded for this sector
+-            };
++            let expected = lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size)
++                .ok_or_else(|| FfsError::Corruption {
++                    block: bytenr,
++                    detail: format!("missing btrfs data checksum at logical {bytenr}"),
++                })?;
+             self.btrfs_read_checksummed_into(cx, csum_items, sectorsize, bytenr, &mut sector)?;
+             if !ffs_btrfs::btrfs_data_csum_matches(csum_type, &sector, expected) {
+                 let devid = self
+@@ -20485,12 +20533,13 @@ impl OpenFs {
+     ///
+     /// For a `datasum` inode this gathers the file's regular data extents
+     /// (compressed included — the checksum covers the compressed on-disk
+-    /// bytes), reads each on-disk sector, and compares its crc32c to the
++    /// bytes), reads each on-disk sector, and compares its digest to the
+     /// `EXTENT_CSUM` recorded in the csum tree — returning a corruption error
+     /// on the first mismatch, matching the kernel's EIO when reading a datasum
+-    /// file whose data has rotted. It is a no-op for `NODATASUM` inodes and for
+-    /// filesystems without a csum tree. This is the read-side consumer of the
+-    /// csum primitives; it deliberately does not alter the hot read path.
++    /// file whose data has rotted. It is a no-op for `NODATASUM` inodes; a
++    /// missing checksum tree cannot verify a datasum file. This is the read-side
++    /// consumer of the csum primitives; it deliberately does not alter the hot
++    /// read path.
+     ///
+     /// # Errors
+     /// Returns [`FfsError::Corruption`] on a checksum mismatch, or a read/parse
+@@ -20523,9 +20572,10 @@ impl OpenFs {
+         // and every item for an extent starts before disk_bytenr+disk_num_bytes,
+         // so [min_disk - max_span, max_disk_end) captures all of them with no
+         // covering item missed.
++        let sector_len = sectorsize as u64;
+         let mut min_disk = u64::MAX;
+         let mut max_disk_end = 0_u64;
+-        let mut any_datasum_extent = false;
++        let mut data_ranges = Vec::new();
+         for item in &items {
+             if item.key.objectid != canonical || item.key.item_type != BTRFS_ITEM_EXTENT_DATA {
+                 continue;
+@@ -20533,19 +20583,57 @@ impl OpenFs {
+             let extent = parse_extent_data(&item.data).map_err(|e| parse_to_ffs_error(&e))?;
+             if let BtrfsExtentData::Regular {
+                 extent_type,
++                compression,
+                 disk_bytenr,
+                 disk_num_bytes,
++                extent_offset,
++                num_bytes,
+                 ..
+             } = extent
+                 && extent_type == BTRFS_FILE_EXTENT_REG
+                 && disk_bytenr != 0
++                && num_bytes != 0
+             {
+-                any_datasum_extent = true;
+-                min_disk = min_disk.min(disk_bytenr);
+-                max_disk_end = max_disk_end.max(disk_bytenr.saturating_add(disk_num_bytes));
++                // An uncompressed extent can retain only a slice of its
++                // original allocation after a punch, split, or reflink. The
++                // abandoned sectors need not still have checksum records.
++                // Compressed data instead needs its complete encoded payload
++                // before even one referenced byte can be decoded.
++                let (start, length) = if compression == 0 {
++                    (
++                        disk_bytenr.checked_add(extent_offset).ok_or_else(|| {
++                            FfsError::Corruption {
++                                block: disk_bytenr,
++                                detail: "btrfs data extent source overflow".into(),
++                            }
++                        })?,
++                        num_bytes,
++                    )
++                } else {
++                    (disk_bytenr, disk_num_bytes)
++                };
++                if length == 0 {
++                    return Err(FfsError::Corruption {
++                        block: disk_bytenr,
++                        detail: "empty btrfs data extent payload".into(),
++                    });
++                }
++                let end = start.checked_add(length).ok_or_else(|| FfsError::Corruption {
++                    block: disk_bytenr,
++                    detail: "btrfs data extent end overflow".into(),
++                })?;
++                let sector_start = start - start % sector_len;
++                let padding = (sector_len - end % sector_len) % sector_len;
++                let sector_end = end.checked_add(padding).ok_or_else(|| FfsError::Corruption {
++                    block: disk_bytenr,
++                    detail: "btrfs data extent sector end overflow".into(),
++                })?;
++                data_ranges.push((sector_start, sector_end - sector_start));
++                min_disk = min_disk.min(sector_start);
++                max_disk_end = max_disk_end.max(sector_end);
+             }
+         }
+-        if !any_datasum_extent {
++        if data_ranges.is_empty() {
+             return Ok(()); // only holes / inline / preallocated extents — nothing to verify
+         }
+         let (nodesize, csum_type) = self
+@@ -20568,7 +20656,7 @@ impl OpenFs {
+ 
+         // Gather only the csum items in this file's disk span. Writes enabled →
+         // the in-memory csum tree; otherwise a targeted descent of the on-disk
+-        // csum tree. A filesystem with no csum tree has nothing to do.
++        // csum tree. An absent tree leaves every referenced sector uncovered.
+         let csum_items: Vec<(BtrfsKey, Vec<u8>)> =
+             if let Some(alloc_mutex) = self.btrfs_alloc_state.as_ref() {
+                 let alloc = alloc_mutex.read();
+@@ -20583,30 +20671,17 @@ impl OpenFs {
+                         .into_iter()
+                         .map(|entry| (entry.key, entry.data))
+                         .collect(),
+-                    Err(FfsError::NotFound(_)) => return Ok(()),
++                    Err(FfsError::NotFound(_)) => Vec::new(),
+                     Err(e) => return Err(e),
+                 }
+             };
+ 
+-        for item in &items {
+-            if item.key.objectid != canonical || item.key.item_type != BTRFS_ITEM_EXTENT_DATA {
+-                continue;
+-            }
+-            let extent = parse_extent_data(&item.data).map_err(|e| parse_to_ffs_error(&e))?;
+-            let BtrfsExtentData::Regular {
+-                extent_type,
+-                disk_bytenr,
+-                disk_num_bytes,
+-                ..
+-            } = extent
+-            else {
+-                continue; // inline extents are covered by the metadata tree-block csum
+-            };
++        for (disk_bytenr, disk_num_bytes) in data_ranges {
+             self.btrfs_verify_one_extent_csum(
+                 cx,
+                 &csum_items,
+                 sectorsize,
+-                extent_type,
++                BTRFS_FILE_EXTENT_REG,
+                 disk_bytenr,
+                 disk_num_bytes,
+             )?;
+@@ -21081,7 +21156,10 @@ impl OpenFs {
+         // extents serially before serving or hitting cache.
+         let should_verify =
+             self.btrfs_verify_data_on_read && (inode.flags & BTRFS_INODE_NODATASUM == 0);
+-        let allow_cache_admit = should_verify || (inode.flags & BTRFS_INODE_NODATASUM != 0);
++        // Both caches use physical extent identity, shared by all inode views.
++        // Only verified bytes may populate them: an unchecked NODATASUM alias
++        // must not supply a later datasum read's integrity proof.
++        let allow_cache_admit = should_verify;
+         let (verify_sectorsize, csum_disk_ranges): (usize, Vec<(u64, u64)>) = if should_verify {
+             let sec_usize = self
+                 .btrfs_superblock()
+@@ -21157,6 +21235,13 @@ impl OpenFs {
+                 Err(other) => Err(FfsError::Format(other.to_string())),
+             }
+         };
++        if should_verify && !csum_disk_ranges.is_empty() {
++            self.btrfs_require_data_csum_coverage(
++                load_csums()?,
++                verify_sectorsize,
++                &csum_disk_ranges,
++            )?;
++        }
+ 
+         if to_read > 1_048_576 {
+             debug!(inode = canonical, length = to_read, "btrfs large_read");
+@@ -72791,6 +72876,9 @@ mod tests {
+ 
+     /// Build a minimal btrfs image with ROOT_TREE + FS_TREE content sufficient
+     /// for read-only `FsOps` operations (`getattr/lookup/readdir/read`).
++    /// Its fixture-only file is NODATASUM: geometry/codec tests replace its raw
++    /// data without a checksum tree. Integrity tests use build_btrfs_csum_image,
++    /// which explicitly clears this flag and supplies native checksum records.
+     #[allow(clippy::cast_possible_truncation)]
+     #[allow(clippy::too_many_lines)]
+     fn build_btrfs_fsops_image() -> Vec<u8> {
+@@ -72878,12 +72966,13 @@ mod tests {
+         image[fs_leaf + 0x64] = 0;
+ 
+         let root_inode = encode_btrfs_inode_item(0o040_755, 4096, 4096, 2);
+-        let file_inode = encode_btrfs_inode_item(
++        let mut file_inode = encode_btrfs_inode_item(
+             0o100_644,
+             file_bytes.len() as u64,
+             file_bytes.len() as u64,
+             1,
+         );
++        file_inode[64..72].copy_from_slice(&BTRFS_INODE_NODATASUM.to_le_bytes());
+         let dir_index =
+             encode_btrfs_dir_index_entry(b"hello.txt", 257, ffs_btrfs::BTRFS_FT_REG_FILE);
+         let extent = encode_btrfs_extent_regular(file_data_logical, file_bytes.len() as u64);
+@@ -74536,6 +74625,11 @@ mod tests {
+     #[allow(clippy::too_many_lines)]
+     fn build_btrfs_csum_image() -> Vec<u8> {
+         let mut image = build_btrfs_fsops_image();
++        // This fixture exercises integrity admission, unlike the generic
++        // checksum-less FsOps image. Keep its file explicitly checksum-enabled.
++        let flags = BTRFS_TEST_FS_TREE_LOGICAL + BTRFS_TEST_FILE_INODE_OFF + 64;
++        image[flags..flags + 8].copy_from_slice(&0_u64.to_le_bytes());
++        stamp_btrfs_test_tree_block_crc32c(&mut image, BTRFS_TEST_FS_TREE_LOGICAL);
+ 
+         // The fsops image's single chunk is DATA-only; a full transaction commit
+         // also needs to allocate metadata blocks. Promote it to a mixed
+@@ -75838,6 +75932,472 @@ mod tests {
+         }
+     }
+ 
++    fn assert_missing_btrfs_data_checksum(error: FfsError, bytenr: u64) {
++        assert!(
++            matches!(&error, FfsError::Corruption { block, .. } if *block == bytenr),
++            "expected missing checksum at {bytenr}, got {error:?}"
++        );
++        assert!(
++            error.to_string().contains("missing btrfs data checksum"),
++            "unexpected corruption reason: {error}"
++        );
++    }
++
++    #[test]
++    fn btrfs_missing_data_checksum_tree_requires_real_data_coverage() {
++        let cx = Cx::for_testing();
++        let payload = b"hello from btrfs fsops";
++        let ino = InodeNumber(257);
++        for kind in ["datasum", "nodatasum", "hole", "prealloc", "inline"] {
++            let mut image = build_btrfs_csum_image();
++            let inode_off = BTRFS_TEST_FS_TREE_LOGICAL + BTRFS_TEST_FILE_INODE_OFF;
++            assert_eq!(
++                parse_inode_item(&image[inode_off..inode_off + 160]).unwrap().flags
++                    & BTRFS_INODE_NODATASUM,
++                0,
++                "checksum fixtures must declare checksum-protected data"
++            );
++            // CSUM_TREE is the last of three ROOT_ITEMs. Remove only that
++            // reference, retaining valid FS_TREE/EXTENT_TREE metadata.
++            let root_leaf = BTRFS_TEST_ROOT_TREE_LOGICAL;
++            image[root_leaf + 0x60..root_leaf + 0x64]
++                .copy_from_slice(&2_u32.to_le_bytes());
++            stamp_btrfs_test_tree_block_crc32c(&mut image, root_leaf);
++            match kind {
++                "nodatasum" => {
++                    let mut inode =
++                        parse_inode_item(&image[inode_off..inode_off + 160]).unwrap();
++                    inode.flags |= BTRFS_INODE_NODATASUM;
++                    image[inode_off..inode_off + 160].copy_from_slice(&inode.to_bytes());
++                    stamp_btrfs_test_tree_block_crc32c(&mut image, BTRFS_TEST_FS_TREE_LOGICAL);
++                }
++                "hole" => {
++                    let extent = BtrfsExtentData::Regular {
++                        generation: 1,
++                        ram_bytes: payload.len() as u64,
++                        extent_type: BTRFS_FILE_EXTENT_REG,
++                        compression: 0,
++                        disk_bytenr: 0,
++                        disk_num_bytes: 0,
++                        extent_offset: 0,
++                        num_bytes: payload.len() as u64,
++                    };
++                    write_btrfs_test_extent_payload(&mut image, &extent.to_bytes());
++                }
++                "prealloc" => {
++                    set_btrfs_test_extent_type(&mut image, BTRFS_FILE_EXTENT_PREALLOC);
++                }
++                "inline" => {
++                    let extent = BtrfsExtentData::Inline {
++                        generation: 1,
++                        ram_bytes: payload.len() as u64,
++                        compression: 0,
++                        data: payload.to_vec(),
++                    }
++                    .to_bytes();
++                    write_btrfs_test_extent_payload(&mut image, &extent);
++                    set_btrfs_test_extent_data_size(&mut image, extent.len() as u32);
++                }
++                "datasum" => {}
++                _ => unreachable!(),
++            }
++            for writable in [false, true] {
++                let mut fs = OpenFs::from_device(
++                    &cx,
++                    Box::new(TestDevice::from_vec(image.clone())),
++                    &OpenOptions {
++                        btrfs_rw_ephemeral_ok: true,
++                        ..OpenOptions::default()
++                    },
++                )
++                .unwrap();
++                if writable {
++                    fs.enable_writes(&cx).unwrap();
++                }
++                let verified = fs.btrfs_verify_file_data_csums(&cx, ino);
++                let read = fs.read(&cx, ino, 0, 4096);
++                if kind == "datasum" {
++                    assert_missing_btrfs_data_checksum(
++                        verified.expect_err("a missing csum tree cannot certify regular data"),
++                        BTRFS_TEST_FILE_DATA_LOGICAL as u64,
++                    );
++                    assert_missing_btrfs_data_checksum(
++                        read.expect_err("verified reads require the absent checksum"),
++                        BTRFS_TEST_FILE_DATA_LOGICAL as u64,
++                    );
++                } else {
++                    verified.unwrap_or_else(|error| panic!("{kind}, writable={writable}: {error}"));
++                    let expected = if matches!(kind, "hole" | "prealloc") {
++                        vec![0; payload.len()]
++                    } else {
++                        payload.to_vec()
++                    };
++                    assert_eq!(read.unwrap(), expected, "{kind}, writable={writable}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn btrfs_missing_data_checksum_rejects_reads_and_preserving_writes() {
++        const BS: usize = 4096;
++        let cx = Cx::for_testing();
++        let ino = InodeNumber(257);
++        for compressed in [false, true] {
++            let (base, _, payload) = btrfs_rewrite_integrity_image(compressed);
++            let sector_count = if compressed { 1 } else { 3 };
++            for missing_sector in 0..sector_count {
++                let dev = TestDevice::from_vec(base.clone());
++                let opts = OpenOptions {
++                    btrfs_rw_ephemeral_ok: true,
++                    ..OpenOptions::default()
++                };
++                let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).unwrap();
++                fs.enable_writes(&cx).unwrap();
++                let missing_bytenr = {
++                    let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
++                    let extents = OpenFs::btrfs_extent_data_items(&alloc, 257).unwrap();
++                    let BtrfsExtentData::Regular { disk_bytenr, .. } = &extents[0].1 else {
++                        panic!("fixture must have a regular extent");
++                    };
++                    let missing = *disk_bytenr + (missing_sector * BS) as u64;
++                    OpenFs::btrfs_remove_extent_csums(&mut alloc, missing, BS as u64).unwrap();
++                    missing
++                };
++                // Persist a coverage hole without corrupting the checksum-tree
++                // block itself; both cold read-only and writable views must
++                // reject this otherwise parseable native image.
++                fs.btrfs_full_transaction_commit(&cx, "missing-checksum-fixture")
++                    .unwrap();
++                let image = dev.snapshot_bytes();
++                let offset = if compressed {
++                    17
++                } else {
++                    missing_sector * BS + 17
++                };
++                let read_only = OpenFs::from_device(
++                    &cx,
++                    Box::new(TestDevice::from_vec(image.clone())),
++                    &OpenOptions::default(),
++                )
++                .unwrap();
++                assert_missing_btrfs_data_checksum(
++                    read_only.read(&cx, ino, offset as u64, 1).unwrap_err(),
++                    missing_bytenr,
++                );
++                assert_missing_btrfs_data_checksum(
++                    read_only.btrfs_verify_file_data_csums(&cx, ino).unwrap_err(),
++                    missing_bytenr,
++                );
++                if !compressed {
++                    let healthy = ((missing_sector + 1) % 3) * BS;
++                    assert_eq!(
++                        read_only.read(&cx, ino, healthy as u64, BS as u32).unwrap(),
++                        payload[healthy..healthy + BS],
++                        "unrelated covered sectors must remain readable"
++                    );
++                }
++
++                for verify_reads in [false, true] {
++                    let dev = TestDevice::from_vec(image.clone());
++                    let mut fs = OpenFs::from_device(
++                        &cx,
++                        Box::new(dev.clone()),
++                        &OpenOptions {
++                            btrfs_rw_ephemeral_ok: true,
++                            btrfs_verify_data_on_read: verify_reads,
++                            ..OpenOptions::default()
++                        },
++                    )
++                    .unwrap();
++                    fs.enable_writes(&cx).unwrap();
++                    let read = fs.read(&cx, ino, offset as u64, 1);
++                    if verify_reads {
++                        assert_missing_btrfs_data_checksum(read.unwrap_err(), missing_bytenr);
++                    } else {
++                        assert_eq!(read.unwrap(), payload[offset..offset + 1]);
++                    }
++                    let snapshot = || {
++                        let alloc = fs.require_btrfs_alloc_state().unwrap().read();
++                        let lo = BtrfsKey {
++                            objectid: 0,
++                            item_type: 0,
++                            offset: 0,
++                        };
++                        let hi = BtrfsKey {
++                            objectid: u64::MAX,
++                            item_type: u8::MAX,
++                            offset: u64::MAX,
++                        };
++                        (
++                            alloc.fs_tree.range(&lo, &hi).unwrap(),
++                            alloc.csum_tree.range(&lo, &hi).unwrap(),
++                            alloc.extent_alloc.extent_tree().range(&lo, &hi).unwrap(),
++                            alloc.extent_alloc.space_info(),
++                            alloc.extent_alloc.pinned_bytes_in(BTRFS_BLOCK_GROUP_DATA),
++                            fs.mvcc_store.current_snapshot().high.0,
++                        )
++                    };
++                    let before = snapshot();
++                    assert_missing_btrfs_data_checksum(
++                        fs.write(&cx, ino, offset as u64, &[0xA5])
++                            .expect_err("read opt-out cannot authorize preserving unverified data"),
++                        missing_bytenr,
++                    );
++                    assert_eq!(
++                        snapshot(), before,
++                        "refused rewrite changed allocation or metadata"
++                    );
++                    assert_eq!(
++                        dev.snapshot_bytes(), image,
++                        "refused rewrite issued backing writes"
++                    );
++
++                    // No old data survives complete replacement, so it may
++                    // restore an unreadable file without trusting lost metadata.
++                    let replacement = vec![0xA5; payload.len()];
++                    fs.write(&cx, ino, 0, &replacement).unwrap();
++                    fs.btrfs_verify_file_data_csums(&cx, ino).unwrap();
++                    assert_eq!(fs.read(&cx, ino, 0, (3 * BS) as u32).unwrap(), replacement);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn btrfs_missing_data_checksum_verification_respects_live_extent_slices() {
++        const BS: usize = 4096;
++        let cx = Cx::for_testing();
++        let ino = InodeNumber(257);
++        for compressed in [false, true] {
++            let (base, _, payload) = btrfs_rewrite_integrity_image(compressed);
++            let dev = TestDevice::from_vec(base);
++            let mut fs = OpenFs::from_device(
++                &cx,
++                Box::new(dev.clone()),
++                &OpenOptions {
++                    btrfs_rw_ephemeral_ok: true,
++                    ..OpenOptions::default()
++                },
++            )
++            .unwrap();
++            fs.enable_writes(&cx).unwrap();
++            for offset in [0, 2 * BS] {
++                fs.fallocate(
++                    &cx,
++                    ino,
++                    offset as u64,
++                    BS as u64,
++                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
++                )
++                .unwrap();
++            }
++            fs.btrfs_verify_file_data_csums(&cx, ino).unwrap();
++            let disk_bytenr = {
++                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
++                let extents = OpenFs::btrfs_extent_data_items(&alloc, 257).unwrap();
++                assert_eq!(extents.len(), 1, "only the middle live slice remains");
++                let (
++                    key,
++                    BtrfsExtentData::Regular {
++                        disk_bytenr,
++                        disk_num_bytes,
++                        extent_offset,
++                        num_bytes,
++                        ..
++                    },
++                ) = &extents[0]
++                else {
++                    panic!("punch must retain a regular extent slice");
++                };
++                assert_eq!(key.offset, BS as u64);
++                assert_eq!(*extent_offset, BS as u64);
++                assert_eq!(*num_bytes, BS as u64);
++                assert_eq!(*disk_num_bytes, (if compressed { BS } else { 3 * BS }) as u64);
++                OpenFs::btrfs_remove_extent_csums(&mut alloc, *disk_bytenr, BS as u64).unwrap();
++                if !compressed {
++                    OpenFs::btrfs_remove_extent_csums(
++                        &mut alloc,
++                        *disk_bytenr + (2 * BS) as u64,
++                        BS as u64,
++                    )
++                    .unwrap();
++                }
++                *disk_bytenr
++            };
++            if compressed {
++                // A logical slice of compressed data still needs the complete
++                // compressed payload; its first physical sector is not a hole.
++                assert_missing_btrfs_data_checksum(
++                    fs.btrfs_verify_file_data_csums(&cx, ino).unwrap_err(),
++                    disk_bytenr,
++                );
++                assert_missing_btrfs_data_checksum(
++                    fs.read(&cx, ino, BS as u64, 1).unwrap_err(),
++                    disk_bytenr,
++                );
++                continue;
++            }
++            let mut expected = vec![0; 3 * BS];
++            expected[BS..2 * BS].copy_from_slice(&payload[BS..2 * BS]);
++            fs.btrfs_verify_file_data_csums(&cx, ino)
++                .expect("discarded physical prefix and suffix need no checksum");
++            assert_eq!(fs.read(&cx, ino, 0, (3 * BS) as u32).unwrap(), expected);
++            fs.btrfs_full_transaction_commit(&cx, "live-checksum-slice").unwrap();
++            let reopened = OpenFs::from_device(
++                &cx,
++                Box::new(TestDevice::from_vec(dev.snapshot_bytes())),
++                &OpenOptions::default(),
++            )
++            .unwrap();
++            reopened.btrfs_verify_file_data_csums(&cx, ino).unwrap();
++            assert_eq!(reopened.read(&cx, ino, 0, (3 * BS) as u32).unwrap(), expected);
++            expected[BS + 17] = 0xA5;
++            fs.write(&cx, ino, (BS + 17) as u64, &[0xA5])
++                .expect("retained-byte verification must use the same live slice");
++            assert_eq!(fs.read(&cx, ino, 0, (3 * BS) as u32).unwrap(), expected);
++            fs.btrfs_verify_file_data_csums(&cx, ino).unwrap();
++        }
++    }
++
++    #[test]
++    fn btrfs_missing_data_checksum_never_falls_back_to_unverified_mirror_io() {
++        let cx = Cx::for_testing();
++        let mut fs = OpenFs::from_device(
++            &cx,
++            Box::new(TestDevice::from_vec(build_btrfs_csum_image())),
++            &OpenOptions::default(),
++        )
++        .unwrap();
++        let mut readers = ffs_btrfs::BtrfsDeviceSet::new();
++        readers
++            .add_device(
++                1,
++                Box::new(|_, _, _| {
++                    panic!("missing checksum must not authorize unverified device reads")
++                }),
++            )
++            .unwrap();
++        fs.btrfs_devices = Some(Arc::new(BtrfsReadDevices {
++            readers,
++            identities: Default::default(),
++        }));
++        let logical = BTRFS_TEST_FILE_DATA_LOGICAL as u64;
++        let mut destination = [0xA5; 22];
++        assert_missing_btrfs_data_checksum(
++            fs.btrfs_read_checksummed_into(&cx, &[], 4096, logical, &mut destination)
++                .unwrap_err(),
++            logical,
++        );
++        assert_eq!(destination, [0xA5; 22]);
++    }
++
++    #[test]
++    fn btrfs_missing_data_checksum_cannot_be_bypassed_by_a_nodatasum_cache_alias() {
++        const BS: usize = 4096;
++        let cx = Cx::for_testing();
++        let payload = vec![0x41; 3 * BS];
++        for compressed in [false, true] {
++            for coverage in ["missing", "mismatch", "valid"] {
++                let mut image = build_btrfs_csum_image();
++                let mut stored = if compressed {
++                    btrfs_test_zlib_compress(&payload)
++                } else {
++                    payload.clone()
++                };
++                let disk_len = stored.len().next_multiple_of(BS);
++                stored.resize(disk_len, 0);
++                write_btrfs_test_file_data(&mut image, &stored);
++                set_btrfs_test_file_size(&mut image, payload.len() as u64);
++                let extent = BtrfsExtentData::Regular {
++                    generation: 1,
++                    ram_bytes: payload.len() as u64,
++                    extent_type: BTRFS_FILE_EXTENT_REG,
++                    compression: if compressed { ffs_btrfs::BTRFS_COMPRESS_ZLIB } else { 0 },
++                    disk_bytenr: BTRFS_TEST_FILE_DATA_LOGICAL as u64,
++                    disk_num_bytes: disk_len as u64,
++                    extent_offset: 0,
++                    num_bytes: payload.len() as u64,
++                }
++                .to_bytes();
++                write_btrfs_test_extent_payload(&mut image, &extent);
++
++                // Plant a second inode that references the same physical data
++                // while exempting itself from checksum verification. Its bytes
++                // must never become proof for the original checksummed inode.
++                let leaf = BTRFS_TEST_FS_TREE_LOGICAL;
++                let inode_off = leaf + BTRFS_TEST_FILE_INODE_OFF;
++                let mut alias = parse_inode_item(&image[inode_off..inode_off + 160]).unwrap();
++                alias.flags |= BTRFS_INODE_NODATASUM;
++                let alias_inode_off = 2500;
++                let alias_extent_off = 2400;
++                write_btrfs_leaf_item(
++                    &mut image, leaf, 4, 258, BTRFS_ITEM_INODE_ITEM, 0,
++                    alias_inode_off, 160,
++                );
++                write_btrfs_leaf_item(
++                    &mut image, leaf, 5, 258, BTRFS_ITEM_EXTENT_DATA, 0,
++                    alias_extent_off, extent.len() as u32,
++                );
++                let start = leaf + alias_inode_off as usize;
++                image[start..start + 160].copy_from_slice(&alias.to_bytes());
++                let start = leaf + alias_extent_off as usize;
++                image[start..start + extent.len()].copy_from_slice(&extent);
++                image[leaf + 0x60..leaf + 0x64].copy_from_slice(&6_u32.to_le_bytes());
++                stamp_btrfs_test_tree_block_crc32c(&mut image, leaf);
++
++                let csum_leaf = 0x16_000;
++                let entries = u32::from(coverage != "missing");
++                image[csum_leaf + 0x60..csum_leaf + 0x64]
++                    .copy_from_slice(&entries.to_le_bytes());
++                if coverage != "missing" {
++                    let mut checksums = Vec::new();
++                    for (index, block) in stored.chunks_exact(BS).enumerate() {
++                        let mut checksum = ffs_types::crc32c(block);
++                        if coverage == "mismatch" && index == 0 {
++                            checksum ^= 1;
++                        }
++                        checksums.extend_from_slice(&checksum.to_le_bytes());
++                    }
++                    write_btrfs_leaf_item(
++                        &mut image, csum_leaf, 0, ffs_btrfs::BTRFS_EXTENT_CSUM_OBJECTID,
++                        ffs_btrfs::BTRFS_ITEM_EXTENT_CSUM,
++                        BTRFS_TEST_FILE_DATA_LOGICAL as u64, 4000,
++                        checksums.len() as u32,
++                    );
++                    image[csum_leaf + 4000..csum_leaf + 4000 + checksums.len()]
++                        .copy_from_slice(&checksums);
++                }
++                stamp_btrfs_test_tree_block_crc32c(&mut image, csum_leaf);
++                let fs = OpenFs::from_device(
++                    &cx,
++                    Box::new(TestDevice::from_vec(image)),
++                    &OpenOptions::default(),
++                )
++                .unwrap();
++                assert_eq!(
++                    fs.read(&cx, InodeNumber(258), 0, BS as u32).unwrap(),
++                    payload[..BS],
++                    "NODATASUM alias remains readable"
++                );
++                let checked = fs.read(&cx, InodeNumber(257), 0, BS as u32);
++                match coverage {
++                    "missing" => assert_missing_btrfs_data_checksum(
++                        checked.expect_err("cached raw bytes do not establish checksum coverage"),
++                        BTRFS_TEST_FILE_DATA_LOGICAL as u64,
++                    ),
++                    "mismatch" => {
++                        let error = checked.expect_err("cached raw bytes were never verified");
++                        assert!(matches!(error, FfsError::Corruption { .. }), "{error:?}");
++                        assert!(error.to_string().contains("mismatch"), "{error}");
++                    }
++                    "valid" => assert_eq!(checked.unwrap(), payload[..BS]),
++                    _ => unreachable!(),
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn btrfs_data_mirror_cancellation_and_invalid_span_leave_destination_untouched() {
+         for invalid_span in [false, true] {
