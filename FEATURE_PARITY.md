@@ -1,5 +1,23 @@
 # FEATURE_PARITY
 
+> **ZVOL pending writeback lifecycle protection (2026-11-29):**
+> The volume manager tracks pending data and hole edits per dataset GUID under
+> its existing serialization lock. Resize, including same-size resize, and
+> snapshot creation return EBUSY before native writes while the active writer
+> still owns accepted writeback. Successful flush/FUA, explicit discard or actual
+> writer drop releases protection; failed FUA/flush preserves the restored cache
+> and its marker. A readonly observer cannot release another session's marker.
+> Clean-session epoch invalidation and operations on unrelated volumes remain
+> available. Three authored native regression groups cover immutable-media
+> refusal, holes, failed and successful FUA, cancellation, readonly observers,
+> explicit revocation/discard/drop, snapshots and cold reopen.
+> Both changed files pass the pinned Rust formatter. The limited UBS static scan
+> exits zero with no critical findings and 209 warnings across the full files;
+> Cargo and AST rule-pack phases were not evaluated by that scan. A separately
+> attempted baseline workspace check was SIGKILLed compiling asupersync.
+> Runtime/full compiler qualification remains open under the user's explicit
+> publication override; broad bd-vw3b5 acceptance is not closed.
+
 > **Btrfs atomic removal and retryable reclamation (2026-11-29):**
 > Unlink and rmdir now share the operation-wide namespace rollback guard with
 > rename. Failed removal restores the namespace, allocation/checksum ownership,
