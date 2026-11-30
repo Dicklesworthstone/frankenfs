@@ -28,7 +28,7 @@ use ffs_ondisk::zfs::{
     stamp_label_checksum,
 };
 use ffs_ondisk::zfs_dmu::ObjectSet;
-use ffs_ondisk::zfs_zpl::Timestamp;
+use ffs_ondisk::zfs_zpl::{Kind, Timestamp};
 use ffs_types::ParseError;
 use serde::Serialize;
 
@@ -1344,12 +1344,78 @@ impl ZfsTransactionEngine {
             &ZplMutation::CreateFile {
                 parent_dir,
                 name: name.to_vec(),
+                kind: Kind::Regular,
+                rdev: 0,
                 mode,
                 uid,
                 gid,
                 symlink_target: None,
                 timestamp,
                 checksum,
+            },
+        )
+    }
+
+    /// Create a native FIFO, socket, character device or block device in one TXG.
+    ///
+    /// `mode` includes the native file type and permission bits. Device IDs use
+    /// the Linux kernel's native 12-bit-major/20-bit-minor encoding stored in
+    /// `zp_rdev` / `ZPL_RDEV`; callers receiving FUSE's encoded device number
+    /// must convert it first. FIFO/socket device IDs are ignored. No file data
+    /// blocks are allocated. Parent ACLs, owner quotas and snapshots follow the
+    /// same native publication boundary as ordinary file creation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_special_file(
+        &mut self,
+        cx: &Cx,
+        dataset_components: &[Vec<u8>],
+        parent_dir: u64,
+        name: &[u8],
+        mode: u16,
+        rdev: u64,
+        uid: u64,
+        gid: u64,
+        timestamp: Timestamp,
+    ) -> ZfsTxOutcome<u64> {
+        let kind = match mode & 0o170_000 {
+            0o010_000 => Kind::Fifo,
+            0o020_000 => Kind::CharDevice,
+            0o060_000 => Kind::BlockDevice,
+            0o140_000 => Kind::Socket,
+            _ => {
+                return ZfsTxOutcome::NotCommitted(FfsError::Format(
+                    "ZPL mknod requires a FIFO, socket or device mode".into(),
+                ));
+            }
+        };
+        let rdev = if matches!(kind, Kind::CharDevice | Kind::BlockDevice) {
+            if u32::try_from(rdev).is_err() {
+                return ZfsTxOutcome::NotCommitted(FfsError::RequestRejected {
+                    errno: libc::EOVERFLOW,
+                    detail: "ZPL device number exceeds the native Linux encoding".into(),
+                });
+            }
+            rdev
+        } else {
+            0
+        };
+        if timestamp.nanos >= 1_000_000_000 {
+            return ZfsTxOutcome::NotCommitted(FfsError::Format("invalid ZPL nanoseconds".into()));
+        }
+        self.execute_zpl_txg(
+            cx,
+            dataset_components,
+            &ZplMutation::CreateFile {
+                parent_dir,
+                name: name.to_vec(),
+                kind,
+                rdev,
+                mode,
+                uid,
+                gid,
+                symlink_target: None,
+                timestamp,
+                checksum: ZfsDataChecksum::Inherit,
             },
         )
     }
@@ -1398,6 +1464,8 @@ impl ZfsTransactionEngine {
             &ZplMutation::CreateFile {
                 parent_dir,
                 name: name.to_vec(),
+                kind: Kind::Symlink,
+                rdev: 0,
                 mode: 0o777,
                 uid,
                 gid,
@@ -1683,11 +1751,13 @@ impl ZfsTransactionEngine {
     }
 
     /// Set or replace a ZPL `user.*` extended attribute in its native store.
-    /// SA-formatted owners use `ZPL_DXATTR` (inline or spill); legacy znodes use
-    /// private xattr directories and value objects, including in ZPL v5 datasets.
-    /// Replacement retires obsolete values and unprefixed compatibility aliases
-    /// in the same TXG while preserving retained value ownership and metadata.
-    /// Snapshots retain their old values and native owner usage is reconciled.
+    /// SA-formatted owners prefer `ZPL_DXATTR` (inline or spill) for values up to
+    /// 32 KiB whose packed attribute list fits the native SA length field. Larger
+    /// values, full SA lists and legacy znodes use private directory/value objects.
+    /// Values through 64 KiB are admitted within the supported metadata profile.
+    /// Migration removes obsolete copies and compatibility aliases in the same
+    /// TXG while preserving retained private ownership/metadata, snapshot values
+    /// and native quota accounting.
     #[allow(clippy::too_many_arguments)]
     pub fn set_xattr(
         &mut self,
@@ -1811,7 +1881,7 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Add a name for an existing regular file or symbolic link in the same head dataset.
+    /// Add a name for an existing non-directory object in the same head dataset.
     /// A symlink alias shares the symlink object and its uninterpreted target bytes.
     /// The source object and destination directory are dataset-local object IDs;
     /// the link count and namespace entry publish together in one native TXG.
@@ -1860,6 +1930,53 @@ impl ZfsTransactionEngine {
                 dst_name: dst_name.to_vec(),
                 expected_source_object,
                 retain_replaced: None,
+                whiteout_owner: None,
+                no_replace: false,
+                timestamp,
+            },
+        )
+    }
+
+    /// Atomically rename an entry and leave a native character-device whiteout
+    /// (`mode = S_IFCHR`, `rdev = 0`) at its former name in the same TXG.
+    ///
+    /// The new node inherits the source parent's native ACL and belongs to
+    /// `owner`; callers apply parent group inheritance before supplying its
+    /// GID. `no_replace` rejects any existing destination, including aliases of
+    /// the source. Otherwise same-object renames are no-ops without a whiteout.
+    /// An optional generation-bound replacement remains in `DELETE_QUEUE`
+    /// until its last open handle releases it. Quota admission covers the new
+    /// node, replacement retirement and both directory updates together.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_entry_with_whiteout(
+        &mut self,
+        cx: &Cx,
+        dataset_components: &[Vec<u8>],
+        src_dir: u64,
+        src_name: &[u8],
+        dst_dir: u64,
+        dst_name: &[u8],
+        expected_source_object: Option<u64>,
+        retain_replaced: Option<ZfsUnlinkedObject>,
+        owner: (u64, u64),
+        no_replace: bool,
+        timestamp: Timestamp,
+    ) -> ZfsTxOutcome<u64> {
+        if timestamp.nanos >= 1_000_000_000 {
+            return ZfsTxOutcome::NotCommitted(FfsError::Format("invalid ZPL nanoseconds".into()));
+        }
+        self.execute_zpl_txg(
+            cx,
+            dataset_components,
+            &ZplMutation::RenameEntry {
+                src_dir,
+                src_name: src_name.to_vec(),
+                dst_dir,
+                dst_name: dst_name.to_vec(),
+                expected_source_object,
+                retain_replaced,
+                whiteout_owner: Some(owner),
+                no_replace,
                 timestamp,
             },
         )
@@ -1973,6 +2090,8 @@ impl ZfsTransactionEngine {
                 dst_name: dst_name.to_vec(),
                 expected_source_object,
                 retain_replaced: Some(target),
+                whiteout_owner: None,
+                no_replace: false,
                 timestamp,
             },
         )

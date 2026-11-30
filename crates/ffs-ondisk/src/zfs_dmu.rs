@@ -642,6 +642,8 @@ pub enum ZilRecordPayload {
         gid: u64,
         generation: u64,
         crtime: [u64; 2],
+        /// Native ZPL device number, retained without host ABI conversion.
+        rdev: u64,
         name: Vec<u8>,
         symlink_target: Option<Vec<u8>>,
         is_dir: bool,
@@ -801,6 +803,7 @@ impl ZilRecord {
                 let gid = order.u64(rec, 64)?;
                 let generation = order.u64(rec, 72)?;
                 let crtime = [order.u64(rec, 80)?, order.u64(rec, 88)?];
+                let rdev = order.u64(rec, 96)?;
                 let (name, symlink_target) = cstr_pair(&rec[104..])?;
                 let is_dir =
                     matches!(txtype & 0x1f, 2 | 17..=19) || (mode & 0o170_000) == 0o040_000;
@@ -812,6 +815,7 @@ impl ZilRecord {
                     gid,
                     generation,
                     crtime,
+                    rdev,
                     name,
                     symlink_target,
                     is_dir,

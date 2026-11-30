@@ -1624,6 +1624,256 @@ fn native_hard_link_replay_shares_existing_and_created_files_across_directories(
     }
 }
 
+fn special_create_record(
+    seq: u64,
+    object: u64,
+    name: &[u8],
+    mode: u64,
+    rdev: u64,
+    order: Endian,
+) -> Vec<u8> {
+    let mut raw = create_record(1, seq, 2, object, name, order);
+    put(&mut raw, 48, mode, order);
+    put(&mut raw, 96, rdev, order);
+    raw
+}
+
+#[test]
+fn native_special_node_replay_preserves_namespace_attributes_and_host_device_encoding() {
+    use ffs_core::vfs::FileType;
+    use ffs_core::{FsOps, RequestScope};
+    use ffs_types::InodeNumber;
+    use std::ffi::OsStr;
+
+    let cx = Cx::for_testing();
+    let cases = [
+        ("fifo", 8, 0o010_640, 0, Kind::Fifo, FileType::Fifo, 0),
+        (
+            "character",
+            9,
+            0o020_660,
+            0xabc5_4321,
+            Kind::CharDevice,
+            FileType::CharDevice,
+            0x543a_bc21,
+        ),
+        (
+            "block",
+            10,
+            0o060_600,
+            0x123f_ffff,
+            Kind::BlockDevice,
+            FileType::BlockDevice,
+            0xfff1_23ff,
+        ),
+        ("socket", 11, 0o140_700, 0, Kind::Socket, FileType::Socket, 0),
+        (
+            "zero_device",
+            12,
+            0o020_000,
+            0,
+            Kind::CharDevice,
+            FileType::CharDevice,
+            0,
+        ),
+    ];
+    for order in [Endian::Little, Endian::Big] {
+        for algorithm in [5, 9] {
+            for claimed in [false, true] {
+                let mut records: Vec<_> = cases
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, object, mode, rdev, ..))| {
+                        special_create_record(
+                            index as u64 + 1,
+                            *object,
+                            name.as_bytes(),
+                            *mode,
+                            *rdev,
+                            order,
+                        )
+                    })
+                    .collect();
+                records.push(link_record(6, 2, 9, b"char_alias", order));
+                records.push(rename_record(7, 2, 2, b"fifo", b"pipe", order));
+                records.push(remove_record(5, 8, 2, b"character", order));
+                let (mut objects, _, _) =
+                    recovery_graph_log(order, algorithm, &records, claimed, None, &[]);
+                let mut view = objects.zpl(&cx, &[]).unwrap();
+                let stats = view.replay_zil(&cx).unwrap();
+                assert_eq!(stats.records_replayed, 8);
+                assert_eq!((stats.last_txg, stats.last_seq), (43, 8));
+                for (name, object, mode, rdev, kind, _, _) in cases {
+                    let current_name = match name {
+                        "fifo" => "pipe",
+                        "character" => "char_alias",
+                        _ => name,
+                    };
+                    assert_eq!(view.resolve(&cx, current_name.as_bytes()).unwrap(), object);
+                    let (metadata, used) = view.stat(&cx, object).unwrap();
+                    assert_eq!((metadata.kind, metadata.rdev), (kind, rdev));
+                    assert_eq!(metadata.mode, mode & 0o7777);
+                    assert_eq!((metadata.size, metadata.links, used), (0, 1, 0));
+                    assert_eq!(
+                        (metadata.parent, metadata.generation, metadata.uid, metadata.gid),
+                        (2, 43, 1000, 1000)
+                    );
+                    assert_eq!(metadata.times[3].seconds, 1_700_000_000);
+                    assert!(matches!(
+                        view.read(&cx, object, 0, 64),
+                        Err(FfsError::UnsupportedFeature(_))
+                    ));
+                    assert!(matches!(
+                        view.readlink(&cx, object),
+                        Err(FfsError::UnsupportedFeature(_))
+                    ));
+                }
+                let root = view.stat(&cx, 2).unwrap().0;
+                assert_eq!((root.size, root.links), (9, 2));
+                assert!(matches!(
+                    view.resolve(&cx, b"character"),
+                    Err(FfsError::NotFound(_))
+                ));
+                assert_eq!(view.replay_zil(&cx).unwrap(), stats);
+                let mut committed = objects.zpl(&cx, &[]).unwrap();
+                assert_eq!(
+                    names(&mut committed, &cx, 2),
+                    [b"alias".to_vec(), b"file".to_vec()]
+                );
+                assert_eq!(committed.read(&cx, 7, 0, 64).unwrap(), b"abcdefghijklmnop");
+
+                // The recovered view reaches the existing FsOps transport seam.
+                // Device/FIFO/socket content must never be read from a host node.
+                let fs = crate::ZfsFs::new(&cx, view, 42, 43).unwrap();
+                let mut scope = RequestScope::empty();
+                for (name, _, _, _, _, kind, rdev) in cases {
+                    let current_name = match name {
+                        "fifo" => "pipe",
+                        "character" => "char_alias",
+                        _ => name,
+                    };
+                    let attr = fs
+                        .lookup(&cx, &mut scope, InodeNumber(1), OsStr::new(current_name))
+                        .unwrap();
+                    assert_eq!((attr.kind, attr.rdev, attr.size), (kind, rdev, 0));
+                    assert!(matches!(
+                        fs.open_read_only(&cx, attr.ino, libc::O_RDONLY),
+                        Err(FfsError::UnsupportedFeature(_))
+                    ));
+                    assert!(matches!(
+                        fs.read(&cx, &mut scope, attr.ino, 0, 64),
+                        Err(FfsError::UnsupportedFeature(_))
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_special_node_replay_rejects_invalid_creates_without_publishing_a_prefix() {
+    let cx = Cx::for_testing();
+    for order in [Endian::Little, Endian::Big] {
+        for (txtype, mode, rdev) in [
+            (1, 0o030_600, 0),
+            (1, 0o040_755, 0),
+            (1, 0o120_777, 0),
+            (2, 0o020_600, 1),
+            (4, 0o020_600, 1),
+            (1, 0o020_600 | (1_u64 << 32), 1),
+            (1, 0o010_600, 1),
+            (1, 0o140_600, 1),
+            (1, 0o100_644, 1),
+            (2, 0o040_755, 1),
+            (4, 0o120_777, 1),
+        ] {
+            let name = if txtype == 4 {
+                b"invalid\0target".as_slice()
+            } else {
+                b"invalid"
+            };
+            let mut invalid = create_record(txtype, 2, 2, 9, name, order);
+            put(&mut invalid, 48, mode, order);
+            put(&mut invalid, 96, rdev, order);
+            let records = [
+                special_create_record(1, 8, b"pipe", 0o010_640, 0, order),
+                invalid,
+            ];
+            let (mut objects, _, _) = recovery_graph_log(order, 9, &records, true, None, &[]);
+            let mut view = objects.zpl(&cx, &[]).unwrap();
+            assert!(
+                matches!(view.replay_zil(&cx), Err(FfsError::Corruption { .. })),
+                "txtype={txtype} mode={mode:o} rdev={rdev}"
+            );
+            assert!(view.zil_replay_stats().is_none());
+            assert_eq!(
+                names(&mut view, &cx, 2),
+                [b"alias".to_vec(), b"file".to_vec()]
+            );
+            assert_eq!(view.read(&cx, 7, 0, 64).unwrap(), b"abcdefghijklmnop");
+        }
+    }
+}
+
+#[test]
+fn native_special_node_replay_rejects_file_data_edits_without_publishing_a_prefix() {
+    let cx = Cx::for_testing();
+    for order in [Endian::Little, Endian::Big] {
+        for (mode, rdev) in [
+            (0o010_640, 0),
+            (0o020_660, 0xabc5_4321),
+            (0o060_600, 0x123f_ffff),
+            (0o140_700, 0),
+        ] {
+            for edit_kind in [9, 10] {
+                let mut edit = if edit_kind == 9 {
+                    record(9, 43, 2, 0, b"not file data", order)
+                } else {
+                    record(10, 43, 2, 1, &[], order)
+                };
+                put(&mut edit, 32, 8, order);
+                let records = [
+                    special_create_record(1, 8, b"special", mode, rdev, order),
+                    edit,
+                ];
+                let (mut objects, _, _) =
+                    recovery_graph_log(order, 9, &records, true, None, &[]);
+                let mut view = objects.zpl(&cx, &[]).unwrap();
+                assert!(view.replay_zil(&cx).is_err());
+                assert!(view.zil_replay_stats().is_none());
+                assert_eq!(
+                    names(&mut view, &cx, 2),
+                    [b"alias".to_vec(), b"file".to_vec()]
+                );
+                assert_eq!(view.read(&cx, 7, 0, 64).unwrap(), b"abcdefghijklmnop");
+            }
+        }
+    }
+}
+
+#[test]
+fn native_special_node_replay_retains_foreign_rdev_without_host_truncation() {
+    let cx = Cx::for_testing();
+    for order in [Endian::Little, Endian::Big] {
+        for mode in [0o020_660, 0o060_600] {
+            for rdev in [u64::from(u32::MAX) + 1, u64::MAX] {
+                let records = [special_create_record(1, 8, b"device", mode, rdev, order)];
+                let (mut objects, _, _) =
+                    recovery_graph_log(order, 9, &records, true, None, &[]);
+                let mut view = objects.zpl(&cx, &[]).unwrap();
+                view.replay_zil(&cx).unwrap();
+                assert_eq!(view.stat(&cx, 8).unwrap().0.rdev, rdev);
+                // Raw native inspection is lossless. The Linux FUSE projection
+                // rejects the entire directory before publishing truncated IDs.
+                let Err(FfsError::Io(error)) = crate::ZfsFs::new(&cx, view, 0, 0) else {
+                    panic!("native device number must not be truncated");
+                };
+                assert_eq!(error.raw_os_error(), Some(libc::EOVERFLOW));
+            }
+        }
+    }
+}
+
 #[test]
 fn native_hard_link_replay_keeps_symlink_identity_and_survives_original_unlink() {
     let cx = Cx::for_testing();

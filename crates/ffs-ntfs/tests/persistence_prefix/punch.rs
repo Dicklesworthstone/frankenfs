@@ -1,4 +1,4 @@
-//! Hole-punch, native reservation, and allocated zero-range recovery.
+//! Hole-punch, reservation, allocated zero-range, and logical range-shift recovery.
 
 use super::{
     Arc, ByteDevice, CLUSTER_BYTES, Cx, DEFAULT_FILETIME, FaultInjectingNtfsDevice, FfsError,
@@ -16,8 +16,9 @@ use ffs_ondisk::ntfs::index::NtfsFileName;
 use ffs_ondisk::ntfs::reparse::{NtfsReparseData, NtfsReparsePoint};
 use ffs_ondisk::ntfs::usn::{
     USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND,
-    USN_REASON_DATA_OVERWRITE, USN_REASON_NAMED_DATA_EXTEND, USN_REASON_NAMED_DATA_OVERWRITE,
-    UsnRecordV2, parse_usn_journal_slice,
+    USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION, USN_REASON_NAMED_DATA_EXTEND,
+    USN_REASON_NAMED_DATA_OVERWRITE, USN_REASON_NAMED_DATA_TRUNCATION, UsnRecordV2,
+    parse_usn_journal_slice,
 };
 use ffs_ondisk::ntfs::{ATTRIBUTE_LIST, DATA, NtfsValue, SPARSE, decode_mapping_pairs};
 use ffs_types::InodeNumber;
@@ -3022,4 +3023,432 @@ fn hole_punch_data_and_usn_recover_together_across_native_publication() {
             );
         }
     }
+}
+
+#[test]
+fn range_shift_retains_physical_data_on_a_full_volume_and_reclaims_only_removed_clusters() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let original: Vec<_> = (1_u8..=251).cycle().take(5 * CLUSTER_BYTES + 37).collect();
+    let (device, mut engine, file) = fixture(160, &original);
+    engine
+        .link_file(&cx, "/punch.bin", "/", "alias.bin")
+        .into_result()
+        .unwrap();
+    let physical = physical_clusters(&engine, file, &[]);
+    let free = 160 - used_clusters(&device) as usize;
+    engine
+        .create_file(&cx, "/", "fill.bin", &vec![0x69; free * CLUSTER_BYTES])
+        .into_result()
+        .unwrap();
+    assert_eq!(used_clusters(&device), 160);
+    let trace = engine.persistence_trace().len();
+    engine
+        .insert_range_at(&cx, file, &[], cb, 2 * cb, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    let mut inserted = original.clone();
+    drop(inserted.splice(CLUSTER_BYTES..CLUSTER_BYTES, vec![0; 2 * CLUSTER_BYTES]));
+    assert_stream(&engine, file, &[], &inserted, 6 * cb, inserted.len() as u64);
+    assert_name_copies(&device, &engine, file, 6 * cb, inserted.len() as u64);
+    assert_eq!(used_clusters(&device), 160);
+    let shifted: BTreeMap<_, _> = physical
+        .iter()
+        .map(|(&vcn, &lcn)| (if vcn >= 1 { vcn + 2 } else { vcn }, lcn))
+        .collect();
+    assert_eq!(physical_clusters(&engine, file, &[]), shifted);
+    assert!(
+        engine.persistence_trace()[trace..]
+            .iter()
+            .all(|event| event.stage != NtfsPersistenceStage::PayloadDataWrite)
+    );
+    engine
+        .collapse_range_at(&cx, file, &[], cb, 2 * cb, DEFAULT_FILETIME + 1)
+        .into_result()
+        .unwrap();
+    assert_stream(&engine, file, &[], &original, 6 * cb, original.len() as u64);
+    assert_eq!(physical_clusters(&engine, file, &[]), physical);
+    assert_eq!(used_clusters(&device), 160);
+
+    engine
+        .collapse_range_at(&cx, file, &[], 2 * cb, cb, DEFAULT_FILETIME + 2)
+        .into_result()
+        .unwrap();
+    let mut collapsed = original;
+    drop(collapsed.drain(2 * CLUSTER_BYTES..3 * CLUSTER_BYTES));
+    let retained: BTreeMap<_, _> = physical
+        .into_iter()
+        .filter(|(vcn, _)| *vcn != 2)
+        .map(|(vcn, lcn)| (if vcn > 2 { vcn - 1 } else { vcn }, lcn))
+        .collect();
+    assert_eq!(physical_clusters(&engine, file, &[]), retained);
+    assert_stream(
+        &engine,
+        file,
+        &[],
+        &collapsed,
+        5 * cb,
+        collapsed.len() as u64,
+    );
+    assert_name_copies(&device, &engine, file, 5 * cb, collapsed.len() as u64);
+    assert_eq!(used_clusters(&device), 159);
+    engine.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
+fn range_shift_large_sparse_ads_preserves_hidden_data_and_native_stream_identity() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let (device, mut engine, file, name) = large_sparse_stream_fixture();
+    let before = physical_clusters(&engine, file, &name);
+    let used = used_clusters(&device);
+    let length = 1_u64 << 32;
+    engine
+        .insert_range_at(&cx, file, &name, 0, length, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    let moved: BTreeMap<_, _> = before
+        .iter()
+        .map(|(&vcn, &lcn)| (vcn + length / cb, lcn))
+        .collect();
+    assert_eq!(physical_clusters(&engine, file, &name), moved);
+    let (volume, record) = view(&engine, file);
+    let stream = volume.data_stream(&cx, &record, &name).unwrap();
+    assert_eq!(
+        (stream.size, stream.initialized, stream.allocated),
+        ((1 << 30) + length, 5 + length, 3 * cb)
+    );
+    assert_eq!(volume.read(&cx, &stream, 0, 32).unwrap(), [0; 32]);
+    let mut expected = [0; 32];
+    expected[..5].fill(0xA6);
+    assert_eq!(volume.read(&cx, &stream, length, 32).unwrap(), expected);
+    assert_eq!(
+        standard_flags(&record) & 0x200,
+        0,
+        "ADS sparsity must not change unnamed DATA flags"
+    );
+    assert_eq!(used_clusters(&device), used);
+    assert_stream(&engine, file, &[], b"BASE", 4, 4);
+    engine
+        .collapse_range_at(&cx, file, &name, 0, length, DEFAULT_FILETIME + 1)
+        .into_result()
+        .unwrap();
+    assert_eq!(physical_clusters(&engine, file, &name), before);
+
+    // These physical clusters contain poisoned bytes after VDL. Moving them
+    // must preserve their invisibility without allocating or copying the hole.
+    engine
+        .insert_range_at(&cx, file, &name, cb, 2 * cb, DEFAULT_FILETIME + 2)
+        .into_result()
+        .unwrap();
+    let (volume, record) = view(&engine, file);
+    let stream = volume.data_stream(&cx, &record, &name).unwrap();
+    assert_eq!(stream.initialized, 5);
+    assert_eq!(
+        volume
+            .read(&cx, &stream, 3 * cb, 2 * CLUSTER_BYTES)
+            .unwrap(),
+        vec![0; 2 * CLUSTER_BYTES]
+    );
+    engine
+        .collapse_range_at(&cx, file, &name, 0, 2 * cb, DEFAULT_FILETIME + 3)
+        .into_result()
+        .unwrap();
+    let (volume, record) = view(&engine, file);
+    let stream = volume.data_stream(&cx, &record, &name).unwrap();
+    assert_eq!(
+        (stream.size, stream.initialized, stream.allocated),
+        (1 << 30, 0, 2 * cb)
+    );
+    assert_eq!(
+        volume.read(&cx, &stream, 0, 4 * CLUSTER_BYTES).unwrap(),
+        vec![0; 4 * CLUSTER_BYTES]
+    );
+    assert_eq!(used_clusters(&device), used - 1);
+    assert_stream(&engine, file, &[], b"BASE", 4, 4);
+    engine.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
+fn range_shift_promotes_resident_data_and_retains_preallocated_tail() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    for reserve in [false, true] {
+        let (device, mut engine, file) = fixture(160, b"seed");
+        if reserve {
+            engine
+                .allocate_range_at(&cx, file, &[], 0, 9 * cb, true, DEFAULT_FILETIME)
+                .into_result()
+                .unwrap();
+        }
+        let before = used_clusters(&device);
+        let old_physical = reserve.then(|| physical_clusters(&engine, file, &[]));
+        engine
+            .insert_range_at(&cx, file, &[], 0, cb, DEFAULT_FILETIME + 1)
+            .into_result()
+            .unwrap();
+        let allocated = if reserve { 9 * cb } else { cb };
+        let mut expected = vec![0; CLUSTER_BYTES];
+        expected.extend_from_slice(b"seed");
+        assert_stream(&engine, file, &[], &expected, allocated, cb + 4);
+        assert_eq!(used_clusters(&device), before + u32::from(!reserve));
+        if let Some(old) = old_physical {
+            let moved: BTreeMap<_, _> = old.into_iter().map(|(vcn, lcn)| (vcn + 1, lcn)).collect();
+            assert_eq!(physical_clusters(&engine, file, &[]), moved);
+            engine
+                .write_stream_range(&cx, file, &[], 2 * cb + 7, b"tail")
+                .into_result()
+                .unwrap();
+            expected.resize(2 * CLUSTER_BYTES + 11, 0);
+            expected[2 * CLUSTER_BYTES + 7..].copy_from_slice(b"tail");
+            assert_stream(
+                &engine,
+                file,
+                &[],
+                &expected,
+                allocated,
+                expected.len() as u64,
+            );
+            assert_eq!(physical_clusters(&engine, file, &[]), moved);
+        }
+        engine.check_clean_consistency(&cx).unwrap();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RangeShiftState {
+    bytes: Vec<u8>,
+    allocated: u64,
+    initialized: u64,
+    physical: BTreeMap<u64, u64>,
+    ads: Vec<u8>,
+    used: u32,
+}
+
+fn recover_range_shift_state(image: &[u8], file: NtfsReference) -> RangeShiftState {
+    let cx = Cx::for_testing();
+    let device = FaultInjectingNtfsDevice::new(image.to_vec());
+    let engine = NtfsTransactionEngine::from_device(
+        &cx,
+        Arc::clone(&device) as Arc<dyn ByteDevice>,
+        0,
+        image.len() as u64 - SECTOR_BYTES as u64,
+        write_options_recover(),
+    )
+    .unwrap();
+    engine.check_clean_consistency(&cx).unwrap();
+    let (volume, record) = view(&engine, file);
+    let stream = volume.data_stream(&cx, &record, &[]).unwrap();
+    let named = volume
+        .data_stream(&cx, &record, &"audit".encode_utf16().collect::<Vec<_>>())
+        .unwrap();
+    assert_eq!(record.hard_links, 2);
+    assert_name_copies(&device, &engine, file, stream.allocated, stream.size);
+    RangeShiftState {
+        bytes: volume
+            .read(&cx, &stream, 0, stream.size as usize + 1)
+            .unwrap(),
+        allocated: stream.allocated,
+        initialized: stream.initialized,
+        physical: physical_clusters(&engine, file, &[]),
+        ads: volume.read(&cx, &named, 0, 128).unwrap(),
+        used: used_clusters(&device),
+    }
+}
+
+#[test]
+fn range_shift_recovers_complete_mapping_length_and_allocation_at_every_publication_cut() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    for insert in [false, true] {
+        let original: Vec<_> = (1_u8..=253).cycle().take(4 * CLUSTER_BYTES + 11).collect();
+        let (device, mut engine, file) = fixture(160, &original);
+        engine
+            .link_file(&cx, "/punch.bin", "/", "alias.bin")
+            .into_result()
+            .unwrap();
+        engine
+            .create_stream(
+                &cx,
+                file,
+                &"audit".encode_utf16().collect::<Vec<_>>(),
+                b"sentinel ADS",
+            )
+            .into_result()
+            .unwrap();
+        let before = recover_range_shift_state(&device.snapshot_durable_only(), file);
+        type Cut = (NtfsPersistenceStage, bool, Vec<u8>, Vec<u8>, Vec<u8>);
+        let cuts: Arc<Mutex<Vec<Cut>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&cuts);
+        let backing = Arc::clone(&device);
+        let mut committed = false;
+        engine.set_stage_hook(Some(Box::new(move |event| {
+            committed |= event.stage == NtfsPersistenceStage::LogCommitBarrier;
+            captured.lock().unwrap().push((
+                event.stage,
+                committed,
+                backing.snapshot_durable_only(),
+                backing.snapshot_live(),
+                backing.snapshot_reordered_pending(true),
+            ));
+            Ok(())
+        })));
+        let outcome = if insert {
+            engine.insert_range_at(&cx, file, &[], cb, 2 * cb, DEFAULT_FILETIME)
+        } else {
+            engine.collapse_range_at(&cx, file, &[], cb, 2 * cb, DEFAULT_FILETIME)
+        };
+        outcome.into_result().unwrap();
+        engine.set_stage_hook(None);
+        let after = recover_range_shift_state(&device.snapshot_durable_only(), file);
+        let mut expected = original;
+        if insert {
+            drop(expected.splice(CLUSTER_BYTES..CLUSTER_BYTES, vec![0; 2 * CLUSTER_BYTES]));
+        } else {
+            drop(expected.drain(CLUSTER_BYTES..3 * CLUSTER_BYTES));
+        }
+        assert_eq!(after.bytes, expected);
+        assert_eq!(after.ads, before.ads);
+        assert_eq!(
+            after.used,
+            if insert { before.used } else { before.used - 2 }
+        );
+        let cuts = std::mem::take(&mut *cuts.lock().unwrap());
+        assert!(cuts.iter().any(|(_, committed, _, _, _)| !committed));
+        assert!(cuts.iter().any(|(_, committed, _, _, _)| *committed));
+        for (stage, committed, durable, live, reordered) in cuts {
+            let state = recover_range_shift_state(&durable, file);
+            assert_eq!(
+                &state,
+                if committed { &after } else { &before },
+                "{stage:?}"
+            );
+            for image in [live, reordered] {
+                let state = recover_range_shift_state(&image, file);
+                if committed {
+                    assert_eq!(state, after, "{stage:?}");
+                } else {
+                    assert!(
+                        state == before || state == after,
+                        "mixed native range-shift state at {stage:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn range_shift_refuses_invalid_targets_ranges_and_cancellation_before_writes() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let (device, mut engine, file) = fixture(160, &vec![0x79; 5 * CLUSTER_BYTES]);
+    let before = device.snapshot_durable_only();
+    let written = device.write_bytes_total();
+    let stale = NtfsReference {
+        record: file.record,
+        sequence: file.sequence.wrapping_add(1),
+    };
+    for insert in [false, true] {
+        for (target, name, offset, length, errno) in [
+            (file, &[][..], 0, 0, libc::EINVAL),
+            (file, &[][..], 1, cb, libc::EINVAL),
+            (file, &[][..], 0, cb - 1, libc::EINVAL),
+            (file, &[][..], 5 * cb, cb, libc::EINVAL),
+            (file, &[][..], u64::MAX, 1, libc::EFBIG),
+            (file, &[][..], i64::MAX as u64, cb, libc::EFBIG),
+            (stale, &[][..], 0, cb, libc::ESTALE),
+            (file, &[u16::from(b'x')][..], 0, cb, libc::ENOENT),
+            (file, &[u16::from(b':')][..], 0, cb, libc::EINVAL),
+        ] {
+            let outcome = if insert {
+                engine.insert_range_at(&cx, target, name, offset, length, DEFAULT_FILETIME)
+            } else {
+                engine.collapse_range_at(&cx, target, name, offset, length, DEFAULT_FILETIME)
+            };
+            let NtfsTxOutcome::NotCommitted(error) = outcome else {
+                panic!("range-shift admission must precede writes: {outcome:?}");
+            };
+            assert_eq!(error.to_errno(), errno);
+            assert_eq!(device.write_bytes_total(), written);
+            assert_eq!(device.snapshot_live(), before);
+            assert_eq!(device.snapshot_durable_only(), before);
+        }
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        let outcome = if insert {
+            engine.insert_range_at(&cancelled, file, &[], 0, cb, DEFAULT_FILETIME)
+        } else {
+            engine.collapse_range_at(&cancelled, file, &[], 0, cb, DEFAULT_FILETIME)
+        };
+        assert!(matches!(
+            outcome,
+            NtfsTxOutcome::NotCommitted(FfsError::Cancelled)
+        ));
+    }
+    for (offset, length) in [(0, 5 * cb), (4 * cb, cb), (4 * cb, 2 * cb)] {
+        let outcome = engine.collapse_range_at(&cx, file, &[], offset, length, DEFAULT_FILETIME);
+        let NtfsTxOutcome::NotCommitted(error) = outcome else {
+            panic!("collapse must retain a nonempty suffix: {outcome:?}");
+        };
+        assert_eq!(error.to_errno(), libc::EINVAL);
+    }
+    assert_eq!(device.write_bytes_total(), written);
+    assert_eq!(device.snapshot_live(), before);
+    assert_eq!(device.snapshot_durable_only(), before);
+}
+
+#[test]
+fn range_shift_records_native_size_changes_for_unnamed_and_named_data() {
+    let cx = Cx::for_testing();
+    let cb = CLUSTER_BYTES as u64;
+    let original = vec![0xA9; 3 * CLUSTER_BYTES];
+    let (device, mut engine, file) = journal_fixture(&original);
+    let name: Vec<_> = "audit".encode_utf16().collect();
+    engine
+        .create_stream(&cx, file, &name, &original)
+        .into_result()
+        .unwrap();
+    let mut records = journal_records(&engine.volume_view(&cx).unwrap());
+    for named in [false, true] {
+        let stream = if named { &name[..] } else { &[][..] };
+        let tick = DEFAULT_FILETIME + if named { 3 } else { 1 };
+        engine
+            .insert_range_at(&cx, file, stream, cb, cb, tick)
+            .into_result()
+            .unwrap();
+        let reason = if named {
+            USN_REASON_NAMED_DATA_OVERWRITE | USN_REASON_NAMED_DATA_EXTEND
+        } else {
+            USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_BASIC_INFO_CHANGE
+        };
+        records = assert_punch_record(&engine, file, &records, reason | USN_REASON_CLOSE, tick);
+        engine
+            .collapse_range_at(&cx, file, stream, cb, cb, tick + 1)
+            .into_result()
+            .unwrap();
+        let reason = if named {
+            USN_REASON_NAMED_DATA_OVERWRITE | USN_REASON_NAMED_DATA_TRUNCATION
+        } else {
+            USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_TRUNCATION
+        };
+        records = assert_punch_record(&engine, file, &records, reason | USN_REASON_CLOSE, tick + 1);
+        assert_stream(&engine, file, stream, &original, 3 * cb, 3 * cb);
+    }
+    let image = device.snapshot_durable_only();
+    let reopened = NtfsTransactionEngine::from_device(
+        &cx,
+        FaultInjectingNtfsDevice::new(image.clone()) as Arc<dyn ByteDevice>,
+        0,
+        image.len() as u64 - SECTOR_BYTES as u64,
+        write_options_clean(),
+    )
+    .unwrap();
+    assert_stream(&reopened, file, &[], &original, 3 * cb, 3 * cb);
+    assert_stream(&reopened, file, &name, &original, 3 * cb, 3 * cb);
+    assert_eq!(
+        journal_records(&reopened.volume_view(&cx).unwrap()),
+        records
+    );
+    reopened.check_clean_consistency(&cx).unwrap();
 }

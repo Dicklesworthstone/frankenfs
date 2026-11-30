@@ -2,6 +2,86 @@
 
 Created by CC agent 2026-04-22. Import when bead database clears.
 
+## Current execution — 2026-11-29, data integrity and native recovery
+
+Read the comprehensive format plan, canonical porting plan and current JSONL
+beads at `6190733`, then reconciled source against concurrent main `d1fdaa3`.
+Prioritize working I/O and recovery behavior; no broad acceptance bead closes
+from authored tests or source review.
+
+- [x] Fix the `bd-tqrnc` storage-set member/manifest lock inversion and retain
+  all member digest views through manifest publication and directory sync.
+- [x] Author two real-sidecar concurrency/cancellation regressions, including
+  bounded teardown of the old deadlock, dirty-generation refusal and healthy
+  refresh/reopen. Independent review found no production type/lock-order defect.
+- [x] Publish the reviewed storage-set serialization increment directly to
+  main as `652d32336c425b74339cd43f3ea37df4d0c5d691`.
+- [x] Extend strict native ZFS TX_CREATE recovery to FIFO/socket/character/block
+  objects with lossless rdev, exact operation/type validation and existing
+  host-overflow refusal. Preserve read-only overlay publication and all prior
+  parser/replay cases; two independent reviews found no blocking defect.
+- [x] Author six ZFS parser/replay regression groups across both byte orders,
+  both log algorithms and claimed/unclaimed chains, including namespace identity,
+  invalid-later-record refusal, special-node data rejection and host rdev bounds.
+- [x] Publish the ZFS special-node recovery increment directly to main as
+  `922d412208b98f9d1ab519d4b8b5dae7a1f2cb4a`.
+- [x] Verify recorded Btrfs checksums before mutation preserves source bytes,
+  including compressed disk data, regardless of the optional read policy.
+  Reuse the held allocator view and preserve native NODATASUM, complete overwrite
+  and unrelated-sector behavior. Wholly discarded collapse extents require no
+  source read; retained prefix and tail extents still undergo verification.
+- [x] Author four Btrfs regression groups: a 32-case raw/zlib mutation matrix,
+  NODATASUM/full-overwrite controls, unrelated-sector isolation, and corrupt
+  retained-versus-discarded collapse extents. Include refusal-state/backing-byte
+  identity and clean cold-reopen checks. Independent final-blob review completed.
+- [ ] Execute `cargo test -p ffs-core --lib btrfs_retained_data -- --nocapture
+  --test-threads=1` and the owning Btrfs suites when execution is available.
+  No Rust test/compiler/formatting result is claimed for these authored changes.
+  Missing checksum records still follow the existing skip-missing behavior;
+  complete checksum-coverage admission remains a separate functional gap.
+- [ ] Execute `cargo test -p ffs-zfs native_special_node`,
+  `cargo test -p ffs-zfs plain_create` and the complete ZIL/relevant owning suites.
+  These are authored regressions only; no native OpenZFS or mounted pass is claimed.
+- [ ] Execute `cargo test -p ffs-repair --lib storage_set_`, pinned formatting,
+  workspace check and strict Clippy. Baseline formatting had pre-existing ZFS
+  differences; baseline checking was SIGKILLed in `ffs-ondisk`. A single-job,
+  single-thread, no-debug retry failed ENOSPC compiling `cc`; the final temporary
+  target retry has no observed outcome because the executor became unavailable.
+  All source changes after disconnection use pinned GitHub blobs and expected-head
+  publication. No post-change Rust test, compiler, rustfmt or UBS pass is claimed.
+- [ ] Retain the complete native-token/whole-storage-set and mounted/restart
+  acceptance in `bd-tqrnc`; this lock-order increment does not establish it.
+
+## Current execution — 2026-11-29, native storage and directory lifetime gaps
+
+Continued from `ed188d21c8cc81db5d878e5b7cac9c7849bb2171` after reading the
+comprehensive plan and current bead records. Prioritize concrete ZFS storage and
+NTFS lifetime gaps; broad `bd-jdned` / `bd-3nf06` acceptance remains open.
+
+- [x] Fix the CI-confirmed Btrfs sparse-hole insertion return type and exact
+  strict-Clippy blockers; publish directly to main as `52a4e9d` through GitHub.
+- [x] Extend native NTFS retained ownership to pinned empty directories, preserve
+  original-parent identity, reject namespace resurrection and cascade final
+  reference cleanup through removed ancestors.
+- [x] Add six directory lifetime/recovery regression groups, including both
+  NTFS versions, malformed later candidates, native barriers and sync failures.
+- [x] Recover the complete NTFS increment after the execution environment went
+  unavailable; verify uploaded blobs and preserve all existing tests. Publish
+  directly to main as `cb236934dd75de563e5e861a09ef7ce1dc4f1578` through GitHub.
+- [x] Implement native SA-to-directory xattr fallback through 64 KiB, bidirectional
+  migration, protected private retirement and inherited project quota accounting.
+- [x] Add eight SA fallback regression groups and twelve publication cuts; cover
+  immediate private-parent project differences and zero/disabled inheritance.
+- [x] Independently review native limits, ownership/flags, project accounting and
+  recovered file integrity against the pinned GitHub base.
+- [ ] Execute the native NTFS/ZFS regressions and finish workspace qualification.
+  Restored pinned nightly and locked dependencies; both workspace check and
+  strict Clippy were killed by SIGKILL inside unchanged `asupersync 0.7.0` under
+  single-job/thread limits. No owning NTFS or ZFS test binary ran locally. The
+  execution environment subsequently became unavailable; post-recovery runtime,
+  formatting and UBS execution remain pending. Direct commits record the gate
+  exception and do not close mounted/native interchange acceptance.
+
 ## Current execution — 2026-11-28, native ZFS replication and legacy xattrs
 
 Started at `795985819931349107c99134f6736b6670a54a6a`. Read the comprehensive

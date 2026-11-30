@@ -1829,6 +1829,38 @@ impl FrankenFuse {
         Ok(InodeNumber(donor_meta.ino()))
     }
 
+    fn resolve_snapshot_source(
+        &self,
+        caller_pid: u32,
+        source_fd: i32,
+    ) -> ffs_error::Result<(InodeNumber, std::fs::File)> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // Pin identity without opening the directory for reading or issuing
+        // an OPENDIR back into this FUSE mount. Snapshot authority comes from
+        // ownership of the source root, not read access to its contents.
+        #[cfg(target_os = "linux")]
+        options.custom_flags(libc::O_PATH | libc::O_CLOEXEC);
+        let source_file = options
+            .open(format!("/proc/{caller_pid}/fd/{source_fd}"))
+            .map_err(|_| FfsError::Io(std::io::Error::from_raw_os_error(libc::EBADF)))?;
+        let source_meta = source_file
+            .metadata()
+            .map_err(|_| FfsError::Io(std::io::Error::from_raw_os_error(libc::EBADF)))?;
+        if !source_meta.is_dir() {
+            return Err(FfsError::NotDirectory);
+        }
+        if let Some(mountpoint) = self.inner.mountpoint.as_ref() {
+            let mount_meta = std::fs::metadata(mountpoint).map_err(FfsError::Io)?;
+            if source_meta.dev() != mount_meta.dev() {
+                return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EXDEV)));
+            }
+        }
+        // Keep the opened descriptor alive throughout the request. A caller
+        // closing or reusing its fd cannot change the inode already resolved.
+        Ok((InodeNumber(source_meta.ino()), source_file))
+    }
+
     fn checked_space_info_response(data: Vec<u8>, slots: u64, encoded_size: u32) -> IoctlResult {
         if data.len() < BTRFS_SPACE_ARGS_HEADER_SIZE as usize
             || data.len() > usize::try_from(encoded_size).unwrap_or(0)
@@ -3089,15 +3121,64 @@ impl FrankenFuse {
                 }
             }
             BTRFS_IOC_SNAP_CREATE_V2 => {
-                // Input: 4096-byte vol_args_v2 with fd, transid, flags, name
+                // Input: 4096-byte vol_args_v2 with caller fd, flags and name.
                 if in_data.len() < BTRFS_VOL_ARGS_SIZE as usize {
                     return IoctlResult::Error(libc::EINVAL);
                 }
+                if self.inner.read_only {
+                    return IoctlResult::Error(libc::EROFS);
+                }
+                let raw_fd =
+                    i64::from_ne_bytes(in_data[..8].try_into().expect("checked ioctl size"));
+                let Ok(source_fd) = i32::try_from(raw_fd) else {
+                    return IoctlResult::Error(libc::EBADF);
+                };
+                if source_fd < 0 {
+                    return IoctlResult::Error(libc::EBADF);
+                }
                 let cx = self.cx_for_request();
-                match self.with_request_scope(&cx, RequestOp::IoctlRead, |cx, scope| {
-                    self.inner.ops.btrfs_snap_create(cx, scope, in_data)
+                if let Some(errno) = self.backpressure_errno(&cx, RequestOp::IoctlWrite) {
+                    return IoctlResult::Error(errno);
+                }
+                let (source, _source_file) =
+                    match self.resolve_snapshot_source(process_id, source_fd) {
+                        Ok(source) => source,
+                        Err(error) => return IoctlResult::Error(error.to_errno()),
+                    };
+                let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(ino), source]);
+                match self.with_request_scope(&cx, RequestOp::IoctlWrite, |cx, scope| {
+                    self.authorize_subvol_create(
+                        cx,
+                        scope,
+                        InodeNumber(ino),
+                        (process_id, user_id, group_id),
+                    )?;
+                    self.inner.ops.btrfs_snap_create(
+                        cx,
+                        scope,
+                        InodeNumber(ino),
+                        source,
+                        user_id,
+                        in_data,
+                    )?;
+                    self.inner.ops.commit_request_scope(cx, scope)?;
+                    Ok(())
                 }) {
-                    Ok(()) => IoctlResult::Data(Vec::new()),
+                    Ok(()) => {
+                        let name = in_data[56..BTRFS_VOL_ARGS_SIZE as usize]
+                            .split(|byte| *byte == 0)
+                            .next()
+                            .expect("ioctl name field");
+                        #[cfg(unix)]
+                        let name = OsStr::from_bytes(name);
+                        #[cfg(not(unix))]
+                        let owned_name = OsString::from(String::from_utf8_lossy(name).into_owned());
+                        #[cfg(not(unix))]
+                        let name = owned_name.as_os_str();
+                        self.notify_entry_invalidation(ino, name);
+                        self.notify_parent_invalidation(ino);
+                        IoctlResult::Data(Vec::new())
+                    }
                     Err(error) => IoctlResult::Error(error.to_errno()),
                 }
             }

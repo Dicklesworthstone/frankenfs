@@ -1,4 +1,4 @@
-//! Logged hole punching, preallocation, and allocated zero ranges.
+//! Logged hole punching, preallocation, zero ranges, and logical range shifts.
 //! Preallocation retains existing physical extents and initializes only new storage.
 //! LZNT1 streams retire whole compression units and COW at most two edge units.
 
@@ -6,8 +6,8 @@ use super::{
     EditableDataStream, EditableStreamStorage, FILE_ATTR_COMPRESSED, FILE_ATTR_ENCRYPTED,
     FILE_ATTR_REPARSE_POINT, FILE_ATTR_SPARSE_FILE, MAX_FILE_EDIT_BYTES, MIN_USER_MFT_SLOT,
     NtfsTransactionEngine, NtfsTxOutcome, PreparedTxPlan, TxWorkspace, checkpoint, compression,
-    corrupt, read_editable_stream_prefix, splice_vcn_interval, stage_runs_writes, unsupported,
-    validate_ntfs_stream_name_utf16,
+    corrupt, normalize_ntfs_runs, read_editable_stream_prefix, splice_vcn_interval,
+    stage_runs_writes, stream_data_change_reason, unsupported, validate_ntfs_stream_name_utf16,
 };
 use asupersync::Cx;
 use ffs_error::{FfsError, Result};
@@ -40,7 +40,262 @@ impl AllocationOperation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeShift {
+    Insert,
+    Collapse,
+}
+
+impl RangeShift {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert_range_at",
+            Self::Collapse => "collapse_range_at",
+        }
+    }
+}
+
 impl NtfsTransactionEngine {
+    /// Insert a cluster-aligned sparse interval, shifting existing DATA upward.
+    ///
+    /// The insertion point must precede EOF. Existing physical clusters,
+    /// including reservations beyond EOF, retain their identity. Only resident
+    /// promotion needs payload writes; the inserted hole consumes no clusters.
+    /// EOF, ValidDataLength, mapping pairs, hard-link indexes and the native USN
+    /// journal are published together. Named streams use exact UTF-16 identity.
+    /// Compressed, encrypted and provider-backed DATA remain unsupported.
+    pub fn insert_range_at(
+        &mut self,
+        cx: &Cx,
+        target: NtfsReference,
+        stream_utf16: &[u16],
+        offset: u64,
+        length: u64,
+        now_ticks: u64,
+    ) -> NtfsTxOutcome<()> {
+        self.shift_range_at(
+            cx,
+            target,
+            stream_utf16,
+            offset,
+            length,
+            now_ticks,
+            RangeShift::Insert,
+        )
+    }
+
+    /// Remove a cluster-aligned DATA interval and shift its suffix downward.
+    ///
+    /// The removed interval must end before EOF. Retained physical data is not
+    /// rewritten; removed clusters are reclaimed by the same logged native
+    /// transaction that changes mappings, length, indexes and the USN journal.
+    /// Uninitialized tails remain hidden after their ValidDataLength is shifted.
+    pub fn collapse_range_at(
+        &mut self,
+        cx: &Cx,
+        target: NtfsReference,
+        stream_utf16: &[u16],
+        offset: u64,
+        length: u64,
+        now_ticks: u64,
+    ) -> NtfsTxOutcome<()> {
+        self.shift_range_at(
+            cx,
+            target,
+            stream_utf16,
+            offset,
+            length,
+            now_ticks,
+            RangeShift::Collapse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shift_range_at(
+        &mut self,
+        cx: &Cx,
+        target: NtfsReference,
+        stream_utf16: &[u16],
+        offset: u64,
+        length: u64,
+        now_ticks: u64,
+        operation: RangeShift,
+    ) -> NtfsTxOutcome<()> {
+        let plan = (|| {
+            checkpoint(cx)?;
+            self.require_clean_writer()?;
+            validate_ntfs_stream_name_utf16(stream_utf16)?;
+            let end = offset
+                .checked_add(length)
+                .filter(|&end| i64::try_from(end).is_ok())
+                .ok_or_else(|| {
+                    invalid_range(libc::EFBIG, "NTFS range shift exceeds the signed limit")
+                })?;
+            let cb = u64::from(self.geometry.cluster_bytes());
+            if length == 0 || !offset.is_multiple_of(cb) || !length.is_multiple_of(cb) {
+                return Err(invalid_range(
+                    libc::EINVAL,
+                    "NTFS range shifts require nonempty cluster-aligned ranges",
+                ));
+            }
+            let mut digest = blake3::Hasher::new();
+            digest.update(b"ntfs.");
+            digest.update(operation.name().as_bytes());
+            digest.update(&target.record.to_le_bytes());
+            digest.update(&target.sequence.to_le_bytes());
+            digest.update(&(stream_utf16.len() as u64).to_le_bytes());
+            for unit in stream_utf16 {
+                digest.update(&unit.to_le_bytes());
+            }
+            digest.update(&offset.to_le_bytes());
+            digest.update(&length.to_le_bytes());
+            digest.update(&now_ticks.to_le_bytes());
+            let mut ws = TxWorkspace::load(self, cx)?;
+            let catalog = ws.load_catalog(self, cx, target)?.clone();
+            if catalog.is_directory {
+                return Err(FfsError::IsDirectory);
+            }
+            if target.record < MIN_USER_MFT_SLOT {
+                return Err(FfsError::PermissionDenied);
+            }
+            if stream_utf16.is_empty()
+                && (catalog.reparse_point.is_some()
+                    || catalog.std_flags()
+                        & (FILE_ATTR_COMPRESSED | FILE_ATTR_ENCRYPTED | FILE_ATTR_REPARSE_POINT)
+                        != 0)
+            {
+                return Err(unsupported(
+                    "NTFS range shifts require uncompressed, unencrypted, non-provider DATA",
+                ));
+            }
+            let stream_index = catalog
+                .data_streams
+                .iter()
+                .position(|stream| stream.name == stream_utf16)
+                .ok_or_else(|| FfsError::NotFound("NTFS exact DATA stream not found".into()))?;
+            let stream = &catalog.data_streams[stream_index];
+            let old_size = stream.logical_size();
+            if offset >= old_size || operation == RangeShift::Collapse && end >= old_size {
+                return Err(invalid_range(
+                    libc::EINVAL,
+                    "NTFS insertion point or collapsed range must precede EOF",
+                ));
+            }
+            let new_size = match operation {
+                RangeShift::Insert => old_size.checked_add(length),
+                RangeShift::Collapse => old_size.checked_sub(length),
+            }
+            .filter(|&size| i64::try_from(size).is_ok())
+            .ok_or_else(|| {
+                invalid_range(libc::EFBIG, "NTFS shifted EOF exceeds the signed limit")
+            })?;
+            let promoted;
+            let source = match &stream.storage {
+                EditableStreamStorage::Resident(_) if operation == RangeShift::Insert => {
+                    promoted = reserve_allocated_range(
+                        self,
+                        cx,
+                        &mut ws,
+                        stream,
+                        &(0..old_size),
+                        old_size,
+                    )?
+                    .ok_or_else(|| corrupt(0, "NTFS resident promotion produced no mapping"))?;
+                    &promoted
+                }
+                storage => storage,
+            };
+            let storage = match source {
+                EditableStreamStorage::Resident(bytes) => {
+                    let mut bytes = bytes.clone();
+                    drop(bytes.drain(offset as usize..end as usize));
+                    EditableStreamStorage::Resident(bytes)
+                }
+                EditableStreamStorage::NonResident {
+                    runs,
+                    sparse,
+                    compressed,
+                    encrypted,
+                    compression_unit,
+                    initialized_bytes,
+                    ..
+                } => {
+                    if *compressed
+                        || *encrypted
+                        || *compression_unit != 0 && !(*sparse && *compression_unit == 4)
+                    {
+                        return Err(unsupported(
+                            "NTFS range shift requires an ordinary DATA mapping",
+                        ));
+                    }
+                    let (shifted, retired) =
+                        shift_run_mapping(cx, runs, offset / cb, length / cb, operation)?;
+                    if shifted.last().is_some_and(|run| {
+                        run.vcn
+                            .checked_add(run.clusters)
+                            .is_none_or(|end| end > i64::MAX as u64 / cb)
+                    }) {
+                        return Err(invalid_range(
+                            libc::EFBIG,
+                            "NTFS shifted allocation exceeds the signed limit",
+                        ));
+                    }
+                    ws.free_clusters_deferred(&retired);
+                    let initialized =
+                        match operation {
+                            RangeShift::Insert if *initialized_bytes >= offset => {
+                                initialized_bytes.checked_add(length)
+                            }
+                            RangeShift::Insert => Some(*initialized_bytes),
+                            RangeShift::Collapse => Some(initialized_bytes.saturating_sub(
+                                length.min(initialized_bytes.saturating_sub(offset)),
+                            )),
+                        }
+                        .filter(|&initialized| initialized <= new_size)
+                        .ok_or_else(|| corrupt(0, "NTFS shifted ValidDataLength exceeds EOF"))?;
+                    EditableStreamStorage::NonResident {
+                        runs: shifted,
+                        sparse: *sparse || operation == RangeShift::Insert,
+                        compressed: false,
+                        encrypted: false,
+                        compression_unit: *compression_unit,
+                        data_bytes: new_size,
+                        initialized_bytes: initialized,
+                    }
+                }
+            };
+            let sparse = matches!(
+                &storage,
+                EditableStreamStorage::NonResident { sparse: true, .. }
+            );
+            let mut reason =
+                stream_data_change_reason(!stream_utf16.is_empty(), old_size, new_size, true);
+            let snapshot = {
+                let catalog = ws.catalog_mut(self, cx, target)?;
+                catalog.data_streams[stream_index].storage = storage;
+                if stream_utf16.is_empty()
+                    && sparse
+                    && catalog.std_flags() & FILE_ATTR_SPARSE_FILE == 0
+                {
+                    catalog.set_std_flags(catalog.std_flags() | FILE_ATTR_SPARSE_FILE);
+                    reason |= USN_REASON_BASIC_INFO_CHANGE;
+                }
+                catalog.set_std_times(None, Some(now_ticks), Some(now_ticks), None);
+                catalog.clone()
+            };
+            ws.push_usn_event_for_catalog(&snapshot, reason, now_ticks);
+            ws.sync_target_into_parent_dirs(self, cx, target)?;
+            ws.finalize(
+                self,
+                cx,
+                operation.name(),
+                *digest.finalize().as_bytes(),
+                (),
+            )
+        })();
+        self.execute_range_plan(cx, plan)
+    }
+
     /// Allocate native storage for a byte range without changing existing data.
     ///
     /// Only sparse holes and an unallocated tail acquire new zeroed clusters;
@@ -498,6 +753,232 @@ impl NtfsTransactionEngine {
         ws.push_usn_event_for_catalog(&usn_snapshot, reason, now_ticks);
         ws.sync_target_into_parent_dirs(self, cx, target)?;
         ws.finalize(self, cx, "punch_hole_at", digest, ())
+    }
+}
+
+/// Split at logical boundaries and retain every surviving physical cluster.
+/// Work and memory scale with the runlist, including for terabyte-sized holes.
+fn shift_run_mapping(
+    cx: &Cx,
+    runs: &[NtfsRun],
+    start: u64,
+    count: u64,
+    operation: RangeShift,
+) -> Result<super::SplicedRunPlan> {
+    let cut_end = if operation == RangeShift::Collapse {
+        start
+            .checked_add(count)
+            .ok_or_else(|| invalid_range(libc::EFBIG, "NTFS range shift overflow"))?
+    } else {
+        start
+    };
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    let mut retired = Vec::new();
+    let mut expected_vcn = 0;
+    for run in runs {
+        checkpoint(cx)?;
+        if run.vcn != expected_vcn || run.clusters == 0 {
+            return Err(corrupt(
+                0,
+                "NTFS range shift requires a contiguous VCN mapping",
+            ));
+        }
+        let end = run
+            .vcn
+            .checked_add(run.clusters)
+            .ok_or_else(|| corrupt(0, "NTFS DATA run overflows its VCN domain"))?;
+        // A shifted run's start can fit even when its end does not. Validate
+        // the complete coverage before normalization adds adjacent run lengths.
+        if operation == RangeShift::Insert && end.checked_add(count).is_none() {
+            return Err(invalid_range(
+                libc::EFBIG,
+                "NTFS shifted VCN coverage overflows",
+            ));
+        }
+        expected_vcn = end;
+        if run.vcn < start {
+            prefix.push(NtfsRun {
+                vcn: run.vcn,
+                clusters: end.min(start) - run.vcn,
+                lcn: run.lcn,
+            });
+        }
+        let removed_start = run.vcn.max(start);
+        let removed_end = end.min(cut_end);
+        if removed_start < removed_end
+            && let Some(lcn) = run.lcn
+        {
+            retired.push((lcn + removed_start - run.vcn, removed_end - removed_start));
+        }
+        if end > cut_end {
+            let tail = run.vcn.max(cut_end);
+            let shifted = match operation {
+                RangeShift::Insert => tail.checked_add(count),
+                RangeShift::Collapse => tail.checked_sub(count),
+            }
+            .ok_or_else(|| invalid_range(libc::EFBIG, "NTFS shifted VCN overflows"))?;
+            suffix.push(NtfsRun {
+                vcn: shifted,
+                clusters: end - tail,
+                lcn: run.lcn.map(|lcn| lcn + tail - run.vcn),
+            });
+        }
+    }
+    if cut_end > expected_vcn || start >= expected_vcn {
+        return Err(corrupt(0, "NTFS shift range exceeds its DATA mapping"));
+    }
+    if operation == RangeShift::Insert {
+        prefix.push(NtfsRun {
+            vcn: start,
+            clusters: count,
+            lcn: None,
+        });
+    }
+    prefix.extend(suffix);
+    Ok((normalize_ntfs_runs(prefix), retired))
+}
+
+#[cfg(test)]
+mod range_shift_tests {
+    use super::{Cx, NtfsRun, RangeShift, normalize_ntfs_runs, shift_run_mapping};
+
+    fn run(vcn: u64, clusters: u64, lcn: Option<u64>) -> NtfsRun {
+        NtfsRun { vcn, clusters, lcn }
+    }
+
+    fn expanded_mapping(runs: &[NtfsRun]) -> Vec<Option<u64>> {
+        let mut slots = Vec::new();
+        for run in runs {
+            assert_eq!(run.vcn, slots.len() as u64);
+            assert_ne!(run.clusters, 0);
+            slots.extend((0..run.clusters).map(|offset| run.lcn.map(|lcn| lcn + offset)));
+        }
+        slots
+    }
+
+    #[test]
+    fn range_shift_mapping_rejects_inserted_coverage_overflow_before_normalization() {
+        let cx = Cx::for_testing();
+        for runs in [
+            vec![run(0, u64::MAX, None)],
+            vec![run(0, u64::MAX - 1, None), run(u64::MAX - 1, 1, None)],
+            vec![run(0, 1, Some(100)), run(1, u64::MAX - 1, None)],
+        ] {
+            let error = shift_run_mapping(&cx, &runs, 0, 1, RangeShift::Insert).unwrap_err();
+            assert_eq!(error.to_errno(), libc::EFBIG);
+        }
+        // The exact representable boundary remains valid without allocating
+        // memory proportional to a sparse hole's logical size.
+        let (mapped, retired) =
+            shift_run_mapping(&cx, &[run(0, u64::MAX - 1, None)], 0, 1, RangeShift::Insert)
+                .unwrap();
+        assert_eq!(mapped, vec![run(0, u64::MAX, None)]);
+        assert_eq!(retired, Vec::<(u64, u64)>::new());
+    }
+
+    #[test]
+    fn range_shift_mapping_rejects_invalid_coverage_and_ranges() {
+        let cx = Cx::for_testing();
+        for (runs, start, count, operation) in [
+            (vec![], 0, 1, RangeShift::Insert),
+            (vec![], 0, 1, RangeShift::Collapse),
+            (vec![run(0, 0, None)], 0, 1, RangeShift::Insert),
+            (vec![run(1, 2, None)], 0, 1, RangeShift::Insert),
+            (
+                vec![run(0, 1, Some(100)), run(2, 2, None)],
+                0,
+                1,
+                RangeShift::Collapse,
+            ),
+            (
+                vec![run(0, 3, Some(100)), run(2, 1, None)],
+                0,
+                1,
+                RangeShift::Collapse,
+            ),
+            (vec![run(0, 3, None)], 3, 1, RangeShift::Insert),
+            (vec![run(0, 3, None)], 2, 2, RangeShift::Collapse),
+            (vec![run(0, 1, None)], u64::MAX, 2, RangeShift::Collapse),
+            (
+                vec![run(0, u64::MAX, None), run(u64::MAX, 1, None)],
+                0,
+                1,
+                RangeShift::Collapse,
+            ),
+        ] {
+            assert!(
+                shift_run_mapping(&cx, &runs, start, count, operation).is_err(),
+                "invalid mapping/range: {runs:?}, start={start}, count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_shift_mapping_matches_expanded_slots_and_conserves_physical_clusters() {
+        let cx = Cx::for_testing();
+        // Every hole pattern in eight clusters, with contiguous and fragmented
+        // physical allocations, in both split and normalized representations.
+        for holes in 0_u16..256 {
+            let slots: Vec<_> = (0_u64..8)
+                .map(|slot| (holes & (1 << slot) == 0).then_some(100 + slot + (slot / 3) * 7))
+                .collect();
+            let split: Vec<_> = slots
+                .iter()
+                .enumerate()
+                .map(|(slot, &lcn)| run(slot as u64, 1, lcn))
+                .collect();
+            for runs in [split.clone(), normalize_ntfs_runs(split)] {
+                assert_eq!(expanded_mapping(&runs), slots);
+                for start in 0..slots.len() {
+                    for operation in [RangeShift::Insert, RangeShift::Collapse] {
+                        let max_count = if operation == RangeShift::Insert {
+                            slots.len()
+                        } else {
+                            slots.len() - start
+                        };
+                        for count in 1..=max_count {
+                            let (mapped, retired) = shift_run_mapping(
+                                &cx,
+                                &runs,
+                                start as u64,
+                                count as u64,
+                                operation,
+                            )
+                            .unwrap();
+                            // The oracle edits individual logical slots rather
+                            // than splitting or merging any runlist.
+                            let mut expected = slots.clone();
+                            let removed: Vec<u64> = match operation {
+                                RangeShift::Insert => {
+                                    expected.splice(start..start, std::iter::repeat_n(None, count));
+                                    Vec::new()
+                                }
+                                RangeShift::Collapse => {
+                                    expected.drain(start..start + count).flatten().collect()
+                                }
+                            };
+                            assert_eq!(expanded_mapping(&mapped), expected);
+                            let retired_slots: Vec<_> = retired
+                                .iter()
+                                .flat_map(|&(lcn, clusters)| lcn..lcn + clusters)
+                                .collect();
+                            assert_eq!(retired_slots, removed);
+                            let mut before: Vec<_> = slots.iter().flatten().copied().collect();
+                            let mut after: Vec<_> = expected
+                                .iter()
+                                .flatten()
+                                .copied()
+                                .chain(retired_slots)
+                                .collect();
+                            before.sort_unstable();
+                            after.sort_unstable();
+                            assert_eq!(before, after);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

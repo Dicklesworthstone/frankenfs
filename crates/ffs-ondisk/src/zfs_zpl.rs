@@ -1071,12 +1071,8 @@ impl SaRegistry {
         max_bonus_no_spill: usize,
         max_bonus_with_spill: usize,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>), ParseError> {
-        if !matches!(metadata.kind, Kind::Regular | Kind::Directory)
-            || metadata.inline_symlink.is_some()
-        {
-            return Err(invalid(
-                "native ACL creation requires a regular file or directory",
-            ));
+        if metadata.kind == Kind::Symlink || metadata.inline_symlink.is_some() {
+            return Err(invalid("native ACL creation does not admit symbolic links"));
         }
         let (order, _) = self.parse_buffer_header(template_bonus)?;
         let mut metadata = metadata.clone();
@@ -1095,7 +1091,9 @@ impl SaRegistry {
             order.encode(acl.aces().len() as u64).to_vec(),
         );
         map.insert(b"ZPL_DACL_ACES".to_vec(), acl.encode_v1(order));
-        let native_order: [&[u8]; 15] = [
+        // zfs_mknode stores device IDs after LINKS/PROJID, before the ACL.
+        // apply_metadata_to_map adds RDEV only for character/block devices.
+        let native_order: [&[u8]; 16] = [
             b"ZPL_MODE",
             b"ZPL_SIZE",
             b"ZPL_GEN",
@@ -1109,6 +1107,7 @@ impl SaRegistry {
             b"ZPL_CRTIME",
             b"ZPL_LINKS",
             b"ZPL_PROJID",
+            b"ZPL_RDEV",
             b"ZPL_DACL_COUNT",
             b"ZPL_DACL_ACES",
         ];

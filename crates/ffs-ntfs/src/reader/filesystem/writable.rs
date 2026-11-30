@@ -270,6 +270,9 @@ impl NtfsFs {
         if self.describe(cx, ino)?.kind != FileType::Directory {
             return Err(FfsError::NotDirectory);
         }
+        if self.is_retained_file(ino)? {
+            return Err(FfsError::NotFound("removed NTFS directory".into()));
+        }
         Ok(reference(&self.record(cx, ino)?))
     }
 
@@ -661,14 +664,30 @@ impl NtfsFs {
         // These are the Linux fallocate ABI flags, independent of host libc.
         const KEEP_SIZE: i32 = 0x01;
         const PUNCH_HOLE: i32 = 0x02;
+        const COLLAPSE_RANGE: i32 = 0x08;
         const ZERO_RANGE: i32 = 0x10;
+        const INSERT_RANGE: i32 = 0x20;
         self.ensure_writable()?;
         if length == 0 || mode & PUNCH_HOLE != 0 && mode & KEEP_SIZE == 0 {
             return Err(invalid_argument());
         }
-        if ![KEEP_SIZE | PUNCH_HOLE, ZERO_RANGE, ZERO_RANGE | KEEP_SIZE].contains(&mode) {
+        if mode & (COLLAPSE_RANGE | INSERT_RANGE) != 0
+            && mode != COLLAPSE_RANGE
+            && mode != INSERT_RANGE
+        {
+            return Err(invalid_argument());
+        }
+        if ![
+            KEEP_SIZE | PUNCH_HOLE,
+            ZERO_RANGE,
+            ZERO_RANGE | KEEP_SIZE,
+            COLLAPSE_RANGE,
+            INSERT_RANGE,
+        ]
+        .contains(&mode)
+        {
             return Err(unsupported(
-                "NTFS fallocate supports PUNCH_HOLE with KEEP_SIZE and ZERO_RANGE with optional KEEP_SIZE",
+                "NTFS fallocate supports PUNCH_HOLE with KEEP_SIZE, ZERO_RANGE with optional KEEP_SIZE, COLLAPSE_RANGE and INSERT_RANGE",
             ));
         }
         if offset
@@ -680,7 +699,11 @@ impl NtfsFs {
         let (target, stream) = self.data_target(cx, ino)?;
         let now = system_time_to_filetime(SystemTime::now())?;
         self.transact(cx, |engine| {
-            if mode & ZERO_RANGE != 0 {
+            if mode == INSERT_RANGE {
+                engine.insert_range_at(cx, target, &stream, offset, length, now)
+            } else if mode == COLLAPSE_RANGE {
+                engine.collapse_range_at(cx, target, &stream, offset, length, now)
+            } else if mode & ZERO_RANGE != 0 {
                 engine.zero_range_at(
                     cx,
                     target,
@@ -1051,6 +1074,8 @@ impl NtfsFs {
         // The retained native name and its identity-bound ownership stream
         // publish in one transaction. Only this mount's exact names are hidden;
         // a new writable mount validates ownership before reaping survivors.
+        let directory_parent =
+            (self.describe(cx, ino)?.kind == FileType::Directory).then_some(parent);
         for _ in 0..16 {
             let sequence = RETAINED_SEQUENCE
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -1058,7 +1083,7 @@ impl NtfsFs {
             let retained: Vec<u16> = format!(".ffs-unlinked-{:016x}-{sequence:016x}", ino.0)
                 .encode_utf16()
                 .collect();
-            self.check_retained_file(ino, &retained)?;
+            self.check_retained_file(ino, &retained, directory_parent)?;
             let outcome = self.transact(cx, |engine| {
                 engine.retain_unlinked_at(
                     cx,
@@ -1071,12 +1096,16 @@ impl NtfsFs {
             });
             match outcome {
                 Ok(_) => {
-                    if let Err(error) = self.register_retained_file(ino, retained) {
-                        self.health.fail();
-                        return Err(error);
-                    }
-                    *self.cache()? = Cache::default();
-                    return Ok(());
+                    return cx.masked(|| {
+                        if let Err(error) =
+                            self.register_retained_file(ino, retained, directory_parent)
+                        {
+                            self.health.fail();
+                            return Err(error);
+                        }
+                        *self.cache()? = Cache::default();
+                        Ok(())
+                    });
                 }
                 Err(FfsError::Exists) => {}
                 Err(error) => return Err(error),
@@ -1091,11 +1120,16 @@ impl NtfsFs {
         let parent = self.directory_reference(cx, parent)?;
         let target = self.writer()?.lookup_reference(cx, parent, &name)?;
         let ino = self.inode(target)?;
-        if self.describe(cx, ino)?.kind != FileType::Directory {
+        let attr = self.describe(cx, ino)?;
+        if attr.kind != FileType::Directory {
             return Err(FfsError::NotDirectory);
         }
         self.enforce_namespace_delete(cx, parent, target)?;
-        self.transact(cx, |engine| engine.unlink_at(cx, parent, &name, target))?;
+        if attr.nlink == 1 && self.pinned(ino)? {
+            self.retain_unlinked(cx, parent, &name, target, ino)?;
+        } else {
+            self.transact(cx, |engine| engine.unlink_at(cx, parent, &name, target))?;
+        }
         Ok(())
     }
 
@@ -1268,12 +1302,6 @@ impl NtfsFs {
             if !no_replace {
                 self.enforce_namespace_delete(cx, new_parent, destination)?;
             }
-            if dst_attr.kind == FileType::Directory {
-                let _ = self.transact(cx, |engine| {
-                    engine.rename_at(cx, parent, &name, new_parent, &new_name, target, no_replace)
-                })?;
-                return Ok(());
-            }
             if self.pinned(ino)? {
                 if no_replace {
                     return Err(FfsError::Exists);
@@ -1281,6 +1309,8 @@ impl NtfsFs {
                 // A stream handle pins the entire destination FILE record, including
                 // all named DATA. Its remaining hard link or retained name owns it.
                 if dst_attr.nlink == 1 {
+                    let directory_parent =
+                        (dst_attr.kind == FileType::Directory).then_some(new_parent);
                     for _ in 0..16 {
                         let sequence = RETAINED_SEQUENCE
                             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -1289,7 +1319,7 @@ impl NtfsFs {
                             format!(".ffs-unlinked-{:016x}-{sequence:016x}", ino.0)
                                 .encode_utf16()
                                 .collect();
-                        self.check_retained_file(ino, &retained)?;
+                        self.check_retained_file(ino, &retained, directory_parent)?;
                         let outcome = self.transact(cx, |engine| {
                             engine.rename_entry_at(
                                 cx,
@@ -1304,14 +1334,20 @@ impl NtfsFs {
                         });
                         match outcome {
                             Ok(res) => {
-                                if res.overwritten_retained_as_orphan
-                                    && let Err(error) = self.register_retained_file(ino, retained)
-                                {
-                                    self.health.fail();
-                                    return Err(error);
-                                }
-                                *self.cache()? = Cache::default();
-                                return Ok(());
+                                return cx.masked(|| {
+                                    if res.overwritten_retained_as_orphan
+                                        && let Err(error) = self.register_retained_file(
+                                            ino,
+                                            retained,
+                                            directory_parent,
+                                        )
+                                    {
+                                        self.health.fail();
+                                        return Err(error);
+                                    }
+                                    *self.cache()? = Cache::default();
+                                    Ok(())
+                                });
                             }
                             Err(FfsError::Exists) => {}
                             Err(error) => return Err(error),
@@ -1344,24 +1380,38 @@ impl NtfsFs {
         ino: InodeNumber,
         force: bool,
     ) -> Result<bool> {
-        let ino = if is_ads_ino(ino) {
+        let mut ino = if is_ads_ino(ino) {
             self.inode(self.ads_target(ino)?.0)?
         } else {
             ino
         };
-        let Some(name) = self.retained_file_name(ino)? else {
-            return Ok(false);
-        };
-        if !force && self.pinned(ino)? {
-            return Ok(false);
-        }
-        let target = reference(&self.record(cx, ino)?);
-        self.transact(cx, |engine| engine.unlink_at(cx, self.root, &name, target))?;
-        if let Err(error) = self.forget_retained_file(ino) {
-            self.health.fail();
-            return Err(error);
-        }
-        Ok(true)
+        checkpoint(cx)?;
+        // A removed child's original parent may already have received its last
+        // FORGET. Finish the bounded dependency chain after native reclamation,
+        // even if cancellation arrives at a committed cleanup barrier.
+        cx.masked(|| {
+            let mut reclaimed = false;
+            loop {
+                let Some(name) = self.retained_file_name(ino)? else {
+                    return Ok(reclaimed);
+                };
+                if !force && self.pinned(ino)? {
+                    return Ok(reclaimed);
+                }
+                let parent = self.retained_directory_parent(ino)?;
+                let target = reference(&self.record(cx, ino)?);
+                self.transact(cx, |engine| engine.unlink_at(cx, self.root, &name, target))?;
+                if let Err(error) = self.forget_retained_file(ino) {
+                    self.health.fail();
+                    return Err(error);
+                }
+                reclaimed = true;
+                let Some(parent) = parent else {
+                    return Ok(true);
+                };
+                ino = self.inode(parent)?;
+            }
+        })
     }
 
     pub(super) fn reap_all_retained_locked(&self, cx: &Cx) -> Result<()> {

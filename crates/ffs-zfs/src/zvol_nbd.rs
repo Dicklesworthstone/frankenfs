@@ -1889,6 +1889,12 @@ struct ClientInner {
 }
 
 /// First-party safe-Rust fixed-newstyle NBD client implementing [`ByteDevice`].
+///
+/// Interrupted I/O and malformed replies disconnect the client: once part of a
+/// frame may have crossed the socket, another request cannot safely reuse its
+/// byte stream. A complete, matching error reply preserves the connection.
+/// A failed write or flush is never automatically retried; its native outcome
+/// may already be durable even when its reply was lost.
 pub struct ZfsZvolNbdClient {
     info: NbdExportInfo,
     inner: Mutex<ClientInner>,
@@ -2098,7 +2104,10 @@ impl ZfsZvolNbdClient {
         length: u32,
         write_payload: Option<&[u8]>,
     ) -> Result<u64> {
-        let stream = inner.stream.as_mut().ok_or_else(|| {
+        // Keep the socket out of the reusable state until the complete request
+        // has been sent. Cancellation can otherwise leave a partial WRITE
+        // payload that the peer consumes as the next request's header.
+        let mut stream = inner.stream.take().ok_or_else(|| {
             FfsError::Io(std::io::Error::other("NBD client already disconnected"))
         })?;
         let handle = inner.next_handle;
@@ -2110,10 +2119,11 @@ impl ZfsZvolNbdClient {
         hdr[8..16].copy_from_slice(&handle.to_be_bytes());
         hdr[16..24].copy_from_slice(&offset.to_be_bytes());
         hdr[24..28].copy_from_slice(&length.to_be_bytes());
-        write_all_with_cx(cx, stream, &hdr)?;
+        write_all_with_cx(cx, &mut stream, &hdr)?;
         if let Some(bytes) = write_payload {
-            write_all_with_cx(cx, stream, bytes)?;
+            write_all_with_cx(cx, &mut stream, bytes)?;
         }
+        inner.stream = Some(stream);
         Ok(handle)
     }
 
@@ -2124,11 +2134,13 @@ impl ZfsZvolNbdClient {
         op: &str,
         read_into: Option<&mut [u8]>,
     ) -> Result<()> {
-        let stream = inner.stream.as_mut().ok_or_else(|| {
+        // Any early return while consuming or validating a reply drops the
+        // socket. Its unread suffix must never become a later request's reply.
+        let mut stream = inner.stream.take().ok_or_else(|| {
             FfsError::Io(std::io::Error::other("NBD client already disconnected"))
         })?;
         let mut hdr = [0_u8; 16];
-        if !read_exact_with_cx(cx, stream, &mut hdr)? {
+        if !read_exact_with_cx(cx, &mut stream, &mut hdr)? {
             return Err(FfsError::Io(std::io::Error::new(
                 ErrorKind::UnexpectedEof,
                 "NBD server closed before sending reply",
@@ -2144,11 +2156,14 @@ impl ZfsZvolNbdClient {
             return Err(FfsError::Format("mismatched NBD reply handle".into()));
         }
         if error != NBD_OK {
+            // A valid simple error reply has no payload. The complete frame
+            // was consumed and its handle matches, so reuse remains safe.
+            inner.stream = Some(stream);
             return Err(map_nbd_to_error(error, op));
         }
         if let Some(out) = read_into {
             let mut tmp = vec![0_u8; out.len()];
-            if !tmp.is_empty() && !read_exact_with_cx(cx, stream, &mut tmp)? {
+            if !tmp.is_empty() && !read_exact_with_cx(cx, &mut stream, &mut tmp)? {
                 return Err(FfsError::Io(std::io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "NBD server closed mid READ payload",
@@ -2156,6 +2171,7 @@ impl ZfsZvolNbdClient {
             }
             out.copy_from_slice(&tmp);
         }
+        inner.stream = Some(stream);
         Ok(())
     }
 
@@ -2260,6 +2276,197 @@ impl ByteDevice for ZfsZvolNbdClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transmission_client() -> (ZfsZvolNbdClient, UnixStream) {
+        let (local, peer) = UnixStream::pair().unwrap();
+        let stream = NbdStream::Unix(local);
+        stream.configure_timeouts().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (
+            ZfsZvolNbdClient {
+                info: NbdExportInfo {
+                    export_name: "transport-test".to_owned(),
+                    size_bytes: 4096,
+                    tx_flags: NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH | NBD_FLAG_SEND_FUA,
+                    min_block_bytes: 512,
+                    preferred_block_bytes: 4096,
+                    max_block_bytes: MAX_ZVOL_IO_BYTES as u32,
+                },
+                inner: Mutex::new(ClientInner {
+                    stream: Some(stream),
+                    next_handle: 1,
+                }),
+            },
+            peer,
+        )
+    }
+
+    fn simple_reply_bytes(magic: u32, error: u32, handle: u64) -> [u8; 16] {
+        let mut header = [0_u8; 16];
+        header[..4].copy_from_slice(&magic.to_be_bytes());
+        header[4..8].copy_from_slice(&error.to_be_bytes());
+        header[8..].copy_from_slice(&handle.to_be_bytes());
+        header
+    }
+
+    #[test]
+    fn client_disconnects_on_malformed_or_truncated_read_without_exposing_partial_bytes() {
+        let cx = Cx::for_testing();
+        for case in ["magic", "handle", "header-eof", "payload-eof"] {
+            let (client, mut peer) = transmission_client();
+            let magic = if case == "magic" {
+                NBD_SIMPLE_REPLY_MAGIC ^ 1
+            } else {
+                NBD_SIMPLE_REPLY_MAGIC
+            };
+            let handle = if case == "handle" { 2 } else { 1 };
+            let reply = simple_reply_bytes(magic, NBD_OK, handle);
+            if case == "header-eof" {
+                peer.write_all(&reply[..7]).unwrap();
+            } else {
+                peer.write_all(&reply).unwrap();
+                if case == "payload-eof" {
+                    peer.write_all(&[0xA7; 127]).unwrap();
+                }
+            }
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+            let mut out = [0x39; 512];
+            assert!(client.read_at(&cx, 0, &mut out).is_err(), "{case}");
+            assert_eq!(out, [0x39; 512], "{case}");
+            assert!(client.inner.lock().unwrap().stream.is_none(), "{case}");
+            assert!(client.flush(&cx).is_err(), "{case}");
+
+            let mut request = [0_u8; 28];
+            peer.read_exact(&mut request).unwrap();
+            assert_eq!(u16::from_be_bytes([request[6], request[7]]), NBD_CMD_READ);
+            assert_eq!(peer.read(&mut request).unwrap(), 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn client_preserves_connection_after_complete_matching_remote_errors() {
+        let cx = Cx::for_testing();
+        let (client, mut peer) = transmission_client();
+        // Error replies have no payload. A subsequent successful READ must
+        // consume its own complete frame, including after a remote cancellation.
+        for (index, error) in [NBD_EINVAL, NBD_ENOSPC, NBD_ESHUTDOWN]
+            .into_iter()
+            .enumerate()
+        {
+            peer.write_all(&simple_reply_bytes(
+                NBD_SIMPLE_REPLY_MAGIC,
+                error,
+                index as u64 + 1,
+            ))
+            .unwrap();
+            let mut out = [0x19; 512];
+            assert!(client.read_at(&cx, 0, &mut out).is_err());
+            assert_eq!(out, [0x19; 512]);
+            assert!(client.inner.lock().unwrap().stream.is_some());
+            let mut request = [0_u8; 28];
+            peer.read_exact(&mut request).unwrap();
+        }
+        peer.write_all(&simple_reply_bytes(NBD_SIMPLE_REPLY_MAGIC, NBD_OK, 4))
+            .unwrap();
+        peer.write_all(&[0x76; 512]).unwrap();
+        let mut out = [0; 512];
+        client.read_at(&cx, 0, &mut out).unwrap();
+        assert_eq!(out, [0x76; 512]);
+        assert!(client.inner.lock().unwrap().stream.is_some());
+    }
+
+    #[test]
+    fn client_cancellation_after_request_disconnects_before_a_reply_can_be_reused() {
+        let cx = Cx::for_testing();
+        let (client, mut peer) = transmission_client();
+        let mut inner = client.inner.lock().unwrap();
+        let handle =
+            ZfsZvolNbdClient::send_request(&cx, &mut inner, NBD_CMD_READ, 0, 0, 512, None)
+                .unwrap();
+        let mut request = [0_u8; 28];
+        peer.read_exact(&mut request).unwrap();
+        let cancelled = Cx::for_testing();
+        cancelled.cancel_with(asupersync::types::CancelKind::User, Some("cancel NBD reply"));
+        let mut out = [0x42; 512];
+        assert!(matches!(
+            ZfsZvolNbdClient::read_reply(
+                &cancelled,
+                &mut inner,
+                handle,
+                "READ",
+                Some(&mut out),
+            ),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(out, [0x42; 512]);
+        assert!(inner.stream.is_none());
+        drop(inner);
+        assert!(client.flush(&cx).is_err());
+        assert_eq!(peer.read(&mut request).unwrap(), 0);
+    }
+
+    #[test]
+    fn client_partial_write_cancellation_closes_instead_of_sending_another_header() {
+        let cx = Cx::for_testing();
+        let (client, mut peer) = transmission_client();
+        let cancel = cx.clone();
+        let (release_peer, wait_for_release) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut request = [0_u8; 28];
+            peer.read_exact(&mut request).unwrap();
+            assert_eq!(u16::from_be_bytes([request[6], request[7]]), NBD_CMD_WRITE);
+            let mut prefix = [0_u8; 512];
+            peer.read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix, [0x83; 512]);
+            cancel.cancel_with(asupersync::types::CancelKind::User, Some("partial NBD write"));
+            // Leave the sender blocked on its bounded socket buffer until it
+            // observes cancellation. No timing sleeps or mock I/O are involved.
+            wait_for_release.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut suffix = Vec::new();
+            peer.read_to_end(&mut suffix).unwrap();
+            assert!(suffix.len() + prefix.len() < MAX_ZVOL_IO_BYTES);
+            assert!(suffix.iter().all(|&byte| byte == 0x83));
+        });
+        let mut inner = client.inner.lock().unwrap();
+        if let Some(NbdStream::Unix(stream)) = &inner.stream {
+            stream
+                .set_write_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+        }
+        let data = vec![0x83; MAX_ZVOL_IO_BYTES];
+        let outcome = ZfsZvolNbdClient::send_request(
+            &cx,
+            &mut inner,
+            NBD_CMD_WRITE,
+            0,
+            0,
+            data.len() as u32,
+            Some(&data),
+        );
+        assert!(matches!(outcome, Err(FfsError::Cancelled)));
+        assert!(inner.stream.is_none());
+        drop(inner);
+        assert!(client.flush(&Cx::for_testing()).is_err());
+        release_peer.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn client_cancelled_before_a_request_preserves_idle_connection() {
+        let cancelled = Cx::for_testing();
+        cancelled.cancel_with(asupersync::types::CancelKind::User, Some("before NBD I/O"));
+        let (client, mut peer) = transmission_client();
+        assert!(matches!(client.flush(&cancelled), Err(FfsError::Cancelled)));
+        assert!(client.inner.lock().unwrap().stream.is_some());
+        peer.write_all(&simple_reply_bytes(NBD_SIMPLE_REPLY_MAGIC, NBD_OK, 1))
+            .unwrap();
+        client.flush(&Cx::for_testing()).unwrap();
+        let mut request = [0_u8; 28];
+        peer.read_exact(&mut request).unwrap();
+        assert_eq!(u16::from_be_bytes([request[6], request[7]]), NBD_CMD_FLUSH);
+    }
 
     #[test]
     fn writeback_holes_trigger_pressure_and_rollback_keeps_the_prior_cache() {

@@ -21910,8 +21910,11 @@ mod tests {
             ))
         );
         assert_eq!(tree_items(&chunk_tree), device_before);
-        assert_eq!(tree_items(&dev_tree), Vec::new());
-        assert_eq!(tree_items(alloc.extent_tree()), Vec::new());
+        assert_eq!(tree_items(&dev_tree), [] as [(BtrfsKey, Vec<u8>); 0]);
+        assert_eq!(
+            tree_items(alloc.extent_tree()),
+            [] as [(BtrfsKey, Vec<u8>); 0]
+        );
         assert!(alloc.block_group(plan.chunk.key.offset).is_none());
         assert_eq!(
             [
@@ -21934,9 +21937,12 @@ mod tests {
         chunk_tree.rollback_to(outer_chunk);
         dev_tree.rollback_to(outer_dev);
         alloc.restore(outer_alloc);
-        assert_eq!(tree_items(&chunk_tree), Vec::new());
-        assert_eq!(tree_items(&dev_tree), Vec::new());
-        assert_eq!(tree_items(alloc.extent_tree()), Vec::new());
+        assert_eq!(tree_items(&chunk_tree), [] as [(BtrfsKey, Vec<u8>); 0]);
+        assert_eq!(tree_items(&dev_tree), [] as [(BtrfsKey, Vec<u8>); 0]);
+        assert_eq!(
+            tree_items(alloc.extent_tree()),
+            [] as [(BtrfsKey, Vec<u8>); 0]
+        );
         assert!(alloc.block_group(plan.chunk.key.offset).is_none());
     }
 

@@ -16493,6 +16493,7 @@ mod tests {
         BtrfsLimitQgroup(BtrfsQgroupLimitRequest),
         BtrfsRemoveDeviceV2(Vec<u8>),
         BtrfsSnapDestroyV2(Vec<u8>),
+        BtrfsSnapCreate(InodeNumber, InodeNumber, u32, Vec<u8>),
         BtrfsSubvolCreate(InodeNumber, u16, u32, u32, Vec<u8>),
         BtrfsAddDevice(Vec<u8>),
         BtrfsRemoveDevice(Vec<u8>),
@@ -17431,6 +17432,27 @@ mod tests {
                 .lock()
                 .expect("lock ioctl calls")
                 .push(IoctlCall::BtrfsSnapDestroyV2(vol_args.to_vec()));
+            Ok(())
+        }
+
+        fn btrfs_snap_create(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            parent: InodeNumber,
+            source: InodeNumber,
+            uid: u32,
+            vol_args: &[u8],
+        ) -> ffs_error::Result<()> {
+            self.calls
+                .lock()
+                .expect("lock ioctl calls")
+                .push(IoctlCall::BtrfsSnapCreate(
+                    parent,
+                    source,
+                    uid,
+                    vol_args.to_vec(),
+                ));
             Ok(())
         }
 
@@ -19525,6 +19547,255 @@ mod tests {
             fuse.dispatch_ioctl(pid, uid, gid, 42, 0, BTRFS_IOC_SUBVOL_CREATE_V2, &input, 0),
             IoctlResult::Error(libc::EIO)
         );
+        assert_eq!(
+            calls.lock().unwrap().last(),
+            Some(&IoctlCall::End(RequestOp::IoctlWrite))
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(asupersync::channel::mpsc::RecvError::Empty)
+        ));
+    }
+
+    fn snapshot_create_test_args(source: &std::fs::File) -> Vec<u8> {
+        let mut args = vec![0; BTRFS_VOL_ARGS_SIZE as usize];
+        args[..8].copy_from_slice(&i64::from(source.as_raw_fd()).to_ne_bytes());
+        args[56..60].copy_from_slice(b"snap");
+        args
+    }
+
+    #[test]
+    fn dispatch_ioctl_btrfs_snap_create_resolves_caller_fd_and_commits_before_notifying() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = IoctlRecordingFs::new(0, Arc::clone(&calls));
+        backend.attr_kind = FfsFileType::Directory;
+        backend.attr_perm = 0o777;
+        let fuse = FrankenFuse::with_options(
+            Box::new(Arc::new(backend)),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        let (notifier, mut receiver) = KernelNotifyQueue::for_test();
+        *fuse.inner.kernel_notifier.lock().unwrap() = Some(notifier);
+        let source = std::fs::File::open("/").unwrap();
+        let source_ino = InodeNumber(source.metadata().unwrap().ino());
+        let mut input = snapshot_create_test_args(&source);
+        input[16..24].copy_from_slice(&2_u64.to_ne_bytes());
+        let (pid, uid, gid, _) = subvol_create_test_caller();
+        assert_eq!(
+            fuse.dispatch_ioctl(pid, uid, gid, 42, 0, BTRFS_IOC_SNAP_CREATE_V2, &input, 0),
+            IoctlResult::Data(Vec::new())
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[
+                IoctlCall::Begin(RequestOp::IoctlWrite),
+                IoctlCall::Getattr(InodeNumber(42)),
+                IoctlCall::BtrfsSnapCreate(InodeNumber(42), source_ino, uid, input),
+                IoctlCall::Commit,
+                IoctlCall::End(RequestOp::IoctlWrite),
+            ]
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(KernelNotification::Entry { parent: 42, name }) if name == OsStr::new("snap")
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(KernelNotification::Inode { ino: 42 })
+        ));
+    }
+
+    #[test]
+    fn dispatch_ioctl_btrfs_snap_create_refuses_invalid_fds_and_readonly_without_mutation() {
+        let source = std::fs::File::open("/").unwrap();
+        let valid = snapshot_create_test_args(&source);
+        let (pid, uid, gid, _) = subvol_create_test_caller();
+        let mut cases = vec![
+            (false, pid, vec![0; 4095], libc::EINVAL),
+            (true, pid, valid.clone(), libc::EROFS),
+            (false, u32::MAX, valid.clone(), libc::EBADF),
+        ];
+        for fd in [-1_i64, i64::from(i32::MAX), i64::MAX] {
+            let mut args = valid.clone();
+            args[..8].copy_from_slice(&fd.to_ne_bytes());
+            cases.push((false, pid, args, libc::EBADF));
+        }
+        let file = std::fs::File::open("/dev/null").unwrap();
+        cases.push((false, pid, snapshot_create_test_args(&file), libc::ENOTDIR));
+        for (read_only, caller_pid, input, expected) in cases {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let fuse = FrankenFuse::with_options(
+                Box::new(IoctlRecordingFs::new(0, Arc::clone(&calls))),
+                &MountOptions {
+                    read_only,
+                    ..MountOptions::default()
+                },
+            );
+            assert_eq!(
+                fuse.dispatch_ioctl(
+                    caller_pid,
+                    uid,
+                    gid,
+                    42,
+                    0,
+                    BTRFS_IOC_SNAP_CREATE_V2,
+                    &input,
+                    0,
+                ),
+                IoctlResult::Error(expected)
+            );
+            assert!(calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn dispatch_ioctl_btrfs_snap_create_checks_source_device_and_pins_resolved_identity() {
+        let source = std::fs::File::open("/proc").unwrap();
+        assert_ne!(
+            source.metadata().unwrap().dev(),
+            std::fs::metadata("/").unwrap().dev()
+        );
+        let fuse = FrankenFuse::with_inner_and_cx(
+            &Cx::for_testing(),
+            Box::new(IoctlRecordingFs::new(0, Arc::new(Mutex::new(Vec::new())))),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+            Some(Path::new("/")),
+            None,
+        );
+        let error = fuse
+            .resolve_snapshot_source(std::process::id(), source.as_raw_fd())
+            .unwrap_err();
+        assert_eq!(error.to_errno(), libc::EXDEV);
+
+        let fuse = FrankenFuse::with_inner_and_cx(
+            &Cx::for_testing(),
+            Box::new(IoctlRecordingFs::new(0, Arc::new(Mutex::new(Vec::new())))),
+            &MountOptions::default(),
+            Some(Path::new("/proc")),
+            None,
+        );
+        let expected = source.metadata().unwrap().ino();
+        let (ino, pinned) = fuse
+            .resolve_snapshot_source(std::process::id(), source.as_raw_fd())
+            .unwrap();
+        drop(source);
+        assert_eq!(ino, InodeNumber(expected));
+        assert_eq!(pinned.metadata().unwrap().ino(), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dispatch_ioctl_btrfs_snap_create_pins_a_source_without_directory_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir();
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = directory.join(format!(
+            "ffs-snapshot-source-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        let source = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+            .open(&path)
+            .unwrap();
+        let expected = source.metadata().unwrap().ino();
+        let fuse = FrankenFuse::with_inner_and_cx(
+            &Cx::for_testing(),
+            Box::new(IoctlRecordingFs::new(0, Arc::new(Mutex::new(Vec::new())))),
+            &MountOptions::default(),
+            Some(&directory),
+            None,
+        );
+        let resolved = fuse.resolve_snapshot_source(std::process::id(), source.as_raw_fd());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        let (ino, pinned) =
+            resolved.expect("source ownership does not require directory read access");
+        drop(source);
+        assert_eq!(ino, InodeNumber(expected));
+        assert_eq!(pinned.metadata().unwrap().ino(), expected);
+    }
+
+    #[test]
+    fn dispatch_ioctl_btrfs_snap_create_refuses_wrong_parent_or_caller_identity() {
+        let source = std::fs::File::open("/").unwrap();
+        let input = snapshot_create_test_args(&source);
+        let (pid, uid, gid, _) = subvol_create_test_caller();
+        for (kind, caller_uid, expected) in [
+            (FfsFileType::RegularFile, uid, libc::ENOTDIR),
+            (FfsFileType::Directory, uid ^ 1, libc::EACCES),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut backend = IoctlRecordingFs::new(0, Arc::clone(&calls));
+            backend.attr_kind = kind;
+            backend.attr_perm = 0o777;
+            let fuse = FrankenFuse::with_options(
+                Box::new(backend),
+                &MountOptions {
+                    read_only: false,
+                    ..MountOptions::default()
+                },
+            );
+            assert_eq!(
+                fuse.dispatch_ioctl(
+                    pid,
+                    caller_uid,
+                    gid,
+                    42,
+                    0,
+                    BTRFS_IOC_SNAP_CREATE_V2,
+                    &input,
+                    0
+                ),
+                IoctlResult::Error(expected)
+            );
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                &[
+                    IoctlCall::Begin(RequestOp::IoctlWrite),
+                    IoctlCall::Getattr(InodeNumber(42)),
+                    IoctlCall::End(RequestOp::IoctlWrite),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_ioctl_btrfs_snap_create_commit_error_does_not_acknowledge_or_notify() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = IoctlRecordingFs::new(0, Arc::clone(&calls));
+        backend.attr_kind = FfsFileType::Directory;
+        backend.attr_perm = 0o777;
+        backend.commit_errno = Some(libc::EIO);
+        let fuse = FrankenFuse::with_options(
+            Box::new(backend),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        let (notifier, mut receiver) = KernelNotifyQueue::for_test();
+        *fuse.inner.kernel_notifier.lock().unwrap() = Some(notifier);
+        let source = std::fs::File::open("/").unwrap();
+        let input = snapshot_create_test_args(&source);
+        let (pid, uid, gid, _) = subvol_create_test_caller();
+        assert_eq!(
+            fuse.dispatch_ioctl(pid, uid, gid, 42, 0, BTRFS_IOC_SNAP_CREATE_V2, &input, 0),
+            IoctlResult::Error(libc::EIO)
+        );
+        assert!(calls.lock().unwrap().contains(&IoctlCall::Commit));
         assert_eq!(
             calls.lock().unwrap().last(),
             Some(&IoctlCall::End(RequestOp::IoctlWrite))

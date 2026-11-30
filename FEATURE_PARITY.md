@@ -1,5 +1,48 @@
 # FEATURE_PARITY
 
+> **Btrfs retained-data checksum admission (2026-11-29):**
+> Partial writes, retained EOF growth and collapse/insert rewrites now verify
+> recorded data checksums before carrying old bytes into new extents. Compressed
+> storage is checked before decompression, including its checksummed padding.
+> Mutation admission applies even when optional public read verification is off
+> and uses the already-held allocator view without recursively locking it.
+> Native NODATASUM behavior, complete overwrites, unrelated-sector isolation and
+> collapse of wholly discarded extents retain their existing semantics. Four
+> authored regressions include a 32-case raw/zlib mutation matrix, unchanged-media
+> refusal, native controls and cold-reopen checks. Independent source review
+> found and corrected the discarded-extent edge case. Runtime, compiler and
+> formatting qualification remain unexecuted after executor loss. This enforces
+> recorded checksum mismatches; absent checksum entries retain the existing
+> compatibility behavior and complete checksum coverage is not established.
+
+> **ZFS special-node intent-log replay (2026-11-29):**
+> Plain native TX_CREATE replay now retains FIFO, socket, character-device and
+> block-device objects, including the full native 64-bit device number. Exact
+> operation/mode/device checks reject malformed records before publishing any
+> recovered namespace. Existing host device-number conversion still rejects
+> overflow; special-node reads and opens never access host devices. Six authored
+> regressions cover both byte orders, ZILOG/ZILOG2, claimed/unclaimed chains,
+> hard-link/rename/unlink identity, invalid later records and data-edit refusals.
+> These use constructed native-layout logs and the read-only recovered view,
+> not native OpenZFS execution or mounted recovery. Independent source review
+> passed; Rust execution and formatting remain unavailable after the executor
+> failure recorded below. This advances the recovery portion of `bd-uetvl` and
+> `bd-3nf06` without granting writable dirty-pool admission.
+
+> **Storage-set manifest publication serialization (2026-11-29):**
+> Manifest sealing now acquires every member serializer in manifest order before
+> taking the manifest fence lock, and retains those member guards through the
+> replacement manifest's directory sync. This removes the inverse lock order
+> against source writes and prevents member digests from changing during
+> publication. Cancellation releases the complete acquired prefix without
+> publishing a replacement. Two authored real-sidecar regressions coordinate
+> a writer paused at its fence with a concurrent seal, verify dirty-generation
+> refusal and subsequent reopen, and check cancellation without byte changes.
+> Independent source review is complete; these new tests, formatting and
+> compiler/Clippy gates could not execute after the shared host exhausted disk
+> and disconnected. Native-token extraction still relies on the owning native
+> engine's serialization; broader `bd-tqrnc` qualification remains open.
+
 > **NTFS USN journal publication boundaries (2026-11-24):**
 > `$UsnJrnl:$J` append now COWs from the old logical EOF, preserving initialized
 > records while zeroing the padding exposed by a new USN page. Sparse-head
@@ -4269,3 +4312,70 @@ check and strict Clippy are blocked by SIGKILL in unchanged `asupersync 0.7.0`;
 no ZFS test binary ran. The direct commit records the documented gate exception.
 Native OpenZFS interchange and mounted-syscall qualification remain open, as does
 the complete `bd-jdned` acceptance contract.
+
+## NTFS removed-directory lifetime and recovery (2026-11-29)
+
+Pinned empty directories now use the existing native retained-name and
+identity-bound `$FrankenFS.Orphan` stream transaction for rmdir and directory
+replacement. Their mounted inode identity remains sequence-bound; FsOps reports
+zero links and preserves the original parent across parent moves and subsequent
+removal. Removed children pin their former parents, and final-reference cleanup
+cascades through ancestors that have no other references. Namespace insertion
+through a removed directory refuses before writes. Post-commit publication and
+cleanup preserve success when cancellation arrives at a native barrier.
+
+Writable reopen validates the entire retained candidate set, including directory
+emptiness, before starting cleanup. Native tools and read-only opens can inspect
+survivors; an unowned name prefix never authorizes deletion. Six new regression
+groups cover nested parent retention, cross-parent overwrite, NTFS 3.0/3.1 cold
+reopen, nonempty refusal, a late malformed recovery candidate, native transaction
+barriers and every observed cleanup sync failure. Run the owning corpus with
+`cargo test --locked -p ffs-ntfs --test persistence_prefix orphans:: -- --nocapture --test-threads=1`.
+
+These are authored adapter/native-device regressions, not executed mounted
+syscall or Windows evidence. The pinned local workspace check and strict Clippy
+attempts both stopped in unchanged `asupersync 0.7.0` when rustc received SIGKILL,
+even with one job, one compiler thread, debug information disabled and incremental
+compilation disabled. No NTFS test binary ran locally. The execution environment
+subsequently became unavailable; the complete changes were recovered from the
+pinned GitHub base and retained manual patches. Broader `bd-3nf06` native
+interchange and lifecycle acceptance remains open.
+
+## ZFS full-size SA xattr storage fallback (2026-11-29)
+
+SA-formatted owners now share the native private-directory writer with legacy
+znodes. An explicit preflight checks the native 32,768-byte entry threshold and
+prospective XDR list length; valid values through 65,536 bytes and aggregate SA
+overflow use private storage. The owner remains SA-formatted. Replacement can
+move between SA and private storage without exposing stale compatibility aliases;
+create/replace-only admission spans both stores. Owner metadata, private values,
+spill changes, allocation, quota usage and snapshot deadlists publish in one TXG.
+
+Private value identities, actual owner IDs, generations and ACLs survive an
+in-place overwrite. User-requested retirement respects native directory/value
+flags, including NOUNLINK, while mandatory capability-clearing behavior retains
+its existing policy. New private objects inherit project metadata from their
+immediate native parent. Inherited nodes use SA encoding with native quota-reader
+field order and charge the same project persisted on disk. Existing private
+directories keep their own inheritance policy even when it differs from the
+owning file; complete active project accounting is required before inheritance.
+
+Eight added regression groups cover 32,768/32,769/65,536/65,537-byte values,
+the exact 65,532/65,536-byte packed-list boundary, both migration directions,
+actual private ownership, alias cleanup, protected flags, zero-write quota and
+inheritance refusals, nonzero and zero inherited projects, cold reopen, snapshots,
+final reclamation and twelve modeled publication cuts. The existing malformed
+private-graph controls now exercise both SA and large-value fallback. Run the
+owning corpus with
+`cargo test --locked -p ffs-zfs --test persistence_prefix sa_xattr_fallback -- --nocapture --test-threads=1`.
+
+Independent source review checked native OpenZFS 2.4.0 limits, project inheritance,
+quota accounting and retirement flags. Recovered blobs were fetched back and
+compared exactly; the original test corpus is preserved except its intended
+small/large refusal expansion. These are authored regressions, not executed
+runtime evidence. Local workspace check and strict Clippy were killed inside
+unchanged `asupersync 0.7.0`; the execution environment then became unavailable,
+preventing post-recovery compilation, formatting and UBS. CI remains required.
+New private directories requiring native ACL inheritance and complete SA layouts
+outside the encoder's capacity still refuse. Native interchange, mounted
+qualification and broader `bd-jdned` acceptance remain open.
