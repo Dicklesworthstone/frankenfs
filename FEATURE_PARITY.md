@@ -1,5 +1,19 @@
 # FEATURE_PARITY
 
+> **ZFS special-node intent-log replay (2026-11-29):**
+> Plain native TX_CREATE replay now retains FIFO, socket, character-device and
+> block-device objects, including the full native 64-bit device number. Exact
+> operation/mode/device checks reject malformed records before publishing any
+> recovered namespace. Existing host device-number conversion still rejects
+> overflow; special-node reads and opens never access host devices. Six authored
+> regressions cover both byte orders, ZILOG/ZILOG2, claimed/unclaimed chains,
+> hard-link/rename/unlink identity, invalid later records and data-edit refusals.
+> These use constructed native-layout logs and the read-only recovered view,
+> not native OpenZFS execution or mounted recovery. Independent source review
+> passed; Rust execution and formatting remain unavailable after the executor
+> failure recorded below. This advances the recovery portion of `bd-uetvl` and
+> `bd-3nf06` without granting writable dirty-pool admission.
+
 > **Storage-set manifest publication serialization (2026-11-29):**
 > Manifest sealing now acquires every member serializer in manifest order before
 > taking the manifest fence lock, and retains those member guards through the

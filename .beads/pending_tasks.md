@@ -14,6 +14,18 @@ from authored tests or source review.
 - [x] Author two real-sidecar concurrency/cancellation regressions, including
   bounded teardown of the old deadlock, dirty-generation refusal and healthy
   refresh/reopen. Independent review found no production type/lock-order defect.
+- [x] Publish the reviewed storage-set serialization increment directly to
+  main as `652d32336c425b74339cd43f3ea37df4d0c5d691`.
+- [x] Extend strict native ZFS TX_CREATE recovery to FIFO/socket/character/block
+  objects with lossless rdev, exact operation/type validation and existing
+  host-overflow refusal. Preserve read-only overlay publication and all prior
+  parser/replay cases; two independent reviews found no blocking defect.
+- [x] Author six ZFS parser/replay regression groups across both byte orders,
+  both log algorithms and claimed/unclaimed chains, including namespace identity,
+  invalid-later-record refusal, special-node data rejection and host rdev bounds.
+- [ ] Execute `cargo test -p ffs-zfs native_special_node`,
+  `cargo test -p ffs-zfs plain_create` and the complete ZIL/relevant owning suites.
+  These are authored regressions only; no native OpenZFS or mounted pass is claimed.
 - [ ] Execute `cargo test -p ffs-repair --lib storage_set_`, pinned formatting,
   workspace check and strict Clippy. Baseline formatting had pre-existing ZFS
   differences; baseline checking was SIGKILLed in `ffs-ondisk`. A single-job,

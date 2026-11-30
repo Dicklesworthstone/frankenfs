@@ -707,6 +707,7 @@ impl Zpl {
                 gid,
                 generation,
                 crtime,
+                rdev,
                 name,
                 symlink_target,
                 is_dir,
@@ -735,15 +736,14 @@ impl Zpl {
                         Ok(_) => return Err(corrupt("ZIL create reuses a committed live object")),
                     }
                 }
-                let kind = if symlink_target.is_some() && (*mode & 0o170_000) == 0o120_000 {
-                    Kind::Symlink
-                } else if *is_dir && (*mode & 0o170_000) == 0o040_000 {
-                    Kind::Directory
-                } else if !is_dir && symlink_target.is_none() && (*mode & 0o170_000) == 0o100_000 {
-                    Kind::Regular
+                let txtype = if *is_dir {
+                    2
+                } else if symlink_target.is_some() {
+                    4
                 } else {
-                    return Err(unsupported("ZIL plain create kind/mode is not implemented"));
+                    1
                 };
+                let kind = zil_records::create_kind(txtype, *mode, *rdev)?;
                 let size = symlink_target
                     .as_ref()
                     .map_or(if *is_dir { 2 } else { 0 }, |t| t.len() as u64);
@@ -756,7 +756,7 @@ impl Zpl {
                     kind,
                     uid: *uid,
                     gid: *gid,
-                    rdev: 0,
+                    rdev: *rdev,
                     size,
                     links: if *is_dir { 2 } else { 1 },
                     parent: *dir_obj,

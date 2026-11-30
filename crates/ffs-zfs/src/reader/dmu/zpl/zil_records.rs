@@ -7,6 +7,7 @@
 use super::{Cx, Result, checkpoint, corrupt, parse as parse_error, unsupported};
 use ffs_ondisk::zfs::Endian;
 use ffs_ondisk::zfs_dmu::{ZilRecord, ZilRecordPayload};
+use ffs_ondisk::zfs_zpl::Kind;
 
 #[cfg(test)]
 const CHAIN_BYTES: usize = 184;
@@ -44,6 +45,29 @@ fn names_end(bytes: &[u8], mut at: usize, count: usize) -> Result<usize> {
     Ok(at)
 }
 
+/// Plain TX_CREATE carries all non-directory, non-symlink native node types.
+/// OpenZFS zfs-2.3.0 zfs_log_create copies ZPL_RDEV into lr_rdev unchanged;
+/// replay retains that native number and leaves host encoding to FsOps.
+pub(super) fn create_kind(txtype: u64, mode: u64, rdev: u64) -> Result<Kind> {
+    if mode & !0xffff != 0 {
+        return Err(corrupt("ZIL create mode contains unknown bits"));
+    }
+    let kind = match (txtype, mode & 0o170_000) {
+        (1, 0o010_000) => Kind::Fifo,
+        (1, 0o020_000) => Kind::CharDevice,
+        (1, 0o060_000) => Kind::BlockDevice,
+        (1, 0o100_000) => Kind::Regular,
+        (1, 0o140_000) => Kind::Socket,
+        (2, 0o040_000) => Kind::Directory,
+        (4, 0o120_000) => Kind::Symlink,
+        _ => return Err(corrupt("ZIL create operation and native mode disagree")),
+    };
+    if rdev != 0 && !matches!(kind, Kind::CharDevice | Kind::BlockDevice) {
+        return Err(corrupt("ZIL non-device create has a device number"));
+    }
+    Ok(kind)
+}
+
 pub(super) fn verified(cx: &Cx, record: &[u8], order: Endian) -> Result<ZilRecord> {
     checkpoint(cx)?;
     if record.len() < 32
@@ -77,9 +101,7 @@ pub(super) fn verified(cx: &Cx, record: &[u8], order: Endian) -> Result<ZilRecor
             if foid & 0x00FF_0000_0000_0000 != 0 || foid >> 56 >= 32 {
                 return Err(unsupported("unsupported ZIL create object/slot encoding"));
             }
-            if word(record, 96, order)? != 0 {
-                return Err(unsupported("ZIL device creation is not implemented"));
-            }
+            create_kind(kind, word(record, 48, order)?, word(record, 96, order)?)?;
             padded_record(
                 record,
                 names_end(record, 104, if kind == 4 { 2 } else { 1 })?,
@@ -512,10 +534,110 @@ mod tests {
     }
 
     #[test]
+    fn plain_create_preserves_every_native_node_kind_and_device_number() {
+        let cx = Cx::for_testing();
+        for order in [Endian::Little, Endian::Big] {
+            for (txtype, mode, rdev, names) in [
+                (1, 0o010_640, 0, b"fifo\0".as_slice()),
+                (1, 0o020_660, 0xabc5_4321, b"character\0"),
+                (1, 0o060_600, u64::MAX, b"block\0"),
+                (1, 0o140_700, 0, b"socket\0"),
+                (1, 0o020_000, 0, b"zero_device\0"),
+                (1, 0o100_644, 0, b"regular\0"),
+                (2, 0o040_755, 0, b"directory\0"),
+                (4, 0o120_777, 0, b"symlink\0target\0"),
+            ] {
+                let mut body = vec![0; 72];
+                for (at, value) in [
+                    (0, 2),
+                    (8, 7),
+                    (16, mode),
+                    (24, 1000),
+                    (32, 1001),
+                    (40, 62),
+                    (48, 1_700_000_000),
+                    (56, 123_456_789),
+                    (64, rdev),
+                ] {
+                    body[at..at + 8].copy_from_slice(&order.encode(value));
+                }
+                body.extend_from_slice(names);
+                let bytes = record(txtype, &body, order);
+                let decoded = verified(&cx, &bytes, order).unwrap();
+                assert_eq!(decoded.txtype, txtype);
+                let ZilRecordPayload::Create {
+                    dir_obj,
+                    file_obj,
+                    mode: decoded_mode,
+                    uid,
+                    gid,
+                    generation,
+                    crtime,
+                    rdev: decoded_rdev,
+                    name,
+                    symlink_target,
+                    is_dir,
+                } = decoded.payload
+                else {
+                    panic!("expected a native create");
+                };
+                assert_eq!((dir_obj, file_obj, generation), (2, 7, 62));
+                assert_eq!((decoded_mode, decoded_rdev), (mode, rdev));
+                assert_eq!((uid, gid), (1000, 1001));
+                assert_eq!(crtime, [1_700_000_000, 123_456_789]);
+                assert_eq!(name, names[..names.iter().position(|byte| *byte == 0).unwrap()]);
+                assert_eq!(is_dir, txtype == 2);
+                assert_eq!(
+                    symlink_target.as_deref(),
+                    (txtype == 4).then_some(b"target".as_slice())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_create_rejects_inconsistent_modes_and_non_device_rdev() {
+        let cx = Cx::for_testing();
+        for order in [Endian::Little, Endian::Big] {
+            for (txtype, mode, rdev) in [
+                (1, 0, 0),
+                (1, 0o030_600, 0),
+                (1, 0o040_755, 0),
+                (1, 0o120_777, 0),
+                (2, 0o100_644, 0),
+                (4, 0o020_600, 1),
+                (1, 0o020_600 | (1_u64 << 32), 1),
+                (1, 0o010_600, 1),
+                (1, 0o140_600, 1),
+                (1, 0o100_644, 1),
+                (2, 0o040_755, 1),
+                (4, 0o120_777, 1),
+            ] {
+                let mut body = vec![0; 72];
+                body[16..24].copy_from_slice(&order.encode(mode));
+                body[64..72].copy_from_slice(&order.encode(rdev));
+                body.extend_from_slice(b"node\0");
+                if txtype == 4 {
+                    body.extend_from_slice(b"target\0");
+                }
+                let bytes = record(txtype, &body, order);
+                assert!(
+                    matches!(
+                        verified(&cx, &bytes, order),
+                        Err(super::super::FfsError::Corruption { .. })
+                    ),
+                    "txtype={txtype} mode={mode:o} rdev={rdev}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn plain_create_padding_is_not_a_symlink_and_names_have_exact_boundaries() {
         let cx = Cx::for_testing();
         for order in [Endian::Little, Endian::Big] {
             let mut body = vec![0; 72];
+            body[16..24].copy_from_slice(&order.encode(0o100_644));
             body.extend_from_slice(b"x\0");
             let mut bytes = record(1, &body, order);
             bytes[106..109].copy_from_slice(b"zz\0");
