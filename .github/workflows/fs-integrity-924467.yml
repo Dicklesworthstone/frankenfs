@@ -1,0 +1,130 @@
+name: FrankenFS interrupted NBD validation
+on:
+  push:
+    branches: [validation/fs-integrity-924467-20261129]
+permissions:
+  contents: write
+concurrency:
+  group: fs-integrity-924467-nbd
+  cancel-in-progress: false
+env:
+  FFS_BASE: "6190733e2a27fd1acb7385b3dcc40494c33771be"
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-Z threads=1 -Z unstable-options --jobs-backend=1"
+  CARGO_HTTP_USER_AGENT: "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)"
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Install pinned toolchain and native prerequisites
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends e2fsprogs btrfs-progs ntfs-3g dosfstools mtools fuse3 pkg-config
+          validation_swap=$(sudo mktemp /mnt/ffs-nbd-XXXXXX.swap)
+          sudo fallocate -l 12G "$validation_swap"
+          sudo chmod 0600 "$validation_swap"
+          sudo mkswap "$validation_swap"
+          sudo swapon "$validation_swap"
+          free -h
+          df -h .
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ffs-nbd-integrity-924467-v1
+          cache-on-failure: "true"
+          cache-targets: "false"
+      - name: Prepare exact production candidate without validation scaffolding
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$FFS_BASE"
+          candidate="$RUNNER_TEMP/ffs-production-candidate"
+          git worktree add --detach "$candidate" "$FFS_BASE"
+          cp crates/ffs-zfs/src/zvol_nbd.rs "$candidate/crates/ffs-zfs/src/zvol_nbd.rs"
+          cd "$candidate"
+          cargo fmt --all
+          git diff --check
+          python3 - <<'PY'
+          import subprocess
+          allowed = {
+              "crates/ffs-zfs/src/zvol_nbd.rs",
+              "crates/ffs-zfs/src/transaction/zpl_ops.rs",
+              "crates/ffs-zfs/tests/persistence_prefix/creation_project.rs",
+              "crates/ffs-zfs/tests/persistence_prefix/writable_fs.rs",
+          }
+          changed = set(subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines())
+          assert "crates/ffs-zfs/src/zvol_nbd.rs" in changed
+          assert changed <= allowed, (changed, allowed)
+          PY
+          git add crates/ffs-zfs/src/zvol_nbd.rs crates/ffs-zfs/src/transaction/zpl_ops.rs crates/ffs-zfs/tests/persistence_prefix/creation_project.rs crates/ffs-zfs/tests/persistence_prefix/writable_fs.rs
+          git write-tree | tee "$RUNNER_TEMP/ffs-tested-tree.txt"
+          echo "FFS_CANDIDATE=$candidate" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/ffs-cargo-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/ffs-cargo-target" >> "$GITHUB_ENV"
+      - name: Workspace formatting
+        run: |
+          cd "$FFS_CANDIDATE"
+          cargo fmt --check
+      - name: Complete workspace compiler check
+        run: |
+          cd "$FFS_CANDIDATE"
+          cargo check --locked --workspace --all-targets
+      - name: Complete workspace strict Clippy
+        run: |
+          cd "$FFS_CANDIDATE"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Execute all NBD module tests with nonzero selection
+        run: |
+          set -euo pipefail
+          cd "$FFS_CANDIDATE"
+          cargo test --locked -p ffs-zfs --lib zvol_nbd::tests -- --list | tee "$RUNNER_TEMP/ffs-nbd-inventory.log"
+          python3 - <<'PY'
+          import os, pathlib
+          names = pathlib.Path(os.environ["RUNNER_TEMP"], "ffs-nbd-inventory.log").read_text()
+          required = [
+              "client_disconnects_on_malformed_or_truncated_read_without_exposing_partial_bytes",
+              "client_preserves_connection_after_complete_matching_remote_errors",
+              "client_cancellation_after_request_disconnects_before_a_reply_can_be_reused",
+              "client_partial_write_cancellation_closes_instead_of_sending_another_header",
+              "client_cancelled_before_a_request_preserves_idle_connection",
+          ]
+          for name in required:
+              assert f"zvol_nbd::tests::{name}: test" in names, name
+          PY
+          cargo test --locked -p ffs-zfs --lib zvol_nbd::tests -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/ffs-nbd-tests.log"
+          python3 - <<'PY'
+          import os, pathlib, re
+          output = pathlib.Path(os.environ["RUNNER_TEMP"], "ffs-nbd-tests.log").read_text()
+          results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output)
+          assert len(results) == 1 and int(results[0][0]) >= 9 and results[0][1:] == ("0", "0"), results
+          PY
+      - name: Execute native ZVOL and transport regressions
+        run: |
+          set -euo pipefail
+          cd "$FFS_CANDIDATE"
+          cargo test --locked -p ffs-zfs --test persistence_prefix zvol:: -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/ffs-zvol-tests.log"
+          python3 - <<'PY'
+          import os, pathlib, re
+          output = pathlib.Path(os.environ["RUNNER_TEMP"], "ffs-zvol-tests.log").read_text()
+          results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output)
+          assert len(results) == 1 and int(results[0][0]) > 0 and results[0][1:] == ("0", "0"), results
+          assert "zvol_nbd_unix_tcp_always_readonly_flush_barrier_and_revocation ... ok" in output
+          PY
+      - name: Publish only the successfully tested candidate for main promotion
+        run: |
+          set -euo pipefail
+          cd "$FFS_CANDIDATE"
+          git diff --exit-code
+          test "$(git write-tree)" = "$(cat "$RUNNER_TEMP/ffs-tested-tree.txt")"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'fix(zfs): disconnect interrupted NBD client exchanges' -m 'Preserve the connection only after complete validated frames. Include five real-socket regression tests and required baseline rustfmt corrections. Complete workspace formatting, compiler and strict Clippy gates plus NBD/ZVOL regressions passed on this exact tree.'
+          git push origin HEAD:refs/heads/validation/fs-integrity-924467-tested-nbd
+          git rev-parse HEAD HEAD^{tree}
+          git show --stat --oneline HEAD
