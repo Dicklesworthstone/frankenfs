@@ -1,0 +1,111 @@
+name: Checksum coverage and ZFS preallocation validation
+on:
+  push:
+    branches: [validation/ffs-checksum-preallocation-20261130]
+permissions:
+  contents: read
+concurrency:
+  group: ffs-checksum-preallocation-20261130
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: never
+  RUSTUP_TOOLCHAIN: nightly-2026-08-31
+  CARGO_BUILD_JOBS: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-Z threads=1 -Z unstable-options --jobs-backend=1"
+  CARGO_HTTP_USER_AGENT: "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)"
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      source: ${{ steps.publish.outputs.source }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Install pinned formatter
+        run: rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
+      - name: Apply reviewed manual patches
+        run: |
+          set -euo pipefail
+          test "$(git hash-object crates/ffs-core/src/lib.rs)" = fab007e77fc1d912d5d4e18281a9f0d5623c4fe1
+          test "$(git hash-object crates/ffs-zfs/src/filesystem.rs)" = c0b68ace5d683b32654119af7895bf59aa607bd3
+          git apply --check .task-validation/checksum-preallocation/core.patch
+          git apply .task-validation/checksum-preallocation/core.patch
+          git apply --check .task-validation/checksum-preallocation/core-followups.patch
+          git apply .task-validation/checksum-preallocation/core-followups.patch
+          git apply --check .task-validation/checksum-preallocation/zfs.patch
+          git apply .task-validation/checksum-preallocation/zfs.patch
+          rustfmt --edition 2024 --config skip_children=true crates/ffs-core/src/lib.rs crates/ffs-zfs/src/filesystem.rs crates/ffs-zfs/src/transaction/dmu_cow.rs crates/ffs-zfs/src/transaction/zpl_ops.rs crates/ffs-zfs/tests/persistence_prefix/writable_fs.rs
+          cargo fmt --all -- --check
+          git diff --check
+      - name: Retain the exact source being validated
+        id: publish
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add crates/ffs-core/src/lib.rs crates/ffs-zfs/src/filesystem.rs crates/ffs-zfs/src/transaction/dmu_cow.rs crates/ffs-zfs/src/transaction/zpl_ops.rs crates/ffs-zfs/tests/persistence_prefix/writable_fs.rs
+          git commit -m "Prepare checksum coverage and native preallocation for validation"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          printf 'source=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git show --stat --oneline HEAD
+  validate:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [workspace, btrfs, zfs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+      - name: Install pinned toolchain and native oracle tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs btrfs-progs fuse3 pkg-config
+          sudo mkdir -p /data/tmp
+          sudo chmod 1777 /data/tmp
+          if [ "$(awk 'NR>1 {sum+=$3} END {print sum+0}' /proc/swaps)" -eq 0 ]; then
+            sudo fallocate -l 16G /data/tmp/ffs-validation.swap
+            sudo chmod 0600 /data/tmp/ffs-validation.swap
+            sudo mkswap /data/tmp/ffs-validation.swap
+            sudo swapon /data/tmp/ffs-validation.swap
+          fi
+          rustc -Vv
+          git rev-parse HEAD
+          free -h
+          df -h .
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: checksum-preallocation-${{ matrix.lane }}
+          cache-on-failure: "true"
+      - name: Workspace compiler and strict Clippy
+        if: matrix.lane == 'workspace'
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo check --locked --workspace --all-targets
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Btrfs coverage regressions and owning library suite
+        if: matrix.lane == 'btrfs'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-core --lib btrfs_missing_data_checksum -- --nocapture --test-threads=1
+          cargo test --locked -p ffs-core --lib btrfs_ -- --test-threads=1
+      - name: ZFS preallocation and native range controls
+        if: matrix.lane == 'zfs'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-zfs --test persistence_prefix preallocation_fsops -- --nocapture --test-threads=1
+          cargo test --locked -p ffs-zfs --test persistence_prefix file_range -- --nocapture --test-threads=1
+          cargo test --locked -p ffs-zfs --test persistence_prefix setattr -- --test-threads=1
