@@ -1,5 +1,32 @@
 # FEATURE_PARITY
 
+> **Btrfs atomic rename failure handling (2026-11-29):**
+> Ordinary rename, exchange and whiteout now hold an operation-wide COW
+> checkpoint through their final metadata update. Failure restores directory
+> entries, inode references, parent counters, object IDs, extent/checksum
+> ownership, delayed references and the operation's newly created orphan.
+> Concurrent cleanup of unrelated orphans remains intact. Final-reference
+> cleanup accepts a linked inode restored by rollback without accepting a
+> missing orphan marker for an unlinked inode. Eight authored regression groups
+> cover allocation-failure sweeps, replacement, shared extents, open victims,
+> exchange, whiteout, native commit/reopen and deterministic concurrent cleanup.
+> Correctness currently uses the established full allocation/commit snapshot;
+> its map-cloning cost is not a performance improvement. Runtime and complete
+> compiler/Clippy qualification were pending when this entry was authored.
+> The broader Btrfs durability and mounted-conformance acceptance stays open.
+
+> **NBD interrupted exchange isolation (2026-11-29):**
+> The ZVOL NBD client disconnects after cancellation, truncated I/O or an
+> invalid reply once an exchange has begun. A socket is reusable only after a
+> complete request or matching reply frame; partially received data never
+> reaches the caller's output buffer. Complete matching remote error replies
+> preserve the connection, and uncertain writes or flushes are never retried
+> automatically. Five authored real Unix-socket tests cover malformed headers,
+> short payloads, remote errors, cancellation during request/reply transfer and
+> cancellation before transmission. The change reached main through concurrent
+> merge d1fdaa3. Runtime qualification remains separate from that publication;
+> the original hosted NBD validation was queued when this entry was authored.
+
 > **Btrfs retained-data checksum admission (2026-11-29):**
 > Partial writes, retained EOF growth and collapse/insert rewrites now verify
 > recorded data checksums before carrying old bytes into new extents. Compressed
