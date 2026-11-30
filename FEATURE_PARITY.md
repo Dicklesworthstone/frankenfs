@@ -1,5 +1,40 @@
 # FEATURE_PARITY
 
+> **ZVOL pending writeback lifecycle protection (2026-11-29):**
+> The volume manager tracks pending data and hole edits per dataset GUID under
+> its existing serialization lock. Resize, including same-size resize, and
+> snapshot creation return EBUSY before native writes while the active writer
+> still owns accepted writeback. Successful flush/FUA, explicit discard or actual
+> writer drop releases protection; failed FUA/flush preserves the restored cache
+> and its marker. A readonly observer cannot release another session's marker.
+> Clean-session epoch invalidation and operations on unrelated volumes remain
+> available. Three authored native regression groups cover immutable-media
+> refusal, holes, failed and successful FUA, cancellation, readonly observers,
+> explicit revocation/discard/drop, snapshots and cold reopen.
+> Both changed files pass the pinned Rust formatter. The limited UBS static scan
+> exits zero with no critical findings and 209 warnings across the full files;
+> Cargo and AST rule-pack phases were not evaluated by that scan. A separately
+> attempted baseline workspace check was SIGKILLed compiling asupersync.
+> Runtime/full compiler qualification remains open under the user's explicit
+> publication override; broad bd-vw3b5 acceptance is not closed.
+
+> **Btrfs atomic removal and retryable reclamation (2026-11-29):**
+> Unlink and rmdir now share the operation-wide namespace rollback guard with
+> rename. Failed removal restores the namespace, allocation/checksum ownership,
+> metadata and newly published orphan state. Orphan finalization also rolls back
+> its native marker and ownership, then restores only its own retry entry while
+> retaining the allocation lock. Corrupt preflight and allocation failure remain
+> retryable without reviving unrelated orphans. Finalization reasserts the
+> deletion-log fallback after an earlier full commit, because the current tree
+> log cannot encode those deletion tombstones.
+> Seven authored regression groups cover ten failure-sweep shapes, retained
+> files/directories, shared extents, corruption repair/retry, concurrent cleanup
+> and native old/new commit-reopen with btrfs check. Full map snapshots extend the
+> existing correctness cost to removal; no performance improvement is claimed.
+> Independent source review completed. New runtime/compiler qualification remains
+> unexecuted; the user explicitly authorized publication under that limitation.
+> Native and mounted acceptance remains open.
+
 > **ZFS snapshot destruction with kernel references (2026-11-29):**
 > Normal and deferred snapshot destruction now consult the installed transport
 > lifetime oracle for the synthetic snapshot root and admitted descendant

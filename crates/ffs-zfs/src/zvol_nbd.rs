@@ -5,6 +5,8 @@
 //! [`ZfsVolumeManager`] owns [`ZfsTransactionEngine`] by value, enforcing:
 //! - At most one active writable [`ZfsZvolSession`] per volume (`EBUSY` on overlap).
 //! - Refusal of `zvol_destroy` while any session holds the volume (`EBUSY`).
+//! - Resize and snapshot refuse pending writeback until its owner flushes or
+//!   explicitly discards it, preserving accepted data and snapshot boundaries.
 //! - Epoch invalidation on `zvol_resize` or `revoke_handles` so stale handles fail
 //!   closed with `ESTALE` (translated to `NBD_EIO` on the wire).
 //! - Encryption-key unload or replacement invalidates existing sessions, including
@@ -202,6 +204,9 @@ struct ManagerState {
     epochs: BTreeMap<u64, u64>,
     active_writable_leases: BTreeSet<u64>,
     active_readonly_counts: BTreeMap<u64, usize>,
+    // The exclusive writer owns the actual cache. This marker is maintained
+    // under the same mutex as cache publication and lifecycle admission.
+    pending_writeback: BTreeSet<u64>,
 }
 
 impl ManagerState {
@@ -223,6 +228,14 @@ impl ManagerState {
                 .copied()
                 .unwrap_or(0)
                 > 0
+    }
+
+    fn set_pending_writeback(&mut self, dataset_guid: u64, pending: bool) {
+        if pending {
+            self.pending_writeback.insert(dataset_guid);
+        } else {
+            self.pending_writeback.remove(&dataset_guid);
+        }
     }
 
     fn any_active_sessions(&self) -> bool {
@@ -247,6 +260,7 @@ impl ZfsVolumeManager {
                 epochs: BTreeMap::new(),
                 active_writable_leases: BTreeSet::new(),
                 active_readonly_counts: BTreeMap::new(),
+                pending_writeback: BTreeSet::new(),
             })),
         }
     }
@@ -344,6 +358,8 @@ impl ZfsVolumeManager {
 
     /// Resize a ZVOL head and bump its handle epoch so any pre-resize sessions fail
     /// closed with `ESTALE` rather than issuing I/O against stale geometry.
+    /// Pending writeback returns `EBUSY` before mutation or epoch invalidation:
+    /// its owner must flush or explicitly discard it first.
     pub fn zvol_resize(&self, cx: &Cx, dataset: &[Vec<u8>], new_volsize: u64) -> ZfsTxOutcome<u64> {
         let mut guard = match self.lock_state() {
             Ok(g) => g,
@@ -353,6 +369,12 @@ impl ZfsVolumeManager {
             Ok(info) => info,
             Err(e) => return ZfsTxOutcome::NotCommitted(e),
         };
+        if guard.pending_writeback.contains(&info.dataset_guid) {
+            return ZfsTxOutcome::NotCommitted(reject_errno(
+                libc::EBUSY,
+                "flush or discard pending ZVOL writeback before resizing",
+            ));
+        }
         let outcome = guard.engine.zvol_resize(cx, dataset, new_volsize);
         if outcome.is_committed() {
             guard.bump_epoch(info.dataset_guid);
@@ -361,6 +383,8 @@ impl ZfsVolumeManager {
     }
 
     /// Create an atomic snapshot on a ZVOL.
+    /// Pending writeback returns `EBUSY` so a snapshot cannot silently omit
+    /// writes already accepted by the active session.
     pub fn zvol_snapshot(
         &self,
         cx: &Cx,
@@ -372,6 +396,16 @@ impl ZfsVolumeManager {
             Ok(g) => g,
             Err(e) => return ZfsTxOutcome::NotCommitted(e),
         };
+        let info = match guard.engine.zvol_info(cx, dataset, None) {
+            Ok(info) => info,
+            Err(e) => return ZfsTxOutcome::NotCommitted(e),
+        };
+        if guard.pending_writeback.contains(&info.dataset_guid) {
+            return ZfsTxOutcome::NotCommitted(reject_errno(
+                libc::EBUSY,
+                "flush or discard pending ZVOL writeback before taking a snapshot",
+            ));
+        }
         guard
             .engine
             .zvol_snapshot(cx, dataset, snap_name, timestamp)
@@ -651,6 +685,7 @@ impl Drop for ZfsZvolSession {
                 }
             } else {
                 guard.active_writable_leases.remove(&self.dataset_guid);
+                guard.pending_writeback.remove(&self.dataset_guid);
             }
         }
     }
@@ -696,6 +731,13 @@ impl ZfsZvolSession {
     pub fn discard_staged_volatile(&mut self) {
         self.staged_dirty.clear();
         self.staged_bytes = 0;
+        // A readonly session may coexist with the exclusive writer. It must
+        // never release that writer's lifecycle protection.
+        if !self.read_only
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.pending_writeback.remove(&self.dataset_guid);
+        }
     }
 
     fn verify_epoch(&self, guard: &ManagerState) -> Result<()> {
@@ -869,13 +911,17 @@ impl ZfsZvolSession {
             }
         }
 
-        edit.finish(
+        let outcome = edit.finish(
             cx,
             &mut guard.engine,
             &self.dataset,
             self.checksum,
             fua || self.sync_policy == ZvolSyncPolicy::Always,
-        )
+        );
+        // finish consumes the undo guard, including rollback on failure, before
+        // publishing whether this session still has uncommitted data or holes.
+        guard.set_pending_writeback(self.dataset_guid, !self.staged_dirty.is_empty());
+        outcome
     }
 
     /// Sector-aligned discard / TRIM with a 16 MiB per-command resource cap.
@@ -961,13 +1007,17 @@ impl ZfsZvolSession {
             }
         }
 
-        edit.finish(
+        let outcome = edit.finish(
             cx,
             &mut guard.engine,
             &self.dataset,
             self.checksum,
             fua || self.sync_policy == ZvolSyncPolicy::Always,
-        )
+        );
+        // finish consumes the undo guard, including rollback on failure, before
+        // publishing whether this session still has uncommitted data or holes.
+        guard.set_pending_writeback(self.dataset_guid, !self.staged_dirty.is_empty());
+        outcome
     }
 
     /// Flush all staged `FlushBarrier` dirty blocks into one durable TXG, or verify a
@@ -986,6 +1036,7 @@ impl ZfsZvolSession {
                 .into_result()?;
             self.staged_dirty.clear();
             self.staged_bytes = 0;
+            guard.pending_writeback.remove(&self.dataset_guid);
             return Ok((ZvolAckKind::DurableTxg, receipt));
         }
         let receipt = guard.engine.zvol_flush(cx)?;
@@ -2281,8 +2332,7 @@ mod tests {
         let (local, peer) = UnixStream::pair().unwrap();
         let stream = NbdStream::Unix(local);
         stream.configure_timeouts().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         (
             ZfsZvolNbdClient {
                 info: NbdExportInfo {
@@ -2383,21 +2433,17 @@ mod tests {
         let (client, mut peer) = transmission_client();
         let mut inner = client.inner.lock().unwrap();
         let handle =
-            ZfsZvolNbdClient::send_request(&cx, &mut inner, NBD_CMD_READ, 0, 0, 512, None)
-                .unwrap();
+            ZfsZvolNbdClient::send_request(&cx, &mut inner, NBD_CMD_READ, 0, 0, 512, None).unwrap();
         let mut request = [0_u8; 28];
         peer.read_exact(&mut request).unwrap();
         let cancelled = Cx::for_testing();
-        cancelled.cancel_with(asupersync::types::CancelKind::User, Some("cancel NBD reply"));
+        cancelled.cancel_with(
+            asupersync::types::CancelKind::User,
+            Some("cancel NBD reply"),
+        );
         let mut out = [0x42; 512];
         assert!(matches!(
-            ZfsZvolNbdClient::read_reply(
-                &cancelled,
-                &mut inner,
-                handle,
-                "READ",
-                Some(&mut out),
-            ),
+            ZfsZvolNbdClient::read_reply(&cancelled, &mut inner, handle, "READ", Some(&mut out),),
             Err(FfsError::Cancelled)
         ));
         assert_eq!(out, [0x42; 512]);
@@ -2420,10 +2466,15 @@ mod tests {
             let mut prefix = [0_u8; 512];
             peer.read_exact(&mut prefix).unwrap();
             assert_eq!(prefix, [0x83; 512]);
-            cancel.cancel_with(asupersync::types::CancelKind::User, Some("partial NBD write"));
+            cancel.cancel_with(
+                asupersync::types::CancelKind::User,
+                Some("partial NBD write"),
+            );
             // Leave the sender blocked on its bounded socket buffer until it
             // observes cancellation. No timing sleeps or mock I/O are involved.
-            wait_for_release.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait_for_release
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
             let mut suffix = Vec::new();
             peer.read_to_end(&mut suffix).unwrap();
             assert!(suffix.len() + prefix.len() < MAX_ZVOL_IO_BYTES);

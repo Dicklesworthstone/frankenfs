@@ -1304,6 +1304,419 @@ fn zvol_volume_manager_enforces_exclusive_leases_and_epoch_invalidation() {
     let _engine = mgr.into_engine().unwrap();
 }
 
+struct ZvolWritebackLifecycleFixture {
+    manager: ZfsVolumeManager,
+    device: FaultableMemberDevice,
+    pool_guid: u64,
+    dataset: Vec<Vec<u8>>,
+}
+
+const WRITEBACK_LIFECYCLE_TIME: Timestamp = Timestamp {
+    seconds: 1_726_400_010,
+    nanos: 0,
+};
+
+fn zvol_writeback_lifecycle_fixture(cx: &Cx) -> ZvolWritebackLifecycleFixture {
+    let built = build_clean_zfs_pool(&PoolFixtureSpec {
+        image_bytes: 20 * 1024 * 1024,
+        ashift: 9,
+        ..PoolFixtureSpec::default()
+    });
+    let device = FaultableMemberDevice::new(built.members[0].clone());
+    let engine = open_engine_on_devices(
+        cx,
+        std::slice::from_ref(&device),
+        default_write_opts(built.pool_guid, built.initial_slot),
+    )
+    .unwrap();
+    let manager = ZfsVolumeManager::new(engine);
+    let dataset = vec![b"data".to_vec(), b"writeback-lifecycle".to_vec()];
+    manager
+        .zvol_create(
+            cx,
+            &dataset[..1],
+            &dataset[1],
+            &ZfsZvolCreateOptions {
+                volsize: 64 * 1024,
+                volblocksize: 4096,
+                sparse: true,
+                initial_props: Vec::new(),
+                timestamp: WRITEBACK_LIFECYCLE_TIME,
+            },
+        )
+        .into_result()
+        .unwrap();
+    ZvolWritebackLifecycleFixture {
+        manager,
+        device,
+        pool_guid: built.pool_guid,
+        dataset,
+    }
+}
+
+fn assert_zvol_writeback_blocks_lifecycle(cx: &Cx, fixture: &ZvolWritebackLifecycleFixture) {
+    let counts = || {
+        let media = fixture.device.state.lock().unwrap();
+        (media.write_calls, media.sync_calls)
+    };
+    let before = (
+        fixture.manager.committed_txg().unwrap(),
+        fixture.manager.committed_slot().unwrap(),
+        counts(),
+        blake3::hash(&fixture.device.durable_snapshot()),
+    );
+    // Even a same-size resize currently revokes the handle on success.
+    for size in [32 * 1024, 64 * 1024, 128 * 1024] {
+        assert!(matches!(
+            fixture.manager.zvol_resize(cx, &fixture.dataset, size),
+            ZfsTxOutcome::NotCommitted(FfsError::RequestRejected {
+                errno: libc::EBUSY,
+                ..
+            })
+        ));
+    }
+    assert!(matches!(
+        fixture
+            .manager
+            .zvol_snapshot(cx, &fixture.dataset, b"unflushed", WRITEBACK_LIFECYCLE_TIME,),
+        ZfsTxOutcome::NotCommitted(FfsError::RequestRejected {
+            errno: libc::EBUSY,
+            ..
+        })
+    ));
+    assert_eq!(
+        (
+            fixture.manager.committed_txg().unwrap(),
+            fixture.manager.committed_slot().unwrap(),
+            counts(),
+            blake3::hash(&fixture.device.durable_snapshot()),
+        ),
+        before
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .zvol_info(cx, &fixture.dataset, None)
+            .unwrap()
+            .volsize,
+        64 * 1024
+    );
+    assert!(matches!(
+        fixture
+            .manager
+            .zvol_info(cx, &fixture.dataset, Some(b"unflushed")),
+        Err(FfsError::NotFound(_))
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn zvol_writeback_lifecycle_refuses_resize_and_snapshot_until_flush() {
+    let cx = Cx::for_testing();
+    let fixture = zvol_writeback_lifecycle_fixture(&cx);
+    let mut session = fixture
+        .manager
+        .open_writable_session(
+            &cx,
+            &fixture.dataset,
+            ZvolSyncPolicy::FlushBarrier,
+            true,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .unwrap();
+    session.write_at(&cx, 0, &[0x34; 8192], true).unwrap();
+    let (ack, receipt) = session.write_at(&cx, 512, &[0xA6; 512], false).unwrap();
+    assert_eq!(ack, ZvolAckKind::StagedVolatile);
+    assert!(receipt.is_none());
+    session.discard(&cx, 4096, 4096).unwrap();
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+    let mut expected = [0x34; 8192];
+    expected[512..1024].fill(0xA6);
+    expected[4096..].fill(0);
+    let mut visible = [0xFF; 8192];
+    session.read_at(&cx, 0, &mut visible).unwrap();
+    assert_eq!(visible, expected);
+    assert!(session.has_staged_writes());
+
+    // Pending data is scoped to this volume, not a global manager barrier.
+    let other = vec![b"data".to_vec(), b"independent".to_vec()];
+    fixture
+        .manager
+        .zvol_create(
+            &cx,
+            &other[..1],
+            &other[1],
+            &ZfsZvolCreateOptions {
+                volsize: 64 * 1024,
+                volblocksize: 4096,
+                sparse: true,
+                initial_props: Vec::new(),
+                timestamp: WRITEBACK_LIFECYCLE_TIME,
+            },
+        )
+        .into_result()
+        .unwrap();
+    fixture
+        .manager
+        .zvol_resize(&cx, &other, 128 * 1024)
+        .into_result()
+        .unwrap();
+    fixture
+        .manager
+        .zvol_snapshot(&cx, &other, b"independent", WRITEBACK_LIFECYCLE_TIME)
+        .into_result()
+        .unwrap();
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+
+    let (ack, _) = session.flush(&cx).unwrap();
+    assert_eq!(ack, ZvolAckKind::DurableTxg);
+    assert!(!session.has_staged_writes());
+    fixture
+        .manager
+        .zvol_snapshot(&cx, &fixture.dataset, b"flushed", WRITEBACK_LIFECYCLE_TIME)
+        .into_result()
+        .unwrap();
+    fixture
+        .manager
+        .zvol_resize(&cx, &fixture.dataset, 128 * 1024)
+        .into_result()
+        .unwrap();
+    assert!(matches!(
+        session.read_at(&cx, 0, &mut visible),
+        Err(FfsError::RequestRejected {
+            errno: libc::ESTALE,
+            ..
+        })
+    ));
+    drop(session);
+
+    let slot = fixture.manager.committed_slot().unwrap();
+    let fresh = fixture.device.fresh_from_durable();
+    let reopened = open_engine_on_devices(
+        &cx,
+        std::slice::from_ref(&fresh),
+        default_write_opts(fixture.pool_guid, slot),
+    )
+    .unwrap();
+    for snapshot in [None, Some(&b"flushed"[..])] {
+        visible.fill(0xFF);
+        reopened
+            .zvol_read_at(&cx, &fixture.dataset, snapshot, 0, &mut visible)
+            .unwrap();
+        assert_eq!(visible, expected);
+    }
+    assert_zvol_and_pool_clean(
+        &cx,
+        std::slice::from_ref(&fresh),
+        fixture.pool_guid,
+        slot,
+        Some(&fixture.dataset),
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn zvol_writeback_lifecycle_preserves_holes_and_ownership_after_failed_fua() {
+    let cx = Cx::for_testing();
+    let fixture = zvol_writeback_lifecycle_fixture(&cx);
+    let mut session = fixture
+        .manager
+        .open_writable_session(
+            &cx,
+            &fixture.dataset,
+            ZvolSyncPolicy::FlushBarrier,
+            true,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .unwrap();
+    session.write_at(&cx, 4096, &[0x43; 4096], true).unwrap();
+    // A hole-only cache has no data payload but still owns accepted work.
+    session.discard(&cx, 4096, 4096).unwrap();
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+    fixture.device.set_fault(DeviceFault::FailWriteOnCall {
+        call_index: fixture.device.write_calls(),
+    });
+    assert!(matches!(
+        session.write_at(&cx, 0, &[0x71; 512], true),
+        Err(FfsError::Io(_))
+    ));
+    fixture.device.set_fault(DeviceFault::None);
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+    let mut observed = [0xFF; 4096];
+    session.read_at(&cx, 4096, &mut observed).unwrap();
+    assert_eq!(observed, [0; 4096]);
+    let cancelled = Cx::for_testing();
+    cancelled.cancel_with(
+        asupersync::types::CancelKind::User,
+        Some("keep pending writeback"),
+    );
+    assert!(matches!(
+        session.flush(&cancelled),
+        Err(FfsError::Cancelled)
+    ));
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+    session.flush(&cx).unwrap();
+    assert!(!session.has_staged_writes());
+
+    // A failed FUA on an empty cache must not leave a phantom busy marker.
+    fixture.device.set_fault(DeviceFault::FailWriteOnCall {
+        call_index: fixture.device.write_calls(),
+    });
+    assert!(matches!(
+        session.write_at(&cx, 0, &[0x82; 512], true),
+        Err(FfsError::Io(_))
+    ));
+    fixture.device.set_fault(DeviceFault::None);
+    assert!(!session.has_staged_writes());
+    fixture
+        .manager
+        .zvol_snapshot(
+            &cx,
+            &fixture.dataset,
+            b"after-failure",
+            WRITEBACK_LIFECYCLE_TIME,
+        )
+        .into_result()
+        .unwrap();
+
+    // A successful FUA must clear the marker for older staged writes as well.
+    session.write_at(&cx, 0, &[0x19; 512], false).unwrap();
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+    session.write_at(&cx, 512, &[0x2A; 512], true).unwrap();
+    assert!(!session.has_staged_writes());
+    fixture
+        .manager
+        .zvol_snapshot(
+            &cx,
+            &fixture.dataset,
+            b"after-fua",
+            WRITEBACK_LIFECYCLE_TIME,
+        )
+        .into_result()
+        .unwrap();
+    fixture
+        .manager
+        .zvol_resize(&cx, &fixture.dataset, 128 * 1024)
+        .into_result()
+        .unwrap();
+    let slot = fixture.manager.committed_slot().unwrap();
+    assert_zvol_and_pool_clean(
+        &cx,
+        std::slice::from_ref(&fixture.device),
+        fixture.pool_guid,
+        slot,
+        Some(&fixture.dataset),
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn zvol_writeback_lifecycle_discard_and_drop_release_only_the_writer() {
+    let cx = Cx::for_testing();
+    let fixture = zvol_writeback_lifecycle_fixture(&cx);
+    let mut writer = fixture
+        .manager
+        .open_writable_session(
+            &cx,
+            &fixture.dataset,
+            ZvolSyncPolicy::FlushBarrier,
+            true,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .unwrap();
+    let mut observer = fixture
+        .manager
+        .open_readonly_session(&cx, &fixture.dataset, None)
+        .unwrap();
+    writer.write_at(&cx, 0, &[0x63; 512], false).unwrap();
+    observer.discard_staged_volatile();
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+    drop(observer);
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+
+    writer.discard_staged_volatile();
+    assert!(!writer.has_staged_writes());
+    fixture
+        .manager
+        .zvol_snapshot(
+            &cx,
+            &fixture.dataset,
+            b"discarded",
+            WRITEBACK_LIFECYCLE_TIME,
+        )
+        .into_result()
+        .unwrap();
+    let mut observed = [0xFF; 512];
+    writer.read_at(&cx, 0, &mut observed).unwrap();
+    assert_eq!(observed, [0; 512]);
+
+    // Explicit revocation is allowed, but does not masquerade as a flush.
+    writer.write_at(&cx, 0, &[0x74; 512], false).unwrap();
+    fixture
+        .manager
+        .revoke_handles(writer.dataset_guid())
+        .unwrap();
+    assert!(matches!(
+        writer.flush(&cx),
+        Err(FfsError::RequestRejected {
+            errno: libc::ESTALE,
+            ..
+        })
+    ));
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+    writer.discard_staged_volatile();
+    fixture
+        .manager
+        .zvol_snapshot(
+            &cx,
+            &fixture.dataset,
+            b"revoked-discard",
+            WRITEBACK_LIFECYCLE_TIME,
+        )
+        .into_result()
+        .unwrap();
+    drop(writer);
+
+    // Dropping the actual writer explicitly abandons its volatile cache.
+    let mut writer = fixture
+        .manager
+        .open_writable_session(
+            &cx,
+            &fixture.dataset,
+            ZvolSyncPolicy::FlushBarrier,
+            true,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .unwrap();
+    writer.write_at(&cx, 0, &[0x85; 512], false).unwrap();
+    assert_zvol_writeback_blocks_lifecycle(&cx, &fixture);
+    drop(writer);
+    fixture
+        .manager
+        .zvol_snapshot(&cx, &fixture.dataset, b"dropped", WRITEBACK_LIFECYCLE_TIME)
+        .into_result()
+        .unwrap();
+    fixture
+        .manager
+        .zvol_resize(&cx, &fixture.dataset, 128 * 1024)
+        .into_result()
+        .unwrap();
+    let reopened = fixture
+        .manager
+        .open_readonly_session(&cx, &fixture.dataset, None)
+        .unwrap();
+    reopened.read_at(&cx, 0, &mut observed).unwrap();
+    assert_eq!(observed, [0; 512]);
+    let slot = fixture.manager.committed_slot().unwrap();
+    assert_zvol_and_pool_clean(
+        &cx,
+        std::slice::from_ref(&fixture.device),
+        fixture.pool_guid,
+        slot,
+        Some(&fixture.dataset),
+    );
+}
+
 #[test]
 fn zvol_failed_fua_requests_restore_prior_writeback_data_and_holes() {
     let cx = Cx::for_testing();

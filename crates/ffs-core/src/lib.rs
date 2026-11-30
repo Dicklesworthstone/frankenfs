@@ -2422,10 +2422,10 @@ impl BtrfsCommitSnapshot {
 /// Roll back the whole namespace operation if any constituent COW update fails.
 ///
 /// The allocation lock stays held until this guard is committed or dropped.
-/// Rename writes no MVCC data blocks, but replacing an inode can retire data
-/// extents, checksums and delayed references. Its rollback therefore covers the
-/// allocation/commit state as well as the FS tree and namespace counters.
-struct BtrfsRenameTransaction<'a> {
+/// Namespace changes write no MVCC data blocks, but replacing or reclaiming an
+/// inode can retire data extents, checksums and delayed references. Rollback
+/// therefore covers allocation/commit state, the FS tree and namespace counters.
+struct BtrfsNamespaceTransaction<'a> {
     fs: &'a OpenFs,
     alloc: &'a mut BtrfsAllocState,
     snapshot: Option<(ffs_btrfs::CowCheckpoint, BtrfsCommitSnapshot)>,
@@ -2434,7 +2434,7 @@ struct BtrfsRenameTransaction<'a> {
     new_orphan: Option<u64>,
 }
 
-impl<'a> BtrfsRenameTransaction<'a> {
+impl<'a> BtrfsNamespaceTransaction<'a> {
     fn begin(
         fs: &'a OpenFs,
         alloc: &'a mut BtrfsAllocState,
@@ -2467,7 +2467,7 @@ impl<'a> BtrfsRenameTransaction<'a> {
     }
 }
 
-impl std::ops::Deref for BtrfsRenameTransaction<'_> {
+impl std::ops::Deref for BtrfsNamespaceTransaction<'_> {
     type Target = BtrfsAllocState;
 
     fn deref(&self) -> &Self::Target {
@@ -2475,13 +2475,13 @@ impl std::ops::Deref for BtrfsRenameTransaction<'_> {
     }
 }
 
-impl std::ops::DerefMut for BtrfsRenameTransaction<'_> {
+impl std::ops::DerefMut for BtrfsNamespaceTransaction<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.alloc
     }
 }
 
-impl Drop for BtrfsRenameTransaction<'_> {
+impl Drop for BtrfsNamespaceTransaction<'_> {
     fn drop(&mut self) {
         let Some((fs_tree, snapshot)) = self.snapshot.take() else {
             return;
@@ -49514,13 +49514,22 @@ impl OpenFs {
         // only link-count mutation here, so it also determines whether the
         // final link is being removed.
         let child_will_be_purged = victim_inode.nlink <= 1;
+        if child_will_be_purged {
+            Self::btrfs_validate_purgeable_items(&alloc, child_oid)?;
+        }
+        // A later parent update or extent purge may still fail after the name
+        // disappears. Keep both unlink paths inside the same rollback boundary,
+        // including the log fallback flag and any newly published orphan.
+        let mut alloc = BtrfsNamespaceTransaction::begin(
+            self,
+            &mut alloc,
+            [parent_oid, parent_oid],
+            Some(child_oid),
+        );
         // Both the batched and per-op unlink paths remove namespace keys. The
         // current single-leaf log has no tombstone encoding, so make fsync take
         // the pre-existing full-commit fallback before it allocates a log.
         alloc.btrfs_tree_log_has_deletions = true;
-        if child_will_be_purged {
-            Self::btrfs_validate_purgeable_items(&alloc, child_oid)?;
-        }
 
         // bd-cowbatch: when the whole delete reduces to exactly 4 clean key-removes
         // + one parent INODE_ITEM update — a linked-once inode (nlink<=1) with NO
@@ -49598,7 +49607,7 @@ impl OpenFs {
 
             self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
         }
-        drop(alloc);
+        alloc.commit();
 
         Ok(())
     }
@@ -49955,7 +49964,7 @@ impl OpenFs {
             secs,
             nanos,
         };
-        let mut alloc = BtrfsRenameTransaction::begin(
+        let mut alloc = BtrfsNamespaceTransaction::begin(
             self,
             &mut alloc,
             [parent_oid, new_parent_oid],
@@ -50083,7 +50092,7 @@ impl OpenFs {
         )?;
         Self::btrfs_preflight_inode_ref_insert(&alloc, src.child_objectid, new_parent_oid)?;
 
-        let mut alloc = BtrfsRenameTransaction::begin(
+        let mut alloc = BtrfsNamespaceTransaction::begin(
             self,
             &mut alloc,
             [parent_oid, new_parent_oid],
@@ -50243,7 +50252,7 @@ impl OpenFs {
             secs,
             nanos,
         };
-        let mut alloc = BtrfsRenameTransaction::begin(
+        let mut alloc = BtrfsNamespaceTransaction::begin(
             self,
             &mut alloc,
             [parent_oid, new_parent_oid],
@@ -52514,36 +52523,57 @@ impl OpenFs {
     }
 
     /// Reclaim a btrfs inode this mount orphaned, at the transport's last
-    /// reference. `Ok(false)` when `ino` is not one of ours, or regained a
-    /// link (never, today: a zero-link btrfs inode has no name to link from).
+    /// reference. `Ok(false)` when `ino` is not one of ours or regained a link.
+    /// Failure preserves the native orphan marker, ownership and retry queue.
     fn btrfs_finalize_unlinked_inode(&self, ino: InodeNumber) -> ffs_error::Result<bool> {
         if !self.btrfs_pending_orphans.lock().contains(&ino.0) {
             return Ok(false);
         }
         let _gate = self.mutation_gate_guard();
+        let alloc_mutex = self.require_btrfs_alloc_state()?;
         if !self.btrfs_pending_orphans.lock().remove(&ino.0) {
             return Ok(false);
         }
-        let alloc_mutex = self.require_btrfs_alloc_state()?;
         let mut alloc = alloc_mutex.write();
-        let inode = self.btrfs_read_inode_from_tree(&alloc, ino.0)?;
-        let orphan_key = Self::btrfs_orphan_item_key(ino.0);
-        // A rename may have inserted this orphan, then rolled back while we
-        // waited for the allocation lock. Its restored linked inode needs no
-        // reclamation. Still remove a present marker after a real relink, and
-        // require the marker strictly when the inode remains unlinked.
-        if inode.nlink != 0 && alloc.fs_tree.get(&orphan_key).is_none() {
-            return Ok(false);
+        let result = (|| {
+            let inode = self.btrfs_read_inode_from_tree(&alloc, ino.0)?;
+            let orphan_key = Self::btrfs_orphan_item_key(ino.0);
+            // A namespace operation may have published this orphan, then
+            // rolled back while we waited for the allocation lock. A restored
+            // linked inode needs no reclamation. An unlinked inode still
+            // strictly requires its marker, including on retries.
+            if inode.nlink != 0 && alloc.fs_tree.get(&orphan_key).is_none() {
+                return Ok(false);
+            }
+            let mut alloc = BtrfsNamespaceTransaction::begin(
+                self,
+                &mut alloc,
+                [ino.0, ino.0],
+                None,
+            );
+            // A previous full commit may have cleared this flag since unlink.
+            // Reclamation also deletes keys that the tree log cannot encode.
+            alloc.btrfs_tree_log_has_deletions = true;
+            alloc
+                .fs_tree
+                .delete(&orphan_key)
+                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            if inode.nlink != 0 {
+                alloc.commit();
+                return Ok(false);
+            }
+            self.btrfs_purge_inode(&mut alloc, ino.0)?;
+            alloc.commit();
+            Ok(true)
+        })();
+        if result.is_err() {
+            // The operation guard has restored the trees and allocation state.
+            // Restore only our retry entry while still holding the allocation
+            // lock, so a concurrent relink cannot race this publication.
+            self.btrfs_pending_orphans.lock().insert(ino.0);
         }
-        alloc
-            .fs_tree
-            .delete(&orphan_key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        if inode.nlink != 0 {
-            return Ok(false);
-        }
-        self.btrfs_purge_inode(&mut alloc, ino.0)?;
-        Ok(true)
+        drop(alloc);
+        result
     }
 
     /// The btrfs side of the destroy drain (bd-iah1f): reclaim every orphan
@@ -146112,6 +146142,7 @@ pub(crate) mod scrub;\n";
         victim: u64,
         reclaim: u64,
         start: std::sync::mpsc::Sender<()>,
+        armed: Arc<AtomicBool>,
         fired: bool,
     }
 
@@ -146119,7 +146150,7 @@ pub(crate) mod scrub;\n";
         fn alloc_block(&mut self) -> Result<u64, BtrfsMutationError> {
             let fs = self.fs.upgrade().expect("rename test filesystem");
             let victim_is_orphan = fs.btrfs_pending_orphans.lock().contains(&self.victim);
-            if !self.fired && victim_is_orphan {
+            if self.armed.load(Ordering::Acquire) && !self.fired && victim_is_orphan {
                 self.fired = true;
                 self.start.send(()).unwrap();
                 // The real finalizer removes its pending entry before waiting
@@ -146181,6 +146212,7 @@ pub(crate) mod scrub;\n";
                     victim: victim.0,
                     reclaim: reclaim.0,
                     start,
+                    armed: Arc::new(AtomicBool::new(true)),
                     fired: false,
                 }),
             );
@@ -146248,8 +146280,396 @@ pub(crate) mod scrub;\n";
             .delete(&OpenFs::btrfs_orphan_item_key(victim.0))
             .unwrap();
         assert!(fs.finalize_unlinked_inode_public(&cx, victim).is_err());
+        assert!(fs.btrfs_pending_orphans.lock().contains(&victim.0));
         assert_eq!(fs.getattr(&cx, victim).unwrap().nlink, 0);
         assert_eq!(fs.read(&cx, victim, 0, 64).unwrap(), b"retained orphan");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BtrfsRemoveCase {
+        EmptyFile,
+        EmptyDirectory,
+        LinkedFile,
+        OwnedFile,
+        SharedFile,
+        PinnedFile,
+        PinnedDirectory,
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_remove_atomic_failure_sweep(case: BtrfsRemoveCase, finalizing: bool) {
+        let directory = matches!(
+            case,
+            BtrfsRemoveCase::EmptyDirectory | BtrfsRemoveCase::PinnedDirectory
+        );
+        let linked = matches!(case, BtrfsRemoveCase::LinkedFile);
+        let shared = matches!(case, BtrfsRemoveCase::SharedFile);
+        let has_data = matches!(
+            case,
+            BtrfsRemoveCase::LinkedFile
+                | BtrfsRemoveCase::OwnedFile
+                | BtrfsRemoveCase::SharedFile
+                | BtrfsRemoveCase::PinnedFile
+        );
+        let retained = finalizing
+            || matches!(case, BtrfsRemoveCase::PinnedFile | BtrfsRemoveCase::PinnedDirectory);
+        assert!(!finalizing || !linked);
+        let mut failures = 0;
+        for allowed in 0..128 {
+            let model = BtrfsReflinkModel::new();
+            model.fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let name = OsStr::new(if directory { "empty-directory" } else { "rl0.bin" });
+            let victim = if directory {
+                model.fs.mkdir(&model.cx, root, name, 0o750, 0, 0).unwrap().ino
+            } else {
+                model.inos[0]
+            };
+            let peer = model.inos[1];
+            let mut payload = vec![0x69; 16_384];
+            payload[4096..8192].fill(0);
+            payload[8192..].fill(0xA4);
+            if has_data {
+                model.fs.write(&model.cx, victim, 0, &payload[..4096]).unwrap();
+                model.fs.write(&model.cx, victim, 8192, &payload[8192..]).unwrap();
+                model.fs.setxattr(
+                    &model.cx,
+                    victim,
+                    "user.atomic-remove",
+                    b"retained metadata",
+                    XattrSetMode::Set,
+                ).unwrap();
+            }
+            if shared {
+                model.fs.clone_file(
+                    &model.cx,
+                    &mut RequestScope::empty(),
+                    peer,
+                    victim,
+                ).unwrap();
+            }
+            if linked {
+                model.fs.link(
+                    &model.cx, victim, root, OsStr::new("surviving-link"),
+                ).unwrap();
+            }
+            let pinned = Arc::new(AtomicBool::new(retained));
+            let observed_pin = Arc::clone(&pinned);
+            model.fs.install_open_handle_oracle(Arc::new(move |ino| {
+                u64::from(ino == victim && observed_pin.load(Ordering::Acquire))
+            }));
+            let remove_name = || {
+                if directory {
+                    model.fs.rmdir(&model.cx, root, name)
+                } else {
+                    model.fs.unlink(&model.cx, root, name)
+                }
+            };
+            if finalizing {
+                remove_name().unwrap();
+                assert!(model.fs.btrfs_pending_orphans.lock().contains(&victim.0));
+                pinned.store(false, Ordering::Release);
+                // Model the log-admission state after an earlier full commit;
+                // the native reopen regression below exercises that boundary.
+                model.fs.require_btrfs_alloc_state().unwrap().write()
+                    .btrfs_tree_log_has_deletions = false;
+            }
+            let remaining = btrfs_rename_inject_allocator(&model.fs);
+            let operation = || {
+                if finalizing {
+                    model.fs.finalize_unlinked_inode_public(&model.cx, victim).map(|reclaimed| {
+                        assert!(reclaimed, "the queued orphan must be reclaimed");
+                    })
+                } else {
+                    remove_name()
+                }
+            };
+            let before = btrfs_rename_observed(&model);
+            let before_victim = model.fs.getattr(&model.cx, victim).unwrap();
+            remaining.store(allowed, Ordering::Relaxed);
+            let outcome = operation();
+            remaining.store(usize::MAX, Ordering::Relaxed);
+            let failed = outcome.is_err();
+            if let Err(error) = outcome {
+                assert_eq!(error.to_errno(), libc::ENOSPC, "{case:?}, {finalizing}, {allowed}: {error}");
+                assert_eq!(
+                    btrfs_rename_observed(&model),
+                    before,
+                    "{case:?} finalizing={finalizing} changed state after {allowed} allocations"
+                );
+                assert_eq!(model.fs.getattr(&model.cx, victim).unwrap(), before_victim);
+                if !finalizing {
+                    assert_eq!(model.fs.lookup(&model.cx, root, name).unwrap().ino, victim);
+                }
+                if has_data {
+                    assert_eq!(model.fs.read(&model.cx, victim, 0, 16_384).unwrap(), payload);
+                    assert_eq!(
+                        model.fs.getxattr(&model.cx, victim, "user.atomic-remove").unwrap(),
+                        Some(b"retained metadata".to_vec())
+                    );
+                }
+                failures += 1;
+                operation().expect("failed removal or reclamation must remain retryable");
+            }
+            assert!(model.fs.require_btrfs_alloc_state().unwrap().read()
+                .btrfs_tree_log_has_deletions);
+            assert!(matches!(
+                model.fs.lookup(&model.cx, root, name),
+                Err(FfsError::NotFound(_))
+            ));
+            if linked {
+                assert_eq!(model.fs.getattr(&model.cx, victim).unwrap().nlink, 1);
+                assert_eq!(
+                    model.fs.lookup(&model.cx, root, OsStr::new("surviving-link")).unwrap().ino,
+                    victim
+                );
+                assert_eq!(model.fs.read(&model.cx, victim, 0, 16_384).unwrap(), payload);
+            } else if retained && !finalizing {
+                assert_eq!(model.fs.getattr(&model.cx, victim).unwrap().nlink, 0);
+                assert!(model.fs.btrfs_pending_orphans.lock().contains(&victim.0));
+                if has_data {
+                    assert_eq!(model.fs.read(&model.cx, victim, 0, 16_384).unwrap(), payload);
+                }
+                pinned.store(false, Ordering::Release);
+                assert!(model.fs.finalize_unlinked_inode_public(&model.cx, victim).unwrap());
+            }
+            if !linked {
+                assert!(matches!(
+                    model.fs.getattr(&model.cx, victim),
+                    Err(FfsError::NotFound(_))
+                ));
+                assert!(!model.fs.btrfs_pending_orphans.lock().contains(&victim.0));
+                assert!(!model.fs.finalize_unlinked_inode_public(&model.cx, victim).unwrap());
+            }
+            if shared {
+                assert_eq!(model.fs.read(&model.cx, peer, 0, 16_384).unwrap(), payload);
+            }
+            model.fs.require_btrfs_alloc_state().unwrap().read()
+                .fs_tree.validate_invariants().unwrap();
+            if !failed {
+                assert!(failures > 1, "must exercise every partial COW allocation prefix");
+                return;
+            }
+        }
+        panic!("{case:?} finalizing={finalizing} never completed within the allocation sweep");
+    }
+
+    #[test]
+    fn btrfs_remove_atomic_empty_file_and_directory_batches() {
+        for case in [BtrfsRemoveCase::EmptyFile, BtrfsRemoveCase::EmptyDirectory] {
+            btrfs_remove_atomic_failure_sweep(case, false);
+        }
+    }
+
+    #[test]
+    fn btrfs_remove_atomic_linked_owned_and_shared_extent_ownership() {
+        for case in [
+            BtrfsRemoveCase::LinkedFile,
+            BtrfsRemoveCase::OwnedFile,
+            BtrfsRemoveCase::SharedFile,
+        ] {
+            btrfs_remove_atomic_failure_sweep(case, false);
+        }
+    }
+
+    #[test]
+    fn btrfs_remove_atomic_retained_files_and_directories() {
+        for case in [BtrfsRemoveCase::PinnedFile, BtrfsRemoveCase::PinnedDirectory] {
+            btrfs_remove_atomic_failure_sweep(case, false);
+        }
+    }
+
+    #[test]
+    fn btrfs_remove_atomic_finalizer_restores_ownership_and_retry_membership() {
+        for case in [
+            BtrfsRemoveCase::OwnedFile,
+            BtrfsRemoveCase::SharedFile,
+            BtrfsRemoveCase::EmptyDirectory,
+        ] {
+            btrfs_remove_atomic_failure_sweep(case, true);
+        }
+    }
+
+    #[test]
+    fn btrfs_remove_atomic_finalizer_preflight_error_remains_retryable() {
+        let (fs, cx) = open_writable_btrfs();
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        let root = InodeNumber(1);
+        let victim = fs.create(&cx, root, OsStr::new("orphan"), 0o644, 0, 0).unwrap().ino;
+        fs.write(&cx, victim, 0, b"retained orphan").unwrap();
+        let pinned = Arc::new(AtomicBool::new(true));
+        let observed_pin = Arc::clone(&pinned);
+        fs.install_open_handle_oracle(Arc::new(move |ino| {
+            u64::from(ino == victim && observed_pin.load(Ordering::Acquire))
+        }));
+        fs.unlink(&cx, root, OsStr::new("orphan")).unwrap();
+        pinned.store(false, Ordering::Release);
+        let inode_key = BtrfsKey {
+            objectid: victim.0,
+            item_type: BTRFS_ITEM_INODE_ITEM,
+            offset: 0,
+        };
+        let old_inode = {
+            let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+            let original = alloc.fs_tree.get(&inode_key).unwrap();
+            alloc.fs_tree.update(&inode_key, &[0x5A]).unwrap();
+            original
+        };
+        assert!(fs.finalize_unlinked_inode_public(&cx, victim).is_err());
+        assert!(fs.btrfs_pending_orphans.lock().contains(&victim.0));
+        {
+            let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+            assert!(alloc.fs_tree.get(&OpenFs::btrfs_orphan_item_key(victim.0)).is_some());
+            assert_eq!(alloc.fs_tree.get(&inode_key).unwrap(), vec![0x5A]);
+            alloc.fs_tree.update(&inode_key, &old_inode).unwrap();
+        }
+        assert_eq!(fs.read(&cx, victim, 0, 64).unwrap(), b"retained orphan");
+        assert!(fs.finalize_unlinked_inode_public(&cx, victim).unwrap());
+        assert!(!fs.btrfs_pending_orphans.lock().contains(&victim.0));
+        assert!(!fs.finalize_unlinked_inode_public(&cx, victim).unwrap());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_remove_atomic_native_refusal_and_retry_survive_commit_reopen() {
+        for finalizing in [false, true] {
+            let Some((fs, device, _tmp, image)) = open_writable_btrfs_mkfs(128) else {
+                oracle_unavailable("btrfs image formatter for atomic removal durability");
+                return;
+            };
+            let cx = Cx::for_testing();
+            fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let victim = fs.create(&cx, root, OsStr::new("victim"), 0o644, 0, 0).unwrap().ino;
+            let peer = fs.create(&cx, root, OsStr::new("peer"), 0o644, 0, 0).unwrap().ino;
+            let payload = vec![0x73; 12_288];
+            fs.write(&cx, victim, 0, &payload).unwrap();
+            fs.setxattr(
+                &cx, victim, "user.atomic-remove", b"native metadata", XattrSetMode::Set,
+            ).unwrap();
+            fs.clone_file(&cx, &mut RequestScope::empty(), peer, victim).unwrap();
+            let pinned = Arc::new(AtomicBool::new(finalizing));
+            let observed_pin = Arc::clone(&pinned);
+            fs.install_open_handle_oracle(Arc::new(move |ino| {
+                u64::from(ino == victim && observed_pin.load(Ordering::Acquire))
+            }));
+            if finalizing {
+                fs.unlink(&cx, root, OsStr::new("victim")).unwrap();
+                pinned.store(false, Ordering::Release);
+            }
+            let remaining = btrfs_rename_inject_allocator(&fs);
+            let operation = || {
+                if finalizing {
+                    fs.finalize_unlinked_inode_public(&cx, victim).map(|reclaimed| {
+                        assert!(reclaimed);
+                    })
+                } else {
+                    fs.unlink(&cx, root, OsStr::new("victim"))
+                }
+            };
+            let assert_view = |view: &OpenFs, reclaimed: bool| {
+                let found = view.lookup(&cx, root, OsStr::new("victim"));
+                if finalizing || reclaimed {
+                    assert!(matches!(found, Err(FfsError::NotFound(_))));
+                } else {
+                    assert_eq!(found.unwrap().ino, victim);
+                }
+                if reclaimed {
+                    assert!(matches!(view.getattr(&cx, victim), Err(FfsError::NotFound(_))));
+                } else {
+                    assert_eq!(view.getattr(&cx, victim).unwrap().nlink, u32::from(!finalizing));
+                    assert_eq!(view.read(&cx, victim, 0, 12_288).unwrap(), payload);
+                    assert_eq!(
+                        view.getxattr(&cx, victim, "user.atomic-remove").unwrap(),
+                        Some(b"native metadata".to_vec())
+                    );
+                }
+                assert_eq!(view.lookup(&cx, root, OsStr::new("peer")).unwrap().ino, peer);
+                assert_eq!(view.read(&cx, peer, 0, 12_288).unwrap(), payload);
+            };
+            remaining.store(1, Ordering::Relaxed);
+            let error = operation().expect_err("injected COW allocation failure");
+            remaining.store(usize::MAX, Ordering::Relaxed);
+            assert_eq!(error.to_errno(), libc::ENOSPC);
+            assert_eq!(fs.btrfs_pending_orphans.lock().contains(&victim.0), finalizing);
+            assert_view(&fs, false);
+            fs.btrfs_full_transaction_commit(&cx, "remove-refusal-retained-view").unwrap();
+            assert!(!fs.require_btrfs_alloc_state().unwrap().read()
+                .btrfs_tree_log_has_deletions);
+            let reopened =
+                OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default()).unwrap();
+            assert_view(&reopened, false);
+            drop(reopened);
+            operation().expect("retry after committing the refused operation's retained view");
+            assert!(fs.require_btrfs_alloc_state().unwrap().read()
+                .btrfs_tree_log_has_deletions);
+            assert_view(&fs, true);
+            fs.btrfs_full_transaction_commit(&cx, "remove-retry-reclaimed-view").unwrap();
+            let reopened =
+                OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default()).unwrap();
+            assert_view(&reopened, true);
+            std::fs::write(&image, device.snapshot_bytes()).unwrap();
+            let (clean, output) = run_btrfs_check(&image).expect("btrfs check oracle");
+            assert!(clean, "removal rollback/retry damaged the native image: {output}");
+        }
+    }
+
+    #[test]
+    fn btrfs_remove_atomic_failed_finalizer_preserves_unrelated_cleanup() {
+        let (fs, cx) = open_writable_btrfs();
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        let fs = Arc::new(fs);
+        let root = InodeNumber(1);
+        let victim = fs.create(&cx, root, OsStr::new("victim"), 0o644, 0, 0).unwrap().ino;
+        let unrelated = fs.create(&cx, root, OsStr::new("unrelated"), 0o644, 0, 0).unwrap().ino;
+        fs.write(&cx, victim, 0, b"retryable orphan").unwrap();
+        fs.write(&cx, unrelated, 0, b"independent orphan").unwrap();
+        let pinned = Arc::new(AtomicBool::new(true));
+        let observed_pin = Arc::clone(&pinned);
+        fs.install_open_handle_oracle(Arc::new(move |ino| {
+            u64::from(
+                (ino == victim || ino == unrelated) && observed_pin.load(Ordering::Acquire),
+            )
+        }));
+        fs.unlink(&cx, root, OsStr::new("victim")).unwrap();
+        fs.unlink(&cx, root, OsStr::new("unrelated")).unwrap();
+        pinned.store(false, Ordering::Release);
+        let (start, ready) = std::sync::mpsc::channel();
+        let armed = Arc::new(AtomicBool::new(false));
+        btrfs_rename_install_allocator(
+            &fs,
+            Box::new(BtrfsRenameOrphanRaceAllocator {
+                inner: ffs_btrfs::InMemoryBtrfsAllocator::with_start(2),
+                fs: Arc::downgrade(&fs),
+                // The victim's pending entry is already removed when its
+                // finalizer locks allocation. Wait for the unrelated cleanup
+                // to remove its own entry before failing the victim's COW.
+                victim: unrelated.0,
+                reclaim: unrelated.0,
+                start,
+                armed: Arc::clone(&armed),
+                fired: false,
+            }),
+        );
+        armed.store(true, Ordering::Release);
+        let other_fs = Arc::clone(&fs);
+        let worker = std::thread::spawn(move || {
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            other_fs.finalize_unlinked_inode_public(&Cx::for_testing(), unrelated)
+        });
+        let error = fs.finalize_unlinked_inode_public(&cx, victim)
+            .expect_err("fail while independent reclamation waits for allocation");
+        assert_eq!(error.to_errno(), libc::ENOSPC);
+        assert!(worker.join().unwrap().expect("independent reclamation"));
+        let pending = fs.btrfs_pending_orphans.lock();
+        assert!(pending.contains(&victim.0));
+        assert!(!pending.contains(&unrelated.0));
+        drop(pending);
+        assert_eq!(fs.getattr(&cx, victim).unwrap().nlink, 0);
+        assert_eq!(fs.read(&cx, victim, 0, 64).unwrap(), b"retryable orphan");
+        assert!(matches!(fs.getattr(&cx, unrelated), Err(FfsError::NotFound(_))));
+        assert!(fs.finalize_unlinked_inode_public(&cx, victim).unwrap());
+        assert!(!fs.btrfs_pending_orphans.lock().contains(&victim.0));
     }
 
     #[test]
