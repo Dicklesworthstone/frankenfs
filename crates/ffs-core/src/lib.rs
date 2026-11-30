@@ -146177,7 +146177,6 @@ pub(crate) mod scrub;\n";
             let (fs, cx) = open_writable_btrfs();
             fs.set_btrfs_dirty_bytes_threshold(0);
             let shared_fs = Arc::new(fs);
-            // Select OpenFs's scope-managing methods, not Arc's FsOps methods.
             let fs = shared_fs.as_ref();
             let root = InodeNumber(1);
             let source = fs

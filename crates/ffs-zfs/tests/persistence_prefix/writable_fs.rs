@@ -3702,6 +3702,232 @@ fn assert_snapshot_transport_pin_blocks_destruction(
 
 #[test]
 #[allow(clippy::too_many_lines)]
+fn snapshot_lookup_reply_pins_bridge_kernel_reference_publication() {
+    let cx = Cx::for_testing();
+    for (zpl_version, mirror_width, ashift) in [(4, 1, 9), (5, 2, 12)] {
+        let (engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                zpl_version,
+                mirror_width,
+                ashift,
+                image_bytes: 32 * 1024 * 1024,
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+        let mut scope = RequestScope::empty();
+        let transport = snapshot_transport_pins(&fs);
+        let head = lookup(&fs, &cx, ROOT, "hello.txt");
+        let old_bytes = vec![0x39; 65_536];
+        let new_bytes = vec![0xA2; 65_536];
+        fs.write(&cx, &mut scope, head.ino, 0, &old_bytes).unwrap();
+        fs.create_snapshot(&cx, b"pending").unwrap();
+        let control = lookup(&fs, &cx, ROOT, ".zfs");
+        let snapshots = lookup(&fs, &cx, control.ino, "snapshot");
+        let snapshot = lookup(&fs, &cx, snapshots.ino, "pending");
+        let historical_dir = lookup(&fs, &cx, snapshot.ino, "sub");
+        let historical = lookup(&fs, &cx, snapshot.ino, "hello.txt");
+        fs.write(&cx, &mut scope, head.ino, 0, &new_bytes).unwrap();
+
+        // Exercise the precise pause after backend attributes were returned,
+        // before the transport publishes its LOOKUP/READDIRPLUS reference.
+        for attr in [&snapshot, &historical_dir, &historical] {
+            let first = fs.pin_lookup_inode(&cx, attr).unwrap();
+            let second = fs.pin_lookup_inode(&cx, &historical).unwrap();
+            assert!(transport.lock().unwrap().is_empty());
+            assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"pending");
+            assert_eq!(read(&fs, &cx, historical.ino), old_bytes);
+            drop(first);
+            assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"pending");
+
+            // Kernel reference publication happens before the reply guard is
+            // dropped. Neither side of this handoff permits reclamation.
+            transport.lock().unwrap().insert(historical.ino, 1);
+            drop(second);
+            assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"pending");
+            transport.lock().unwrap().remove(&historical.ino);
+        }
+
+        // Head/control observations do not pin any individual snapshot.
+        let root = fs.getattr(&cx, &mut scope, ROOT).unwrap();
+        let _root_pin = fs.pin_lookup_inode(&cx, &root).unwrap();
+        let _head_pin = fs.pin_lookup_inode(&cx, &head).unwrap();
+        let _control_pin = fs.pin_lookup_inode(&cx, &control).unwrap();
+        let _catalog_pin = fs.pin_lookup_inode(&cx, &snapshots).unwrap();
+        let free_before = fs.statfs(&cx, &mut scope, ROOT).unwrap().blocks_free;
+        fs.destroy_snapshot(&cx, b"pending", false).unwrap();
+        assert!(fs.statfs(&cx, &mut scope, ROOT).unwrap().blocks_free > free_before);
+        assert_eq!(read(&fs, &cx, head.ino), new_bytes);
+        let token = fs.last_durable_token().unwrap().unwrap();
+        assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(token.published_slot()));
+
+        drop(fs);
+        let fresh: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let engine = open_engine_on_devices(
+            &cx,
+            &fresh,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        let mut objects = engine.open_read_objects(&cx).unwrap();
+        let dataset = [b"data".to_vec()];
+        assert!(
+            objects
+                .snapshots(&cx, &dataset)
+                .unwrap()
+                .iter()
+                .all(|snapshot| snapshot.name != b"pending")
+        );
+        let mut view = objects.zpl(&cx, &dataset).unwrap();
+        let object = view.resolve(&cx, b"/hello.txt").unwrap();
+        assert_eq!(view.read(&cx, object, 0, 65_536).unwrap(), new_bytes);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn snapshot_lookup_reply_rejects_destroyed_or_mismatched_identity_without_pins() {
+    let cx = Cx::for_testing();
+    let (engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            mirror_width: 2,
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+    let control = lookup(&fs, &cx, ROOT, ".zfs");
+    let snapshots = lookup(&fs, &cx, control.ino, "snapshot");
+    let snapshot = lookup(&fs, &cx, snapshots.ino, "before");
+    let historical_dir = lookup(&fs, &cx, snapshot.ino, "sub");
+    let historical = lookup(&fs, &cx, snapshot.ino, "hello.txt");
+    let before_io = io_counts(&devices);
+    let before_media: Vec<_> = devices
+        .iter()
+        .map(|device| blake3::hash(&device.durable_snapshot()))
+        .collect();
+    let mut wrong_generation = historical.clone();
+    wrong_generation.generation = wrong_generation.generation.wrapping_add(1);
+    let mut wrong_kind = historical.clone();
+    wrong_kind.kind = FileType::Directory;
+    for attr in [&wrong_generation, &wrong_kind] {
+        assert_eq!(
+            fs.pin_lookup_inode(&cx, attr).unwrap_err().to_errno(),
+            libc::ESTALE
+        );
+    }
+    let cancelled = Cx::for_testing();
+    cancelled.cancel_with(
+        asupersync::types::CancelKind::User,
+        Some("cancel snapshot reply admission"),
+    );
+    assert!(matches!(
+        fs.pin_lookup_inode(&cancelled, &snapshot),
+        Err(FfsError::Cancelled)
+    ));
+    assert_eq!(io_counts(&devices), before_io);
+    for (device, expected) in devices.iter().zip(&before_media) {
+        assert_eq!(blake3::hash(&device.durable_snapshot()), *expected);
+    }
+
+    // Destruction wins the gap between returning attributes and admission:
+    // the late reply must fail, rather than grant a reference to freed storage.
+    fs.destroy_snapshot(&cx, b"before", false).unwrap();
+    let destroyed_io = io_counts(&devices);
+    let destroyed_token = fs.last_durable_token().unwrap().unwrap();
+    for attr in [&snapshot, &historical_dir, &historical] {
+        assert_eq!(
+            fs.pin_lookup_inode(&cx, attr).unwrap_err().to_errno(),
+            libc::ESTALE
+        );
+    }
+    assert_eq!(io_counts(&devices), destroyed_io);
+    assert_eq!(
+        fs.last_durable_token().unwrap().unwrap().committed_txg(),
+        destroyed_token.committed_txg()
+    );
+
+    fs.create_snapshot(&cx, b"before").unwrap();
+    let replacement = lookup(&fs, &cx, snapshots.ino, "before");
+    assert_ne!(replacement.ino, snapshot.ino);
+    for attr in [&snapshot, &historical_dir, &historical] {
+        assert_eq!(
+            fs.pin_lookup_inode(&cx, attr).unwrap_err().to_errno(),
+            libc::ESTALE
+        );
+    }
+    let replacement_pin = fs.pin_lookup_inode(&cx, &replacement).unwrap();
+    assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"before");
+    drop(replacement_pin);
+    // Failed, stale and cancelled admissions must leave no phantom pin on the
+    // name's replacement or the old snapshot identity.
+    fs.destroy_snapshot(&cx, b"before", false).unwrap();
+    let token = fs.last_durable_token().unwrap().unwrap();
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(token.published_slot()));
+}
+
+#[test]
+fn snapshot_lookup_reply_pins_follow_rename_and_release_after_cancellation() {
+    let cx = Cx::for_testing();
+    let (engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+    let control = lookup(&fs, &cx, ROOT, ".zfs");
+    let snapshots = lookup(&fs, &cx, control.ino, "snapshot");
+    let snapshot = lookup(&fs, &cx, snapshots.ino, "before");
+    let historical = lookup(&fs, &cx, snapshot.ino, "hello.txt");
+    let original = read(&fs, &cx, historical.ino);
+    let root_pin = fs.pin_lookup_inode(&cx, &snapshot).unwrap();
+    let reply_cx = Cx::for_testing();
+    let file_pin = fs.pin_lookup_inode(&reply_cx, &historical).unwrap();
+
+    fs.rename_snapshot(&cx, b"before", b"renamed").unwrap();
+    assert_eq!(lookup(&fs, &cx, snapshots.ino, "renamed").ino, snapshot.ino);
+    assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"renamed");
+    fs.create_snapshot(&cx, b"before").unwrap();
+    let replacement = lookup(&fs, &cx, snapshots.ino, "before");
+    assert_ne!(replacement.ino, snapshot.ino);
+    fs.destroy_snapshot(&cx, b"before", false).unwrap();
+    assert_eq!(read(&fs, &cx, historical.ino), original);
+
+    drop(root_pin);
+    assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"renamed");
+    reply_cx.cancel_with(
+        asupersync::types::CancelKind::User,
+        Some("cancel after snapshot reply admission"),
+    );
+    assert!(matches!(
+        fs.pin_lookup_inode(&reply_cx, &historical),
+        Err(FfsError::Cancelled)
+    ));
+    assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"renamed");
+    // A dropped reply (including a full READDIRPLUS buffer) releases its
+    // temporary pin without I/O or a cancellable backend call.
+    let before_drop = io_counts(&devices);
+    drop(file_pin);
+    assert_eq!(io_counts(&devices), before_drop);
+    fs.destroy_snapshot(&cx, b"renamed", false).unwrap();
+    assert_eq!(
+        fs.pin_lookup_inode(&cx, &historical).unwrap_err().to_errno(),
+        libc::ESTALE
+    );
+    let token = fs.last_durable_token().unwrap().unwrap();
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(token.published_slot()));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
 fn snapshot_destroy_transport_pins_follow_guid_across_rename_and_name_reuse() {
     let cx = Cx::for_testing();
     for (zpl_version, mirror_width, ashift) in [(4, 1, 9), (5, 2, 12)] {

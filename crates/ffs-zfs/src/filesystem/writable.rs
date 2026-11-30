@@ -6,12 +6,12 @@ use super::{
     decode_snap_idx, snap_root_ino, unsupported,
 };
 use crate::{ZfsDurableToken, ZfsTransactionEngine, ZfsTxOutcome, ZfsUnlinkedObject};
-use ffs_core::vfs::{OpenHandleOracle, ReleaseRequest};
+use ffs_core::vfs::{LookupPin, OpenHandleOracle, ReleaseRequest};
 use ffs_ondisk::zfs_zpl::Kind;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 const MAX_OPEN_HANDLES: usize = 65_536;
 const MAX_COOKIE_REVISION: u32 = (1 << 31) - 1;
@@ -72,6 +72,9 @@ pub(super) struct WriterState {
     counts: BTreeMap<InodeNumber, u64>,
     orphans: BTreeMap<InodeNumber, RetainedObject>,
     lifetime_oracle: Option<OpenHandleOracle>,
+    // A transport reply validates and pins its immutable snapshot before it
+    // publishes the kernel reference. Indices never change or get reused.
+    pending_snapshot_replies: BTreeMap<u16, Weak<()>>,
     next_handle: u64,
 }
 
@@ -196,6 +199,7 @@ impl ZfsFs {
                     counts: BTreeMap::new(),
                     orphans: BTreeMap::new(),
                     lifetime_oracle: None,
+                    pending_snapshot_replies: BTreeMap::new(),
                     next_handle: 1,
                 }),
                 recovery_required: false,
@@ -217,6 +221,40 @@ impl ZfsFs {
         }
     }
 
+    /// Revalidate an immutable snapshot entry and bridge the interval between
+    /// reading its attributes and publishing the transport's lookup reference.
+    pub(super) fn pin_snapshot_lookup(&self, cx: &Cx, attr: &InodeAttr) -> Result<LookupPin> {
+        checkpoint(cx)?;
+        let Some(index) = decode_snap_idx(attr.ino) else {
+            return Ok(LookupPin::default());
+        };
+        let mut state = self.state(cx)?;
+        let current = self
+            .attributes(cx, &mut state, attr.ino)
+            .map_err(|error| match error {
+                FfsError::NotFound(_) => errno(libc::ESTALE),
+                other => other,
+            })?;
+        if current.generation != attr.generation || current.kind != attr.kind {
+            return Err(errno(libc::ESTALE));
+        }
+        let Some(writer) = &mut state.writer else {
+            return Ok(LookupPin::default());
+        };
+        let token = writer
+            .pending_snapshot_replies
+            .get(&index)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let token = Arc::new(());
+                writer
+                    .pending_snapshot_replies
+                    .insert(index, Arc::downgrade(&token));
+                token
+            });
+        Ok(LookupPin::new(token))
+    }
+
     /// Create an atomic snapshot of this mounted dataset and immediately refresh `.zfs/snapshot`.
     pub fn create_snapshot(&self, cx: &Cx, snap_name: &[u8]) -> Result<u64> {
         let mut state = self.state(cx)?;
@@ -233,10 +271,10 @@ impl ZfsFs {
 
     /// Destroy (or defer-destroy) a snapshot on this mounted dataset and immediately prune `.zfs/snapshot`.
     ///
-    /// Backend handles and transport lookup references pin their snapshot until
-    /// their final release. Both destruction modes return `EBUSY` before
-    /// publication while a pin exists; native deferred destruction does not
-    /// account for mount references, including transport-owned directory handles.
+    /// Backend handles, pending entry replies and transport lookup references
+    /// pin their snapshot until final release. Both destruction modes return
+    /// `EBUSY` before publication while a pin exists. Native deferred destruction
+    /// does not account for mount references or transport-owned directory handles.
     pub fn destroy_snapshot(&self, cx: &Cx, snap_name: &[u8], defer: bool) -> Result<u64> {
         let mut state = self.state(cx)?;
         state.reject_pinned_snapshot_reclamation(cx, snap_name)?;
@@ -728,6 +766,10 @@ impl State {
                 .counts
                 .keys()
                 .any(|ino| decode_snap_idx(*ino) == Some(index))
+                || writer
+                    .pending_snapshot_replies
+                    .get(&index)
+                    .is_some_and(|token| token.strong_count() != 0)
                 || writer.lifetime_oracle.as_ref().is_some_and(|oracle| {
                     // Catalog readdir can expose the synthetic root before
                     // snapshot_view materializes its node registry.
@@ -739,10 +781,10 @@ impl State {
         }) {
             return Err(errno(libc::EBUSY));
         }
-        // Backend reads/opens and catalog admission hold this state mutex.
-        // The oracle also preserves kernel references between requests, including
-        // directories that never acquire a backend file handle. FORGET drops
-        // its count-map lock before calling into this backend.
+        // Pin admission and destruction share this state mutex. Once admitted,
+        // a reply retains its token until the oracle can observe the published
+        // kernel reference, including directories without a backend file handle.
+        // FORGET drops its count-map lock before entering this backend.
         Ok(())
     }
 
