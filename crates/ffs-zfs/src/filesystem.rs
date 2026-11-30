@@ -1328,8 +1328,7 @@ impl FsOps for ZfsFs {
                     return Ok(());
                 }
                 let metadata = state.head.metadata(cx, target)?.0;
-                ((metadata.kind == Kind::Directory
-                    || (metadata.kind == Kind::Regular && metadata.links <= 1))
+                ((metadata.kind == Kind::Directory || metadata.links <= 1)
                     && state.has_lifetime_references(target))
                 .then(|| {
                     (

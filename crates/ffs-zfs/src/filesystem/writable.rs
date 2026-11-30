@@ -419,12 +419,11 @@ impl ZfsFs {
                 FfsError::IsDirectory
             });
         }
-        let retained = ((directory || (metadata.kind == Kind::Regular && metadata.links <= 1))
-            && state.has_lifetime_references(ino))
-        .then(|| ZfsUnlinkedObject {
-            object: state.head.nodes[&ino].object,
-            generation: metadata.generation,
-        });
+        let retained = ((directory || metadata.links <= 1) && state.has_lifetime_references(ino))
+            .then(|| ZfsUnlinkedObject {
+                object: state.head.nodes[&ino].object,
+                generation: metadata.generation,
+            });
         let timestamp = native_timestamp(SystemTime::now())?;
         state.mutate(cx, |engine, dataset| {
             if let Some(identity) = retained {

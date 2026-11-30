@@ -1,5 +1,32 @@
 # FEATURE_PARITY
 
+> **ZFS referenced symlink and special-file retention (2026-11-30):**
+> Final unlink and rename replacement now retain referenced symlinks, FIFOs,
+> sockets and device nodes until their last transport reference is released.
+> Native orphan admission accepts every decoded ZPL kind while preserving
+> generation, directory-emptiness and private-ownership checks. The existing
+> DELETE_QUEUE also supports reclaiming these objects after a process restart.
+> Three authored native regression groups cover legacy and SA metadata, inline
+> and block-backed symlinks, device numbers, hard links, private xattrs,
+> cancellation, rename replacement, cold-import cleanup, snapshots and mirrored
+> persistence cuts. Independent source review completed; final compiler and
+> runtime validation remain blocked by the execution environment. Mounted and
+> independent OpenZFS qualification, including broader bd-jdned acceptance,
+> remain open under the user's explicit direct-main publication authorization.
+
+> **FUSE directory errors and continuation (2026-11-30):**
+> READDIRPLUS now returns the actual attribute or admission error if no entry
+> has been accepted, and returns only the accepted prefix when a later entry
+> fails. Its last emitted cookie retries the failed entry without skipping it.
+> READDIR and READDIRPLUS return EINVAL when the first entry cannot fit, while
+> a genuinely empty backend page still reports end of directory. Rejected
+> entries acquire no persistent lookup reference or attribute-cache entry.
+> Three authored wire-regression groups cover small buffers, partial replies,
+> retry cookies and EIO/ENOENT/ESTALE/EINTR across attribute and admission
+> failures. Both changed files pass pinned formatting checks. Compiler/runtime
+> validation is incomplete: asupersync compilation was killed before these
+> tests could execute.
+
 > **ZFS snapshot lookup-reference admission (2026-11-30):**
 > The FUSE lookup and directory-plus reply paths now acquire a backend lifetime
 > pin before publishing a new kernel reference. ZFS revalidates the snapshot
