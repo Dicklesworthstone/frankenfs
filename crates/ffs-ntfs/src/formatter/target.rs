@@ -11,7 +11,7 @@ use ffs_types::ByteOffset;
 
 use crate::reader::checkpoint;
 
-pub(crate) struct ImageOutput {
+pub struct ImageOutput {
     file: File,
     directory: File,
     path: PathBuf,
@@ -21,7 +21,7 @@ pub(crate) struct ImageOutput {
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
@@ -36,7 +36,7 @@ fn changed() -> FfsError {
 }
 
 // Detect changes by uncooperative writers while validation and publication use this file.
-pub(crate) struct ImageObservation<'a> {
+pub struct ImageObservation<'a> {
     output: &'a ImageOutput,
     metadata: Metadata,
 }

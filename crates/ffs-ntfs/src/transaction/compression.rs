@@ -318,7 +318,7 @@ where
     let unit_bytes = UNIT_CLUSTERS * cb;
     // Only nonempty payloads reach this planner. The caller handles an empty
     // write without changing any native stream sizes.
-    debug_assert!(!data.is_empty());
+    debug_assert_ne!(data.len(), 0);
     let end_offset = offset
         .checked_add(data.len() as u64)
         .filter(|&end| end.div_ceil(unit_bytes) <= i64::MAX as u64 / unit_bytes)
