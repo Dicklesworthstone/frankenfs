@@ -1,5 +1,22 @@
 # FEATURE_PARITY
 
+> **Btrfs atomic removal and retryable reclamation (2026-11-29):**
+> Unlink and rmdir now share the operation-wide namespace rollback guard with
+> rename. Failed removal restores the namespace, allocation/checksum ownership,
+> metadata and newly published orphan state. Orphan finalization also rolls back
+> its native marker and ownership, then restores only its own retry entry while
+> retaining the allocation lock. Corrupt preflight and allocation failure remain
+> retryable without reviving unrelated orphans. Finalization reasserts the
+> deletion-log fallback after an earlier full commit, because the current tree
+> log cannot encode those deletion tombstones.
+> Seven authored regression groups cover ten failure-sweep shapes, retained
+> files/directories, shared extents, corruption repair/retry, concurrent cleanup
+> and native old/new commit-reopen with btrfs check. Full map snapshots extend the
+> existing correctness cost to removal; no performance improvement is claimed.
+> Independent source review completed. New runtime/compiler qualification remains
+> unexecuted; the user explicitly authorized publication under that limitation.
+> Native and mounted acceptance remains open.
+
 > **ZFS snapshot destruction with kernel references (2026-11-29):**
 > Normal and deferred snapshot destruction now consult the installed transport
 > lifetime oracle for the synthetic snapshot root and admitted descendant
