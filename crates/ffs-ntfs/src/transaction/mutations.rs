@@ -37,7 +37,7 @@ use ffs_ondisk::ntfs_security::{
     inherit_security_descriptor,
 };
 
-use crate::reader::wof::BACKING_NAME as WOF_BACKING_NAME;
+use crate::reader::wof::{BACKING_NAME as WOF_BACKING_NAME, TAG as WOF_TAG};
 use crate::reparse_provider::{ReparseCapability, classify_reparse_point};
 use crate::security_policy::{NtfsSecurityPatch, apply_security_patch};
 
@@ -2797,6 +2797,7 @@ impl NtfsTransactionEngine {
                 {
                     return Err(FfsError::Exists);
                 }
+                self.admit_named_stream_mutation(cat, stream_utf16)?;
                 Ok(())
             })();
             if let Err(err) = preflight {
@@ -2900,6 +2901,32 @@ impl NtfsTransactionEngine {
         }
     }
 
+    /// Provider backing is not an independent user ADS. Keep raw reads available,
+    /// but require materialization before generic data or namespace mutations.
+    pub(super) fn admit_named_stream_mutation(
+        &self,
+        catalog: &EditableCatalog,
+        stream_utf16: &[u16],
+    ) -> Result<()> {
+        let Some(bytes) = &catalog.reparse_point else {
+            return Ok(());
+        };
+        if stream_utf16.is_empty()
+            || self.fold_upcase(stream_utf16) != self.fold_upcase(WOF_BACKING_NAME)
+        {
+            return Ok(());
+        }
+        let point = NtfsReparsePoint::parse(bytes).map_err(|err| parse_err(&err))?;
+        // An unsupported WOF version/algorithm does not make its backing an
+        // ordinary ADS either. Only removing the provider releases this name.
+        if point.tag == WOF_TAG {
+            return Err(unsupported(
+                "generic mutation of WOF provider backing DATA requires unnamed DATA materialization",
+            ));
+        }
+        Ok(())
+    }
+
     /// Materialize a WOF-compressed file's unnamed `$DATA` stream into plain plaintext on
     /// write (removing `WofCompressedData`, `$REPARSE_POINT`, `FILE_ATTR_REPARSE_POINT`, and
     /// its `$Extend/$Reparse::$R` entry), or refuse any non-WOF reparse point for `$DATA` edits.
@@ -2979,6 +3006,7 @@ impl NtfsTransactionEngine {
         if target_ref.record < MIN_USER_MFT_SLOT {
             return Err(FfsError::PermissionDenied);
         }
+        self.admit_named_stream_mutation(&cat_ro, stream_utf16)?;
         if stream_utf16.is_empty() && (cat_ro.std_flags() & FILE_ATTR_ENCRYPTED) != 0 {
             return Err(unsupported(
                 "ordinary NTFS write refused on encrypted file; use explicit keyed EFS write",
@@ -3393,6 +3421,7 @@ impl NtfsTransactionEngine {
         if target_ref.record < MIN_USER_MFT_SLOT {
             return Err(FfsError::PermissionDenied);
         }
+        self.admit_named_stream_mutation(&cat_ro, stream_utf16)?;
         if stream_utf16.is_empty() && (cat_ro.std_flags() & FILE_ATTR_ENCRYPTED) != 0 {
             return Err(unsupported(
                 "ordinary NTFS truncate refused on encrypted file; decrypt explicitly first",
@@ -3699,6 +3728,7 @@ impl NtfsTransactionEngine {
                 if cat.is_directory {
                     return Err(FfsError::IsDirectory);
                 }
+                self.admit_named_stream_mutation(cat, stream_utf16)?;
                 let idx = cat
                     .data_streams
                     .iter()
@@ -3781,6 +3811,8 @@ impl NtfsTransactionEngine {
                 if cat.is_directory {
                     return Err(FfsError::IsDirectory);
                 }
+                self.admit_named_stream_mutation(cat, old_stream_utf16)?;
+                self.admit_named_stream_mutation(cat, new_stream_utf16)?;
                 let src_idx = cat
                     .data_streams
                     .iter()
@@ -3861,6 +3893,8 @@ impl NtfsTransactionEngine {
             let mut replaced_existing = false;
             {
                 let cat = ws.catalog_mut(self, cx, target_ref)?;
+                self.admit_named_stream_mutation(cat, old_stream_utf16)?;
+                self.admit_named_stream_mutation(cat, new_stream_utf16)?;
                 let src_idx = cat
                     .data_streams
                     .iter()
@@ -5129,6 +5163,7 @@ impl NtfsTransactionEngine {
             if target_ref.record < MIN_USER_MFT_SLOT {
                 return Err(FfsError::PermissionDenied);
             }
+            self.admit_named_stream_mutation(&cat_ro, stream_utf16)?;
             if stream_utf16.is_empty() && (cat_ro.std_flags() & FILE_ATTR_ENCRYPTED) != 0 {
                 return Err(unsupported(
                     "ordinary NTFS replace refused on encrypted file; use explicit keyed EFS write",
