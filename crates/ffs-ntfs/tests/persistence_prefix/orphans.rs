@@ -156,7 +156,9 @@ fn assert_removed_directory(
     assert_eq!(entries[1].name, b"..");
     assert_eq!(entries[1].ino, parent);
     assert_eq!(
-        fs.readdir(cx, scope, ino, entries[1].offset).unwrap(),
+        fs.readdir(cx, scope, ino, entries[1].offset)
+            .unwrap()
+            .as_slice(),
         [] as [ffs_core::vfs::DirEntry; 0]
     );
 }
@@ -174,7 +176,8 @@ fn retain_directories(
             engine
                 .mkdir_at(cx, root, &utf16(&format!("directory{index}")))
                 .into_result()
-                .unwrap(),
+                .unwrap()
+                .0,
         );
     }
     let fs = NtfsFs::from_engine(cx, engine, 1000, 1000).unwrap();
@@ -1281,19 +1284,19 @@ fn ntfs_replaced_directory_survives_until_reopen_and_preserves_unowned_names() {
         let device = FaultInjectingNtfsDevice::new(std::fs::read(path).unwrap());
         let mut engine = engine_for(&cx, &device);
         let root = engine.resolve_path_reference(&cx, "/").unwrap();
-        let left = engine
+        let (left, _) = engine
             .mkdir_at(&cx, root, &utf16("left"))
             .into_result()
             .unwrap();
-        let right = engine
+        let (right, _) = engine
             .mkdir_at(&cx, root, &utf16("right"))
             .into_result()
             .unwrap();
-        let source = engine
+        let (source, _) = engine
             .mkdir_at(&cx, left, &utf16("source"))
             .into_result()
             .unwrap();
-        let victim = engine
+        let (victim, _) = engine
             .mkdir_at(&cx, right, &utf16("victim"))
             .into_result()
             .unwrap();
@@ -1301,7 +1304,7 @@ fn ntfs_replaced_directory_survives_until_reopen_and_preserves_unowned_names() {
             .create_file_at(&cx, source, &utf16("payload"), b"moved child")
             .into_result()
             .unwrap();
-        let user = engine
+        let (user, _) = engine
             .mkdir_at(&cx, root, &utf16(".ffs-unlinked-user-directory"))
             .into_result()
             .unwrap();
@@ -1527,7 +1530,7 @@ fn ntfs_directory_orphan_recovery_checks_all_children_before_any_cleanup() {
         .unwrap()
         .0;
     let root = engine.resolve_path_reference(&cx, "/").unwrap();
-    let directory = engine
+    let (directory, _) = engine
         .mkdir_at(&cx, root, &utf16("directory"))
         .into_result()
         .unwrap();
@@ -1557,7 +1560,7 @@ fn ntfs_directory_orphan_recovery_checks_all_children_before_any_cleanup() {
         "the malformed directory must be the later candidate"
     );
     assert_eq!(retained[1].0, directory);
-    let rescued = engine
+    let (rescued, _) = engine
         .create_file_at(
             &cx,
             directory,
@@ -1590,11 +1593,11 @@ fn ntfs_directory_orphan_retention_and_replacement_recover_at_native_barriers() 
         let device = synthetic_device();
         let mut engine = engine_for(&cx, &device);
         let root = engine.resolve_path_reference(&cx, "/").unwrap();
-        let victim = engine
+        let (victim, _) = engine
             .mkdir_at(&cx, root, &utf16("victim"))
             .into_result()
             .unwrap();
-        let source = engine
+        let (source, _) = engine
             .mkdir_at(&cx, root, &utf16("source"))
             .into_result()
             .unwrap();

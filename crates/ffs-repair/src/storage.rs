@@ -1486,7 +1486,7 @@ mod tests {
                     .read_source_digests_for_generation(&cx, BlockNumber(0), 16, 7);
                 match fault {
                     ReadFault::Io => {
-                        assert!(result.expect("media failure remains optional").is_none())
+                        assert!(result.expect("media failure remains optional").is_none());
                     }
                     ReadFault::Cancelled => assert!(matches!(result, Err(FfsError::Cancelled))),
                     ReadFault::Snapshot => assert!(matches!(
