@@ -1,8 +1,8 @@
 //! VFS operation dispatch for [`OpenFs`].
 
 use super::{
-    Arc, BTRFS_EXTENT_TREE_OBJECTID, BTRFS_FIRST_FREE_OBJECTID, BTRFS_FS_TREE_OBJECTID,
-    BTRFS_INO_LOOKUP_USER_ARGS_SIZE, BTRFS_INO_LOOKUP_USER_NAME_OFFSET,
+    Arc, BTRFS_EXTENT_TREE_OBJECTID, BTRFS_FILE_EXTENT_PREALLOC, BTRFS_FIRST_FREE_OBJECTID,
+    BTRFS_FS_TREE_OBJECTID, BTRFS_INO_LOOKUP_USER_ARGS_SIZE, BTRFS_INO_LOOKUP_USER_NAME_OFFSET,
     BTRFS_INO_LOOKUP_USER_NAME_SIZE, BTRFS_INO_LOOKUP_USER_PATH_OFFSET,
     BTRFS_INO_LOOKUP_USER_PATH_SIZE, BTRFS_INO_PATHS_MAX_BYTES_U64, BTRFS_INODE_APPEND,
     BTRFS_INODE_IMMUTABLE, BTRFS_INODE_NODATASUM, BTRFS_ITEM_EXTENT_DATA, BTRFS_ITEM_INODE_ITEM,
@@ -3596,19 +3596,23 @@ impl FsOps for OpenFs {
                         extent_type,
                         compression,
                         disk_bytenr,
-                        disk_num_bytes,
                         extent_offset,
                         num_bytes,
                         ..
                     } => {
-                        if *disk_bytenr == 0 {
-                            // Hole - return zeros
+                        if *disk_bytenr == 0 || *extent_type == BTRFS_FILE_EXTENT_PREALLOC {
+                            // Holes and unwritten allocations have no data or
+                            // data checksums; never expose their backing bytes.
                             #[expect(clippy::cast_possible_truncation)]
                             let len = (*num_bytes).min(max_len) as usize;
                             (vec![0u8; len], 0, *num_bytes, file_offset - extent_start)
                         } else {
+                            let (data_logical, data_len) =
+                                Self::btrfs_data_extent_csum_range(&extent)?.ok_or_else(|| {
+                                    FfsError::Format("regular btrfs extent has no data range".into())
+                                })?;
                             #[expect(clippy::cast_possible_truncation)]
-                            let read_len = (*disk_num_bytes).min(max_len) as usize;
+                            let read_len = data_len.min(max_len) as usize;
                             let mut buf = vec![0u8; read_len];
                             // Encoded bytes use the same logical-device routing
                             // and checksum recovery as ordinary file reads.
@@ -3626,31 +3630,35 @@ impl FsOps for OpenFs {
                                     })?;
                                 let checksums = self.btrfs_read_csum_items_covering(
                                     cx,
-                                    &[(*disk_bytenr, *disk_num_bytes)],
+                                    &[(data_logical, data_len)],
                                 )?;
                                 if self.btrfs_devices.is_none() {
                                     self.btrfs_verify_one_extent_csum(
                                         cx,
                                         &checksums,
                                         sectorsize,
-                                        *extent_type,
-                                        *disk_bytenr,
-                                        *disk_num_bytes,
+                                        &extent,
                                     )?;
                                 }
                                 self.btrfs_read_checksummed_into(
                                     cx,
                                     &checksums,
                                     sectorsize,
-                                    *disk_bytenr,
+                                    data_logical,
                                     &mut buf,
                                 )?;
                             } else {
-                                self.btrfs_read_logical_into(cx, *disk_bytenr, &mut buf)?;
+                                self.btrfs_read_logical_into(cx, data_logical, &mut buf)?;
                             }
-                            let offset_in_extent = file_offset
-                                .saturating_sub(extent_start)
-                                .saturating_add(*extent_offset);
+                            // Uncompressed bytes start at this extent view,
+                            // excluding adjacent unwritten or shared views.
+                            // Compressed data still starts at the full blob.
+                            let view_offset = file_offset.saturating_sub(extent_start);
+                            let offset_in_extent = if *compression == 0 {
+                                view_offset
+                            } else {
+                                view_offset.saturating_add(*extent_offset)
+                            };
                             (buf, *compression, *num_bytes, offset_in_extent)
                         }
                     }
