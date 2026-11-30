@@ -119085,6 +119085,120 @@ pub(crate) mod scrub;\n";
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn open_fs_explicit_snapshot_scope_preserves_versions_without_owning_pins() {
+        for single_store in [false, true] {
+            let cx = Cx::for_testing();
+            let mut fs = OpenFs::from_device(
+                &cx,
+                Box::new(TestDevice::from_vec(build_ext4_image(2))),
+                &OpenOptions::default(),
+            )
+            .unwrap();
+            fs.mvcc_store = Arc::new(if single_store {
+                FsMvccStore::single()
+            } else {
+                FsMvccStore::sharded()
+            });
+            let block = BlockNumber(64);
+            let bs = fs.block_size() as usize;
+            let old = vec![0x31; bs];
+            let newer = vec![0x62; bs];
+            let mut first = fs.begin_transaction();
+            for number in [block, BlockNumber(block.0 + 1)] {
+                fs.stage_block_write(&mut first, number, old.clone());
+            }
+            fs.commit_transaction(&cx, first).unwrap();
+            let owner = fs.begin_request_scope(&cx, RequestOp::Read).unwrap();
+            let explicit = RequestScope::with_snapshot(owner.snapshot.unwrap());
+            assert!(explicit.uses_fixed_snapshot());
+            assert!(!explicit.read_snapshot_pinned);
+            assert_eq!(fs.mvcc_active_snapshot_count(), 1);
+            let encoded = serde_json::to_vec(&explicit).unwrap();
+            let explicit: RequestScope = serde_json::from_slice(&encoded).unwrap();
+            assert!(explicit.uses_fixed_snapshot());
+            assert!(!explicit.read_snapshot_pinned);
+
+            let mut write_scope = RequestScope::with_transaction(fs.begin_transaction());
+            for number in [block, BlockNumber(block.0 + 1)] {
+                fs.stage_block_write(write_scope.tx.as_mut().unwrap(), number, newer.clone());
+            }
+            fs.commit_transaction(&cx, write_scope.tx.take().unwrap())
+                .unwrap();
+            assert!(
+                !write_scope.uses_fixed_snapshot(),
+                "a committed writer resumes current reads"
+            );
+            fs.prune_mvcc_versions();
+            fs.flush_mvcc_to_device(&cx).unwrap();
+            assert_eq!(
+                fs.read_block_with_scope(&cx, &explicit, block).unwrap(),
+                old
+            );
+            assert_eq!(
+                fs.read_block_arc_with_scope(&cx, &explicit, block)
+                    .unwrap()
+                    .as_ref(),
+                old
+            );
+            assert_eq!(
+                fs.with_block_bytes(&cx, &explicit, block, <[u8]>::to_vec)
+                    .unwrap(),
+                old
+            );
+            assert_eq!(
+                fs.read_contiguous_blocks_with_scope(&cx, &explicit, block, 2)
+                    .unwrap(),
+                vec![old.clone(); 2]
+            );
+            let mut into = vec![0; 2 * bs];
+            fs.read_contiguous_into_with_scope(&cx, &explicit, block, &mut into)
+                .unwrap();
+            assert_eq!(into, old.repeat(2));
+            assert_eq!(
+                fs.read_block_with_scope(&cx, &write_scope, block).unwrap(),
+                newer
+            );
+
+            // Ending or dropping a borrowed explicit view must not release
+            // the registration owned by the managed read request.
+            fs.end_request_scope(&cx, RequestOp::Read, explicit.clone())
+                .unwrap();
+            assert_eq!(fs.mvcc_active_snapshot_count(), 1);
+            fs.end_request_scope(&cx, RequestOp::Read, owner).unwrap();
+            assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+            fs.prune_mvcc_versions();
+            for result in [
+                fs.read_block_with_scope(&cx, &explicit, block).map(|_| ()),
+                fs.read_block_arc_with_scope(&cx, &explicit, block)
+                    .map(|_| ()),
+                fs.with_block_bytes(&cx, &explicit, block, |_| ()),
+                fs.read_contiguous_blocks_with_scope(&cx, &explicit, block, 2)
+                    .map(|_| ()),
+                fs.read_contiguous_into_with_scope(&cx, &explicit, block, &mut into),
+            ] {
+                assert!(
+                    matches!(result, Err(FfsError::MvccConflict { .. })),
+                    "a pruned explicit view must not return newer checkpointed bytes: {result:?}"
+                );
+            }
+
+            fs.with_latest_scope(|current| {
+                assert!(!current.uses_fixed_snapshot());
+                let latest = vec![0x93; bs];
+                let mut write = fs.begin_transaction();
+                fs.stage_block_write(&mut write, block, latest.clone());
+                fs.commit_transaction(&cx, write)?;
+                assert_eq!(fs.read_block_with_scope(&cx, current, block)?, latest);
+                assert_eq!(fs.read_block_with_scope(&cx, &write_scope, block)?, latest);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+        }
+    }
+
+    #[test]
     fn open_fs_mvcc_stage_block_write_and_commit() {
         for single_store in [false, true] {
             let image = build_ext4_image(2); // 4K blocks
