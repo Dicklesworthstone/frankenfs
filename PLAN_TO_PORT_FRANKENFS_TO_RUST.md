@@ -102,6 +102,7 @@ operational readiness.
 - [x] Provide safe helpers to read ext4/btrfs superblocks by fixed byte offsets
 - [x] Fix cancellation mapping: `Cx::checkpoint()` errors must map to `FfsError::Cancelled` (not `FfsError::Format`)
 - [x] Validate block geometry: `ByteBlockDevice::new` rejects non-block-aligned images (`len_bytes % block_size != 0`)
+- [x] Validate direct and staged cache writes before publication: exact block length and backing-device bounds, preserving existing dirty data and transaction ownership on refusal.
 
 ### 0.7 Integration (`ffs-core`, `ffs-cli`, `ffs-harness`)
 

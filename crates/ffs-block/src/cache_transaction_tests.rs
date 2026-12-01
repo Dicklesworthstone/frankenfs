@@ -79,6 +79,131 @@ fn assert_staging_empty(cache: &ArcCache<DiskDevice>) {
     assert!(state.staged_previous_dirty.is_empty());
 }
 
+fn file_cache_fixture(
+    policy: ArcWritePolicy,
+) -> (
+    tempfile::NamedTempFile,
+    ArcCache<ByteBlockDevice<FileByteDevice>>,
+) {
+    let image = tempfile::NamedTempFile::new().unwrap();
+    image
+        .as_file()
+        .set_len(32 * u64::try_from(BLOCK_BYTES).unwrap())
+        .unwrap();
+    let device = ByteBlockDevice::new(
+        FileByteDevice::open_read_write(image.path()).unwrap(),
+        u32::try_from(BLOCK_BYTES).unwrap(),
+    )
+    .unwrap();
+    let cache = ArcCache::new_with_policy(device, 16, policy).unwrap();
+    (image, cache)
+}
+
+#[test]
+fn invalid_cached_write_direct_preserves_pending_data_and_can_still_sync() {
+    for policy in [ArcWritePolicy::WriteBack, ArcWritePolicy::WriteThrough] {
+        for (block, len) in [
+            (BlockNumber(2), 0),
+            (BlockNumber(2), BLOCK_BYTES - 1),
+            (BlockNumber(2), BLOCK_BYTES + 1),
+            (BlockNumber(32), BLOCK_BYTES),
+            (BlockNumber(u64::MAX), BLOCK_BYTES),
+        ] {
+            let cx = Cx::for_testing();
+            let (image, cache) = file_cache_fixture(policy);
+            cache
+                .write_block(&cx, BlockNumber(2), &[0xA1; BLOCK_BYTES])
+                .unwrap();
+            cache
+                .stage_txn_write(&cx, TxnId(9), BlockNumber(3), &[0xB2; BLOCK_BYTES])
+                .unwrap();
+            let metrics = cache.metrics();
+            let disk_before = std::fs::read(image.path()).unwrap();
+
+            let error = cache
+                .write_block(&cx, block, &vec![0xCC; len])
+                .expect_err("invalid write must fail before cache publication");
+            assert!(matches!(error, FfsError::Format(_)), "{error:?}");
+            assert_eq!(cache.metrics(), metrics, "rejection changed cache state");
+            assert_eq!(std::fs::read(image.path()).unwrap(), disk_before);
+            assert_eq!(
+                cache.read_block(&cx, BlockNumber(2)).unwrap().as_slice(),
+                &[0xA1; BLOCK_BYTES],
+                "rejection replaced an acknowledged resident"
+            );
+            assert_eq!(
+                cache
+                    .commit_staged_txn(&cx, TxnId(9), CommitSeq(1))
+                    .unwrap(),
+                1,
+                "rejection changed another transaction's staging"
+            );
+            cache
+                .sync(&cx)
+                .expect("valid dirty data must remain flushable");
+            assert_eq!(cache.dirty_count(), 0);
+            drop(cache);
+
+            let mut expected = vec![0; 32 * BLOCK_BYTES];
+            expected[2 * BLOCK_BYTES..3 * BLOCK_BYTES].fill(0xA1);
+            expected[3 * BLOCK_BYTES..4 * BLOCK_BYTES].fill(0xB2);
+            assert_eq!(std::fs::read(image.path()).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn invalid_cached_write_staged_preserves_transaction_and_can_still_sync() {
+    for policy in [ArcWritePolicy::WriteBack, ArcWritePolicy::WriteThrough] {
+        for (block, len) in [
+            (BlockNumber(3), 0),
+            (BlockNumber(3), BLOCK_BYTES - 1),
+            (BlockNumber(3), BLOCK_BYTES + 1),
+            (BlockNumber(32), BLOCK_BYTES),
+            (BlockNumber(u64::MAX), BLOCK_BYTES),
+        ] {
+            let cx = Cx::for_testing();
+            let (image, cache) = file_cache_fixture(policy);
+            cache
+                .write_block(&cx, BlockNumber(2), &[0xA1; BLOCK_BYTES])
+                .unwrap();
+            cache
+                .stage_txn_write(&cx, TxnId(9), BlockNumber(3), &[0xB2; BLOCK_BYTES])
+                .unwrap();
+            let metrics = cache.metrics();
+            let disk_before = std::fs::read(image.path()).unwrap();
+
+            let error = cache
+                .stage_txn_write(&cx, TxnId(9), block, &vec![0xCC; len])
+                .expect_err("invalid staging must fail without acquiring block ownership");
+            assert!(matches!(error, FfsError::Format(_)), "{error:?}");
+            assert_eq!(cache.metrics(), metrics, "rejection changed dirty tracking");
+            assert_eq!(std::fs::read(image.path()).unwrap(), disk_before);
+            {
+                let state = cache.state.lock();
+                let staged = &state.staged_txn_writes[&TxnId(9)];
+                assert_eq!(staged.len(), 1);
+                assert_eq!(staged[&BlockNumber(3)], vec![0xB2; BLOCK_BYTES]);
+                assert_eq!(state.staged_block_owner.len(), 1);
+            }
+            assert_eq!(
+                cache
+                    .commit_staged_txn(&cx, TxnId(9), CommitSeq(1))
+                    .unwrap(),
+                1
+            );
+            cache.sync(&cx).expect("invalid staging must not poison sync");
+            assert_eq!(cache.dirty_count(), 0);
+            drop(cache);
+
+            let mut expected = vec![0; 32 * BLOCK_BYTES];
+            expected[2 * BLOCK_BYTES..3 * BLOCK_BYTES].fill(0xA1);
+            expected[3 * BLOCK_BYTES..4 * BLOCK_BYTES].fill(0xB2);
+            assert_eq!(std::fs::read(image.path()).unwrap(), expected);
+        }
+    }
+}
+
 #[test]
 fn abort_preserves_acknowledged_unflushed_resident_data() {
     let cx = Cx::for_testing();

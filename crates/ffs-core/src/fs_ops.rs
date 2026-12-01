@@ -3609,7 +3609,9 @@ impl FsOps for OpenFs {
                         } else {
                             let (data_logical, data_len) =
                                 Self::btrfs_data_extent_csum_range(&extent)?.ok_or_else(|| {
-                                    FfsError::Format("regular btrfs extent has no data range".into())
+                                    FfsError::Format(
+                                        "regular btrfs extent has no data range".into(),
+                                    )
                                 })?;
                             #[expect(clippy::cast_possible_truncation)]
                             let read_len = data_len.min(max_len) as usize;
@@ -3634,10 +3636,7 @@ impl FsOps for OpenFs {
                                 )?;
                                 if self.btrfs_devices.is_none() {
                                     self.btrfs_verify_one_extent_csum(
-                                        cx,
-                                        &checksums,
-                                        sectorsize,
-                                        &extent,
+                                        cx, &checksums, sectorsize, &extent,
                                     )?;
                                 }
                                 self.btrfs_read_checksummed_into(
