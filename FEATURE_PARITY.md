@@ -6,6 +6,15 @@
 > Source review is complete. The commits record this limitation explicitly;
 > these changes do not close broader native, mounted or crash-recovery acceptance.
 
+> **Recovered ZFS sparse seeks (2026-12-01):** Files with admitted ZIL
+> data edits now report data through the recovered EOF, so sparse-copy callers
+> cannot skip log writes in old holes or consult a newly created file's unrelated
+> placeholder dnode. Untouched files and metadata-only overlays retain exact
+> native hole reporting. Constructed recovered-view regressions copy the visible
+> bytes and cover writes, truncate/regrowth, freed ranges, empty files, EOF and
+> both byte orders. This conservative interpretation can copy additional zeros;
+> it does not claim reconstructed physical allocation or native-log admission.
+
 > **Cancellation while waiting for a cache miss (2026-12-01):** A reader
 > waiting behind another reader's device I/O now observes its own cancellation
 > without waiting for that I/O to finish. Cancellation leaves the leader's page
