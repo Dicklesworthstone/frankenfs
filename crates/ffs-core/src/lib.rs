@@ -3185,9 +3185,9 @@ pub struct OpenFs {
     /// the allocation lock and walking the on-disk orphan list each time.
     /// Orphans from an earlier mount are mount-time recovery's, not this set's.
     ext4_pending_orphans: Mutex<rustc_hash::FxHashSet<u64>>,
-    /// btrfs objectids this mount kept as ORPHAN_ITEMs because the oracle
-    /// reported them pinned when their last link went (the btrfs side of
-    /// bd-90aey); reclaimed by `finalize_unlinked_inode` or the destroy drain.
+    /// btrfs objectids retained as ORPHAN_ITEMs for live references, whether
+    /// created by this mount (bd-90aey) or admitted during cold recovery.
+    /// Reclaimed by `finalize_unlinked_inode` or the destroy drain.
     btrfs_pending_orphans: Mutex<rustc_hash::FxHashSet<u64>>,
     /// Runtime orphan-list head (`s_last_orphan`), authoritative once set
     /// (bd-90aey). It reaches disk only inside the superblock the free-count
@@ -15241,10 +15241,231 @@ impl OpenFs {
                     self.btrfs_release_shared_fs_tree(cx, &mut alloc_state, old_root)?;
                     alloc_state.fs_tree_released_at_enable = true;
                 }
+                let (retained_orphans, reclaimed) =
+                    self.btrfs_recover_unlinked_orphans(cx, &mut alloc_state)?;
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
                 self.btrfs_alloc_state = Some(RwLock::new(alloc_state));
+                self.btrfs_pending_orphans.lock().extend(retained_orphans);
+                if reclaimed != 0 {
+                    // Admission staged native deletions without a request
+                    // mutation guard. An otherwise idle mount must commit them.
+                    self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Validate and retire persisted zero-link orphans before write admission.
+    ///
+    /// This allocator is still private: an invalid marker, namespace link,
+    /// extent owner, or cancellation discards every staged change. No device
+    /// write, MVCC publication, or runtime orphan queue change occurs here.
+    /// Marked linked inodes can describe an interrupted native truncate;
+    /// that recovery protocol is deliberately refused rather than guessed.
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_recover_unlinked_orphans(
+        &self,
+        cx: &Cx,
+        alloc: &mut BtrfsAllocState,
+    ) -> Result<(Vec<u64>, usize), FfsError> {
+        let root_dirid = self
+            .btrfs_context()
+            .map_or(BTRFS_FIRST_FREE_OBJECTID, |ctx| ctx.subvol_root_dirid);
+        let marker = Self::btrfs_orphan_item_key(0);
+        let markers = alloc
+            .fs_tree
+            .range(
+                &BtrfsKey {
+                    item_type: 0,
+                    ..marker
+                },
+                &BtrfsKey {
+                    item_type: u8::MAX,
+                    offset: u64::MAX,
+                    ..marker
+                },
+            )
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        let mut orphans = BTreeSet::new();
+        let mut plans = Vec::with_capacity(markers.len());
+        for (key, payload) in markers {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            if key.item_type != marker.item_type
+                || !payload.is_empty()
+                || key.offset <= BTRFS_FIRST_FREE_OBJECTID
+                || key.offset > BTRFS_LAST_FREE_OBJECTID
+                || key.offset == root_dirid
+            {
+                return Err(FfsError::Corruption {
+                    block: 0,
+                    detail: format!("invalid btrfs orphan marker {key:?}"),
+                });
+            }
+            let inode = self
+                .btrfs_read_inode_from_tree(alloc, key.offset)
+                .map_err(|error| FfsError::Corruption {
+                    block: 0,
+                    detail: format!("btrfs orphan {} has no valid inode: {error}", key.offset),
+                })?;
+            if inode.nlink != 0 {
+                return Err(FfsError::UnsupportedFeature(format!(
+                    "btrfs orphan {} is still linked; write admission requires native \
+                     interrupted-truncate recovery, which is not implemented",
+                    key.offset
+                )));
+            }
+            if !matches!(
+                inode.mode & 0o170_000,
+                0o010_000 | 0o020_000 | 0o040_000 | 0o060_000 | 0o100_000 | 0o120_000 | 0o140_000
+            ) {
+                return Err(FfsError::Corruption {
+                    block: 0,
+                    detail: format!("btrfs orphan {} has an invalid inode mode", key.offset),
+                });
+            }
+            let plan = Self::btrfs_collect_purge_plan(alloc, key.offset)?;
+            for action in &plan {
+                let item = action.0;
+                if (item.item_type == BTRFS_ITEM_INODE_ITEM && item.offset != 0)
+                    || matches!(
+                        item.item_type,
+                        BTRFS_ITEM_INODE_REF
+                            | BTRFS_ITEM_INODE_EXTREF
+                            | BTRFS_ITEM_DIR_ITEM
+                            | BTRFS_ITEM_DIR_INDEX
+                    )
+                {
+                    return Err(FfsError::Corruption {
+                        block: 0,
+                        detail: format!(
+                            "btrfs orphan {} retains a namespace or invalid inode item {item:?}",
+                            key.offset
+                        ),
+                    });
+                }
+                Self::btrfs_validate_orphan_extent_ownership(alloc, action)?;
+            }
+            orphans.insert(key.offset);
+            plans.push((key, plan));
+        }
+        if plans.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        // A damaged nlink/backref pair must not authorize deleting an inode
+        // that a directory still names. Inspect both native entry families;
+        // ROOT_ITEM links name subvolumes, not inodes in this mounted tree.
+        let mut namespace_error = None;
+        alloc
+            .fs_tree
+            .range_until(
+                &BtrfsKey {
+                    objectid: 0,
+                    item_type: 0,
+                    offset: 0,
+                },
+                &BtrfsKey {
+                    objectid: u64::MAX,
+                    item_type: u8::MAX,
+                    offset: u64::MAX,
+                },
+                |key, data| {
+                    if cx.checkpoint().is_err() {
+                        namespace_error = Some(FfsError::Cancelled);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    if matches!(key.item_type, BTRFS_ITEM_DIR_ITEM | BTRFS_ITEM_DIR_INDEX) {
+                        let entries = match parse_dir_items(data) {
+                            Ok(entries) => entries,
+                            Err(error) => {
+                                namespace_error = Some(parse_to_ffs_error(&error));
+                                return std::ops::ControlFlow::Break(());
+                            }
+                        };
+                        if let Some(entry) = entries.iter().find(|entry| {
+                            entry.child_key_type == BTRFS_ITEM_INODE_ITEM
+                                && orphans.contains(&entry.child_objectid)
+                        }) {
+                            namespace_error = Some(FfsError::Corruption {
+                                block: 0,
+                                detail: format!(
+                                    "btrfs orphan {} is still named by directory {}",
+                                    entry.child_objectid, key.objectid
+                                ),
+                            });
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    }
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        if let Some(error) = namespace_error {
+            return Err(error);
+        }
+
+        let mut retained = Vec::new();
+        let mut reclaimed = 0;
+        for (key, plan) in plans {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            if self.ext4_open_handle_count(InodeNumber(key.offset)) != 0 {
+                retained.push(key.offset);
+                continue;
+            }
+            for action in plan {
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+                // Earlier actions can drop shared references to the same
+                // allocation. Revalidate ownership at the final-reference
+                // boundary before the ordinary purge primitive frees it.
+                Self::btrfs_validate_orphan_extent_ownership(alloc, &action)?;
+                Self::btrfs_execute_purge_plan(alloc, vec![action])?;
+            }
+            alloc
+                .fs_tree
+                .delete(&key)
+                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            reclaimed += 1;
+        }
+        if reclaimed != 0 {
+            alloc.btrfs_tree_log_has_deletions = true;
+        }
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        Ok((retained, reclaimed))
+    }
+
+    fn btrfs_validate_orphan_extent_ownership(
+        alloc: &BtrfsAllocState,
+        action: &BtrfsPurgeAction,
+    ) -> Result<(), FfsError> {
+        let (
+            _,
+            BtrfsExtentDisposition::Release {
+                disk_bytenr,
+                disk_num_bytes,
+                objectid,
+                ref_offset,
+            },
+        ) = action
+        else {
+            return Ok(());
+        };
+        alloc
+            .extent_alloc
+            .validate_data_extent_reference(
+                *disk_bytenr,
+                *disk_num_bytes,
+                alloc.fs_root_objectid,
+                *objectid,
+                *ref_offset,
+            )
+            .map_err(|error| FfsError::Corruption {
+                block: *disk_bytenr,
+                detail: format!(
+                    "btrfs orphan {objectid} lacks valid ownership of data extent \
+                     {disk_bytenr}+{disk_num_bytes}: {error}"
+                ),
+            })
     }
 
     /// bd-pgnsk: the COW FS tree is seeded through the tree-log overlay, so
@@ -15424,8 +15645,20 @@ impl OpenFs {
             }
             let links = Self::btrfs_count_inode_refs(alloc, canonical)?;
             if links == 0 {
-                self.btrfs_purge_inode(alloc, canonical)?;
-                continue;
+                if alloc
+                    .fs_tree
+                    .get(&Self::btrfs_orphan_item_key(canonical))
+                    .is_none()
+                {
+                    self.btrfs_purge_inode(alloc, canonical)?;
+                    continue;
+                }
+                // Native orphan admission below validates the marker and all
+                // namespace references, then honors any live transport pins.
+                // Do not purge only the inode here and strand its marker.
+                if inode.nlink != 0 {
+                    continue;
+                }
             }
             let nbytes = Self::btrfs_recompute_inode_nbytes(alloc, canonical)?;
             if (inode.nlink, inode.nbytes) != (links, nbytes) {
@@ -122454,6 +122687,629 @@ pub(crate) mod scrub;\n";
                 .is_none(),
             "finalize removes the ORPHAN_ITEM"
         );
+    }
+
+    fn btrfs_cold_orphan_seed() -> (TestDevice, Cx, [InodeNumber; 3]) {
+        let (fs, cx, device) = open_writable_btrfs_with_device();
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        let root = InodeNumber(1);
+        let gone = fs
+            .create(&cx, root, OsStr::new("cold-unlink"), 0o600, 0, 0)
+            .unwrap()
+            .ino;
+        fs.write(&cx, gone, 0, &[0x41; 8192]).unwrap();
+        let temporary = FsOps::tmpfile(
+            &fs,
+            &cx,
+            &mut RequestScope::empty(),
+            root,
+            0o600,
+            0,
+            0,
+        )
+        .unwrap()
+        .ino;
+        fs.write(&cx, temporary, 0, &[0x52; 8192]).unwrap();
+        let linked = fs
+            .create(&cx, root, OsStr::new("still-linked"), 0o600, 0, 0)
+            .unwrap()
+            .ino;
+        fs.write(&cx, linked, 0, &[0x63; 8192]).unwrap();
+        fs.link(&cx, linked, root, OsStr::new("second-link"))
+            .unwrap();
+        fs.install_open_handle_oracle(Arc::new(move |ino| u64::from(ino == gone)));
+        fs.unlink(&cx, root, OsStr::new("cold-unlink")).unwrap();
+        fs.sync_all_to_device(&cx).unwrap();
+        // A daemon crash drops the instance without the destroy drain.
+        drop(fs);
+        (device, cx, [gone, temporary, linked])
+    }
+
+    fn btrfs_orphan_test_tree_items(tree: &InMemoryCowBtrfsTree) -> Vec<(BtrfsKey, Vec<u8>)> {
+        tree.range(
+            &BtrfsKey {
+                objectid: 0,
+                item_type: 0,
+                offset: 0,
+            },
+            &BtrfsKey {
+                objectid: u64::MAX,
+                item_type: u8::MAX,
+                offset: u64::MAX,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn btrfs_cold_orphan_recovery_reclaims_persisted_unlink_and_tmpfile() {
+        let (device, cx, [gone, temporary, linked]) = btrfs_cold_orphan_seed();
+        let before = device.snapshot_bytes();
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        assert!(fs.btrfs_read_plan_index(&cx).unwrap().is_some());
+        assert_eq!(fs.getattr(&cx, gone).unwrap().nlink, 0);
+        assert_eq!(fs.read(&cx, gone, 0, 8192).unwrap(), vec![0x41; 8192]);
+        let snapshot = fs.current_snapshot();
+        let prior = fs.load_btrfs_alloc_state(&cx).unwrap();
+        let allocations: Vec<_> = [gone, temporary]
+            .into_iter()
+            .flat_map(|ino| {
+                OpenFs::btrfs_extent_data_items(&prior, ino.0)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, extent)| match extent {
+                        BtrfsExtentData::Regular {
+                            disk_bytenr,
+                            disk_num_bytes,
+                            ..
+                        } => (disk_bytenr, disk_num_bytes),
+                        other => panic!("orphan fixture must have allocated data: {other:?}"),
+                    })
+            })
+            .collect();
+        assert_eq!(allocations.len(), 2);
+        let used_before = prior.extent_alloc.total_used();
+        drop(prior);
+
+        fs.enable_writes(&cx).unwrap();
+        assert_eq!(fs.current_snapshot(), snapshot, "admission must not publish MVCC");
+        assert_eq!(device.snapshot_bytes(), before, "recovery is still staged");
+        for ino in [gone, temporary] {
+            assert!(matches!(fs.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+            assert!(matches!(fs.read(&cx, ino, 0, 8192), Err(FfsError::NotFound(_))));
+            assert!(!fs.btrfs_pending_orphans.lock().contains(&ino.0));
+        }
+        assert_eq!(fs.getattr(&cx, linked).unwrap().nlink, 2);
+        assert_eq!(fs.read(&cx, linked, 0, 8192).unwrap(), vec![0x63; 8192]);
+        let metadata_before_repeat = {
+            let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+            let checksums = btrfs_orphan_test_tree_items(&alloc.csum_tree);
+            assert!(alloc.btrfs_tree_log_has_deletions);
+            assert_eq!(
+                alloc.extent_alloc.total_used(),
+                used_before - allocations.iter().map(|(_, length)| length).sum::<u64>()
+            );
+            for &(bytenr, length) in &allocations {
+                assert_eq!(alloc.extent_alloc.extent_item_refs(bytenr, length).unwrap(), None);
+                assert!(alloc.extent_alloc.is_pinned(bytenr));
+                for logical in (bytenr..bytenr + length).step_by(4096) {
+                    assert!(
+                        lookup_data_block_csum(
+                            &checksums,
+                            logical,
+                            4096,
+                            ffs_btrfs::BTRFS_CRC32C_CSUM_SIZE,
+                        )
+                        .is_none()
+                    );
+                }
+            }
+            for ino in [gone, temporary] {
+                assert!(alloc.fs_tree.get(&OpenFs::btrfs_orphan_item_key(ino.0)).is_none());
+            }
+            alloc.pending_metadata_bytes()
+        };
+        fs.enable_writes(&cx).unwrap();
+        assert_eq!(
+            fs.require_btrfs_alloc_state().unwrap().read().pending_metadata_bytes(),
+            metadata_before_repeat,
+            "repeated enable must preserve the already installed state"
+        );
+        assert!(fs.periodic_commit(&cx).unwrap(), "idle recovery must reach disk");
+        assert!(!fs.periodic_commit(&cx).unwrap(), "recovery is committed exactly once");
+        drop(fs);
+
+        let committed = device.snapshot_bytes();
+        let mut reopened = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        reopened.enable_writes(&cx).unwrap();
+        for ino in [gone, temporary] {
+            assert!(matches!(reopened.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+        }
+        assert_eq!(reopened.getattr(&cx, linked).unwrap().nlink, 2);
+        assert_eq!(reopened.read(&cx, linked, 0, 8192).unwrap(), vec![0x63; 8192]);
+        assert!(!reopened.periodic_commit(&cx).unwrap());
+        assert_eq!(device.snapshot_bytes(), committed);
+    }
+
+    #[test]
+    fn btrfs_cold_orphan_recovery_preserves_readonly_observers_and_live_pins() {
+        let (device, cx, [gone, temporary, linked]) = btrfs_cold_orphan_seed();
+        let before = device.snapshot_bytes();
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut observer = OpenFs::from_devices(
+            &cx,
+            Box::new(device.clone()),
+            &options,
+            VolumeAccess::ReadOnly,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let snapshot = observer.current_snapshot();
+        for (ino, byte) in [(gone, 0x41), (temporary, 0x52)] {
+            assert_eq!(observer.getattr(&cx, ino).unwrap().nlink, 0);
+            assert_eq!(observer.read(&cx, ino, 0, 8192).unwrap(), vec![byte; 8192]);
+            assert!(!observer.finalize_unlinked_inode_public(&cx, ino).unwrap());
+        }
+        assert!(matches!(observer.enable_writes(&cx), Err(FfsError::ReadOnly)));
+        assert!(!observer.periodic_commit(&cx).unwrap());
+        FsOps::flush_on_destroy(&observer, &cx).unwrap();
+        assert_eq!(observer.current_snapshot(), snapshot);
+        assert_eq!(device.snapshot_bytes(), before);
+        drop(observer);
+
+        let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        let pins = Arc::new(AtomicBool::new(true));
+        let observed = Arc::clone(&pins);
+        fs.install_open_handle_oracle(Arc::new(move |ino| {
+            u64::from((ino == gone || ino == temporary) && observed.load(Ordering::Acquire))
+        }));
+        fs.enable_writes(&cx).unwrap();
+        for ino in [gone, temporary] {
+            assert_eq!(fs.getattr(&cx, ino).unwrap().nlink, 0);
+            assert!(fs.btrfs_pending_orphans.lock().contains(&ino.0));
+        }
+        assert_eq!(device.snapshot_bytes(), before);
+        pins.store(false, Ordering::Release);
+        fs.enable_writes(&cx).unwrap();
+        for ino in [gone, temporary] {
+            assert_eq!(
+                fs.getattr(&cx, ino).unwrap().nlink,
+                0,
+                "reenabling an installed writer must not retire its live orphan queue"
+            );
+            assert!(fs.finalize_unlinked_inode_public(&cx, ino).unwrap());
+            assert!(!fs.finalize_unlinked_inode_public(&cx, ino).unwrap());
+        }
+        assert_eq!(fs.read(&cx, linked, 0, 8192).unwrap(), vec![0x63; 8192]);
+        assert!(fs.periodic_commit(&cx).unwrap());
+        drop(fs);
+        let reopened = OpenFs::from_device(&cx, Box::new(device), &options).unwrap();
+        for ino in [gone, temporary] {
+            assert!(matches!(reopened.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+        }
+    }
+
+    #[test]
+    fn btrfs_cold_orphan_admission_refuses_ambiguous_markers_without_publication() {
+        let (seed, cx, [gone, temporary, linked]) = btrfs_cold_orphan_seed();
+        let original = seed.snapshot_bytes();
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        for fault in [
+            "payload",
+            "key_type",
+            "root",
+            "root_alias",
+            "reserved",
+            "dangling",
+            "inode_body",
+            "inode_mode",
+            "linked_truncate",
+            "inode_ref",
+            "inode_extref",
+            "dir_item",
+            "dir_index",
+            "orphan_children",
+        ] {
+            let device = TestDevice::from_vec(original.clone());
+            let mut writer = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+            // Build a malformed native image without admitting it as a writer.
+            // The lower-numbered orphan remains valid to detect partial cleanup
+            // escaping a later candidate's admission failure.
+            let mut alloc = writer.load_btrfs_alloc_state(&cx).unwrap();
+            let marker = OpenFs::btrfs_orphan_item_key(temporary.0);
+            let inode_key = BtrfsKey {
+                objectid: temporary.0,
+                item_type: BTRFS_ITEM_INODE_ITEM,
+                offset: 0,
+            };
+            match fault {
+                "payload" => alloc.fs_tree.update(&marker, &[1]).unwrap(),
+                "key_type" | "root" | "reserved" => {
+                    alloc.fs_tree.delete(&marker).unwrap();
+                    let changed = match fault {
+                        "key_type" => BtrfsKey {
+                            item_type: marker.item_type + 1,
+                            ..marker
+                        },
+                        "root" => OpenFs::btrfs_orphan_item_key(BTRFS_FIRST_FREE_OBJECTID),
+                        _ => OpenFs::btrfs_orphan_item_key(u64::MAX),
+                    };
+                    alloc.fs_tree.insert(changed, &[]).unwrap();
+                }
+                "root_alias" => {
+                    let (key, mut payload) =
+                        OpenFs::btrfs_find_root_item(&alloc.root_tree, BTRFS_FS_TREE_OBJECTID)
+                            .unwrap()
+                            .unwrap();
+                    payload[168..176].copy_from_slice(&temporary.0.to_le_bytes());
+                    alloc.root_tree.update(&key, &payload).unwrap();
+                    let mut inode = writer.btrfs_read_inode_from_tree(&alloc, temporary.0).unwrap();
+                    inode.mode = u32::from(ffs_types::S_IFDIR) | 0o700;
+                    OpenFs::btrfs_store_inode_item(&mut alloc, temporary.0, &inode).unwrap();
+                }
+                "dangling" => alloc.fs_tree.delete(&inode_key).unwrap(),
+                "inode_body" => alloc.fs_tree.update(&inode_key, &[0; 8]).unwrap(),
+                "inode_mode" | "linked_truncate" => {
+                    let mut inode = writer.btrfs_read_inode_from_tree(&alloc, temporary.0).unwrap();
+                    if fault == "inode_mode" {
+                        inode.mode = 0;
+                    } else {
+                        inode.nlink = 1;
+                    }
+                    OpenFs::btrfs_store_inode_item(&mut alloc, temporary.0, &inode).unwrap();
+                }
+                "inode_ref" | "inode_extref" => {
+                    let (item_type, payload) = if fault == "inode_ref" {
+                        (
+                            BTRFS_ITEM_INODE_REF,
+                            OpenFs::btrfs_serialize_inode_ref_payload(&[(17, b"stale".to_vec())])
+                                .unwrap(),
+                        )
+                    } else {
+                        let mut bytes = Vec::new();
+                        bytes.extend_from_slice(&BTRFS_FIRST_FREE_OBJECTID.to_le_bytes());
+                        bytes.extend_from_slice(&17_u64.to_le_bytes());
+                        bytes.extend_from_slice(&5_u16.to_le_bytes());
+                        bytes.extend_from_slice(b"stale");
+                        (BTRFS_ITEM_INODE_EXTREF, bytes)
+                    };
+                    alloc
+                        .fs_tree
+                        .insert(
+                            BtrfsKey {
+                                objectid: temporary.0,
+                                item_type,
+                                offset: BTRFS_FIRST_FREE_OBJECTID,
+                            },
+                            &payload,
+                        )
+                        .unwrap();
+                }
+                "dir_item" | "dir_index" | "orphan_children" => {
+                    let entry = BtrfsDirItem {
+                        child_objectid: if fault == "orphan_children" {
+                            linked.0
+                        } else {
+                            temporary.0
+                        },
+                        child_key_type: BTRFS_ITEM_INODE_ITEM,
+                        child_key_offset: 0,
+                        file_type: BTRFS_FT_REG_FILE,
+                        name: b"stale".to_vec(),
+                    };
+                    alloc
+                        .fs_tree
+                        .insert(
+                            BtrfsKey {
+                                objectid: if fault == "orphan_children" {
+                                    temporary.0
+                                } else {
+                                    BTRFS_FIRST_FREE_OBJECTID
+                                },
+                                item_type: if fault == "dir_index" {
+                                    BTRFS_ITEM_DIR_INDEX
+                                } else {
+                                    BTRFS_ITEM_DIR_ITEM
+                                },
+                                offset: if fault == "dir_index" {
+                                    17
+                                } else {
+                                    u64::from(ffs_btrfs::btrfs_name_hash(b"stale"))
+                                },
+                            },
+                            &entry.try_to_bytes().unwrap(),
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            writer.btrfs_alloc_state = Some(RwLock::new(alloc));
+            writer.btrfs_full_transaction_commit(&cx, "orphan-admission-fixture").unwrap();
+            drop(writer);
+
+            let before = device.snapshot_bytes();
+            let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+            if fault == "root_alias" {
+                assert_eq!(fs.btrfs_canonical_inode(InodeNumber(1)).unwrap(), temporary.0);
+                fs.install_open_handle_oracle(Arc::new(|ino| u64::from(ino == InodeNumber(1))));
+            }
+            let snapshot = fs.current_snapshot();
+            let epoch = fs.mutation_epoch.load(Ordering::Acquire);
+            let used = fs.load_btrfs_alloc_state(&cx).unwrap().extent_alloc.total_used();
+            for _ in 0..2 {
+                let error = fs.enable_writes(&cx).expect_err(fault);
+                if fault == "linked_truncate" {
+                    assert!(matches!(error, FfsError::UnsupportedFeature(_)), "{error}");
+                    assert!(error.to_string().contains("interrupted-truncate"), "{error}");
+                } else {
+                    assert!(matches!(error, FfsError::Corruption { .. }), "{fault}: {error}");
+                }
+                assert!(!fs.is_writable(), "{fault}");
+                assert!(fs.btrfs_pending_orphans.lock().is_empty(), "{fault}");
+                assert_eq!(fs.current_snapshot(), snapshot, "{fault}");
+                assert_eq!(fs.mutation_epoch.load(Ordering::Acquire), epoch, "{fault}");
+                assert_eq!(device.snapshot_bytes(), before, "{fault}");
+                assert_eq!(
+                    fs.load_btrfs_alloc_state(&cx).unwrap().extent_alloc.total_used(),
+                    used,
+                    "{fault}"
+                );
+                assert_eq!(fs.getattr(&cx, gone).unwrap().nlink, 0, "{fault}");
+                assert_eq!(fs.read(&cx, gone, 0, 8192).unwrap(), vec![0x41; 8192], "{fault}");
+            }
+        }
+    }
+
+    #[test]
+    fn btrfs_cold_orphan_recovery_preserves_tree_log_markers_until_admission() {
+        let (fs, cx, device) = open_writable_btrfs_with_device();
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        let gone = fs
+            .create(&cx, InodeNumber(1), OsStr::new("logged-orphan"), 0o600, 0, 0)
+            .unwrap()
+            .ino;
+        fs.write(&cx, gone, 0, &[0x74; 8192]).unwrap();
+        fs.install_open_handle_oracle(Arc::new(move |ino| u64::from(ino == gone)));
+        fs.unlink(&cx, InodeNumber(1), OsStr::new("logged-orphan")).unwrap();
+        fs.sync_all_to_device(&cx).unwrap();
+        fs.write(&cx, gone, 0, b"later").unwrap();
+        fs.fsync(&cx, gone, 0, false).unwrap();
+        let image = device.snapshot_bytes();
+        assert_ne!(
+            BtrfsSuperblock::parse_from_image(&image).unwrap().log_root,
+            0,
+            "exercise real tree-log replay after a committed orphan"
+        );
+        drop(fs);
+
+        for retain in [false, true] {
+            let device = TestDevice::from_vec(image.clone());
+            let options = OpenOptions {
+                btrfs_rw_ephemeral_ok: true,
+                ..OpenOptions::default()
+            };
+            let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+            let pins = Arc::new(AtomicBool::new(retain));
+            let observed = Arc::clone(&pins);
+            fs.install_open_handle_oracle(Arc::new(move |ino| {
+                u64::from(ino == gone && observed.load(Ordering::Acquire))
+            }));
+            fs.enable_writes(&cx).unwrap();
+            if retain {
+                assert_eq!(fs.getattr(&cx, gone).unwrap().nlink, 0);
+                assert_eq!(fs.read(&cx, gone, 0, 5).unwrap(), b"later");
+                assert!(fs.btrfs_pending_orphans.lock().contains(&gone.0));
+                pins.store(false, Ordering::Release);
+                assert!(fs.finalize_unlinked_inode_public(&cx, gone).unwrap());
+            } else {
+                assert!(matches!(fs.getattr(&cx, gone), Err(FfsError::NotFound(_))));
+            }
+            fs.sync_all_to_device(&cx).unwrap();
+            assert_eq!(
+                BtrfsSuperblock::parse_from_image(&device.snapshot_bytes())
+                    .unwrap()
+                    .log_root,
+                0
+            );
+            drop(fs);
+            let reopened = OpenFs::from_device(&cx, Box::new(device), &options).unwrap();
+            assert!(matches!(reopened.getattr(&cx, gone), Err(FfsError::NotFound(_))));
+            assert!(
+                reopened
+                    .walk_btrfs_fs_tree(&cx)
+                    .unwrap()
+                    .iter()
+                    .all(|item| item.key != OpenFs::btrfs_orphan_item_key(gone.0))
+            );
+        }
+    }
+
+    #[test]
+    fn btrfs_cold_orphan_recovery_preserves_native_snapshot_and_reflink_owners() {
+        for recover_snapshot in [false, true] {
+            let Some((fs, device, _tmp, image)) = open_writable_btrfs_mkfs(128) else {
+                oracle_unavailable("btrfs image formatter for cold orphan recovery");
+                return;
+            };
+            let cx = Cx::for_testing();
+            let root = InodeNumber(1);
+            fs.set_btrfs_dirty_bytes_threshold(0);
+            let source = fs
+                .create(&cx, root, OsStr::new("shared"), 0o600, 0, 0)
+                .unwrap()
+                .ino;
+            let payload = vec![0x85; 16384];
+            fs.write(&cx, source, 0, &payload).unwrap();
+            fs.link(&cx, source, root, OsStr::new("shared-hardlink")).unwrap();
+            let peer = fs
+                .create(&cx, root, OsStr::new("reflink"), 0o600, 0, 0)
+                .unwrap()
+                .ino;
+            FsOps::clone_file(&fs, &cx, &mut RequestScope::empty(), peer, source).unwrap();
+            let snapshot_id = fs.create_snapshot(&cx, root, b"before-unlink").unwrap();
+            fs.sync_all_to_device(&cx).unwrap();
+            drop(fs);
+
+            let (mounted, control_root) = if recover_snapshot {
+                (snapshot_id, BTRFS_FS_TREE_OBJECTID)
+            } else {
+                (BTRFS_FS_TREE_OBJECTID, snapshot_id)
+            };
+            let options = OpenOptions {
+                btrfs_rw_ephemeral_ok: true,
+                btrfs_mount_selection: BtrfsMountSelection::SubvolumeId(mounted),
+                ..OpenOptions::default()
+            };
+            let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+            fs.enable_writes(&cx).unwrap();
+            fs.set_btrfs_dirty_bytes_threshold(0);
+            let temporary = FsOps::tmpfile(
+                &fs,
+                &cx,
+                &mut RequestScope::empty(),
+                root,
+                0o600,
+                0,
+                0,
+            )
+            .unwrap()
+            .ino;
+            FsOps::clone_file(&fs, &cx, &mut RequestScope::empty(), temporary, source).unwrap();
+            let private = fs
+                .create(&cx, root, OsStr::new("private-orphan"), 0o600, 0, 0)
+                .unwrap()
+                .ino;
+            fs.write(&cx, private, 0, &[0x96; 8192]).unwrap();
+            let allocations = {
+                let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                [source, private].map(|ino| {
+                    let extents = OpenFs::btrfs_extent_data_items(&alloc, ino.0).unwrap();
+                    assert_eq!(extents.len(), 1);
+                    match &extents[0].1 {
+                        BtrfsExtentData::Regular {
+                            disk_bytenr,
+                            disk_num_bytes,
+                            ..
+                        } => (*disk_bytenr, *disk_num_bytes),
+                        other => panic!("native fixture must have allocated data: {other:?}"),
+                    }
+                })
+            };
+            let [(shared_disk, shared_len), (private_disk, private_len)] = allocations;
+            assert_extent_refs(
+                &fs,
+                shared_disk,
+                shared_len,
+                5,
+                "all five file mappings are live",
+            );
+            fs.install_open_handle_oracle(Arc::new(move |ino| {
+                u64::from(ino == source || ino == private)
+            }));
+            fs.unlink(&cx, root, OsStr::new("shared")).unwrap();
+            assert_eq!(fs.getattr(&cx, source).unwrap().nlink, 1);
+            assert!(!fs.btrfs_pending_orphans.lock().contains(&source.0));
+            fs.unlink(&cx, root, OsStr::new("shared-hardlink")).unwrap();
+            fs.unlink(&cx, root, OsStr::new("private-orphan")).unwrap();
+            fs.sync_all_to_device(&cx).unwrap();
+            drop(fs);
+
+            let before = device.snapshot_bytes();
+            let mut recovered =
+                OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+            recovered.enable_writes(&cx).unwrap();
+            assert_eq!(device.snapshot_bytes(), before, "recovery stages before publication");
+            for ino in [source, temporary, private] {
+                assert!(matches!(recovered.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+            }
+            assert_eq!(recovered.read(&cx, peer, 0, 16384).unwrap(), payload);
+            assert_extent_refs(
+                &recovered,
+                shared_disk,
+                shared_len,
+                3,
+                "recovery drops only the source and temporary mappings",
+            );
+            {
+                let alloc = recovered.require_btrfs_alloc_state().unwrap().read();
+                assert_eq!(
+                    alloc.extent_alloc.extent_item_refs(private_disk, private_len).unwrap(),
+                    None
+                );
+                assert!(alloc.extent_alloc.is_pinned(private_disk));
+                let checksums = btrfs_orphan_test_tree_items(&alloc.csum_tree);
+                for (start, length, expected) in [
+                    (shared_disk, shared_len, true),
+                    (private_disk, private_len, false),
+                ] {
+                    for logical in (start..start + length).step_by(4096) {
+                        assert_eq!(
+                            lookup_data_block_csum(
+                                &checksums,
+                                logical,
+                                4096,
+                                ffs_btrfs::BTRFS_CRC32C_CSUM_SIZE,
+                            )
+                            .is_some(),
+                            expected
+                        );
+                    }
+                }
+            }
+            assert!(recovered.periodic_commit(&cx).unwrap());
+            assert!(!recovered.periodic_commit(&cx).unwrap());
+            drop(recovered);
+
+            let mut reopened =
+                OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+            reopened.enable_writes(&cx).unwrap();
+            for ino in [source, temporary, private] {
+                assert!(matches!(reopened.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+            }
+            assert_eq!(reopened.read(&cx, peer, 0, 16384).unwrap(), payload);
+            assert_extent_refs(
+                &reopened,
+                shared_disk,
+                shared_len,
+                3,
+                "cold replay is idempotent",
+            );
+            drop(reopened);
+            let control = OpenFs::from_devices(
+                &cx,
+                Box::new(device.clone()),
+                &OpenOptions {
+                    btrfs_mount_selection: BtrfsMountSelection::SubvolumeId(control_root),
+                    ..OpenOptions::default()
+                },
+                VolumeAccess::ReadOnly,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(control.lookup(&cx, root, OsStr::new("shared")).unwrap().ino, source);
+            assert_eq!(control.getattr(&cx, source).unwrap().nlink, 2);
+            for ino in [source, peer] {
+                assert_eq!(control.read(&cx, ino, 0, 16384).unwrap(), payload);
+                control.btrfs_verify_file_data_csums(&cx, ino).unwrap();
+            }
+            drop(control);
+            std::fs::write(&image, device.snapshot_bytes()).unwrap();
+            if let Some((clean, output)) = run_btrfs_check(&image) {
+                assert!(clean, "cold orphan recovery snapshot={recover_snapshot}: {output}");
+            }
+        }
     }
 
     /// xfstests generic/258: explicit pre-1970 times, and 2038-2106 times
