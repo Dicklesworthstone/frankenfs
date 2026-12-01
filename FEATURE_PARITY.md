@@ -6,6 +6,16 @@
 > Source review is complete. The commits record this limitation explicitly;
 > these changes do not close broader native, mounted or crash-recovery acceptance.
 
+> **ZFS logical-view key revocation (2026-12-01):** Encrypted logical
+> readers now check the loaded key before returning recovered ZIL plaintext,
+> cached metadata, sparse/empty reads, root-path resolution or seek results.
+> The existing physical-block guard remains in force, and explicit keyless raw
+> scrub retains its separate contract. Regressions cover recovered file/directory/
+> symlink views and xattrs, plus encrypted ZVOL head/snapshot handles, output
+> buffer preservation and key reload. Constructed logical-view controls are
+> separate from the encrypted native-image regressions; neither establishes
+> mounted OpenZFS interoperability or complete encryption-lifecycle acceptance.
+
 > **JBD2 committed-payload recovery (2026-12-01):** Recovery now validates
 > every effective committed payload before applying any home block. A bad data
 > checksum returns a corruption error with the absolute journal-block witness;

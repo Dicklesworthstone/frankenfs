@@ -252,7 +252,7 @@ impl Zpl {
 
     /// Replay the ZIL intent-log chain (`zh_log`) into an in-memory ZPL overlay.
     pub fn replay_zil(&mut self, cx: &Cx) -> Result<ZilReplayStats> {
-        checkpoint(cx)?;
+        self.objects.check_key_access(cx)?;
         let (mos, components) = self
             .mos
             .as_mut()
@@ -994,7 +994,7 @@ impl Zpl {
         number: u64,
         private_xattr: bool,
     ) -> Result<(Object, Metadata)> {
-        checkpoint(cx)?;
+        self.objects.check_key_access(cx)?;
         if number == 0 {
             return Err(corrupt("meta-dnode is not a ZPL file"));
         }

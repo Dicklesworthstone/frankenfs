@@ -295,6 +295,22 @@ impl Objects {
         self.cached_bytes = 0;
     }
 
+    /// Authorize a logical read even when it needs no physical block lookup.
+    /// Recovered namespace/data, cached dnodes, sparse tails and empty reads
+    /// must observe the same key revocation as checked block-cache accesses.
+    /// Explicit keyless raw scrub views retain their separate physical policy.
+    fn check_key_access(&mut self, cx: &Cx) -> Result<()> {
+        checkpoint(cx)?;
+        if let Some(ctx) = &self.crypto
+            && !ctx.raw_scrub_only
+            && self.keyring.get(ctx.info.encryption_root_ddobj).is_none()
+        {
+            self.clear_cache();
+            return Err(FfsError::PermissionDenied);
+        }
+        Ok(())
+    }
+
     /// Report runtime `ZfsKeyStatus` for `components`.
     pub fn key_status(&mut self, cx: &Cx, components: &[Vec<u8>]) -> Result<ZfsKeyStatus> {
         let info = self.dataset_crypto_info(cx, components)?;
@@ -815,16 +831,7 @@ impl Objects {
         size: usize,
         ceiling: u64,
     ) -> Result<Option<CheckedBlock>> {
-        checkpoint(cx)?;
-        if let Some(ctx) = &self.crypto
-            && !ctx.raw_scrub_only
-            && self.keyring.get(ctx.info.encryption_root_ddobj).is_none()
-        {
-            // Immediate fail-closed revocation if key was unloaded while view is open.
-            self.cache.clear();
-            self.cached_bytes = 0;
-            return Err(FfsError::PermissionDenied);
-        }
+        self.check_key_access(cx)?;
         if !self.validate_pointer(bp, kind, level, size, ceiling)? {
             return Ok(None);
         }
@@ -968,7 +975,7 @@ impl Objects {
     }
 
     fn load(&mut self, cx: &Cx, number: u64) -> Result<Object> {
-        checkpoint(cx)?;
+        self.check_key_access(cx)?;
         if number >= MAX_OBJECT {
             return Err(corrupt("DMU object ID exceeds native 48-bit range"));
         }

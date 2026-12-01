@@ -153,12 +153,29 @@ fn encrypted_zvol_key_unload_revokes_writeback_and_reload_requires_fresh_session
         .zvol_write_at(&cx, &volume, 0, &committed, ZfsDataChecksum::Sha256)
         .into_result()
         .unwrap();
-    engine
+    let (_, snapshot_token) = engine
         .zvol_snapshot(&cx, &volume, b"before", timestamp)
         .into_result()
         .unwrap();
     let crypto = engine.dataset_crypto_info(&cx, &volume).unwrap().unwrap();
     let keyring = engine.keyring().clone();
+    let mut reader_mos = open_pool_objects(
+        &cx,
+        &devices,
+        built.pool_guid,
+        snapshot_token.published_slot(),
+    )
+    .with_keyring(keyring.clone());
+    let mut volume_reader = reader_mos.zvol(&cx, &volume, None).unwrap();
+    let mut snapshot_reader = reader_mos.zvol(&cx, &volume, Some(b"before")).unwrap();
+    for reader in [&mut volume_reader, &mut snapshot_reader] {
+        assert_eq!(reader.read(&cx, 0, 4096).unwrap(), committed[..4096]);
+        assert_eq!(reader.read(&cx, 32 * 1024, 4096).unwrap(), vec![0; 4096]);
+        assert_eq!(
+            reader.seek_data_hole(&cx, 32 * 1024, false).unwrap(),
+            32 * 1024
+        );
+    }
     // Keep an external reference alive: revocation must check current keyring
     // membership and identity, not merely whether the old allocation still exists.
     let original_key = keyring.get(crypto.encryption_root_ddobj).unwrap();
@@ -194,6 +211,48 @@ fn encrypted_zvol_key_unload_revokes_writeback_and_reload_requires_fresh_session
     assert!(visible[4096..].iter().all(|byte| *byte == 0));
 
     assert!(keyring.unload_key(crypto.encryption_root_ddobj).unwrap());
+    // Direct immutable ZVOL views cache their data dnode. Their sparse tail
+    // lies beyond dn_maxblkid, so neither reads nor allocation seeks need a
+    // physical/cache lookup there. Those shortcuts must still revoke access.
+    for reader in [&mut volume_reader, &mut snapshot_reader] {
+        for offset in [0, 32 * 1024] {
+            assert!(matches!(
+                reader.read(&cx, offset, 4096),
+                Err(FfsError::PermissionDenied)
+            ));
+            for want_data in [false, true] {
+                assert!(matches!(
+                    reader.seek_data_hole(&cx, offset, want_data),
+                    Err(FfsError::PermissionDenied)
+                ));
+            }
+        }
+        assert!(matches!(
+            reader.read(&cx, 64 * 1024, 0),
+            Err(FfsError::PermissionDenied)
+        ));
+        let mut scalar = [0xD9; 512];
+        assert!(matches!(
+            reader.read_exact_at(&cx, ByteOffset(32 * 1024), &mut scalar),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert_eq!(scalar, [0xD9; 512]);
+        let mut first = [0xA5; 256];
+        let mut second = [0x5A; 256];
+        assert!(matches!(
+            reader.read_vectored_exact_at(
+                &cx,
+                ByteOffset(32 * 1024),
+                &mut [
+                    std::io::IoSliceMut::new(&mut first),
+                    std::io::IoSliceMut::new(&mut second),
+                ],
+            ),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert_eq!(first, [0xA5; 256]);
+        assert_eq!(second, [0x5A; 256]);
+    }
     // Both cached plaintext and staged holes previously bypassed native reads.
     for offset in [0, 4096, 8192] {
         let mut out = vec![0xD9; 4096];
@@ -227,6 +286,16 @@ fn encrypted_zvol_key_unload_revokes_writeback_and_reload_requires_fresh_session
     // Reloading identical key material does not resurrect revoked handles or
     // permit their pre-unload writeback data to reach stable storage.
     keyring.load_key(&crypto, &material).unwrap();
+    // Immutable pinned views may read again once their key is available. They
+    // never contain the writeback session's discarded, uncommitted buffers.
+    for reader in [&mut volume_reader, &mut snapshot_reader] {
+        assert_eq!(reader.read(&cx, 0, 4096).unwrap(), committed[..4096]);
+        assert_eq!(reader.read(&cx, 32 * 1024, 4096).unwrap(), vec![0; 4096]);
+        assert_eq!(
+            reader.seek_data_hole(&cx, 32 * 1024, false).unwrap(),
+            32 * 1024
+        );
+    }
     assert!(matches!(
         session.flush(&cx),
         Err(FfsError::PermissionDenied)
