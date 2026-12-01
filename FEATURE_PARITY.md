@@ -1,5 +1,15 @@
 # FEATURE_PARITY
 
+> **JBD2 committed-payload recovery (2026-12-01):** Recovery now validates
+> every effective committed payload before applying any home block. A bad data
+> checksum returns a corruption error with the absolute journal-block witness;
+> it cannot silently skip one part of a committed transaction and report success.
+> Read errors and invalid payload lengths also leave home blocks unchanged.
+> Regressions cover checksum v2/v3, escaped payloads, contiguous/segmented logs,
+> early/later corruption, repair-and-retry, revocation and explicit checksum
+> opt-out. Write-phase I/O or cancellation may still apply a prefix, so callers
+> must retain the journal until replay and their durability barrier succeed.
+
 > **Cache write admission (2026-12-01):** Direct and staged cache writes
 > now validate both exact block length and backing-device bounds before changing
 > residents, dirty queues or transaction ownership. Invalid writes cannot replace
