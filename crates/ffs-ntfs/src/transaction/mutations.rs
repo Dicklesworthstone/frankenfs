@@ -3066,18 +3066,24 @@ impl NtfsTransactionEngine {
 
         let old_size = cur_stream.logical_size();
         if data.is_empty() && existing_idx.is_some() && !wof_materialized {
-            let cat = ws.catalog_mut(self, cx, target_ref)?;
-            cat.set_std_times(None, Some(now_ticks), Some(now_ticks), None);
-            let snapshot = cat.clone();
-            ws.push_usn_event_for_catalog(
-                &snapshot,
-                USN_REASON_BASIC_INFO_CHANGE | USN_REASON_CLOSE,
-                now_ticks,
-            );
             if stream_utf16.is_empty() {
+                // Preserve parent-index admission, but discard the private
+                // workspace instead of publishing duplicated filename fields.
                 ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
             }
-            return ws.finalize(self, cx, "write_stream_at", digest, old_size);
+            // Match the plain stream planner: acknowledge the ordinary WAL
+            // barrier/token without changing the FILE, USN, or allocation.
+            // Partial final clusters and reserved tails also reach this path.
+            return Ok(PreparedTxPlan {
+                operation: "write_stream_at",
+                operation_digest: digest,
+                result_value: old_size,
+                pre_payload_writes: Vec::new(),
+                mft_zero_writes: Vec::new(),
+                open_attr_registrations: Vec::new(),
+                mutation_specs: Vec::new(),
+                target_writes: Vec::new(),
+            });
         }
 
         // A zero-byte write can still materialize WOF backing, but its

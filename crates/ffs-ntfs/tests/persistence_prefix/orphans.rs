@@ -1056,9 +1056,17 @@ fn ntfs_removed_directory_keeps_parent_identity_and_cascades_final_forget() {
     let device = synthetic_device();
     let mut engine = engine_for(&cx, &device);
     let cancellation = cleanup_cx.clone();
+    let cleanup_commits = Arc::new(Mutex::new(0_usize));
+    let observed_commits = Arc::clone(&cleanup_commits);
     engine.set_stage_hook(Some(Box::new(move |event| {
-        if event.operation == "unlink_at" && event.stage == NtfsPersistenceStage::LogCommitBarrier {
-            cancellation.set_cancel_requested(true);
+        if matches!(event.operation.as_str(), "unlink_at" | "unlink_file")
+            && event.stage == NtfsPersistenceStage::LogCommitBarrier
+        {
+            let mut commits = observed_commits.lock().unwrap();
+            *commits += 1;
+            if *commits == 1 {
+                cancellation.set_cancel_requested(true);
+            }
         }
         Ok(())
     })));
@@ -1223,15 +1231,39 @@ fn ntfs_removed_directory_keeps_parent_identity_and_cascades_final_forget() {
             .all(|entry| !entry.name.starts_with(PREFIX.as_bytes()))
     );
 
+    assert_eq!(*cleanup_commits.lock().unwrap(), 0);
+    cleanup_cx.checkpoint().unwrap();
     pins.lock().unwrap().remove(&child.ino);
     assert!(
         fs.finalize_unlinked_inode(&cleanup_cx, &mut scope, child.ino)
             .unwrap()
     );
+    assert_eq!(
+        *cleanup_commits.lock().unwrap(),
+        3,
+        "cancel at the child's commit and finish both retained ancestors"
+    );
     assert!(
         cleanup_cx.checkpoint().is_err(),
         "cleanup cancellation stays pending"
     );
+    let committed = device.snapshot_durable_only();
+    let writes = device.write_bytes_total();
+    assert!(matches!(
+        fs.mkdir(
+            &cleanup_cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("cancelled"),
+            0o755,
+            1000,
+            1000
+        ),
+        Err(FfsError::Cancelled)
+    ));
+    assert_eq!(device.write_bytes_total(), writes);
+    assert_eq!(device.snapshot_live(), committed);
+    assert_eq!(device.snapshot_durable_only(), committed);
     for retired in [child.ino, parent.ino, left.ino] {
         assert!(fs.getattr(&cx, &mut scope, retired).is_err());
         assert!(fs.readdir(&cx, &mut scope, retired, 0).is_err());

@@ -1638,6 +1638,38 @@ impl NativeFreshnessDevice {
         Ok((tables, admissions))
     }
 
+    /// Delta parity is valid only with the preceding sealed bytes for every
+    /// changed source. Cold recovery has intended digests but no beforeimages,
+    /// and the bounded live cache can omit or later observe a changed block.
+    /// Validate every supplied entry as well: an unchanged block with a stale
+    /// beforeimage would otherwise introduce an unrelated parity delta.
+    fn complete_group_beforeimages<'a>(
+        &self,
+        state: &'a NativeFreshnessState,
+        tail: &NativeRepairTail,
+    ) -> Option<&'a BTreeMap<BlockNumber, Vec<u8>>> {
+        let range = tail.group_start..tail.source_end_exclusive();
+        if state.beforeimages.len() >= MAX_DELTA_BEFOREIMAGE_BLOCKS
+            || state.intended.range(range.clone()).next().is_none()
+            || state
+                .intended
+                .range(range.clone())
+                .any(|(block, _)| !state.beforeimages.contains_key(block))
+        {
+            return None;
+        }
+        let table = &state.tables[tail.group.0 as usize];
+        for (block, bytes) in state.beforeimages.range(range) {
+            let offset = VALIDATION_HEADER_BYTES + (block.0 - tail.group_start.0) as usize * 32;
+            if bytes.len() != self.id.block_size as usize
+                || blake3::hash(bytes).as_bytes() != &table[offset..offset + 32]
+            {
+                return None;
+            }
+        }
+        Some(&state.beforeimages)
+    }
+
     fn publish_groups(
         &self,
         cx: &Cx,
@@ -1699,7 +1731,7 @@ impl NativeFreshnessDevice {
                 tail,
                 &admissions[index],
                 &table,
-                Some(&state.beforeimages),
+                self.complete_group_beforeimages(state, tail),
             )?;
         }
         Ok(())
@@ -7478,5 +7510,488 @@ mod tests {
         assert!(state.beforeimages.is_empty());
         assert!(matches!(state.phase, FreshnessPhase::Poisoned));
         assert_eq!(state.write_intent.unwrap().sequence, u64::MAX);
+    }
+
+    const NATIVE_DELTA_TEST_BUDGET: u64 = 64 * 1024 * 1024;
+
+    struct NativeDeltaTestDevice {
+        bytes: Mutex<Vec<u8>>,
+        syncs: AtomicUsize,
+        fail_sync_at: AtomicUsize,
+    }
+
+    impl ByteDevice for NativeDeltaTestDevice {
+        fn len_bytes(&self) -> u64 {
+            self.bytes.lock().len() as u64
+        }
+
+        fn read_exact_at(
+            &self,
+            cx: &Cx,
+            offset: ByteOffset,
+            bytes: &mut [u8],
+        ) -> Result<(), FfsError> {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            let start = usize::try_from(offset.0).unwrap();
+            let end = start.checked_add(bytes.len()).unwrap();
+            let guard = self.bytes.lock();
+            let source = guard
+                .get(start..end)
+                .ok_or_else(|| freshness_error("test read exceeds device"))?;
+            bytes.copy_from_slice(source);
+            Ok(())
+        }
+
+        fn write_all_at(&self, cx: &Cx, offset: ByteOffset, bytes: &[u8]) -> Result<(), FfsError> {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            let start = usize::try_from(offset.0).unwrap();
+            let end = start.checked_add(bytes.len()).unwrap();
+            self.bytes
+                .lock()
+                .get_mut(start..end)
+                .ok_or_else(|| freshness_error("test write exceeds device"))?
+                .copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn sync(&self, cx: &Cx) -> Result<(), FfsError> {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            let call = self.syncs.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.fail_sync_at.load(Ordering::SeqCst) {
+                return Err(FfsError::Io(std::io::Error::other(
+                    "injected native parity publication failure",
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    fn native_delta_seed(
+        cx: &Cx,
+        sources: u32,
+    ) -> (Arc<NativeDeltaTestDevice>, NativeFsIdentity, NativeBaseline) {
+        let id = NativeFsIdentity {
+            uuid: [0x42; 16],
+            block_size: 1024,
+            group_count: 2,
+        };
+        let validation_blocks = (128 + sources * 32).div_ceil(id.block_size);
+        let span = validation_blocks + 8 + DESCRIPTOR_BLOCKS + 1;
+        let pool_start = 1 + u64::from(sources) * 2;
+        let storage = NativeRepairStorage {
+            owner_inode: InodeNumber(12),
+            repair_basis_points: 500,
+            tails: (0..2)
+                .map(|group| NativeRepairTail {
+                    group: GroupNumber(group),
+                    group_start: BlockNumber(1 + u64::from(group) * u64::from(sources)),
+                    blocks_per_group: sources,
+                    start: BlockNumber(pool_start + u64::from(group) * u64::from(span)),
+                    validation_blocks,
+                    repair_blocks: 8,
+                })
+                .collect(),
+        };
+        let length = usize::try_from((pool_start + u64::from(span) * 2) * 1024).unwrap();
+        let backing = Arc::new(NativeDeltaTestDevice {
+            bytes: Mutex::new(vec![0; length]),
+            syncs: AtomicUsize::new(0),
+            fail_sync_at: AtomicUsize::new(usize::MAX),
+        });
+        let raw = ByteDeviceBlockAdapter {
+            dev: backing.as_ref(),
+            block_size: id.block_size,
+        };
+        let mut validations = Vec::new();
+        for tail in &storage.tails {
+            for number in tail.group_start.0..tail.source_end_exclusive().0 {
+                let byte = u8::try_from(number % 251).unwrap();
+                raw.write_block(cx, BlockNumber(number), &[byte; 1024])
+                    .unwrap();
+            }
+            let mut owner = owner_header(&id, storage.owner_inode, 1, 500, tail);
+            owner[PARITY_HEADER_START..PARITY_HEADER_END].copy_from_slice(&parity_header(
+                &id,
+                &storage,
+                1,
+                tail,
+                ParityIntent::Prepared,
+            ));
+            if tail.group.0 == 0 {
+                owner[PLAN_HEADER_START..PLAN_HEADER_END].copy_from_slice(
+                    &validation_plan_header(&id, &storage, 1, 1, PLAN_PREPARED, &[0; 32]).unwrap(),
+                );
+            }
+            raw.write_block(cx, tail.start, &owner).unwrap();
+            validations
+                .push(admit_validation_group(cx, &raw, &id, storage.owner_inode, 1, tail).unwrap());
+        }
+        let plan_root = validation_plan_root(&id, &storage, 1, 1, &validations).unwrap();
+        publish_validation_plan(
+            cx,
+            &raw,
+            &id,
+            &storage,
+            1,
+            1,
+            ValidationIntent::Pending(plan_root),
+        )
+        .unwrap();
+        for (tail, validation) in storage.tails.iter().zip(&validations) {
+            publish_validation_group(cx, &raw, &id, &storage, 1, tail, validation).unwrap();
+        }
+        publish_validation_plan(
+            cx,
+            &raw,
+            &id,
+            &storage,
+            1,
+            1,
+            ValidationIntent::Sealed(plan_root),
+        )
+        .unwrap();
+        let baseline = read_native_group_baseline(cx, &raw, &id, storage, 1, 1, plan_root).unwrap();
+        for tail in &baseline.storage.tails {
+            let admission =
+                admit_native_group(cx, &raw, &id, &baseline, tail, NATIVE_DELTA_TEST_BUDGET)
+                    .unwrap();
+            publish_native_group(cx, &raw, &id, &baseline, tail, &admission).unwrap();
+        }
+        (backing, id, baseline)
+    }
+
+    fn native_delta_device(
+        cx: &Cx,
+        sources: u32,
+    ) -> (NativeFreshnessDevice, Arc<NativeDeltaTestDevice>) {
+        let (backing, id, baseline) = native_delta_seed(cx, sources);
+        let raw = ByteDeviceBlockAdapter {
+            dev: backing.as_ref(),
+            block_size: id.block_size,
+        };
+        let mut tables = Vec::new();
+        let mut parity = Vec::new();
+        let mut source_roots = Vec::new();
+        for tail in &baseline.storage.tails {
+            let (_, table) = read_sealed_table(cx, &raw, &id, &baseline.storage, 1, tail).unwrap();
+            source_roots.push(native_source_group_root(&id, tail, &table).unwrap());
+            parity.push(read_native_parity_intent(cx, &raw, &id, &baseline, tail).unwrap());
+            tables.push(table);
+        }
+        let inner: Arc<dyn ByteDevice> = backing.clone();
+        let device = NativeFreshnessDevice {
+            inner,
+            id,
+            state: NativeMutex::new(NativeFreshnessState {
+                baseline,
+                tables,
+                parity,
+                intended: BTreeMap::new(),
+                source_roots,
+                epoch_token: None,
+                write_intent: None,
+                beforeimages: BTreeMap::new(),
+                dirty_groups: vec![false; 2],
+                persisted_dirty_buckets: [0; 64],
+                defer_seal: 0,
+                format_commit_seq: None,
+                pending_dirty_buckets: [0; 64],
+                scrub_monitor: VilleWaldScrubMonitor::new(VilleWaldConfig::default()).unwrap(),
+                phase: FreshnessPhase::Clean,
+            }),
+            codec_budget: NATIVE_DELTA_TEST_BUDGET,
+            // Allocation ownership is exercised by the native filesystem
+            // fixtures. This bounded fixture isolates real table/parity I/O.
+            ownership: NativeOwnershipConstraints {
+                blocks: BTreeMap::new(),
+                remaining_budget: NATIVE_DELTA_TEST_BUDGET,
+            },
+        };
+        (device, backing)
+    }
+
+    fn native_delta_cold_recover(cx: &Cx, device: NativeFreshnessDevice) -> NativeFreshnessDevice {
+        let storage = device.state.try_lock().unwrap().baseline.storage.clone();
+        let NativeFreshnessDevice {
+            inner,
+            id,
+            codec_budget,
+            ownership,
+            ..
+        } = device;
+        let raw = ByteDeviceBlockAdapter {
+            dev: inner.as_ref(),
+            block_size: id.block_size,
+        };
+        let owner = raw.read_block(cx, storage.tails[0].start).unwrap();
+        let (token, intent) = native_epoch_records(&id, &storage, 1, owner.as_slice()).unwrap();
+        let token = token.unwrap();
+        let baseline = read_native_group_baseline(
+            cx,
+            &raw,
+            &id,
+            storage,
+            1,
+            token.prev_sealed_epoch,
+            token.prev_sealed_plan_root,
+        )
+        .unwrap();
+        let recovered = admit_dirty_recovery_state(
+            cx,
+            &raw,
+            &id,
+            baseline,
+            token,
+            intent.unwrap(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(recovered.beforeimages.is_empty());
+        assert!(!recovered.intended.is_empty());
+        NativeFreshnessDevice {
+            inner,
+            id,
+            state: NativeMutex::new(recovered),
+            codec_budget,
+            ownership,
+        }
+    }
+
+    fn assert_native_delta_parity_and_healing(
+        cx: &Cx,
+        device: &NativeFreshnessDevice,
+        backing: &NativeDeltaTestDevice,
+    ) {
+        {
+            let state = device.state.try_lock().unwrap();
+            assert!(matches!(state.phase, FreshnessPhase::Clean));
+            assert!(state.epoch_token.is_none());
+            assert!(state.write_intent.is_none());
+            let raw = device.device();
+            for (index, tail) in state.baseline.storage.tails.iter().enumerate() {
+                let view = NativeDigestDevice {
+                    dev: &raw,
+                    tail,
+                    table: &state.tables[index],
+                    corrupt: &[],
+                };
+                let encoded = encode_group_direct(
+                    cx,
+                    &view,
+                    &device.id.uuid,
+                    DirectEncodeRequest {
+                        group: tail.group,
+                        first_block: tail.group_start,
+                        source_block_count: tail.source_blocks().unwrap(),
+                        repair_count: tail.repair_blocks,
+                        max_working_bytes: NATIVE_DELTA_TEST_BUDGET,
+                    },
+                )
+                .unwrap();
+                let expected: Vec<_> = encoded
+                    .repair_symbols
+                    .into_iter()
+                    .map(|symbol| (symbol.esi, symbol.data))
+                    .collect();
+                let (layout, _) = native_layout(&device.id, tail).unwrap();
+                let (_, published) = RepairGroupStorage::new(&raw, layout)
+                    .read_verified_raw_generation(cx, false)
+                    .unwrap();
+                assert!(
+                    published == expected,
+                    "sealed parity for group {index} does not encode the current source bytes"
+                );
+            }
+        }
+        let clean = backing.bytes.lock().clone();
+        for block in [1_usize, 3] {
+            backing.bytes.lock()[block * 1024 + 17] ^= 0xA7;
+            let mut actual = [0; 1024];
+            device
+                .read_exact_at(cx, ByteOffset((block * 1024) as u64), &mut actual)
+                .expect("newly sealed parity must heal current, not preceding, source bytes");
+            assert_eq!(&actual[..], &clean[block * 1024..(block + 1) * 1024]);
+        }
+        assert!(backing.bytes.lock().as_slice() == clean);
+        device.sync(cx).unwrap();
+    }
+
+    #[test]
+    fn native_freshness_cold_dirty_recovery_reencodes_without_beforeimages() {
+        let cx = Cx::for_testing();
+        let (device, backing) = native_delta_device(&cx, 16);
+        device
+            .write_all_at(&cx, ByteOffset(1024), &[0xA4; 1024])
+            .unwrap();
+        device
+            .write_all_at(&cx, ByteOffset(2048), &[0xB7; 1024])
+            .unwrap();
+        let device = native_delta_cold_recover(&cx, device);
+        {
+            let state = device.state.try_lock().unwrap();
+            assert!(state.dirty_groups[0]);
+            assert!(!state.dirty_groups[1]);
+            assert!(
+                device
+                    .complete_group_beforeimages(&state, &state.baseline.storage.tails[0])
+                    .is_none()
+            );
+        }
+        device.sync(&cx).unwrap();
+        {
+            let state = device.state.try_lock().unwrap();
+            assert_eq!(state.parity[0].generation(), 2);
+            assert_eq!(state.parity[1].generation(), 1);
+        }
+        assert_native_delta_parity_and_healing(&cx, &device, &backing);
+    }
+
+    #[test]
+    fn native_freshness_delta_requires_complete_matching_beforeimages() {
+        let cx = Cx::for_testing();
+        for case in [
+            "complete",
+            "missing",
+            "wrong_group",
+            "wrong_digest",
+            "wrong_length",
+            "late_capture",
+            "unchanged_wrong_digest",
+        ] {
+            let (device, backing) = native_delta_device(&cx, 16);
+            device
+                .write_all_at(&cx, ByteOffset(1024), &[0xA4; 1024])
+                .unwrap();
+            device
+                .write_all_at(&cx, ByteOffset(2048), &[0xB7; 1024])
+                .unwrap();
+            {
+                let mut state = device.state.try_lock().unwrap();
+                match case {
+                    "complete" => {}
+                    "missing" | "late_capture" => {
+                        state.beforeimages.remove(&BlockNumber(2));
+                    }
+                    "wrong_group" => {
+                        let old = state.beforeimages.remove(&BlockNumber(2)).unwrap();
+                        state.beforeimages.insert(BlockNumber(17), old);
+                    }
+                    "wrong_digest" => {
+                        state.beforeimages.get_mut(&BlockNumber(1)).unwrap()[17] ^= 1;
+                    }
+                    "wrong_length" => {
+                        state.beforeimages.get_mut(&BlockNumber(1)).unwrap().pop();
+                    }
+                    "unchanged_wrong_digest" => {
+                        state.beforeimages.insert(BlockNumber(3), vec![0xEF; 1024]);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if case == "late_capture" {
+                // The cache can acquire a block only after its first mutation
+                // was omitted. Presence alone does not prove the sealed bytes.
+                device
+                    .write_all_at(&cx, ByteOffset(2048), &[0xC9; 1024])
+                    .unwrap();
+                let state = device.state.try_lock().unwrap();
+                assert_eq!(state.beforeimages[&BlockNumber(2)], [0xB7; 1024]);
+            }
+            {
+                let state = device.state.try_lock().unwrap();
+                assert_eq!(
+                    device
+                        .complete_group_beforeimages(&state, &state.baseline.storage.tails[0])
+                        .is_some(),
+                    case == "complete",
+                    "{case}"
+                );
+            }
+            device.sync(&cx).unwrap();
+            assert_native_delta_parity_and_healing(&cx, &device, &backing);
+        }
+    }
+
+    #[test]
+    fn native_freshness_partial_beforeimage_budget_reencodes_the_complete_group() {
+        let cx = Cx::for_testing();
+        let (device, backing) = native_delta_device(&cx, 520);
+        device
+            .write_all_at(&cx, ByteOffset(1024), &vec![0xA4; 500 * 1024])
+            .unwrap();
+        device
+            .write_all_at(&cx, ByteOffset(1024), &vec![0xB7; 512 * 1024])
+            .unwrap();
+        {
+            let state = device.state.try_lock().unwrap();
+            // Revisited blocks count toward staging's bounded capture work.
+            // The cache remains below its length limit despite missing newly
+            // changed blocks, so length alone cannot authorize a delta update.
+            assert_eq!(state.beforeimages.len(), 500);
+            assert!(!state.beforeimages.contains_key(&BlockNumber(512)));
+            assert!(state.intended.contains_key(&BlockNumber(512)));
+            assert!(
+                device
+                    .complete_group_beforeimages(&state, &state.baseline.storage.tails[0])
+                    .is_none()
+            );
+        }
+        device.sync(&cx).unwrap();
+        assert_native_delta_parity_and_healing(&cx, &device, &backing);
+    }
+
+    #[test]
+    fn native_freshness_full_reencode_preserves_cancelled_and_failed_publication() {
+        let cx = Cx::for_testing();
+        let (device, backing) = native_delta_device(&cx, 16);
+        device
+            .write_all_at(&cx, ByteOffset(1024), &[0xA4; 1024])
+            .unwrap();
+        let device = native_delta_cold_recover(&cx, device);
+        let dirty = backing.bytes.lock().clone();
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        assert!(matches!(device.sync(&cancelled), Err(FfsError::Cancelled)));
+        assert!(backing.bytes.lock().as_slice() == dirty);
+
+        // Fail the Pending plan's barrier, after the source flush succeeded.
+        // A failed regeneration must keep the epoch unavailable for readers.
+        backing
+            .fail_sync_at
+            .store(backing.syncs.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
+        assert!(matches!(device.sync(&cx), Err(FfsError::Io(_))));
+        let state = device.state.try_lock().unwrap();
+        assert!(matches!(state.phase, FreshnessPhase::Poisoned));
+        let raw = device.device();
+        let owner = raw
+            .read_block(&cx, state.baseline.storage.tails[0].start)
+            .unwrap();
+        assert!(matches!(
+            validation_plan_intent(
+                &owner.as_slice()[PLAN_HEADER_START..PLAN_HEADER_END],
+                &device.id,
+                &state.baseline.storage,
+                state.baseline.owner_generation,
+            )
+            .unwrap(),
+            ValidationIntent::Pending(_)
+        ));
+        let (token, intent) = native_epoch_records(
+            &device.id,
+            &state.baseline.storage,
+            state.baseline.owner_generation,
+            owner.as_slice(),
+        )
+        .unwrap();
+        assert!(token.is_some());
+        assert!(intent.is_none());
+        assert_eq!(state.parity[0].generation(), 1);
+        drop(state);
+        assert!(
+            device
+                .read_exact_at(&cx, ByteOffset(1024), &mut [0; 1])
+                .is_err()
+        );
+        assert!(device.sync(&cx).is_err());
     }
 }
