@@ -1,0 +1,214 @@
+name: Storage integrity validation (2026-12-01)
+
+on:
+  push:
+    branches: [validation/storage-integrity-20261201-46090a]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storage-integrity-20261201-46090a-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTUP_TOOLCHAIN: nightly-2026-08-31
+  CARGO_BUILD_JOBS: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-Z threads=1 -Z unstable-options --jobs-backend=1"
+  CFLAGS: "-g0 -O2"
+  CARGO_HTTP_USER_AGENT: "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)"
+  BASE_COMMIT: 2066b7a0e5d4b262c2d4afa9ff08cdb4a491395d
+
+jobs:
+  validate:
+    name: Storage integrity / ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [gates, journal, block, zfs]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare pinned compiler and isolated resources
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          mkdir -p "$RUNNER_TEMP/ffs-integrity-logs"
+          printf 'ulimit -c 0\n' > "$RUNNER_TEMP/ffs-validation-shell-env"
+          printf 'BASH_ENV=%s\nCARGO_TARGET_DIR=%s\nCARGO_BUILD_BUILD_DIR=%s\nTMPDIR=%s\n' "$RUNNER_TEMP/ffs-validation-shell-env" "$RUNNER_TEMP/ffs-storage-target" "$RUNNER_TEMP/ffs-storage-target" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'FFS_STORAGE_CACHE_TARGET=%s\n' "$(realpath -m --relative-to="$GITHUB_WORKSPACE" "$RUNNER_TEMP/ffs-storage-target")" >> "$GITHUB_ENV"
+          rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
+          validation_swap=$(sudo mktemp /mnt/ffs-integrity-XXXXXX.swap)
+          sudo fallocate -l 12G "$validation_swap"
+          sudo chmod 0600 "$validation_swap"
+          sudo mkswap "$validation_swap"
+          sudo swapon "$validation_swap"
+          free -h
+          df -h .
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ffs-storage-target-v1
+          shared-key: nightly-2026-08-31-${{ matrix.lane == 'gates' && 'gates' || 'tests' }}
+          workspaces: ". -> ${{ env.FFS_STORAGE_CACHE_TARGET }}"
+          cache-bin: "false"
+          cache-on-failure: "true"
+      - name: Record exact candidate source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD HEAD^{tree} | tee "$RUNNER_TEMP/ffs-integrity-logs/source.txt"
+          rustc -Vv
+          cargo -V
+          git diff --check
+          test -z "$(git status --porcelain)"
+      - name: Workspace formatting
+        if: matrix.lane == 'gates'
+        id: formatting
+        run: |
+          set -euo pipefail
+          cargo fmt --check 2>&1 | tee "$RUNNER_TEMP/ffs-integrity-logs/fmt.log"
+          if grep -E 'memory allocation of .* failed|panicked at|stack backtrace:' "$RUNNER_TEMP/ffs-integrity-logs/fmt.log"; then
+            exit 1
+          fi
+      - name: Workspace check
+        if: ${{ !cancelled() && matrix.lane == 'gates' }}
+        run: cargo check --locked --workspace --all-targets 2>&1 | tee "$RUNNER_TEMP/ffs-integrity-logs/check.log"
+      - name: Workspace strict Clippy
+        if: ${{ !cancelled() && matrix.lane == 'gates' }}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/ffs-integrity-logs/clippy.log"
+      - name: Prepare original implementation with candidate regression tests
+        if: matrix.lane != 'gates'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/ffs-original"
+          git worktree add --detach "$baseline" "$BASE_COMMIT"
+          test "$(git -C "$baseline" rev-parse HEAD)" = "$BASE_COMMIT"
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+          lane = os.environ["TEST_LANE"]
+          entries = {
+              "journal": [("crates/ffs-journal/src/lib.rs", "9ae4e800130c3938231a403189f0c5657ff8b22f")],
+              "block": [("crates/ffs-block/src/cache_transaction_tests.rs", "adabf8854d3c2f86525790bdde284744977f3b04")],
+              "zfs": [
+                  ("crates/ffs-zfs/src/reader/dmu/zpl/tests.rs", "5aba07afb4548712e144068c8a9844c189dd3ad2"),
+                  ("crates/ffs-zfs/tests/persistence_prefix/encryption.rs", "d840ae6c28d3ff65ce2a051c53ec72d584f8d2c7"),
+              ],
+          }
+          import hashlib
+          for path, sha in entries[lane]:
+              request = urllib.request.Request(
+                  f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/git/blobs/{sha}",
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)",
+                  },
+              )
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  blob = json.load(response)
+              assert blob["sha"] == sha and blob["encoding"] == "base64"
+              data = base64.b64decode(blob["content"])
+              digest = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+              assert digest == sha, (sha, digest)
+              (Path(os.environ["RUNNER_TEMP"]) / "ffs-original" / path).write_bytes(data)
+          PY
+      - name: Prove journal regressions fail on original implementation
+        if: matrix.lane == 'journal'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ffs-original"
+          set +e
+          cargo test --locked -p ffs-journal --lib replay_jbd2_preflights -- --nocapture --test-threads=1 > "$RUNNER_TEMP/ffs-integrity-logs/journal-original.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/ffs-integrity-logs/journal-original.log"
+          test "$status" -eq 101
+          grep -F 'test result: FAILED. 0 passed; 2 failed;' "$RUNNER_TEMP/ffs-integrity-logs/journal-original.log"
+      - name: Complete candidate journal unit suite
+        if: ${{ !cancelled() && matrix.lane == 'journal' }}
+        run: cargo test --locked -p ffs-journal --lib -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-integrity-logs/journal-candidate.log"
+      - name: Prove block admission regressions fail on original implementation
+        if: matrix.lane == 'block'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ffs-original"
+          set +e
+          cargo test --locked -p ffs-block --lib invalid_cached_write -- --nocapture --test-threads=1 > "$RUNNER_TEMP/ffs-integrity-logs/block-original.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/ffs-integrity-logs/block-original.log"
+          test "$status" -eq 101
+          grep -F 'test result: FAILED. 0 passed; 2 failed;' "$RUNNER_TEMP/ffs-integrity-logs/block-original.log"
+      - name: Complete candidate block unit suites
+        if: ${{ !cancelled() && matrix.lane == 'block' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-block --lib -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-integrity-logs/block-default.log"
+          cargo test --locked -p ffs-block --lib --no-default-features -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-integrity-logs/block-no-default.log"
+      - name: Prove recovered-file key revocation fails on original implementation
+        if: matrix.lane == 'zfs'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ffs-original"
+          set +e
+          cargo test --locked -p ffs-zfs --lib reader::dmu::zpl::tests::key_unload_revokes_recovered_zpl_content_and_metadata_without_io -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/ffs-integrity-logs/zfs-key-unload-original.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/ffs-integrity-logs/zfs-key-unload-original.log"
+          test "$status" -eq 101
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' "$RUNNER_TEMP/ffs-integrity-logs/zfs-key-unload-original.log"
+      - name: Prove encrypted-volume key revocation fails on original implementation
+        if: ${{ !cancelled() && matrix.lane == 'zfs' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ffs-original"
+          set +e
+          cargo test --locked -p ffs-zfs --test persistence_prefix encryption::encrypted_zvol_key_unload_revokes_writeback_and_reload_requires_fresh_sessions -- --exact --nocapture --test-threads=1 > "$RUNNER_TEMP/ffs-integrity-logs/zfs-zvol-unload-original.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/ffs-integrity-logs/zfs-zvol-unload-original.log"
+          test "$status" -eq 101
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' "$RUNNER_TEMP/ffs-integrity-logs/zfs-zvol-unload-original.log"
+      - name: ZFS recovered-file key revocation regression
+        if: ${{ !cancelled() && matrix.lane == 'zfs' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-zfs --lib reader::dmu::zpl::tests::key_unload_revokes_recovered_zpl_content_and_metadata_without_io -- --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-integrity-logs/zfs-key-unload.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/ffs-integrity-logs/zfs-key-unload.log"
+      - name: ZFS encrypted volume key revocation integration regression
+        if: ${{ !cancelled() && matrix.lane == 'zfs' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-zfs --test persistence_prefix encryption::encrypted_zvol_key_unload_revokes_writeback_and_reload_requires_fresh_sessions -- --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ffs-integrity-logs/zfs-zvol-unload.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/ffs-integrity-logs/zfs-zvol-unload.log"
+      - name: Confirm candidate source remained unchanged
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: storage-integrity-${{ matrix.lane }}-${{ github.sha }}
+          path: ${{ runner.temp }}/ffs-integrity-logs
