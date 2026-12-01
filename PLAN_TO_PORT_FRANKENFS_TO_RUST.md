@@ -700,9 +700,15 @@ Replay algorithm:
 2. **Pass 1 (SCAN):** Walk the journal from `s_start`, collecting committed
    transactions and building the revoke table.
 3. **Pass 2 (REVOKE):** Mark blocks that appear in revoke records.
-4. **Pass 3 (REPLAY):** For each committed transaction (in order), replay
-   non-revoked blocks to their filesystem locations.
-5. Clear the journal (write `s_start = 0`).
+4. **Pass 3 (REPLAY):** Determine the final effective writes from committed
+   transaction order, excluding revoked and superseded payloads. Validate target
+   bounds and read the complete payload set before changing home blocks. A read
+   failure, invalid block length or enabled data-checksum failure must fail
+   recovery without applying a prefix. Restore escaped magic only after checking
+   the logged bytes, and apply home writes only when the complete set passes.
+5. Clear the journal (write `s_start = 0`) only after replay and the caller's
+   durability barrier both succeed. A home-write failure remains retryable from
+   the retained journal; payload preflight does not make physical writes atomic.
 
 **COW Journal (Native Mode):**
 
