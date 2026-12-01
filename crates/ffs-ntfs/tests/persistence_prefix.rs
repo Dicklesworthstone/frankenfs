@@ -5633,6 +5633,181 @@ fn unchanged_range_edits_commit_without_reallocation_on_a_full_volume() {
 }
 
 #[test]
+fn empty_stream_writes_preserve_native_state_across_planners() {
+    let cx = Cx::for_testing();
+    for size in [31_usize, CLUSTER_BYTES + 1] {
+        for named in [false, true] {
+            let image = build_clean_ntfs_image(128, 50, 0xB0A0_0000_0000_0021);
+            let volume_bytes = image.len() as u64 - SECTOR_BYTES as u64;
+            let device = FaultInjectingNtfsDevice::new(image);
+            let mut engine = NtfsTransactionEngine::from_device(
+                &cx,
+                Arc::clone(&device) as Arc<dyn ByteDevice>,
+                0,
+                volume_bytes,
+                write_options_clean(),
+            )
+            .unwrap();
+            let payload = vec![0xA7; size];
+            let (file, _) = engine
+                .create_file(
+                    &cx,
+                    "/",
+                    "unchanged",
+                    if named { b"base" } else { &payload },
+                )
+                .into_result()
+                .unwrap();
+            let name = if named {
+                "value".encode_utf16().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            if named {
+                engine
+                    .create_file_stream(&cx, "/unchanged", &name, &payload)
+                    .into_result()
+                    .unwrap();
+            }
+            let volume = engine.volume_view(&cx).unwrap();
+            let record = volume
+                .record(&cx, file.record, Some(file.sequence))
+                .unwrap();
+            let stream = volume.data_stream(&cx, &record, &name).unwrap();
+            assert_eq!(stream.resident(), size < CLUSTER_BYTES);
+            if !stream.resident() {
+                let attributes = record.attributes().unwrap();
+                let attribute = attributes
+                    .iter()
+                    .find(|attribute| attribute.kind == DATA && attribute.name == name)
+                    .unwrap();
+                let ffs_ondisk::ntfs::NtfsValue::NonResident(extent) = &attribute.value else {
+                    panic!("exercise the extended planner's partial allocation tail");
+                };
+                assert_eq!(extent.initialized_bytes, size as u64);
+                assert!(extent.allocated_bytes > extent.initialized_bytes);
+            }
+            let baseline = device.snapshot_durable_only();
+            for api in 0..3 {
+                let trace_start = engine.persistence_trace().len();
+                let (identity, token) = match api {
+                    0 => {
+                        let (logical_size, token) = engine
+                            .write_stream_at(
+                                &cx,
+                                file,
+                                &name,
+                                u64::MAX,
+                                b"",
+                                false,
+                                DEFAULT_FILETIME + 777,
+                            )
+                            .into_result()
+                            .unwrap();
+                        assert_eq!(logical_size, size as u64);
+                        (file, token)
+                    }
+                    1 => engine
+                        .write_stream_range(&cx, file, &name, u64::MAX, b"")
+                        .into_result()
+                        .unwrap(),
+                    _ => engine
+                        .write_file_stream_range(&cx, "/unchanged", &name, u64::MAX, b"")
+                        .into_result()
+                        .unwrap(),
+                };
+                assert_eq!(identity, file);
+                assert!(token.matches_engine(&engine));
+                let events = &engine.persistence_trace()[trace_start..];
+                for expected in [
+                    NtfsPersistenceStage::LogCommitBarrier,
+                    NtfsPersistenceStage::AckPublished,
+                ] {
+                    assert!(events.iter().any(|event| event.stage == expected));
+                }
+                assert!(events.iter().all(|event| !matches!(
+                    event.stage,
+                    NtfsPersistenceStage::PayloadDataWrite
+                        | NtfsPersistenceStage::MftSlotZeroWrite
+                        | NtfsPersistenceStage::TargetMetadataWrite
+                )));
+                let after = device.snapshot_durable_only();
+                let logfile_start = 10 * CLUSTER_BYTES;
+                let logfile_end = (10 + 50) * CLUSTER_BYTES;
+                assert_eq!(after[..logfile_start], baseline[..logfile_start]);
+                assert_eq!(after[logfile_end..], baseline[logfile_end..]);
+            }
+
+            let before_refusal = device.snapshot_durable_only();
+            let writes = device.write_bytes_total();
+            let cancelled = Cx::for_testing();
+            cancelled.set_cancel_requested(true);
+            assert!(matches!(
+                engine.write_stream_at(
+                    &cancelled,
+                    file,
+                    &name,
+                    0,
+                    b"",
+                    false,
+                    DEFAULT_FILETIME,
+                ),
+                NtfsTxOutcome::NotCommitted(FfsError::Cancelled)
+            ));
+            let missing: Vec<u16> = "missing".encode_utf16().collect();
+            assert!(matches!(
+                engine.write_stream_at(
+                    &cx,
+                    file,
+                    &missing,
+                    0,
+                    b"",
+                    false,
+                    DEFAULT_FILETIME,
+                ),
+                NtfsTxOutcome::NotCommitted(FfsError::NotFound(_))
+            ));
+            assert_eq!(device.write_bytes_total(), writes);
+            assert_eq!(device.snapshot_live(), before_refusal);
+
+            // Creating a missing empty ADS is still a real mutation.
+            let (logical_size, token) = engine
+                .write_stream_at(
+                    &cx,
+                    file,
+                    &missing,
+                    u64::MAX,
+                    b"",
+                    true,
+                    DEFAULT_FILETIME + 888,
+                )
+                .into_result()
+                .unwrap();
+            assert_eq!(logical_size, 0);
+            assert!(token.matches_engine(&engine));
+            engine.check_clean_consistency(&cx).unwrap();
+            drop(engine);
+            let reopened = NtfsTransactionEngine::from_device(
+                &cx,
+                Arc::clone(&device) as Arc<dyn ByteDevice>,
+                0,
+                volume_bytes,
+                write_options_clean(),
+            )
+            .unwrap();
+            let volume = reopened.volume_view(&cx).unwrap();
+            let record = volume
+                .record(&cx, file.record, Some(file.sequence))
+                .unwrap();
+            let stream = volume.data_stream(&cx, &record, &name).unwrap();
+            assert_eq!(volume.read(&cx, &stream, 0, size).unwrap(), payload);
+            assert_eq!(volume.data_stream(&cx, &record, &missing).unwrap().size, 0);
+            reopened.check_clean_consistency(&cx).unwrap();
+        }
+    }
+}
+
+#[test]
 fn plain_data_writes_require_exact_posix_namespace_spelling() {
     let cx = Cx::for_testing();
     let image = build_clean_ntfs_image(512, 64, 0xB0A0_0000_0000_0005);
