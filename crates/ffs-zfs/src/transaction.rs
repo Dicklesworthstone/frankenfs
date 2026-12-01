@@ -2039,10 +2039,10 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Remove a name while retaining its final-link regular file in the native
-    /// `DELETE_QUEUE`. A live handle may keep reading/writing the object until
-    /// its owner calls [`Self::reap_unlinked_file`]. With other hard links, only
-    /// the requested name is removed. The identity is checked before any writes.
+    /// Remove a name while retaining its final-link non-directory object in the
+    /// native `DELETE_QUEUE`. Its metadata, data and symlink target remain available
+    /// until the owner calls [`Self::reap_unlinked_file`]. With other hard links,
+    /// only the requested name is removed. Identity is checked before any writes.
     pub fn unlink_open_file(
         &mut self,
         cx: &Cx,

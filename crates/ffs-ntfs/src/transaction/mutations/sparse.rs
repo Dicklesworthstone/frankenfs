@@ -158,6 +158,7 @@ impl NtfsTransactionEngine {
             if target.record < MIN_USER_MFT_SLOT {
                 return Err(FfsError::PermissionDenied);
             }
+            self.admit_named_stream_mutation(&catalog, stream_utf16)?;
             if stream_utf16.is_empty()
                 && (catalog.reparse_point.is_some()
                     || catalog.std_flags()
@@ -446,6 +447,7 @@ impl NtfsTransactionEngine {
         if target.record < MIN_USER_MFT_SLOT {
             return Err(FfsError::PermissionDenied);
         }
+        self.admit_named_stream_mutation(&catalog, stream_utf16)?;
         if stream_utf16.is_empty()
             && (catalog.reparse_point.is_some()
                 || catalog.std_flags()
@@ -650,6 +652,7 @@ impl NtfsTransactionEngine {
         if target.record < MIN_USER_MFT_SLOT {
             return Err(FfsError::PermissionDenied);
         }
+        self.admit_named_stream_mutation(&catalog, stream_utf16)?;
         // A provider's unnamed DATA may only be a placeholder, and an EFS
         // file can carry encryption authority outside its DATA header. Do not
         // acknowledge raw edits as logical hole punching in either case.

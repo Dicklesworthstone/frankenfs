@@ -2034,11 +2034,10 @@ fn read_unlinked_set(
 }
 
 fn admit_unlinked_object(loaded: &LoadedZplNode, registry: Option<&SaRegistry>) -> Result<u64> {
-    if !matches!(loaded.metadata.kind, Kind::Regular | Kind::Directory) {
-        return Err(unsupported(
-            "native orphan reclamation requires a regular file or empty directory",
-        ));
-    }
+    // Every decoded ZPL kind can own published directory-entry references.
+    // Symlinks and special files retain their existing dnode shape and use the
+    // same ownership-checked reclamation as regular files. Only directories
+    // additionally require emptiness and retain their former parent identity.
     if loaded.metadata.kind == Kind::Directory
         && (loaded.metadata.size != 2 || !matches!(loaded.metadata.links, 0 | 2))
     {

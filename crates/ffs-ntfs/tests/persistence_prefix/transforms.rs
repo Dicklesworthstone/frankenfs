@@ -4249,3 +4249,455 @@ fn usn_stream_namespace_publication_recovers_with_its_native_mutation() {
         }
     }
 }
+
+fn read_stream_by_ref(
+    cx: &Cx,
+    engine: &NtfsTransactionEngine,
+    reference: NtfsReference,
+    name: &[u16],
+) -> Vec<u8> {
+    let volume = engine.volume_view(cx).unwrap();
+    let record = volume
+        .record(cx, reference.record, Some(reference.sequence))
+        .unwrap();
+    let stream = volume.data_stream(cx, &record, name).unwrap();
+    volume
+        .read(cx, &stream, 0, usize::try_from(stream.size).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn ntfs_wof_backing_refuses_generic_stream_mutations_without_publication() {
+    let cx = Cx::for_testing();
+    let initial = b"WOF-backed-data-must-survive".repeat(600);
+    let (device, vol_bytes, reference) = raw_chunk_wof_device(&cx, &initial);
+    let mut engine = open_clean_engine(&cx, &device, vol_bytes);
+    let backing_name = utf16("WofCompressedData");
+    let notes = utf16("notes");
+    engine
+        .create_stream(&cx, reference, &notes, b"independent ADS")
+        .into_result()
+        .unwrap();
+    let backing = read_stream_by_ref(&cx, &engine, reference, &backing_name);
+    assert_eq!(read_file_by_path(&cx, &engine, "/wof.bin"), initial);
+    let before = device.snapshot_live();
+    assert_eq!(device.snapshot_durable_only(), before);
+    let writes = device.write_bytes_total();
+    let syncs = device.state.lock().unwrap().sync_calls;
+
+    macro_rules! refuse {
+        ($operation:expr) => {{
+            let outcome = $operation;
+            assert!(
+                matches!(
+                    &outcome,
+                    NtfsTxOutcome::NotCommitted(FfsError::UnsupportedFeature(detail))
+                        if detail.contains("WOF provider backing")
+                ),
+                "{}: {outcome:?}",
+                stringify!($operation)
+            );
+            assert_eq!(device.write_bytes_total(), writes);
+            assert_eq!(device.state.lock().unwrap().sync_calls, syncs);
+            assert!(!engine.requires_recovery());
+        }};
+    }
+
+    for spelling in [
+        "WofCompressedData",
+        "wofcompresseddata",
+        "WOFcOMPRESSEDdATA",
+    ] {
+        let name = utf16(spelling);
+        refuse!(engine.write_stream_range(&cx, reference, &name, 4, b"damage"));
+        refuse!(engine.write_stream_at(
+            &cx,
+            reference,
+            &name,
+            0,
+            b"replace",
+            true,
+            DEFAULT_NTFS_FILETIME,
+        ));
+        refuse!(engine.replace_stream_at(
+            &cx,
+            reference,
+            &name,
+            b"replacement",
+            DEFAULT_NTFS_FILETIME,
+        ));
+        refuse!(engine.truncate_stream(&cx, reference, &name, 0));
+        refuse!(engine.truncate_stream_at(&cx, reference, &name, 1, DEFAULT_NTFS_FILETIME,));
+        refuse!(engine.remove_stream(&cx, reference, &name));
+        refuse!(engine.unlink_stream_at(&cx, reference, &name, DEFAULT_NTFS_FILETIME,));
+        for (source, destination) in [(&name, &notes), (&notes, &name), (&backing_name, &name)] {
+            refuse!(engine.rename_stream_at(
+                &cx,
+                reference,
+                source,
+                destination,
+                false,
+                DEFAULT_NTFS_FILETIME,
+            ));
+        }
+        refuse!(engine.zero_range_at(
+            &cx,
+            reference,
+            &name,
+            4096,
+            4096,
+            true,
+            DEFAULT_NTFS_FILETIME,
+        ));
+        refuse!(engine.allocate_range_at(
+            &cx,
+            reference,
+            &name,
+            32 * 4096,
+            4096,
+            true,
+            DEFAULT_NTFS_FILETIME,
+        ));
+        refuse!(engine.punch_hole_at(&cx, reference, &name, 4096, 4096, DEFAULT_NTFS_FILETIME,));
+        refuse!(engine.insert_range_at(&cx, reference, &name, 4096, 4096, DEFAULT_NTFS_FILETIME,));
+        refuse!(
+            engine.collapse_range_at(&cx, reference, &name, 4096, 4096, DEFAULT_NTFS_FILETIME,)
+        );
+        refuse!(engine.set_sparse_at(&cx, reference, &name, true, DEFAULT_NTFS_FILETIME,));
+    }
+
+    assert_eq!(device.snapshot_live(), before);
+    assert_eq!(device.snapshot_durable_only(), before);
+    assert_eq!(
+        read_stream_by_ref(&cx, &engine, reference, &backing_name),
+        backing
+    );
+    assert_eq!(
+        read_stream_by_ref(&cx, &engine, reference, &notes),
+        b"independent ADS"
+    );
+    assert_eq!(read_file_by_path(&cx, &engine, "/wof.bin"), initial);
+    engine.check_clean_consistency(&cx).unwrap();
+    drop(engine);
+
+    let durable = FaultInjectingNtfsDevice::new(device.snapshot_durable_only());
+    let reopened = open_clean_engine(&cx, &durable, vol_bytes);
+    assert_eq!(read_file_by_path(&cx, &reopened, "/wof.bin"), initial);
+    assert_eq!(
+        read_stream_by_ref(&cx, &reopened, reference, &backing_name),
+        backing
+    );
+    let volume = reopened.volume_view(&cx).unwrap();
+    let record = volume.resolve(&cx, "/wof.bin").unwrap();
+    assert_eq!(
+        volume.reparse_point(&cx, &record).unwrap().unwrap().tag,
+        0x8000_0017
+    );
+    reopened.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
+fn ntfs_wof_unrelated_streams_and_materialized_data_remain_writable() {
+    let cx = Cx::for_testing();
+    let initial = b"WOF-source-and-independent-streams".repeat(400);
+    let (device, vol_bytes, reference) = raw_chunk_wof_device(&cx, &initial);
+    let mut engine = open_clean_engine(&cx, &device, vol_bytes);
+    let backing_name = utf16("WofCompressedData");
+    let backing = read_stream_by_ref(&cx, &engine, reference, &backing_name);
+    let notes = utf16("notes");
+    let renamed = utf16("renamed-notes");
+    engine
+        .create_stream(&cx, reference, &notes, b"notes")
+        .into_result()
+        .unwrap();
+    engine
+        .replace_stream_at(&cx, reference, &notes, &[0x4A; 8192], DEFAULT_NTFS_FILETIME)
+        .into_result()
+        .unwrap();
+    engine
+        .write_stream_range(&cx, reference, &notes, 3, b"ADDED")
+        .into_result()
+        .unwrap();
+    engine
+        .set_sparse_at(&cx, reference, &notes, true, DEFAULT_NTFS_FILETIME)
+        .into_result()
+        .unwrap();
+    engine
+        .zero_range_at(
+            &cx,
+            reference,
+            &notes,
+            4096,
+            4096,
+            true,
+            DEFAULT_NTFS_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .insert_range_at(&cx, reference, &notes, 4096, 4096, DEFAULT_NTFS_FILETIME)
+        .into_result()
+        .unwrap();
+    engine
+        .collapse_range_at(&cx, reference, &notes, 4096, 4096, DEFAULT_NTFS_FILETIME)
+        .into_result()
+        .unwrap();
+    engine
+        .allocate_range_at(
+            &cx,
+            reference,
+            &notes,
+            8192,
+            4096,
+            false,
+            DEFAULT_NTFS_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .punch_hole_at(&cx, reference, &notes, 4096, 4096, DEFAULT_NTFS_FILETIME)
+        .into_result()
+        .unwrap();
+    engine
+        .truncate_stream(&cx, reference, &notes, 5000)
+        .into_result()
+        .unwrap();
+    engine
+        .rename_stream_at(
+            &cx,
+            reference,
+            &notes,
+            &renamed,
+            false,
+            DEFAULT_NTFS_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    let mut expected_notes = vec![0x4A; 4096];
+    expected_notes[3..8].copy_from_slice(b"ADDED");
+    expected_notes.resize(5000, 0);
+    assert_eq!(
+        read_stream_by_ref(&cx, &engine, reference, &renamed),
+        expected_notes
+    );
+    assert_eq!(
+        read_stream_by_ref(&cx, &engine, reference, &backing_name),
+        backing
+    );
+    assert_eq!(read_file_by_path(&cx, &engine, "/wof.bin"), initial);
+    engine
+        .remove_stream(&cx, reference, &renamed)
+        .into_result()
+        .unwrap();
+
+    // The ordinary unnamed write still performs the provider-aware conversion.
+    engine
+        .write_stream_range(&cx, reference, &[], 4090, b"native plaintext")
+        .into_result()
+        .unwrap();
+    let mut expected = initial;
+    expected[4090..4106].copy_from_slice(b"native plaintext");
+    assert_eq!(read_file_by_path(&cx, &engine, "/wof.bin"), expected);
+    let volume = engine.volume_view(&cx).unwrap();
+    let record = volume.resolve(&cx, "/wof.bin").unwrap();
+    assert!(volume.reparse_point(&cx, &record).unwrap().is_none());
+    assert_eq!(volume.data_streams(&cx, &record).unwrap().len(), 1);
+    drop(volume);
+
+    // The name itself is not globally reserved: after conversion it is an
+    // independent ADS, and changing it must not affect the unnamed contents.
+    engine
+        .create_stream(&cx, reference, &backing_name, b"ordinary ADS")
+        .into_result()
+        .unwrap();
+    engine
+        .write_stream_at(
+            &cx,
+            reference,
+            &backing_name,
+            0,
+            b"modified",
+            false,
+            DEFAULT_NTFS_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .truncate_stream_at(&cx, reference, &backing_name, 8, DEFAULT_NTFS_FILETIME)
+        .into_result()
+        .unwrap();
+    let final_name = utf16("wofcompresseddata");
+    engine
+        .rename_stream_at(
+            &cx,
+            reference,
+            &backing_name,
+            &final_name,
+            false,
+            DEFAULT_NTFS_FILETIME,
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        read_stream_by_ref(&cx, &engine, reference, &final_name),
+        b"modified"
+    );
+    assert_eq!(read_file_by_path(&cx, &engine, "/wof.bin"), expected);
+    engine.check_clean_consistency(&cx).unwrap();
+    drop(engine);
+
+    let durable = FaultInjectingNtfsDevice::new(device.snapshot_durable_only());
+    let mut reopened = open_clean_engine(&cx, &durable, vol_bytes);
+    assert_eq!(read_file_by_path(&cx, &reopened, "/wof.bin"), expected);
+    assert_eq!(
+        read_stream_by_ref(&cx, &reopened, reference, &final_name),
+        b"modified"
+    );
+    reopened
+        .unlink_stream_at(&cx, reference, &final_name, DEFAULT_NTFS_FILETIME)
+        .into_result()
+        .unwrap();
+    assert_eq!(read_file_by_path(&cx, &reopened, "/wof.bin"), expected);
+    reopened.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
+fn ntfs_wof_backing_refusals_reach_the_fsops_stream_projection() {
+    let cx = Cx::for_testing();
+    let initial = b"WOF-projected-stream-must-survive".repeat(400);
+    let (device, vol_bytes, reference) = raw_chunk_wof_device(&cx, &initial);
+    let mut engine = open_clean_engine(&cx, &device, vol_bytes);
+    engine
+        .create_stream(&cx, reference, &utf16("notes"), b"independent")
+        .into_result()
+        .unwrap();
+    let backing = read_stream_by_ref(&cx, &engine, reference, &utf16("WofCompressedData"));
+    let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+    let root = InodeNumber(1);
+    let mut scope = RequestScope::empty();
+    let file = fs
+        .lookup(&cx, &mut scope, root, OsStr::new("wof.bin"))
+        .unwrap();
+    let before = device.snapshot_live();
+    let writes = device.write_bytes_total();
+    let syncs = device.state.lock().unwrap().sync_calls;
+    for spelling in [
+        "WofCompressedData",
+        "wofcompresseddata",
+        "WOFcOMPRESSEDdATA",
+    ] {
+        let component = format!("wof.bin:{spelling}");
+        let name = OsStr::new(&component);
+        let stream = fs.lookup(&cx, &mut scope, root, name).unwrap();
+        assert_eq!(
+            fs.read(
+                &cx,
+                &mut scope,
+                stream.ino,
+                0,
+                u32::try_from(backing.len()).unwrap()
+            )
+            .unwrap(),
+            backing
+        );
+        for operation in [
+            "write",
+            "truncate",
+            "open truncate",
+            "zero",
+            "punch",
+            "insert",
+            "collapse",
+            "unlink",
+            "rename source",
+            "rename destination",
+        ] {
+            let result = match operation {
+                "write" => fs
+                    .write(&cx, &mut scope, stream.ino, 4, b"damage")
+                    .map(|_| ()),
+                "truncate" => fs
+                    .setattr(
+                        &cx,
+                        &mut scope,
+                        stream.ino,
+                        &SetAttrRequest {
+                            size: Some(0),
+                            ..SetAttrRequest::default()
+                        },
+                    )
+                    .map(|_| ()),
+                "open truncate" => fs
+                    .open(&cx, &mut scope, stream.ino, libc::O_WRONLY | libc::O_TRUNC)
+                    .map(|_| ()),
+                "unlink" => fs.unlink(&cx, &mut scope, root, name),
+                "rename source" => fs.rename(
+                    &cx,
+                    &mut scope,
+                    root,
+                    name,
+                    root,
+                    OsStr::new("wof.bin:notes"),
+                ),
+                "rename destination" => fs.rename(
+                    &cx,
+                    &mut scope,
+                    root,
+                    OsStr::new("wof.bin:notes"),
+                    root,
+                    name,
+                ),
+                _ => {
+                    let mode = match operation {
+                        "zero" => libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE,
+                        "punch" => libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        "insert" => libc::FALLOC_FL_INSERT_RANGE,
+                        "collapse" => libc::FALLOC_FL_COLLAPSE_RANGE,
+                        _ => unreachable!(),
+                    };
+                    fs.fallocate(&cx, &mut scope, stream.ino, 4096, 4096, mode)
+                }
+            };
+            assert!(
+                matches!(&result, Err(FfsError::UnsupportedFeature(detail))
+                    if detail.contains("WOF provider backing")),
+                "{spelling} {operation}: {result:?}"
+            );
+            assert_eq!(device.write_bytes_total(), writes, "{operation}");
+            assert_eq!(
+                device.state.lock().unwrap().sync_calls,
+                syncs,
+                "{operation}"
+            );
+            assert!(fs.last_durable_token().unwrap().is_none());
+        }
+        assert_eq!(
+            fs.read(
+                &cx,
+                &mut scope,
+                file.ino,
+                0,
+                u32::try_from(initial.len()).unwrap()
+            )
+            .unwrap(),
+            initial
+        );
+    }
+    assert_eq!(device.snapshot_live(), before);
+    assert_eq!(device.snapshot_durable_only(), before);
+    fs.flush_on_destroy(&cx).unwrap();
+    drop(fs);
+
+    let durable = FaultInjectingNtfsDevice::new(device.snapshot_durable_only());
+    let reopened = open_clean_engine(&cx, &durable, vol_bytes);
+    assert_eq!(read_file_by_path(&cx, &reopened, "/wof.bin"), initial);
+    assert_eq!(
+        read_stream_by_ref(&cx, &reopened, reference, &utf16("WofCompressedData")),
+        backing
+    );
+    assert_eq!(
+        read_stream_by_ref(&cx, &reopened, reference, &utf16("notes")),
+        b"independent"
+    );
+    reopened.check_clean_consistency(&cx).unwrap();
+}

@@ -1,5 +1,48 @@
 # FEATURE_PARITY
 
+> **ZFS referenced symlink and special-file retention (2026-11-30):**
+> Final unlink and rename replacement now retain referenced symlinks, FIFOs,
+> sockets and device nodes until their last transport reference is released.
+> Native orphan admission accepts every decoded ZPL kind while preserving
+> generation, directory-emptiness and private-ownership checks. The existing
+> DELETE_QUEUE also supports reclaiming these objects after a process restart.
+> Three authored native regression groups cover legacy and SA metadata, inline
+> and block-backed symlinks, device numbers, hard links, private xattrs,
+> cancellation, rename replacement, cold-import cleanup, snapshots and mirrored
+> persistence cuts. Independent source review completed; final compiler and
+> runtime validation remain blocked by the execution environment. Mounted and
+> independent OpenZFS qualification, including broader bd-jdned acceptance,
+> remain open under the user's explicit direct-main publication authorization.
+
+> **FUSE directory errors and continuation (2026-11-30):**
+> READDIRPLUS now returns the actual attribute or admission error if no entry
+> has been accepted, and returns only the accepted prefix when a later entry
+> fails. Its last emitted cookie retries the failed entry without skipping it.
+> READDIR and READDIRPLUS return EINVAL when the first entry cannot fit, while
+> a genuinely empty backend page still reports end of directory. Rejected
+> entries acquire no persistent lookup reference or attribute-cache entry.
+> Three authored wire-regression groups cover small buffers, partial replies,
+> retry cookies and EIO/ENOENT/ESTALE/EINTR across attribute and admission
+> failures. Both changed files pass pinned formatting checks. Compiler/runtime
+> validation is incomplete: asupersync compilation was killed before these
+> tests could execute.
+
+> **ZFS snapshot lookup-reference admission (2026-11-30):**
+> The FUSE lookup and directory-plus reply paths now acquire a backend lifetime
+> pin before publishing a new kernel reference. ZFS revalidates the snapshot
+> inode and generation under the same state lock as administrative destruction.
+> Destruction that wins the race causes stale admission to fail; an admitted
+> reply prevents normal and deferred destruction until the transport count is
+> visible or the unused reply pin is dropped. Pins follow stable snapshot
+> identity through rename and name reuse, and cancellation cannot strand them.
+> Three native-layout regression groups cover both race orderings, directories,
+> files, multiple pins, transport handoff, immutable-media refusal and cold
+> reopen. FUSE wire tests cover lookup, directory-plus, buffer exhaustion and
+> refused admission; wrapper tests cover delegation and guard lifetime.
+> These are focused source and fixture/wire regressions, not a native OpenZFS
+> or mounted-kernel qualification. The broader bd-jdned acceptance stays open.
+>
+
 > **ZVOL pending writeback lifecycle protection (2026-11-29):**
 > The volume manager tracks pending data and hole edits per dataset GUID under
 > its existing serialization lock. Resize, including same-size resize, and

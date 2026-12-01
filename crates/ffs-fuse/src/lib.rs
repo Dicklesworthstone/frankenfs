@@ -4643,11 +4643,17 @@ impl ReaddirplusAttrMemo {
 ///
 /// # Subsystem lock-ordering invariant (bd-omus6)
 ///
-/// Five subsystem locks live inside this struct, each guarding
-/// independent state:
+/// The entry lifetime permit is outermost: publication and reclamation may
+/// each run concurrently, but never overlap. Acquire it before inode locks,
+/// writeback flushing, and backend scopes. Never acquire it from the backend
+/// lifetime oracle, which reads only the lookup count mutex.
+///
+/// The remaining subsystem locks guard independent state:
 ///
 /// | Field              | Inner lock                          | Rank |
 /// |--------------------|-------------------------------------|------|
+/// | `lookup_refcounts.gate` | entry lifetime phase permit | outermost |
+/// | `lookup_refcounts.counts` | lookup count mutex | leaf; oracle never enters gate |
 /// | `kernel_notifier`  | `Mutex<Option<Notifier>>`           | leaf |
 /// | `access_predictor` | `AccessPredictor.state: Mutex`      | leaf |
 /// | `readahead`        | `ReadaheadManager.pending: Mutex`   | leaf |
@@ -4655,13 +4661,16 @@ impl ReaddirplusAttrMemo {
 /// | `missing_capability_xattr` | `LastMissingCapabilityXattr.inode: AtomicU64` | leaf |
 /// | `inode_locks`      | `FuseInodeLocks.table: Mutex`       | 0 (see bd-pfv55 doc on FuseInodeLocks for the per-inode `held` rank-1 sublock) |
 ///
-/// Production callers comply by **never nesting two subsystem
-/// locks**: every method that touches one of these subsystems
-/// drains the value via clone or returns the guard immediately,
-/// so no caller holds two simultaneously. Specifically:
+/// Apart from the outer lifetime permit, callers avoid nesting subsystem
+/// locks: they drain a value via clone or release its guard before entering
+/// another subsystem. The permit's counter mutex is never held across those
+/// calls. In particular, failed CREATE cleanup releases its publication
+/// permit and inode guards before entering reclamation. Specifically:
 ///
 /// | Method                          | Touches            | Pattern                          |
 /// |---------------------------------|--------------------|----------------------------------|
+/// | entry-producing handlers      | lifetime publication | before backend through lookup retain |
+/// | unlink/rmdir/rename/release/finalize | lifetime reclamation | before inode/writeback/backend locks |
 /// | `install_kernel_notifier`       | kernel_notifier    | leaf-only                        |
 /// | `kernel_notifier`               | kernel_notifier    | drain-clone-release              |
 /// | `notify_*` family               | (notifier clone)   | no FUSE-inner lock held          |
@@ -4709,14 +4718,147 @@ impl ReaddirplusAttrMemo {
 /// arrive once zero-message open is negotiated (the default), leaving every
 /// open-then-unlinked inode to be freed under its open fd.
 ///
-/// Clones share one counter map: the oracle closure installed into `FsOps`
-/// and the `FuseInner` field must observe the same state.
+/// Clones share both the count map and the entry lifetime gate. The gate
+/// bridges backend scope cleanup to publication of a kernel reference, when
+/// the count map alone still reports zero.
 #[derive(Clone, Default)]
 struct LookupRefcounts {
     counts: Arc<Mutex<std::collections::HashMap<u64, u64>>>,
+    gate: Arc<EntryLifetimeGate>,
+}
+
+/// Keeps entry publication and storage reclamation in separate phases.
+///
+/// Participants in the same phase may run together, preserving parallel
+/// lookups and disjoint namespace mutations. Once the opposite phase waits,
+/// new arrivals stop joining the active phase so it can drain. An idle gate
+/// alternates between the waiting phases.
+///
+/// Acquire a permit before inode or writeback locks and before entering the
+/// backend. The gate mutex is held only while updating these counters; the
+/// backend lifetime oracle must use the separate lookup count mutex only.
+#[derive(Default)]
+struct EntryLifetimeGate {
+    state: parking_lot::Mutex<EntryLifetimeState>,
+    changed: parking_lot::Condvar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EntryLifetimePhase {
+    #[default]
+    Publication,
+    Reclamation,
+}
+
+impl EntryLifetimePhase {
+    fn index(self) -> usize {
+        match self {
+            Self::Publication => 0,
+            Self::Reclamation => 1,
+        }
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Publication => Self::Reclamation,
+            Self::Reclamation => Self::Publication,
+        }
+    }
+}
+
+#[derive(Default)]
+struct EntryLifetimeState {
+    active: [usize; 2],
+    waiting: [usize; 2],
+    preferred: EntryLifetimePhase,
+}
+
+enum EntryLifetimeRegistration {
+    Unregistered,
+    Waiting,
+    Active,
+}
+
+struct EntryLifetimePermit<'a> {
+    gate: &'a EntryLifetimeGate,
+    phase: EntryLifetimePhase,
+    registration: EntryLifetimeRegistration,
+}
+
+impl EntryLifetimeGate {
+    fn enter(
+        &self,
+        cx: &Cx,
+        phase: EntryLifetimePhase,
+    ) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        // Declare the permit before the mutex guard: cancellation or unwinding
+        // must release the mutex before the permit unregisters its waiter.
+        let mut permit = EntryLifetimePermit {
+            gate: self,
+            phase,
+            registration: EntryLifetimeRegistration::Unregistered,
+        };
+        let mut state = self.state.lock();
+        let own = phase.index();
+        let other = phase.opposite().index();
+        state.waiting[own] += 1;
+        permit.registration = EntryLifetimeRegistration::Waiting;
+        loop {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            if state.active[other] == 0
+                && (state.waiting[other] == 0
+                    || (state.active[own] == 0 && state.preferred == phase))
+            {
+                state.waiting[own] -= 1;
+                state.active[own] += 1;
+                permit.registration = EntryLifetimeRegistration::Active;
+                return Ok(permit);
+            }
+            self.changed
+                .wait_for(&mut state, Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for EntryLifetimePermit<'_> {
+    fn drop(&mut self) {
+        if matches!(self.registration, EntryLifetimeRegistration::Unregistered) {
+            return;
+        }
+        let mut state = self.gate.state.lock();
+        let own = self.phase.index();
+        let wake = match self.registration {
+            EntryLifetimeRegistration::Unregistered => false,
+            EntryLifetimeRegistration::Waiting => {
+                state.waiting[own] -= 1;
+                true
+            }
+            EntryLifetimeRegistration::Active => {
+                state.active[own] -= 1;
+                if state.active[own] == 0 {
+                    state.preferred = self.phase.opposite();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if wake {
+            self.gate.changed.notify_all();
+        }
+    }
 }
 
 impl LookupRefcounts {
+    fn begin_publication(&self, cx: &Cx) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        self.gate.enter(cx, EntryLifetimePhase::Publication)
+    }
+
+    fn begin_reclamation(&self, cx: &Cx) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        self.gate.enter(cx, EntryLifetimePhase::Reclamation)
+    }
+
     fn retain(&self, ino: u64) {
         let mut counts = self.counts.lock().expect("lookup refcounts poisoned");
         *counts.entry(ino).or_insert(0) += 1;
@@ -5099,6 +5241,10 @@ impl WritebackBatch {
 /// Per-inode lock registry shared across FUSE handler threads.
 ///
 /// # Lock ordering invariant (bd-pfv55)
+///
+/// Entry publication or reclamation permits, when required, must already
+/// be held before entering this registry. Never wait for a lifetime phase
+/// while holding an inode guard.
 ///
 /// The struct holds two nested lock layers — the `table` mutex
 /// guarding the inode → `Arc<FuseInodeLock>` map, and the per-inode
@@ -6545,6 +6691,18 @@ fn check_access_permission(
 }
 
 impl FrankenFuse {
+    /// Register a phase waiter with mount cancellation before it can block.
+    /// The registration ends on admission; the backend scope registers again.
+    fn begin_entry_publication(&self, cx: &Cx) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        let _active_request = self.mount_scope.register_active_request(cx);
+        self.inner.lookup_refcounts.begin_publication(cx)
+    }
+
+    fn begin_entry_reclamation(&self, cx: &Cx) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        let _active_request = self.mount_scope.register_active_request(cx);
+        self.inner.lookup_refcounts.begin_reclamation(cx)
+    }
+
     /// Return `nlookup` kernel references to `ino`, and finalize a deferred
     /// reclaim when that was the last one (bd-90aey orphan-on-unlink).
     ///
@@ -6555,7 +6713,22 @@ impl FrankenFuse {
         if !self.inner.lookup_refcounts.forget(ino, nlookup) {
             return;
         }
+        // FORGET has no reply and cannot be retried. Its count decrement
+        // above is unconditional, even if cancellation now prevents cleanup.
         let cx = self.cx_for_request();
+        let _reclamation = match self.begin_entry_reclamation(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                warn!(ino, %error, "deferred unlink reclaim admission failed");
+                return;
+            }
+        };
+        // A producer admitted before FORGET may have published a new
+        // reference while this request waited. Native finalizers may trust
+        // the transport's zero-reference precondition instead of the oracle.
+        if self.inner.lookup_refcounts.count(ino) != 0 {
+            return;
+        }
         match self.inner.ops.finalize_unlinked_inode(
             &cx,
             &mut RequestScope::empty(),
@@ -7250,6 +7423,10 @@ impl Filesystem for FrankenFuse {
                         name,
                     );
                     if full {
+                        if !has_entries {
+                            reply.error(libc::EINVAL);
+                            return;
+                        }
                         break;
                     }
                     has_entries = true;
@@ -7289,170 +7466,11 @@ impl Filesystem for FrankenFuse {
         ino: u64,
         fh: u64,
         offset: i64,
-        mut reply: ReplyDirectoryPlus,
+        reply: ReplyDirectoryPlus,
     ) {
-        // bd-4zokj: readdirplus was the ONE metadata handler without a whole-
-        // handler timer, while its sibling `readdir` had one. On a readdir+stat
-        // workload the kernel answers through readdirplus, so `handler_total_*`
-        // counted only the stray calls that fell outside it -- 43 invocations
-        // against 40661 dispatch scopes in the same run -- and any
-        // "handler minus dispatch" reasoning silently excluded the handler
-        // doing the work.
-        let _handler_timer = HandlerTimer::new(&self.inner.metrics);
-        self.inner.metrics.record_metadata_request();
-        let cx = self.cx_for_request();
-        let Ok(fs_offset) = u64::try_from(offset) else {
-            warn!(ino, offset, "readdirplus: negative offset");
-            reply.error(libc::EINVAL);
-            return;
-        };
-        let mut entry_ttl = Duration::ZERO;
-        // bd-xfe7z census: counted at handler entry, BEFORE the prefetch gate,
-        // so `prefetch_calls` can be read as a fraction of the readdirplus calls
-        // that actually happened rather than of a number nobody measured.
-        let phase_timer = crossings::PhaseTimer::start(crossings::CrossingOp::Readdirplus);
-        match self.with_request_scope(&cx, RequestOp::Readdir, |cx, scope| {
-            entry_ttl = self.entry_reply_ttl(cx, scope, InodeNumber(ino))?;
-            self.inner
-                .ops
-                .readdir(cx, scope, InodeNumber(ino), fs_offset)
-        }) {
-            Ok(entries) => {
-                // bd-xfe7z: optionally pre-fetch entry attributes in inode
-                // order before emitting; the lever's full measured history
-                // lives on [`readdirplus_prefetch_attrs`].
-                let mut prefetched = readdirplus_prefetch_attrs(self, &cx, &entries);
-                // End the phase HERE, explicitly. `phase_timer` is bound in
-                // the same block as the emit loop, so RAII alone would keep it
-                // alive across that loop and the "phase" would silently
-                // include it: the timer would measure phase+loop, and
-                // `phase_ns - scope_ns` would attribute loop work to setup.
-                drop(phase_timer);
-
-                let mut emitted: usize = 0;
-                let mut has_entries = false;
-                // bd-xfe7z census, accumulated LOCALLY across this reply's emit
-                // loop and folded into the process counters once below, so the
-                // cost is per REPLY rather than per directory entry.
-                let mut census_served: u64 = 0;
-                let mut census_inline: u64 = 0;
-                let entry_ttl = entry_ttl.min(self.entry_ttl_for_parent(&cx, ino));
-                let visible = self.inner.dir_handles.visible_len(fh, fs_offset, &entries);
-                for (index, entry) in entries.iter().take(visible).enumerate() {
-                    // bd-xfe7z: time the whole loop body so loop_ns - scope_ns -
-                    // reply_ns attributes the 46.2% that is neither the attribute
-                    // fetch nor the reply. Declared first so it covers every path
-                    // out of the iteration, including the `continue` on a failed
-                    // fetch and the `break` on a full reply buffer.
-                    let _loop_timer =
-                        crossings::LoopTimer::start(crossings::CrossingOp::Readdirplus);
-                    let Ok(next_offset) = i64::try_from(entry.offset) else {
-                        warn!(ino, cookie = entry.offset, "readdirplus: cookie overflow");
-                        // A successful prefix already owns lookup references.
-                        // Send it unchanged and report overflow when the caller
-                        // resumes, without fabricating a continuation cookie.
-                        if !has_entries {
-                            reply.error(libc::EOVERFLOW);
-                            return;
-                        }
-                        break;
-                    };
-                    #[cfg(unix)]
-                    let name = OsStr::from_bytes(&entry.name);
-                    #[cfg(not(unix))]
-                    let owned_name = entry.name_str();
-                    #[cfg(not(unix))]
-                    let name = OsStr::new(&owned_name);
-
-                    // Get attributes for each entry: served free from a filled
-                    // prefetch slot, inline bounded scope past the bound, plain
-                    // scope on the OFF arm. None means skip the entry because
-                    // its fetch failed.
-                    let Some(inode_attr) = self.readdirplus_entry_attr(
-                        &cx,
-                        &mut prefetched,
-                        entry,
-                        index,
-                        &mut census_served,
-                        &mut census_inline,
-                    ) else {
-                        continue;
-                    };
-                    // bd-q0xnl: hand these attributes to the getattr the kernel
-                    // issues for this same inode moments from now, so the daemon
-                    // does not recompute what it just computed.
-                    self.inner
-                        .readdirplus_attr_memo
-                        .remember(entry.ino, &inode_attr);
-                    if self.inner.readdirplus_attr_memo.is_enabled() {
-                        self.inner.metrics.record_readdirplus_memo_remember();
-                    }
-                    let attr = to_file_attr(&inode_attr);
-
-                    let full = reply.add(
-                        entry.ino.0,
-                        next_offset,
-                        name,
-                        &entry_ttl,
-                        &attr,
-                        // bd-q0xnl: report the REAL generation, as `lookup`, `mknod`,
-                        // `mkdir` and `create` all already do. This was a literal `0`
-                        // commented "generation - not tracked", which made the same
-                        // inode report two different generations depending on which
-                        // call the client made.
-                        //
-                        // The kernel keys an inode by (nodeid, generation), so an
-                        // entry disagreeing with what `lookup` reported for that inode
-                        // is not the same inode from its point of view. That is a
-                        // candidate reason it declines to install the attributes this
-                        // reply supplies: measured, the kernel still issues ~1.0
-                        // getattr per entry on the first `ls -lU` pass despite this
-                        // reply carrying `attr_valid` = ATTR_TTL = 60s, while a second
-                        // pass costs it ~0 because the getattr REPLIES did populate
-                        // the cache. Fixing the inconsistency is correct regardless of
-                        // whether it also recovers those round trips.
-                        inode_attr.generation,
-                    );
-                    emitted += 1;
-                    if full {
-                        break;
-                    }
-                    has_entries = true;
-                    // An entry the reply carried takes a kernel lookup
-                    // reference, except "." and ".." (bd-90aey).
-                    if entry.name != b"." && entry.name != b".." {
-                        self.inner.lookup_refcounts.retain(entry.ino.0);
-                    }
-                }
-                // bd-xfe7z: teach the next call how many entries this reply
-                // actually held. This is the whole bound: it is measured, not
-                // estimated from a byte budget the handler cannot see. Stored
-                // unconditionally so the OFF arm keeps it warm too, which means
-                // flipping the knob on mid-run does not start from the cold
-                // guess.
-                if emitted > 0 {
-                    READDIRPLUS_OBSERVED_FILL.store(emitted, std::sync::atomic::Ordering::Relaxed);
-                }
-                READDIRPLUS_PREFETCH_SERVED
-                    .fetch_add(census_served, std::sync::atomic::Ordering::Relaxed);
-                READDIRPLUS_PREFETCH_INLINE
-                    .fetch_add(census_inline, std::sync::atomic::Ordering::Relaxed);
-                if readdirplus_census_enabled() {
-                    eprintln!("mount_candidate_{}", readdirplus_census_line());
-                }
-                reply.ok();
-            }
-            Err(e) => {
-                let ctx = FuseErrorContext {
-                    error: &e,
-                    operation: "readdirplus",
-                    ino,
-                    offset: Some(fs_offset),
-                };
-                reply.error(ctx.log_and_errno());
-            }
-        }
+        self.readdirplus_impl(ino, fh, offset, reply);
     }
+
     fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
         let cx = self.cx_for_request();
         match self.with_request_scope(&cx, RequestOp::Readlink, |cx, scope| {
@@ -7491,6 +7509,13 @@ impl Filesystem for FrankenFuse {
             reply.error(errno);
             return;
         }
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         match self.with_request_scope(&cx, RequestOp::Symlink, |cx, scope| {
             let ttl = self.entry_reply_ttl(cx, scope, InodeNumber(parent))?;
             let attr = self.inner.ops.symlink(
@@ -7773,6 +7798,13 @@ impl Filesystem for FrankenFuse {
         reply: ReplyEntry,
     ) {
         let cx = self.cx_for_request();
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let mode = self.create_mode(&cx, parent, mode, umask);
         match self.dispatch_mknod(parent, name, mode, rdev, req.uid(), req.gid()) {
             Ok((attr, ttl)) => {
@@ -7815,6 +7847,13 @@ impl Filesystem for FrankenFuse {
         reply: ReplyEntry,
     ) {
         let cx = self.cx_for_request();
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let mode = self.create_mode(&cx, parent, mode, umask);
         match self.dispatch_mkdir(parent, name, mode as u16, req.uid(), req.gid()) {
             Ok((attr, ttl)) => {
@@ -7847,35 +7886,20 @@ impl Filesystem for FrankenFuse {
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        if self.inner.read_only {
-            reply.error(libc::EROFS);
-            return;
-        }
-        let cx = self.cx_for_request();
-        if let Some(errno) = self.backpressure_errno(&cx, RequestOp::Unlink) {
-            warn!(parent, "backpressure: shedding unlink");
-            reply.error(errno);
-            return;
-        }
-        match self.with_request_scope(&cx, RequestOp::Unlink, |cx, scope| {
-            self.inner
-                .ops
-                .unlink(cx, scope, InodeNumber(parent), name)?;
-            self.inner.ops.commit_request_scope(cx, scope)?;
-            Ok(())
-        }) {
+        match self.dispatch_unlink(parent, name) {
             Ok(()) => {
                 reply.ok();
                 self.notify_entry_invalidation(parent, name);
                 self.notify_parent_invalidation(parent);
             }
-            Err(e) => {
+            Err(MutationDispatchError::Errno(errno)) => reply.error(errno),
+            Err(MutationDispatchError::Operation { error, offset }) => {
                 Self::reply_error_empty(
                     &FuseErrorContext {
-                        error: &e,
+                        error: &error,
                         operation: "unlink",
                         ino: parent,
-                        offset: None,
+                        offset,
                     },
                     reply,
                 );
@@ -7968,6 +7992,13 @@ impl Filesystem for FrankenFuse {
             reply.error(errno);
             return;
         }
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         match self.with_request_scope(&cx, RequestOp::Link, |cx, scope| {
             let ttl = self.entry_reply_ttl(cx, scope, InodeNumber(newparent))?;
             let attr = self.inner.ops.link(
@@ -8343,6 +8374,13 @@ impl Filesystem for FrankenFuse {
         reply: ReplyEmpty,
     ) {
         let cx = self.cx_for_request();
+        let _reclamation = match self.begin_entry_reclamation(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let result = self.with_request_scope(&cx, RequestOp::Release, |cx, scope| {
             self.inner.ops.release(
                 cx,
@@ -8571,6 +8609,13 @@ impl Filesystem for FrankenFuse {
             reply.error(errno);
             return;
         }
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         match self.with_request_scope(&cx, RequestOp::Create, |cx, scope| {
             let attr = self.inner.ops.tmpfile(
                 cx,
@@ -8698,56 +8743,70 @@ impl FrankenFuse {
     /// tested without a live kernel request.
     fn lookup_impl(&self, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let cx = self.cx_for_request();
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let mut parent_casefold = false;
         let mut negative_ttl = Duration::ZERO;
-        match self.with_request_scope(&cx, RequestOp::Lookup, |cx, scope| {
-            parent_casefold = self.parent_is_casefold_in_scope(cx, scope, parent);
-            // Only a backend miss in the final attempt may cache a negative.
-            // Conflicts leave zero here even if the next scope cannot begin.
-            negative_ttl = Duration::ZERO;
-            // FUSE_EXPORT_SUPPORT: the kernel turns a file handle back into an
-            // inode with LOOKUP(nodeid, ".") and finds a directory's parent
-            // with LOOKUP(dir, ".."). Answer both for either format: "." is
-            // the inode itself, ".." is what the directory's own listing
-            // names as its parent (btrfs has no ".." entry on disk).
-            // The entry's nodeid must be the one asked about: a getattr may
-            // report the format's own number (btrfs's root is objectid 256,
-            // presented as inode 1).
-            let entry_for = |scope: &mut RequestScope, ino: InodeNumber| {
-                let mut attr = self.inner.ops.getattr(cx, scope, ino)?;
-                attr.ino = ino;
-                Ok(attr)
-            };
-            if name == "." {
-                return entry_for(scope, InodeNumber(parent)).map(|attr| (attr, ATTR_TTL));
-            }
-            if name == ".." {
-                let page = self.inner.ops.readdir(cx, scope, InodeNumber(parent), 0)?;
-                let mut up = page
-                    .iter()
-                    .find(|entry| entry.name == b"..")
-                    .map(|entry| entry.ino)
-                    .ok_or_else(|| FfsError::NotFound("..".into()))?;
-                // A listing names the root by the number stat reports for it
-                // (btrfs: objectid 256) so readdir and stat agree; the kernel
-                // knows the root only as nodeid 1.
-                if up == self.inner.ops.getattr(cx, scope, InodeNumber(1))?.ino {
-                    up = InodeNumber(1);
+        match self
+            .with_request_scope(&cx, RequestOp::Lookup, |cx, scope| {
+                parent_casefold = self.parent_is_casefold_in_scope(cx, scope, parent);
+                // Only a backend miss in the final attempt may cache a negative.
+                // Conflicts leave zero here even if the next scope cannot begin.
+                negative_ttl = Duration::ZERO;
+                // FUSE_EXPORT_SUPPORT: the kernel turns a file handle back into an
+                // inode with LOOKUP(nodeid, ".") and finds a directory's parent
+                // with LOOKUP(dir, ".."). Answer both for either format: "." is
+                // the inode itself, ".." is what the directory's own listing
+                // names as its parent (btrfs has no ".." entry on disk).
+                // The entry's nodeid must be the one asked about: a getattr may
+                // report the format's own number (btrfs's root is objectid 256,
+                // presented as inode 1).
+                let entry_for = |scope: &mut RequestScope, ino: InodeNumber| {
+                    let mut attr = self.inner.ops.getattr(cx, scope, ino)?;
+                    attr.ino = ino;
+                    Ok(attr)
+                };
+                if name == "." {
+                    return entry_for(scope, InodeNumber(parent)).map(|attr| (attr, ATTR_TTL));
                 }
-                return entry_for(scope, up).map(|attr| (attr, ATTR_TTL));
-            }
-            let ttl = self.entry_reply_ttl(cx, scope, InodeNumber(parent))?;
-            match self.inner.ops.lookup(cx, scope, InodeNumber(parent), name) {
-                Ok(attr) => Ok((attr, ttl)),
-                Err(error) => {
-                    if matches!(&error, FfsError::NotFound(_)) {
-                        negative_ttl = ttl;
+                if name == ".." {
+                    let page = self.inner.ops.readdir(cx, scope, InodeNumber(parent), 0)?;
+                    let mut up = page
+                        .iter()
+                        .find(|entry| entry.name == b"..")
+                        .map(|entry| entry.ino)
+                        .ok_or_else(|| FfsError::NotFound("..".into()))?;
+                    // A listing names the root by the number stat reports for it
+                    // (btrfs: objectid 256) so readdir and stat agree; the kernel
+                    // knows the root only as nodeid 1.
+                    if up == self.inner.ops.getattr(cx, scope, InodeNumber(1))?.ino {
+                        up = InodeNumber(1);
                     }
-                    Err(error)
+                    return entry_for(scope, up).map(|attr| (attr, ATTR_TTL));
                 }
-            }
-        }) {
-            Ok((attr, ttl)) => {
+                let ttl = self.entry_reply_ttl(cx, scope, InodeNumber(parent))?;
+                match self.inner.ops.lookup(cx, scope, InodeNumber(parent), name) {
+                    Ok(attr) => Ok((attr, ttl)),
+                    Err(error) => {
+                        if matches!(&error, FfsError::NotFound(_)) {
+                            negative_ttl = ttl;
+                        }
+                        Err(error)
+                    }
+                }
+            })
+            .and_then(|(attr, ttl)| {
+                // Administrative reclamation can race scope cleanup. Revalidate
+                // and pin the identity before handing it to the kernel.
+                let pin = self.inner.ops.pin_lookup_inode(&cx, &attr)?;
+                Ok((attr, ttl, pin))
+            }) {
+            Ok((attr, ttl, _lookup_pin)) => {
                 let entry_ttl = if parent_casefold { Duration::ZERO } else { ttl };
                 self.inner.lookup_refcounts.retain(attr.ino.0);
                 reply.entry(&entry_ttl, &to_file_attr(&attr), attr.generation);
@@ -8779,15 +8838,217 @@ impl FrankenFuse {
         }
     }
 
+    /// The readdirplus handler without its unused kernel request.
+    fn readdirplus_impl(&self, ino: u64, fh: u64, offset: i64, mut reply: ReplyDirectoryPlus) {
+        // bd-4zokj: readdirplus was the ONE metadata handler without a whole-
+        // handler timer, while its sibling `readdir` had one. On a readdir+stat
+        // workload the kernel answers through readdirplus, so `handler_total_*`
+        // counted only the stray calls that fell outside it -- 43 invocations
+        // against 40661 dispatch scopes in the same run -- and any
+        // "handler minus dispatch" reasoning silently excluded the handler
+        // doing the work.
+        let _handler_timer = HandlerTimer::new(&self.inner.metrics);
+        self.inner.metrics.record_metadata_request();
+        let cx = self.cx_for_request();
+        let Ok(fs_offset) = u64::try_from(offset) else {
+            warn!(ino, offset, "readdirplus: negative offset");
+            reply.error(libc::EINVAL);
+            return;
+        };
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
+        let mut entry_ttl = Duration::ZERO;
+        // bd-xfe7z census: counted at handler entry, BEFORE the prefetch gate,
+        // so `prefetch_calls` can be read as a fraction of the readdirplus calls
+        // that actually happened rather than of a number nobody measured.
+        let phase_timer = crossings::PhaseTimer::start(crossings::CrossingOp::Readdirplus);
+        match self.with_request_scope(&cx, RequestOp::Readdir, |cx, scope| {
+            entry_ttl = self.entry_reply_ttl(cx, scope, InodeNumber(ino))?;
+            self.inner
+                .ops
+                .readdir(cx, scope, InodeNumber(ino), fs_offset)
+        }) {
+            Ok(entries) => {
+                // bd-xfe7z: optionally pre-fetch entry attributes in inode
+                // order before emitting; the lever's full measured history
+                // lives on [`readdirplus_prefetch_attrs`].
+                let mut prefetched = readdirplus_prefetch_attrs(self, &cx, &entries);
+                // End the phase HERE, explicitly. `phase_timer` is bound in
+                // the same block as the emit loop, so RAII alone would keep it
+                // alive across that loop and the "phase" would silently
+                // include it: the timer would measure phase+loop, and
+                // `phase_ns - scope_ns` would attribute loop work to setup.
+                drop(phase_timer);
+
+                let mut emitted: usize = 0;
+                let mut has_entries = false;
+                // bd-xfe7z census, accumulated LOCALLY across this reply's emit
+                // loop and folded into the process counters once below, so the
+                // cost is per REPLY rather than per directory entry.
+                let mut census_served: u64 = 0;
+                let mut census_inline: u64 = 0;
+                let entry_ttl = entry_ttl.min(self.entry_ttl_for_parent(&cx, ino));
+                let visible = self.inner.dir_handles.visible_len(fh, fs_offset, &entries);
+                for (index, entry) in entries.iter().take(visible).enumerate() {
+                    // bd-xfe7z: time the whole loop body so loop_ns - scope_ns -
+                    // reply_ns attributes the 46.2% that is neither the attribute
+                    // fetch nor the reply. Declared first so it covers every path
+                    // out of the iteration, including a failed attribute fetch
+                    // or a full reply buffer.
+                    let _loop_timer =
+                        crossings::LoopTimer::start(crossings::CrossingOp::Readdirplus);
+                    let Ok(next_offset) = i64::try_from(entry.offset) else {
+                        warn!(ino, cookie = entry.offset, "readdirplus: cookie overflow");
+                        // A successful prefix already owns lookup references.
+                        // Send it unchanged and report overflow when the caller
+                        // resumes, without fabricating a continuation cookie.
+                        if !has_entries {
+                            reply.error(libc::EOVERFLOW);
+                            return;
+                        }
+                        break;
+                    };
+                    #[cfg(unix)]
+                    let name = OsStr::from_bytes(&entry.name);
+                    #[cfg(not(unix))]
+                    let owned_name = entry.name_str();
+                    #[cfg(not(unix))]
+                    let name = OsStr::new(&owned_name);
+
+                    // Get attributes for each entry: served free from a filled
+                    // prefetch slot, inline bounded scope past the bound, plain
+                    // scope on the OFF arm. Preserve the final fetch or admission
+                    // error instead of turning a failed nonempty page into EOF.
+                    let admitted = self
+                        .readdirplus_entry_attr(
+                            &cx,
+                            &mut prefetched,
+                            entry,
+                            index,
+                            &mut census_served,
+                            &mut census_inline,
+                        )
+                        .and_then(|attr| {
+                            let pin = self.inner.ops.pin_lookup_inode(&cx, &attr)?;
+                            Ok((attr, pin))
+                        });
+                    // Prefetched attributes may outlive their native object.
+                    // Keep the identity pinned until its kernel reference is
+                    // published, or drop the pin if the reply buffer is full.
+                    let (inode_attr, _lookup_pin) = match admitted {
+                        Ok(admitted) => admitted,
+                        Err(error) => {
+                            let errno = FuseErrorContext {
+                                error: &error,
+                                operation: "readdirplus",
+                                ino: entry.ino.0,
+                                offset: Some(entry.offset),
+                            }
+                            .log_and_errno();
+                            if !has_entries {
+                                reply.error(errno);
+                                return;
+                            }
+                            // The accepted prefix owns lookup references. Send it
+                            // unchanged; its last cookie retries this failed entry
+                            // instead of skipping it or losing the prefix's refs.
+                            break;
+                        }
+                    };
+                    let attr = to_file_attr(&inode_attr);
+
+                    let full = reply.add(
+                        entry.ino.0,
+                        next_offset,
+                        name,
+                        &entry_ttl,
+                        &attr,
+                        // bd-q0xnl: report the REAL generation, as `lookup`, `mknod`,
+                        // `mkdir` and `create` all already do. This was a literal `0`
+                        // commented "generation - not tracked", which made the same
+                        // inode report two different generations depending on which
+                        // call the client made.
+                        //
+                        // The kernel keys an inode by (nodeid, generation), so an
+                        // entry disagreeing with what `lookup` reported for that inode
+                        // is not the same inode from its point of view. That is a
+                        // candidate reason it declines to install the attributes this
+                        // reply supplies: measured, the kernel still issues ~1.0
+                        // getattr per entry on the first `ls -lU` pass despite this
+                        // reply carrying `attr_valid` = ATTR_TTL = 60s, while a second
+                        // pass costs it ~0 because the getattr REPLIES did populate
+                        // the cache. Fixing the inconsistency is correct regardless of
+                        // whether it also recovers those round trips.
+                        inode_attr.generation,
+                    );
+                    emitted += 1;
+                    if full {
+                        // A nonempty page is not EOF just because its first
+                        // entry cannot fit the caller's buffer.
+                        if !has_entries {
+                            reply.error(libc::EINVAL);
+                            return;
+                        }
+                        break;
+                    }
+                    has_entries = true;
+                    // bd-q0xnl: hand these attributes to the getattr the kernel
+                    // issues for this same inode moments from now, so the daemon
+                    // does not recompute what it just computed.
+                    self.inner
+                        .readdirplus_attr_memo
+                        .remember(entry.ino, &inode_attr);
+                    if self.inner.readdirplus_attr_memo.is_enabled() {
+                        self.inner.metrics.record_readdirplus_memo_remember();
+                    }
+                    // An entry the reply carried takes a kernel lookup
+                    // reference, except "." and ".." (bd-90aey).
+                    if entry.name != b"." && entry.name != b".." {
+                        self.inner.lookup_refcounts.retain(entry.ino.0);
+                    }
+                }
+                // bd-xfe7z: teach the next call how many entries this reply
+                // actually held. This is the whole bound: it is measured, not
+                // estimated from a byte budget the handler cannot see. Stored
+                // unconditionally so the OFF arm keeps it warm too, which means
+                // flipping the knob on mid-run does not start from the cold
+                // guess.
+                if emitted > 0 {
+                    READDIRPLUS_OBSERVED_FILL.store(emitted, std::sync::atomic::Ordering::Relaxed);
+                }
+                READDIRPLUS_PREFETCH_SERVED
+                    .fetch_add(census_served, std::sync::atomic::Ordering::Relaxed);
+                READDIRPLUS_PREFETCH_INLINE
+                    .fetch_add(census_inline, std::sync::atomic::Ordering::Relaxed);
+                if readdirplus_census_enabled() {
+                    eprintln!("mount_candidate_{}", readdirplus_census_line());
+                }
+                reply.ok();
+            }
+            Err(e) => {
+                let ctx = FuseErrorContext {
+                    error: &e,
+                    operation: "readdirplus",
+                    ino,
+                    offset: Some(fs_offset),
+                };
+                reply.error(ctx.log_and_errno());
+            }
+        }
+    }
+
     /// Resolve ONE readdirplus entry's attributes, preserving bd-xfe7z's
     /// three-way split: a filled prefetch slot is served without a new scope,
     /// an empty slot pays an inline bounded getattr scope, and the
     /// no-prefetch arm pays the plain scope it always paid.
     ///
-    /// Returns `None` only when the entry must be SKIPPED -- its inline or
-    /// default getattr failed -- never merely for an unfilled slot beyond the
-    /// bound, which falls through to the inline path here exactly as the emit
-    /// loop did before this was extracted verbatim.
+    /// An unfilled slot falls back to an inline fetch. Preserve that fetch's
+    /// error so the caller can distinguish a failed entry from directory EOF.
     fn readdirplus_entry_attr(
         &self,
         cx: &Cx,
@@ -8796,7 +9057,7 @@ impl FrankenFuse {
         index: usize,
         census_served: &mut u64,
         census_inline: &mut u64,
-    ) -> Option<ffs_core::vfs::InodeAttr> {
+    ) -> ffs_error::Result<ffs_core::vfs::InodeAttr> {
         let Some(slots) = prefetched.as_mut() else {
             // bd-xfe7z: the DEFAULT path, with no prefetch at all.
             // It was the only getattr in readdirplus without an
@@ -8806,12 +9067,10 @@ impl FrankenFuse {
             // any lever arm. Timing it is what makes the
             // scope-collapse A/B measurable against the real
             // baseline rather than against another lever.
-            return self
-                .with_request_scope(cx, RequestOp::Getattr, |cx, scope| {
-                    let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
-                    self.inner.ops.getattr(cx, scope, entry.ino)
-                })
-                .ok();
+            return self.with_request_scope(cx, RequestOp::Getattr, |cx, scope| {
+                let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
+                self.inner.ops.getattr(cx, scope, entry.ino)
+            });
         };
         // A filled slot was prefetched in inode order. An empty one means
         // either past the prefetch bound or a failed fetch, and both fall
@@ -8822,7 +9081,7 @@ impl FrankenFuse {
             // bd-xfe7z census: served from the prefetch, so this entry
             // cost no scope of its own.
             *census_served += 1;
-            return Some(attr);
+            return Ok(attr);
         }
         // Census: past the bound OR a failed prefetch -- this entry pays
         // its own scope after all, which is exactly what a bounded-short
@@ -8834,7 +9093,6 @@ impl FrankenFuse {
             let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
             self.inner.ops.getattr(cx, scope, entry.ino)
         })
-        .ok()
     }
 
     /// The `setxattr` handler body, minus the `Request` it never reads.
@@ -10584,10 +10842,10 @@ mod tests {
     }
 
     /// An entry can disappear after readdir has supplied its name but before
-    /// readdirplus fetches attributes. It must be skipped rather than emitted
-    /// with a stale or fabricated attribute reply.
+    /// readdirplus fetches attributes. Preserve its error rather than emit stale
+    /// attributes or make a failed page look like the end of the directory.
     #[test]
-    fn readdirplus_skips_an_entry_unlinked_during_listing() {
+    fn readdirplus_preserves_error_for_an_entry_unlinked_during_listing() {
         let fuse = FrankenFuse::with_options(Box::new(MinimalTestFs), &MountOptions::default());
         let entry = FfsDirEntry {
             ino: InodeNumber(71),
@@ -10595,22 +10853,21 @@ mod tests {
             kind: FfsFileType::RegularFile,
             name: b"unlinked-before-attr".to_vec(),
         };
-        let mut prefetched = None;
-        let mut census_served = 0;
-        let mut census_inline = 0;
-
-        assert!(
-            fuse.readdirplus_entry_attr(
-                &Cx::for_testing(),
-                &mut prefetched,
-                &entry,
-                0,
-                &mut census_served,
-                &mut census_inline,
-            )
-            .is_none(),
-            "an unlink racing readdirplus must skip the vanished entry"
-        );
+        for mut prefetched in [None, Some(vec![None])] {
+            let mut census_served = 0;
+            let mut census_inline = 0;
+            let error = fuse
+                .readdirplus_entry_attr(
+                    &Cx::for_testing(),
+                    &mut prefetched,
+                    &entry,
+                    0,
+                    &mut census_served,
+                    &mut census_inline,
+                )
+                .expect_err("a vanished entry must preserve its attribute error");
+            assert!(matches!(error, FfsError::NotFound(_)));
+        }
     }
 
     /// THE BATCHING HALF OF THE readdir+stat STRUCTURAL BOUND (bd-2s8zy).
@@ -10669,7 +10926,7 @@ mod tests {
                     &mut served,
                     &mut inline,
                 )
-                .is_some(),
+                .is_ok(),
                 "a fully prefetched batch must answer entry {index} from the batch"
             );
         }
@@ -12462,6 +12719,1002 @@ mod tests {
         assert_eq!(read_u64(FUSE_OUT_HEADER_SIZE), 1);
         assert_eq!(read_u64(FUSE_OUT_HEADER_SIZE + 16), ATTR_TTL.as_secs());
         assert_eq!(read_u64(FUSE_OUT_HEADER_SIZE + 24), ATTR_TTL.as_secs());
+    }
+
+    const ENTRY_LIFETIME_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn wait_for_entry_lifetime_waiter(gate: &EntryLifetimeGate, phase: EntryLifetimePhase) {
+        let deadline = Instant::now() + ENTRY_LIFETIME_TEST_TIMEOUT;
+        let mut state = gate.state.lock();
+        while state.waiting[phase.index()] == 0 {
+            assert!(Instant::now() < deadline, "lifetime participant did not queue");
+            gate.changed
+                .wait_for(&mut state, Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn entry_lifetime_phases_share_members_and_yield_to_waiting_opposites() {
+        for phase in [
+            EntryLifetimePhase::Publication,
+            EntryLifetimePhase::Reclamation,
+        ] {
+            let gate = EntryLifetimeGate::default();
+            let cx = Cx::for_testing();
+            let first = gate.enter(&cx, phase).expect("first participant");
+            let second = gate.enter(&cx, phase).expect("parallel participant");
+            assert_eq!(gate.state.lock().active[phase.index()], 2);
+            let (opposite_entered, opposite_ready) = std::sync::mpsc::channel();
+            let (resume_opposite, opposite_resume) = std::sync::mpsc::channel();
+            let (late_entered, late_ready) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let gate = &gate;
+                scope.spawn(move || {
+                    let cx = Cx::for_testing();
+                    let _permit = gate.enter(&cx, phase.opposite()).expect("opposite phase");
+                    opposite_entered.send(()).expect("announce opposite");
+                    opposite_resume
+                        .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                        .expect("release opposite");
+                });
+                wait_for_entry_lifetime_waiter(gate, phase.opposite());
+                scope.spawn(move || {
+                    let cx = Cx::for_testing();
+                    let _permit = gate.enter(&cx, phase).expect("late participant");
+                    late_entered.send(()).expect("announce late participant");
+                });
+                wait_for_entry_lifetime_waiter(gate, phase);
+                drop(first);
+                assert_eq!(gate.state.lock().active[phase.index()], 1);
+                drop(second);
+                opposite_ready
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .expect("opposite gets the next turn");
+                assert!(matches!(
+                    late_ready.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                resume_opposite.send(()).expect("finish opposite phase");
+                late_ready
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .expect("late participant progresses");
+            });
+            let state = gate.state.lock();
+            assert_eq!(state.active, [0, 0]);
+            assert_eq!(state.waiting, [0, 0]);
+        }
+    }
+
+    #[test]
+    fn entry_lifetime_cancellation_removes_waiters_and_unblocks_the_active_phase() {
+        for phase in [
+            EntryLifetimePhase::Publication,
+            EntryLifetimePhase::Reclamation,
+        ] {
+            let gate = EntryLifetimeGate::default();
+            let cx = Cx::for_testing();
+            let first = gate.enter(&cx, phase).expect("active phase");
+            let cancelled = Cx::for_testing();
+            let (cancelled_done, cancelled_result) = std::sync::mpsc::channel();
+            let (joined, joined_result) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    cancelled_done
+                        .send(matches!(
+                            gate.enter(&cancelled, phase.opposite()),
+                            Err(FfsError::Cancelled)
+                        ))
+                        .expect("report cancellation");
+                });
+                wait_for_entry_lifetime_waiter(&gate, phase.opposite());
+                let joiner = scope.spawn(|| {
+                    let cx = Cx::for_testing();
+                    let _permit = gate.enter(&cx, phase).expect("join existing phase");
+                    joined.send(()).expect("report progress");
+                });
+                wait_for_entry_lifetime_waiter(&gate, phase);
+                cancelled.set_cancel_requested(true);
+                assert!(
+                    cancelled_result
+                        .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                        .expect("cancelled waiter exits")
+                );
+                joined_result
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .expect("cancellation wakes the blocked same-phase participant");
+                joiner.join().expect("same-phase participant finishes");
+                assert_eq!(gate.state.lock().active[phase.index()], 1);
+            });
+            drop(first);
+            let state = gate.state.lock();
+            assert_eq!(state.active, [0, 0]);
+            assert_eq!(state.waiting, [0, 0]);
+        }
+    }
+
+    #[test]
+    fn entry_lifetime_unwind_releases_the_active_phase() {
+        let gate = EntryLifetimeGate::default();
+        let cx = Cx::for_testing();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _permit = gate
+                .enter(&cx, EntryLifetimePhase::Publication)
+                .expect("publication");
+            panic!("abandoned entry reply");
+        }));
+        assert!(result.is_err());
+        let permit = gate
+            .enter(&cx, EntryLifetimePhase::Reclamation)
+            .expect("unwind must release publication");
+        drop(permit);
+        assert_eq!(gate.state.lock().active, [0, 0]);
+        assert_eq!(gate.state.lock().waiting, [0, 0]);
+    }
+
+    struct EntryPublicationState {
+        oracle: Mutex<Option<ffs_core::vfs::OpenHandleOracle>>,
+        live: AtomicBool,
+        linked: AtomicBool,
+        handles: AtomicUsize,
+        reclaim_calls: AtomicUsize,
+        reclaimed: AtomicUsize,
+        released: AtomicUsize,
+    }
+
+    impl EntryPublicationState {
+        fn reclaim(&self) -> bool {
+            let lookup_count = self
+                .oracle
+                .lock()
+                .expect("lifetime oracle")
+                .as_ref()
+                .map_or(0, |oracle| oracle(InodeNumber(7)));
+            self.reclaim_after_lookup_check(lookup_count)
+        }
+
+        fn reclaim_after_lookup_check(&self, lookup_count: u64) -> bool {
+            self.reclaim_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.linked.load(Ordering::SeqCst)
+                && self.handles.load(Ordering::SeqCst) == 0
+                && lookup_count == 0
+                && self.live.swap(false, Ordering::SeqCst)
+            {
+                self.reclaimed.fetch_add(1, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn remove_name(&self) {
+            self.linked.store(false, Ordering::SeqCst);
+            self.reclaim();
+        }
+    }
+
+    /// A backend with the default no-op admission hook and real oracle-based
+    /// reclamation. Scope cleanup pauses after attributes escape the backend,
+    /// exactly where an unprotected reply could otherwise publish freed storage.
+    struct EntryPublicationFs {
+        state: Arc<EntryPublicationState>,
+        pause_op: RequestOp,
+        paused: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+        fail_scope: bool,
+    }
+
+    impl FsOps for EntryPublicationFs {
+        fn getattr(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            ino: InodeNumber,
+        ) -> ffs_error::Result<InodeAttr> {
+            if ino == InodeNumber(7) && !self.state.live.load(Ordering::SeqCst) {
+                return Err(FfsError::NotFound("reclaimed entry".into()));
+            }
+            Ok(test_inode_attr(ino.0, FfsFileType::RegularFile, 0o644))
+        }
+
+        fn lookup(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+        ) -> ffs_error::Result<InodeAttr> {
+            if !self.state.linked.load(Ordering::SeqCst) {
+                return Err(FfsError::NotFound("removed namespace entry".into()));
+            }
+            self.getattr(cx, scope, InodeNumber(7))
+        }
+
+        fn readdir(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _ino: InodeNumber,
+            _offset: u64,
+        ) -> ffs_error::Result<ReaddirPage> {
+            Ok(ReaddirPage::new(vec![FfsDirEntry {
+                ino: InodeNumber(7),
+                name: b"entry".to_vec(),
+                kind: FfsFileType::RegularFile,
+                offset: 1,
+            }]))
+        }
+
+        fn read(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            ino: InodeNumber,
+            _offset: u64,
+            _size: u32,
+        ) -> ffs_error::Result<Vec<u8>> {
+            self.getattr(cx, scope, ino)?;
+            Ok(b"preserved bytes".to_vec())
+        }
+
+        fn readlink(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _ino: InodeNumber,
+        ) -> ffs_error::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn install_open_handle_oracle(&self, oracle: ffs_core::vfs::OpenHandleOracle) {
+            *self.state.oracle.lock().expect("install oracle") = Some(oracle);
+        }
+
+        fn requires_stateful_open(&self) -> bool {
+            true
+        }
+
+        fn create_open(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+            _mode: u16,
+            _uid: u32,
+            _gid: u32,
+            _flags: i32,
+        ) -> ffs_error::Result<(InodeAttr, u64, u32)> {
+            let attr = self.getattr(cx, scope, InodeNumber(7))?;
+            self.state.handles.fetch_add(1, Ordering::SeqCst);
+            Ok((attr, 11, 0))
+        }
+
+        fn unlink(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+        ) -> ffs_error::Result<()> {
+            self.state.remove_name();
+            Ok(())
+        }
+
+        fn rmdir(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            parent: InodeNumber,
+            name: &OsStr,
+        ) -> ffs_error::Result<()> {
+            self.unlink(cx, scope, parent, name)
+        }
+
+        fn rename(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+            new_parent: InodeNumber,
+            new_name: &OsStr,
+        ) -> ffs_error::Result<()> {
+            self.unlink(cx, scope, new_parent, new_name)
+        }
+
+        fn release(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            request: ReleaseRequest,
+        ) -> ffs_error::Result<()> {
+            assert_eq!(request.ino, InodeNumber(7));
+            assert_eq!(request.fh, 11);
+            assert_eq!(self.state.handles.fetch_sub(1, Ordering::SeqCst), 1);
+            self.state.released.fetch_add(1, Ordering::SeqCst);
+            self.state.reclaim();
+            Ok(())
+        }
+
+        fn finalize_unlinked_inode(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            ino: InodeNumber,
+        ) -> ffs_error::Result<bool> {
+            assert_eq!(ino, InodeNumber(7));
+            // Native core finalizers trust the transport's zero-count
+            // precondition instead of querying the oracle again.
+            Ok(self.state.reclaim_after_lookup_check(0))
+        }
+
+        fn end_request_scope(
+            &self,
+            _cx: &Cx,
+            op: RequestOp,
+            _scope: RequestScope,
+        ) -> ffs_error::Result<()> {
+            if op == self.pause_op
+                && let Some(paused) = self.paused.lock().expect("scope pause").take()
+            {
+                paused.send(()).expect("announce scope cleanup");
+                self.resume
+                    .lock()
+                    .expect("scope resume")
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .map_err(|_| FfsError::Io(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)))?;
+                if self.fail_scope {
+                    return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct EntryPublicationFixture {
+        fuse: FrankenFuse,
+        state: Arc<EntryPublicationState>,
+        paused: std::sync::mpsc::Receiver<()>,
+        resume: std::sync::mpsc::Sender<()>,
+    }
+
+    fn entry_publication_fixture(pause_op: RequestOp, fail_scope: bool) -> EntryPublicationFixture {
+        let state = Arc::new(EntryPublicationState {
+            oracle: Mutex::new(None),
+            live: AtomicBool::new(true),
+            linked: AtomicBool::new(true),
+            handles: AtomicUsize::new(0),
+            reclaim_calls: AtomicUsize::new(0),
+            reclaimed: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        });
+        let (pause_sender, paused) = std::sync::mpsc::channel();
+        let (resume, resume_receiver) = std::sync::mpsc::channel();
+        let fuse = FrankenFuse::with_options(
+            Box::new(EntryPublicationFs {
+                state: Arc::clone(&state),
+                pause_op,
+                paused: Mutex::new(Some(pause_sender)),
+                resume: Mutex::new(resume_receiver),
+                fail_scope,
+            }),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        EntryPublicationFixture {
+            fuse,
+            state,
+            paused,
+            resume,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EntryPublicationSource {
+        Lookup,
+        ExportLookup,
+        Readdirplus,
+        Create,
+    }
+
+    impl EntryPublicationSource {
+        fn pause_op(self) -> RequestOp {
+            match self {
+                Self::Lookup | Self::ExportLookup => RequestOp::Lookup,
+                Self::Readdirplus => RequestOp::Getattr,
+                Self::Create => RequestOp::Create,
+            }
+        }
+
+        fn reply(self, fuse: &FrankenFuse, sender: RecordingSender) {
+            match self {
+                Self::Lookup => {
+                    fuse.lookup_impl(
+                        1,
+                        OsStr::new("entry"),
+                        <ReplyEntry as fuser::Reply>::new(1, sender),
+                    );
+                }
+                Self::ExportLookup => {
+                    fuse.lookup_impl(
+                        7,
+                        OsStr::new("."),
+                        <ReplyEntry as fuser::Reply>::new(1, sender),
+                    );
+                }
+                Self::Readdirplus => {
+                    fuse.readdirplus_impl(1, 0, 0, ReplyDirectoryPlus::new(2, sender, 4096));
+                }
+                Self::Create => {
+                    fuse.create_impl(
+                        1,
+                        OsStr::new("entry"),
+                        0o644,
+                        0,
+                        libc::O_RDWR,
+                        0,
+                        0,
+                        <ReplyCreate as fuser::Reply>::new(3, sender),
+                    );
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EntryReclamationSource {
+        Unlink,
+        Rmdir,
+        Rename,
+        Forget,
+        Release,
+    }
+
+    impl EntryReclamationSource {
+        fn run(self, fuse: &FrankenFuse) {
+            match self {
+                Self::Unlink => fuse
+                    .dispatch_unlink(1, OsStr::new("entry"))
+                    .expect("unlink"),
+                Self::Rmdir => fuse
+                    .dispatch_rmdir(1, OsStr::new("entry"))
+                    .expect("rmdir"),
+                Self::Rename => fuse
+                    .dispatch_rename(2, OsStr::new("source"), 1, OsStr::new("entry"), 0, (0, 0))
+                    .expect("rename replacement"),
+                Self::Forget => fuse.forget_and_finalize(7, 1),
+                Self::Release => fuse
+                    .release_for_fuzzing(7, 11, libc::O_RDWR, None, false)
+                    .expect("release"),
+            }
+        }
+    }
+
+    fn entry_publication_race(source: EntryPublicationSource, reclaim: EntryReclamationSource) {
+        let fixture = entry_publication_fixture(source.pause_op(), false);
+        let fuse = &fixture.fuse;
+        match reclaim {
+            EntryReclamationSource::Forget => fuse.inner.lookup_refcounts.retain(7),
+            EntryReclamationSource::Release => fixture.state.handles.store(1, Ordering::SeqCst),
+            _ => {}
+        }
+        if matches!(
+            reclaim,
+            EntryReclamationSource::Forget | EntryReclamationSource::Release
+        ) {
+            fuse.dispatch_unlink(1, OsStr::new("entry"))
+                .expect("retain an already unlinked inode");
+            assert!(fixture.state.live.load(Ordering::SeqCst));
+        }
+        let earlier_calls = fixture.state.reclaim_calls.load(Ordering::SeqCst);
+        let sender = RecordingSender::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| source.reply(fuse, sender.clone()));
+            fixture
+                .paused
+                .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                .expect("attributes escaped the backend");
+            scope.spawn(|| reclaim.run(fuse));
+            wait_for_entry_lifetime_waiter(
+                &fuse.inner.lookup_refcounts.gate,
+                EntryLifetimePhase::Reclamation,
+            );
+            assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+            assert!(fixture.state.live.load(Ordering::SeqCst));
+            fixture.resume.send(()).expect("finish producer scope");
+        });
+        assert_eq!(sender.errno(), None, "{source:?} against {reclaim:?}");
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
+        if matches!(reclaim, EntryReclamationSource::Forget) {
+            assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+        }
+        assert!(!fixture.state.linked.load(Ordering::SeqCst));
+        assert_eq!(
+            fuse.read_for_fuzzing(7, 0, 64).expect("retained inode remains readable"),
+            b"preserved bytes"
+        );
+        if matches!(source, EntryPublicationSource::Create) {
+            fuse.release_for_fuzzing(7, 11, libc::O_RDWR, None, false)
+                .expect("close delivered CREATE handle");
+        }
+        assert!(fixture.state.live.load(Ordering::SeqCst));
+        fuse.forget_and_finalize(7, 1);
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.state.reclaimed.load(Ordering::SeqCst), 1);
+        assert!(!fixture.state.live.load(Ordering::SeqCst));
+        assert_eq!(fuse.getattr_for_fuzzing(7), Err(libc::ENOENT));
+    }
+
+    #[test]
+    fn entry_publication_survives_unlink_rmdir_and_rename_replacement() {
+        for source in [
+            EntryPublicationSource::Lookup,
+            EntryPublicationSource::Readdirplus,
+            EntryPublicationSource::Create,
+        ] {
+            for reclaim in [
+                EntryReclamationSource::Unlink,
+                EntryReclamationSource::Rmdir,
+                EntryReclamationSource::Rename,
+            ] {
+                entry_publication_race(source, reclaim);
+            }
+        }
+    }
+
+    #[test]
+    fn entry_publication_survives_final_forget_and_release_of_an_unlinked_inode() {
+        for reclaim in [EntryReclamationSource::Forget, EntryReclamationSource::Release] {
+            entry_publication_race(EntryPublicationSource::ExportLookup, reclaim);
+        }
+    }
+
+    #[test]
+    fn entry_publication_scope_failure_releases_reclamation_without_a_lookup_reference() {
+        let fixture = entry_publication_fixture(RequestOp::Lookup, true);
+        let fuse = &fixture.fuse;
+        let sender = RecordingSender::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| EntryPublicationSource::Lookup.reply(fuse, sender.clone()));
+            fixture
+                .paused
+                .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                .expect("lookup reaches scope cleanup");
+            scope.spawn(|| EntryReclamationSource::Unlink.run(fuse));
+            wait_for_entry_lifetime_waiter(
+                &fuse.inner.lookup_refcounts.gate,
+                EntryLifetimePhase::Reclamation,
+            );
+            fixture.resume.send(()).expect("fail lookup scope");
+        });
+        assert_eq!(sender.errno(), Some(libc::EIO));
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fixture.state.reclaimed.load(Ordering::SeqCst), 1);
+        assert!(!fixture.state.live.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn entry_publication_failed_create_releases_its_handle_without_a_phase_deadlock() {
+        let fixture = entry_publication_fixture(RequestOp::Create, true);
+        let fuse = &fixture.fuse;
+        let sender = RecordingSender::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| EntryPublicationSource::Create.reply(fuse, sender.clone()));
+            fixture
+                .paused
+                .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                .expect("CREATE reaches scope cleanup");
+            assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 1);
+            fixture.resume.send(()).expect("fail CREATE scope");
+        });
+        assert_eq!(sender.errno(), Some(libc::EIO));
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.state.released.load(Ordering::SeqCst), 1);
+        assert!(fixture.state.linked.load(Ordering::SeqCst));
+        assert!(fixture.state.live.load(Ordering::SeqCst));
+        // Failed delivery closes only the undelivered handle, not the already
+        // committed namespace entry. The next lookup can still publish it.
+        let next = RecordingSender::default();
+        EntryPublicationSource::Lookup.reply(fuse, next.clone());
+        assert_eq!(next.errno(), None);
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
+        fuse.forget_and_finalize(7, 1);
+    }
+
+    #[test]
+    fn entry_publication_cancelled_forget_still_returns_its_kernel_references() {
+        let fixture = entry_publication_fixture(RequestOp::Lookup, false);
+        let fuse = &fixture.fuse;
+        fuse.inner.lookup_refcounts.retain(7);
+        fuse.dispatch_unlink(1, OsStr::new("entry"))
+            .expect("retain unlinked inode");
+        let earlier_calls = fixture.state.reclaim_calls.load(Ordering::SeqCst);
+        fuse.mount_scope
+            .cancel_registry
+            .cancelled
+            .store(true, Ordering::Release);
+        fuse.forget_and_finalize(7, 1);
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+        assert!(fixture.state.live.load(Ordering::SeqCst));
+        assert_eq!(fuse.inner.lookup_refcounts.gate.state.lock().waiting, [0, 0]);
+    }
+
+    #[test]
+    fn entry_publication_wait_observes_mount_cancellation_before_phase_admission() {
+        let fixture = entry_publication_fixture(RequestOp::Create, false);
+        let fuse = &fixture.fuse;
+        let cx = Cx::for_testing();
+        let holder = fuse
+            .inner
+            .lookup_refcounts
+            .begin_reclamation(&cx)
+            .expect("block publication");
+        let sender = RecordingSender::default();
+        let (finished, completion) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                EntryPublicationSource::Lookup.reply(fuse, sender.clone());
+                finished.send(()).expect("report lookup completion");
+            });
+            wait_for_entry_lifetime_waiter(
+                &fuse.inner.lookup_refcounts.gate,
+                EntryLifetimePhase::Publication,
+            );
+            fuse.mount_scope
+                .cancel_registry
+                .cancel_all(&asupersync::types::CancelReason::timeout());
+            let cancelled_while_blocked = completion.recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT);
+            // Release even on failure so a broken cancellation path cannot
+            // strand this test's scoped worker.
+            drop(holder);
+            cancelled_while_blocked.expect("mount cancellation must interrupt the queued lookup");
+        });
+        assert_eq!(sender.errno(), Some(libc::EINTR));
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fuse.inner.lookup_refcounts.gate.state.lock().waiting, [0, 0]);
+        assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LookupAdmissionEnd {
+        Keep,
+        Retire,
+        Cancel,
+        Fail,
+    }
+
+    #[derive(Default)]
+    struct LookupAdmissionState {
+        retired: AtomicBool,
+        attempts: AtomicUsize,
+        pending: Mutex<Vec<std::sync::Weak<()>>>,
+    }
+
+    impl LookupAdmissionState {
+        fn active_pins(&self) -> usize {
+            self.pending
+                .lock()
+                .expect("pending lookup pins")
+                .iter()
+                .map(std::sync::Weak::strong_count)
+                .sum()
+        }
+    }
+
+    struct LookupAdmissionFs {
+        state: Arc<LookupAdmissionState>,
+        end: LookupAdmissionEnd,
+        entries: Vec<FfsDirEntry>,
+    }
+
+    impl FsOps for LookupAdmissionFs {
+        fn getattr(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            ino: InodeNumber,
+        ) -> ffs_error::Result<InodeAttr> {
+            Ok(test_inode_attr(ino.0, FfsFileType::Directory, 0o755))
+        }
+
+        fn lookup(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+        ) -> ffs_error::Result<InodeAttr> {
+            Ok(test_inode_attr(7, FfsFileType::Directory, 0o755))
+        }
+
+        fn readdir(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _ino: InodeNumber,
+            _offset: u64,
+        ) -> ffs_error::Result<ReaddirPage> {
+            Ok(ReaddirPage::new(self.entries.clone()))
+        }
+
+        fn read(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _ino: InodeNumber,
+            _offset: u64,
+            _size: u32,
+        ) -> ffs_error::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn readlink(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _ino: InodeNumber,
+        ) -> ffs_error::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn end_request_scope(
+            &self,
+            cx: &Cx,
+            op: RequestOp,
+            _scope: RequestScope,
+        ) -> ffs_error::Result<()> {
+            if matches!(op, RequestOp::Lookup | RequestOp::Getattr) {
+                match self.end {
+                    LookupAdmissionEnd::Keep => {}
+                    LookupAdmissionEnd::Retire => {
+                        self.state.retired.store(true, Ordering::SeqCst);
+                    }
+                    LookupAdmissionEnd::Cancel => cx.set_cancel_requested(true),
+                    LookupAdmissionEnd::Fail => {
+                        return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn pin_lookup_inode(
+            &self,
+            cx: &Cx,
+            _attr: &InodeAttr,
+        ) -> ffs_error::Result<ffs_core::vfs::LookupPin> {
+            self.state.attempts.fetch_add(1, Ordering::SeqCst);
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            if self.state.retired.load(Ordering::SeqCst) {
+                return Err(FfsError::Io(std::io::Error::from_raw_os_error(
+                    libc::ESTALE,
+                )));
+            }
+            let pin = Arc::new(());
+            self.state
+                .pending
+                .lock()
+                .expect("pending lookup pins")
+                .push(Arc::downgrade(&pin));
+            Ok(ffs_core::vfs::LookupPin::new(pin))
+        }
+    }
+
+    fn lookup_admission_entry(ino: u64, name: &[u8], offset: u64) -> FfsDirEntry {
+        FfsDirEntry {
+            ino: InodeNumber(ino),
+            name: name.to_vec(),
+            kind: FfsFileType::Directory,
+            offset,
+        }
+    }
+
+    fn lookup_admission_fuse(
+        end: LookupAdmissionEnd,
+        entries: Vec<FfsDirEntry>,
+    ) -> (FrankenFuse, Arc<LookupAdmissionState>) {
+        let state = Arc::new(LookupAdmissionState::default());
+        let mut fuse = FrankenFuse::with_options(
+            Box::new(LookupAdmissionFs {
+                state: Arc::clone(&state),
+                end,
+                entries,
+            }),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        Arc::get_mut(&mut fuse.inner)
+            .expect("unshared test adapter")
+            .readdirplus_attr_memo = ReaddirplusAttrMemo::with_slots(16, true);
+        (fuse, state)
+    }
+
+    struct LookupPinObservingSender {
+        recording: RecordingSender,
+        state: Arc<LookupAdmissionState>,
+        references: LookupRefcounts,
+        observed: Arc<Mutex<Vec<(usize, u64)>>>,
+    }
+
+    impl fuser::ReplySender for LookupPinObservingSender {
+        fn send(&self, data: &[std::io::IoSlice<'_>]) -> std::io::Result<()> {
+            self.observed
+                .lock()
+                .expect("lookup publication observations")
+                .push((self.state.active_pins(), self.references.count(7)));
+            fuser::ReplySender::send(&self.recording, data)
+        }
+
+        fn open_backing(
+            &self,
+            _fd: std::os::fd::BorrowedFd<'_>,
+        ) -> std::io::Result<fuser::BackingId> {
+            Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        }
+    }
+
+    #[test]
+    fn lookup_admission_rejects_retired_or_cancelled_observations() {
+        for (end, errno, attempts) in [
+            (LookupAdmissionEnd::Retire, libc::ESTALE, 1),
+            (LookupAdmissionEnd::Cancel, libc::EINTR, 1),
+            (LookupAdmissionEnd::Fail, libc::EIO, 0),
+        ] {
+            for (parent, name) in [(1, "snapshot"), (7, "."), (9, "..")] {
+                let (fuse, state) =
+                    lookup_admission_fuse(end, vec![lookup_admission_entry(7, b"..", 1)]);
+                let sender = RecordingSender::default();
+                fuse.lookup_impl(
+                    parent,
+                    OsStr::new(name),
+                    <ReplyEntry as fuser::Reply>::new(0x71, sender.clone()),
+                );
+                assert_eq!(sender.errno(), Some(errno), "{end:?}: {name}");
+                assert_eq!(state.attempts.load(Ordering::SeqCst), attempts);
+                assert_eq!(state.active_pins(), 0);
+                assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_admission_pin_overlaps_kernel_reference_publication() {
+        for (parent, name) in [(1, "snapshot"), (7, "."), (9, "..")] {
+            let (fuse, state) = lookup_admission_fuse(
+                LookupAdmissionEnd::Keep,
+                vec![lookup_admission_entry(7, b"..", 1)],
+            );
+            let sender = RecordingSender::default();
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            fuse.lookup_impl(
+                parent,
+                OsStr::new(name),
+                <ReplyEntry as fuser::Reply>::new(
+                    0x72,
+                    LookupPinObservingSender {
+                        recording: sender.clone(),
+                        state: Arc::clone(&state),
+                        references: fuse.inner.lookup_refcounts.clone(),
+                        observed: Arc::clone(&observed),
+                    },
+                ),
+            );
+            assert_eq!(sender.errno(), None);
+            assert_eq!(
+                observed
+                    .lock()
+                    .expect("publication observations")
+                    .as_slice(),
+                &[(1, 1)],
+                "the pending pin and published reference must overlap"
+            );
+            assert_eq!(state.active_pins(), 0);
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
+            fuse.forget_and_finalize(7, 1);
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        }
+    }
+
+    #[test]
+    fn readdirplus_admission_rejects_retired_or_cancelled_attributes() {
+        for (end, errno, attempts) in [
+            (LookupAdmissionEnd::Retire, libc::ESTALE, 1),
+            (LookupAdmissionEnd::Cancel, libc::EINTR, 1),
+            (LookupAdmissionEnd::Fail, libc::EIO, 0),
+        ] {
+            let (fuse, state) =
+                lookup_admission_fuse(end, vec![lookup_admission_entry(7, b"snapshot", 1)]);
+            let sender = RecordingSender::default();
+            fuse.readdirplus_impl(1, 0, 0, ReplyDirectoryPlus::new(0x73, sender.clone(), 4096));
+            assert_eq!(sender.errno(), Some(errno));
+            assert_eq!(sender.bytes().len(), 16, "{end:?}: no stale entry payload");
+            assert_eq!(state.attempts.load(Ordering::SeqCst), attempts);
+            assert_eq!(state.active_pins(), 0);
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+            assert!(
+                fuse.inner
+                    .readdirplus_attr_memo
+                    .take(InodeNumber(7))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn readdirplus_admission_pins_only_the_accepted_prefix() {
+        let first = lookup_admission_entry(7, b"first", 1);
+        let second = lookup_admission_entry(8, b"second", 2);
+        let (single, _) = lookup_admission_fuse(LookupAdmissionEnd::Keep, vec![first.clone()]);
+        let sample = RecordingSender::default();
+        single.readdirplus_impl(1, 0, 0, ReplyDirectoryPlus::new(0x74, sample.clone(), 4096));
+        let one_entry_bytes = sample.bytes().len() - 16;
+        assert!(one_entry_bytes > 0);
+
+        for (capacity, expected_references, expected_attempts) in
+            [(0, 0, 1), (one_entry_bytes, 1, 2)]
+        {
+            let (fuse, state) = lookup_admission_fuse(
+                LookupAdmissionEnd::Keep,
+                vec![first.clone(), second.clone()],
+            );
+            let sender = RecordingSender::default();
+            fuse.readdirplus_impl(
+                1,
+                0,
+                0,
+                ReplyDirectoryPlus::new(0x74, sender.clone(), capacity),
+            );
+            assert_eq!(sender.errno(), (capacity == 0).then_some(libc::EINVAL));
+            assert_eq!(sender.bytes().len(), 16 + capacity);
+            assert_eq!(state.active_pins(), 0);
+            assert_eq!(state.attempts.load(Ordering::SeqCst), expected_attempts);
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), expected_references);
+            assert_eq!(fuse.inner.lookup_refcounts.count(8), 0);
+            assert_eq!(
+                fuse.inner
+                    .readdirplus_attr_memo
+                    .take(InodeNumber(7))
+                    .is_some(),
+                expected_references != 0
+            );
+            assert!(
+                fuse.inner
+                    .readdirplus_attr_memo
+                    .take(InodeNumber(8))
+                    .is_none()
+            );
+            if expected_references != 0 {
+                assert_eq!(&sender.bytes()[16..], &sample.bytes()[16..]);
+                fuse.forget_and_finalize(7, 1);
+                assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+            }
+        }
+
+        let (fuse, state) = lookup_admission_fuse(
+            LookupAdmissionEnd::Keep,
+            vec![
+                lookup_admission_entry(1, b".", 1),
+                lookup_admission_entry(2, b"..", 2),
+                first,
+                second,
+            ],
+        );
+        let sender = RecordingSender::default();
+        fuse.readdirplus_impl(1, 0, 0, ReplyDirectoryPlus::new(0x75, sender.clone(), 4096));
+        assert_eq!(sender.errno(), None);
+        assert_eq!(state.active_pins(), 0);
+        assert_eq!(state.attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(fuse.inner.lookup_refcounts.count(1), 0);
+        assert_eq!(fuse.inner.lookup_refcounts.count(2), 0);
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
+        assert_eq!(fuse.inner.lookup_refcounts.count(8), 1);
     }
 
     #[derive(Default)]

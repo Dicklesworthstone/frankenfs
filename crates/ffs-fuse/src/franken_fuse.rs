@@ -451,6 +451,13 @@ impl FrankenFuse {
         // received. Cleanup has its own context, independent of cancellation
         // of the original request, and does not undo a durable CREATE.
         let cx = self.cx_for_request();
+        let _reclamation = match self.begin_entry_reclamation(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                warn!(ino = ino.0, fh, %error, "undelivered handle cleanup admission failed");
+                return;
+            }
+        };
         let result = self.with_request_scope(&cx, RequestOp::Release, |cx, scope| {
             self.inner.ops.release(
                 cx,
@@ -587,6 +594,9 @@ impl FrankenFuse {
         flush: bool,
     ) -> std::result::Result<(), c_int> {
         let cx = self.cx_for_request();
+        let _reclamation = self
+            .begin_entry_reclamation(&cx)
+            .map_err(|error| error.to_errno())?;
         self.with_request_scope(&cx, RequestOp::Release, |cx, scope| {
             self.inner.ops.release(
                 cx,
@@ -734,6 +744,13 @@ impl FrankenFuse {
             return;
         }
         let cx = self.cx_for_request();
+        let publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let mode = self.create_mode(&cx, parent, mode, umask);
         if let Some(errno) = self.backpressure_errno(&cx, RequestOp::Create) {
             warn!(parent, "backpressure: shedding create");
@@ -742,16 +759,25 @@ impl FrankenFuse {
         }
         // Keep namespace publication and its reply ordered with other mutations
         // of this parent; a stateful backend publishes the open pin atomically.
-        let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(parent)]);
-        match self.dispatch_create_open(
-            &cx,
-            InodeNumber(parent),
-            name,
-            mode as u16,
-            uid,
-            gid,
-            flags,
-        ) {
+        let inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(parent)]);
+        let mut opened = None;
+        let result = self.with_request_scope(&cx, RequestOp::Create, |cx, scope| {
+            let ttl = self.entry_reply_ttl(cx, scope, InodeNumber(parent))?;
+            let reply = self.inner.ops.create_open(
+                cx,
+                scope,
+                InodeNumber(parent),
+                name,
+                mode as u16,
+                uid,
+                gid,
+                flags,
+            )?;
+            opened = Some((reply.0.ino, reply.1));
+            self.inner.ops.commit_request_scope(cx, scope)?;
+            Ok((reply.0, reply.1, reply.2, ttl))
+        });
+        match result {
             Ok((attr, fh, open_flags, ttl)) => {
                 let entry_ttl = {
                     let parent_ttl = self.entry_ttl_for_parent(&cx, parent);
@@ -773,6 +799,13 @@ impl FrankenFuse {
                 self.notify_parent_invalidation(parent);
             }
             Err(error) => {
+                // Cleanup can reclaim an undelivered inode. Leave publication
+                // and the parent lock before entering the opposite phase.
+                drop(inode_guards);
+                drop(publication);
+                if let Some((ino, fh)) = opened {
+                    self.release_failed_open(ino, fh, flags);
+                }
                 Self::reply_error_create(
                     &FuseErrorContext {
                         error: &error,
@@ -784,36 +817,6 @@ impl FrankenFuse {
                 );
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_create_open(
-        &self,
-        cx: &Cx,
-        parent: InodeNumber,
-        name: &OsStr,
-        mode: u16,
-        uid: u32,
-        gid: u32,
-        flags: i32,
-    ) -> ffs_error::Result<(InodeAttr, u64, u32, Duration)> {
-        let mut opened = None;
-        let result = self.with_request_scope(cx, RequestOp::Create, |cx, scope| {
-            let ttl = self.entry_reply_ttl(cx, scope, parent)?;
-            let reply = self
-                .inner
-                .ops
-                .create_open(cx, scope, parent, name, mode, uid, gid, flags)?;
-            opened = Some((reply.0.ino, reply.1));
-            self.inner.ops.commit_request_scope(cx, scope)?;
-            Ok((reply.0, reply.1, reply.2, ttl))
-        });
-        if result.is_err()
-            && let Some((ino, fh)) = opened
-        {
-            self.release_failed_open(ino, fh, flags);
-        }
-        result
     }
 
     /// Execute setattr without a live kernel mount.
@@ -3949,6 +3952,12 @@ impl FrankenFuse {
     fn dispatch_rmdir(&self, parent: u64, name: &OsStr) -> Result<(), MutationDispatchError> {
         let cx = self.cx_for_request();
         self.enforce_mutation_guards(&cx, RequestOp::Rmdir, parent)?;
+        let _reclamation = self
+            .begin_entry_reclamation(&cx)
+            .map_err(|error| MutationDispatchError::Operation {
+                error,
+                offset: None,
+            })?;
         let result = {
             let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(parent)]);
             self.with_request_scope(&cx, RequestOp::Rmdir, |cx, scope| {
@@ -3967,6 +3976,12 @@ impl FrankenFuse {
     fn dispatch_unlink(&self, parent: u64, name: &OsStr) -> Result<(), MutationDispatchError> {
         let cx = self.cx_for_request();
         self.enforce_mutation_guards(&cx, RequestOp::Unlink, parent)?;
+        let _reclamation = self
+            .begin_entry_reclamation(&cx)
+            .map_err(|error| MutationDispatchError::Operation {
+                error,
+                offset: None,
+            })?;
         let result = {
             let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(parent)]);
             self.with_request_scope(&cx, RequestOp::Unlink, |cx, scope| {
@@ -4083,6 +4098,12 @@ impl FrankenFuse {
         if whiteout && flags & libc::RENAME_EXCHANGE != 0 {
             return Err(MutationDispatchError::Errno(libc::EINVAL));
         }
+        let _reclamation = self
+            .begin_entry_reclamation(&cx)
+            .map_err(|error| MutationDispatchError::Operation {
+                error,
+                offset: None,
+            })?;
         let result = {
             let _inode_guards =
                 self.acquire_mutation_inode_guards(&[InodeNumber(parent), InodeNumber(newparent)]);

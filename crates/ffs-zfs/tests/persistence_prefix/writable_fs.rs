@@ -311,7 +311,10 @@ fn rename_whiteout_fsops_preserves_caller_ownership_aliases_and_open_replacement
         let whiteout = lookup(&fs, &cx, ROOT, "hello.txt");
         assert_eq!(whiteout.kind, FileType::CharDevice);
         assert_eq!((whiteout.perm, whiteout.rdev, whiteout.size), (0, 0, 0));
-        assert_eq!((whiteout.uid, whiteout.gid, whiteout.nlink), (3456, 7890, 1));
+        assert_eq!(
+            (whiteout.uid, whiteout.gid, whiteout.nlink),
+            (3456, 7890, 1)
+        );
         assert_ne!(whiteout.ino, source.ino);
         assert_eq!(lookup(&fs, &cx, ROOT, "keep.bin").ino, source.ino);
         assert_eq!(
@@ -373,7 +376,7 @@ fn rename_whiteout_fsops_preserves_caller_ownership_aliases_and_open_replacement
                 OsStr::new("group"),
                 0o2750,
                 1111,
-                4321
+                4321,
             )
             .unwrap();
         let grouped = create(&fs, &cx, group.ino, "source");
@@ -422,11 +425,12 @@ fn rename_whiteout_fsops_preserves_caller_ownership_aliases_and_open_replacement
             default_write_opts(POOL_GUID, token.published_slot()),
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             engine
                 .pending_unlinks(&cx, &[b"data".to_vec()])
                 .unwrap()
-                .is_empty()
+                .len(),
+            0
         );
         let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
         let group = lookup(&fs, &cx, ROOT, "group");
@@ -476,7 +480,7 @@ fn rename_whiteout_moves_nonempty_directories_and_keeps_native_parent_counts() {
                 OsStr::new("directory"),
                 0o755,
                 0,
-                0
+                0,
             )
             .unwrap();
         let child = create(&fs, &cx, directory.ino, "child");
@@ -510,16 +514,8 @@ fn rename_whiteout_moves_nonempty_directories_and_keeps_native_parent_counts() {
             (right_after.size, right_after.nlink),
             (right_before.size + 1, right_before.nlink + 1)
         );
-        fs.mkdir(
-            &cx,
-            &mut scope,
-            right.ino,
-            OsStr::new("empty"),
-            0o755,
-            0,
-            0
-        )
-        .unwrap();
+        fs.mkdir(&cx, &mut scope, right.ino, OsStr::new("empty"), 0o755, 0, 0)
+            .unwrap();
         let before = fs.getattr(&cx, &mut scope, right.ino).unwrap();
         fs.rename2_with_owner(
             &cx,
@@ -533,11 +529,11 @@ fn rename_whiteout_moves_nonempty_directories_and_keeps_native_parent_counts() {
         )
         .unwrap();
         let after = fs.getattr(&cx, &mut scope, right.ino).unwrap();
+        assert_eq!((after.size, after.nlink), (before.size, before.nlink - 1));
         assert_eq!(
-            (after.size, after.nlink),
-            (before.size, before.nlink - 1)
+            lookup(&fs, &cx, right.ino, "moved").kind,
+            FileType::CharDevice
         );
-        assert_eq!(lookup(&fs, &cx, right.ino, "moved").kind, FileType::CharDevice);
         assert_eq!(lookup(&fs, &cx, right.ino, "empty").ino, directory.ino);
         assert_eq!(lookup(&fs, &cx, directory.ino, "child").ino, child.ino);
         let counts = io_counts(&devices);
@@ -568,7 +564,7 @@ fn rename_whiteout_refuses_invalid_flags_quota_and_native_ownership_without_writ
     let dataset = [b"data".to_vec()];
     let timestamp = Timestamp {
         seconds: 1_715_000_340,
-        nanos: 41
+        nanos: 41,
     };
     let (mut engine, devices) = writer_fixture(&cx, &PoolFixtureSpec::default());
     for destination in [b"hello.txt".as_slice(), b"keep.bin"] {
@@ -614,7 +610,7 @@ fn rename_whiteout_refuses_invalid_flags_quota_and_native_ownership_without_writ
             Some(4),
             Some(ZfsUnlinkedObject {
                 object: 5,
-                generation: u64::MAX
+                generation: u64::MAX,
             }),
             (2000, 3000),
             false,
@@ -635,7 +631,7 @@ fn rename_whiteout_refuses_invalid_flags_quota_and_native_ownership_without_writ
             false,
             Timestamp {
                 seconds: 1,
-                nanos: 1_000_000_000
+                nanos: 1_000_000_000,
             },
         )
     });
@@ -706,28 +702,28 @@ fn rename_whiteout_refuses_invalid_flags_quota_and_native_ownership_without_writ
                 zpl_flags: BTreeMap::from([(2, 1 << 36)]),
                 ..PoolFixtureSpec::default()
             },
-            libc::EPERM
+            libc::EPERM,
         ),
         (
             PoolFixtureSpec {
                 zpl_flags: BTreeMap::from([(2, 1 << 38)]),
                 ..PoolFixtureSpec::default()
             },
-            libc::EPERM
+            libc::EPERM,
         ),
         (
             PoolFixtureSpec {
                 zpl_flags: BTreeMap::from([(4, 1 << 37)]),
                 ..PoolFixtureSpec::default()
             },
-            libc::EPERM
+            libc::EPERM,
         ),
         (
             PoolFixtureSpec {
                 zpl_flags: BTreeMap::from([(5, 1 << 37)]),
                 ..PoolFixtureSpec::default()
             },
-            libc::EPERM
+            libc::EPERM,
         ),
         (
             PoolFixtureSpec {
@@ -735,21 +731,21 @@ fn rename_whiteout_refuses_invalid_flags_quota_and_native_ownership_without_writ
                 zpl_flags: BTreeMap::from([(2, 0x2)]),
                 ..PoolFixtureSpec::default()
             },
-            libc::EOPNOTSUPP
+            libc::EOPNOTSUPP,
         ),
         (
             PoolFixtureSpec {
                 zpl_flags: BTreeMap::from([(2, 0x2)]),
                 ..PoolFixtureSpec::default()
             },
-            libc::EOPNOTSUPP
+            libc::EOPNOTSUPP,
         ),
         (
             PoolFixtureSpec {
                 root_properties: vec![(b"readonly", 1)],
                 ..PoolFixtureSpec::default()
             },
-            libc::EROFS
+            libc::EROFS,
         ),
         (
             PoolFixtureSpec {
@@ -758,7 +754,7 @@ fn rename_whiteout_refuses_invalid_flags_quota_and_native_ownership_without_writ
                 owner_quota_entries: BTreeMap::from([(11, vec![(b"7d0".as_slice(), 0)])]),
                 ..PoolFixtureSpec::default()
             },
-            libc::EDQUOT
+            libc::EDQUOT,
         ),
     ] {
         let (mut engine, devices) = writer_fixture(&cx, &spec);
@@ -801,7 +797,7 @@ fn rename_whiteout_publication_cuts_keep_both_names_owners_and_quotas_atomic() {
     let dataset = [b"data".to_vec()];
     let timestamp = Timestamp {
         seconds: 1_715_000_345,
-        nanos: 43
+        nanos: 43,
     };
     for overwrite in [false, true] {
         let destination = if overwrite {
@@ -992,7 +988,7 @@ fn rename_whiteout_publication_cuts_keep_both_names_owners_and_quotas_atomic() {
                 for (index, offset) in [
                     OBJSET_USERUSED_OFFSET,
                     OBJSET_GROUPUSED_OFFSET,
-                    OBJSET_PROJECTUSED_OFFSET
+                    OBJSET_PROJECTUSED_OFFSET,
                 ]
                 .into_iter()
                 .enumerate()
@@ -1004,7 +1000,7 @@ fn rename_whiteout_publication_cuts_keep_both_names_owners_and_quotas_atomic() {
                     let counter_pointer = &accounting.pointers()[0];
                     let actual: BTreeMap<_, _> = ffs_ondisk::zfs_dmu::microzap(
                         &read_block(counter_pointer),
-                        counter_pointer.payload_order()
+                        counter_pointer.payload_order(),
                     )
                     .unwrap()
                     .into_iter()
@@ -1050,7 +1046,10 @@ fn rename_whiteout_publication_cuts_keep_both_names_owners_and_quotas_atomic() {
                     }
                     assert_eq!(head.stat(&cx, 2).unwrap().0.size, initial_size);
                 }
-                assert_eq!(head.read(&cx, 4, 0, 8192).unwrap(), built.snap_hello_expected);
+                assert_eq!(
+                    head.read(&cx, 4, 0, 8192).unwrap(),
+                    built.snap_hello_expected
+                );
                 let mut snapshot = head.open_snapshot(&cx, b"before").unwrap();
                 assert_eq!(snapshot.resolve(&cx, b"/hello.txt").unwrap(), 4);
                 assert_eq!(snapshot.resolve(&cx, b"/keep.bin").unwrap(), 5);
@@ -2056,7 +2055,7 @@ fn native_mknod_fsops_preserves_device_ids_and_special_file_namespace_lifecycle(
             assert_eq!(metadata.generation, original.generation);
             assert_ne!(metadata.flags & 0x4, 0);
             let node = native_zpl_file_dnode(&cx, &engine, &fresh[0], &dataset, object);
-            assert!(native_plain_leaf_pointers(&fresh[0], &node).is_empty());
+            assert_eq!(native_plain_leaf_pointers(&fresh[0], &node).len(), 0);
             if zpl_version == 4 {
                 let raw = node.bonus();
                 assert_eq!(u16::from_le_bytes(raw[188..190].try_into().unwrap()), 1);
@@ -3534,7 +3533,10 @@ fn removed_directory_references_cannot_operate_on_a_reused_native_object() {
     assert_eq!(fs.readdir(&cx, &mut scope, old.ino, 0).unwrap().len(), 2);
     assert_eq!(lookup(&fs, &cx, old.ino, "..").ino, ROOT);
     pinned.store(false, Ordering::SeqCst);
-    assert!(fs.finalize_unlinked_inode(&cx, &mut scope, old.ino).unwrap());
+    assert!(
+        fs.finalize_unlinked_inode(&cx, &mut scope, old.ino)
+            .unwrap()
+    );
     let new = fs
         .mkdir(&cx, &mut scope, ROOT, OsStr::new("new"), 0o750, 0, 0)
         .unwrap();
@@ -3681,9 +3683,7 @@ fn assert_snapshot_transport_pin_blocks_destruction(
         .collect();
     for defer in [false, true] {
         assert_eq!(
-            fs.destroy_snapshot(cx, name, defer)
-                .unwrap_err()
-                .to_errno(),
+            fs.destroy_snapshot(cx, name, defer).unwrap_err().to_errno(),
             libc::EBUSY,
             "kernel references must block normal and deferred reclamation"
         );
@@ -3698,6 +3698,239 @@ fn assert_snapshot_transport_pin_blocks_destruction(
             assert_eq!(blake3::hash(&device.durable_snapshot()), *expected);
         }
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn snapshot_lookup_reply_pins_bridge_kernel_reference_publication() {
+    let cx = Cx::for_testing();
+    for (zpl_version, mirror_width, ashift) in [(4, 1, 9), (5, 2, 12)] {
+        let (engine, devices) = writer_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                zpl_version,
+                mirror_width,
+                ashift,
+                image_bytes: 32 * 1024 * 1024,
+                deadlist_mode: DeadlistMode::NativeDeadlist,
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+        let mut scope = RequestScope::empty();
+        let transport = snapshot_transport_pins(&fs);
+        let head = lookup(&fs, &cx, ROOT, "hello.txt");
+        let old_bytes = vec![0x39; 65_536];
+        let new_bytes = vec![0xA2; 65_536];
+        fs.write(&cx, &mut scope, head.ino, 0, &old_bytes).unwrap();
+        fs.create_snapshot(&cx, b"pending").unwrap();
+        let control = lookup(&fs, &cx, ROOT, ".zfs");
+        let snapshots = lookup(&fs, &cx, control.ino, "snapshot");
+        let snapshot = lookup(&fs, &cx, snapshots.ino, "pending");
+        let historical_dir = lookup(&fs, &cx, snapshot.ino, "sub");
+        let historical = lookup(&fs, &cx, snapshot.ino, "hello.txt");
+        fs.write(&cx, &mut scope, head.ino, 0, &new_bytes).unwrap();
+
+        // Exercise the precise pause after backend attributes were returned,
+        // before the transport publishes its LOOKUP/READDIRPLUS reference.
+        for attr in [&snapshot, &historical_dir, &historical] {
+            let first = fs.pin_lookup_inode(&cx, attr).unwrap();
+            let second = fs.pin_lookup_inode(&cx, &historical).unwrap();
+            assert!(transport.lock().unwrap().is_empty());
+            assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"pending");
+            assert_eq!(read(&fs, &cx, historical.ino), old_bytes);
+            drop(first);
+            assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"pending");
+
+            // Kernel reference publication happens before the reply guard is
+            // dropped. Neither side of this handoff permits reclamation.
+            transport.lock().unwrap().insert(historical.ino, 1);
+            drop(second);
+            assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"pending");
+            transport.lock().unwrap().remove(&historical.ino);
+        }
+
+        // Head/control observations do not pin any individual snapshot.
+        let root = fs.getattr(&cx, &mut scope, ROOT).unwrap();
+        let _root_pin = fs.pin_lookup_inode(&cx, &root).unwrap();
+        let _head_pin = fs.pin_lookup_inode(&cx, &head).unwrap();
+        let _control_pin = fs.pin_lookup_inode(&cx, &control).unwrap();
+        let _catalog_pin = fs.pin_lookup_inode(&cx, &snapshots).unwrap();
+        let free_before = fs.statfs(&cx, &mut scope, ROOT).unwrap().blocks_free;
+        fs.destroy_snapshot(&cx, b"pending", false).unwrap();
+        assert!(fs.statfs(&cx, &mut scope, ROOT).unwrap().blocks_free > free_before);
+        assert_eq!(read(&fs, &cx, head.ino), new_bytes);
+        let token = fs.last_durable_token().unwrap().unwrap();
+        assert_pool_scrub_and_allocation_clean(
+            &cx,
+            &devices,
+            POOL_GUID,
+            Some(token.published_slot()),
+        );
+
+        drop(fs);
+        let fresh: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let engine = open_engine_on_devices(
+            &cx,
+            &fresh,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        let mut objects = engine.open_read_objects(&cx).unwrap();
+        let dataset = [b"data".to_vec()];
+        assert!(
+            objects
+                .snapshots(&cx, &dataset)
+                .unwrap()
+                .iter()
+                .all(|snapshot| snapshot.name != b"pending")
+        );
+        let mut view = objects.zpl(&cx, &dataset).unwrap();
+        let object = view.resolve(&cx, b"/hello.txt").unwrap();
+        assert_eq!(view.read(&cx, object, 0, 65_536).unwrap(), new_bytes);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn snapshot_lookup_reply_rejects_destroyed_or_mismatched_identity_without_pins() {
+    let cx = Cx::for_testing();
+    let (engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            mirror_width: 2,
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+    let control = lookup(&fs, &cx, ROOT, ".zfs");
+    let snapshots = lookup(&fs, &cx, control.ino, "snapshot");
+    let snapshot = lookup(&fs, &cx, snapshots.ino, "before");
+    let historical_dir = lookup(&fs, &cx, snapshot.ino, "sub");
+    let historical = lookup(&fs, &cx, snapshot.ino, "hello.txt");
+    let before_io = io_counts(&devices);
+    let before_media: Vec<_> = devices
+        .iter()
+        .map(|device| blake3::hash(&device.durable_snapshot()))
+        .collect();
+    let mut wrong_generation = historical.clone();
+    wrong_generation.generation = wrong_generation.generation.wrapping_add(1);
+    let mut wrong_kind = historical.clone();
+    wrong_kind.kind = FileType::Directory;
+    for attr in [&wrong_generation, &wrong_kind] {
+        assert_eq!(
+            fs.pin_lookup_inode(&cx, attr).unwrap_err().to_errno(),
+            libc::ESTALE
+        );
+    }
+    let cancelled = Cx::for_testing();
+    cancelled.cancel_with(
+        asupersync::types::CancelKind::User,
+        Some("cancel snapshot reply admission"),
+    );
+    assert!(matches!(
+        fs.pin_lookup_inode(&cancelled, &snapshot),
+        Err(FfsError::Cancelled)
+    ));
+    assert_eq!(io_counts(&devices), before_io);
+    for (device, expected) in devices.iter().zip(&before_media) {
+        assert_eq!(blake3::hash(&device.durable_snapshot()), *expected);
+    }
+
+    // Destruction wins the gap between returning attributes and admission:
+    // the late reply must fail, rather than grant a reference to freed storage.
+    fs.destroy_snapshot(&cx, b"before", false).unwrap();
+    let destroyed_io = io_counts(&devices);
+    let destroyed_token = fs.last_durable_token().unwrap().unwrap();
+    for attr in [&snapshot, &historical_dir, &historical] {
+        assert_eq!(
+            fs.pin_lookup_inode(&cx, attr).unwrap_err().to_errno(),
+            libc::ESTALE
+        );
+    }
+    assert_eq!(io_counts(&devices), destroyed_io);
+    assert_eq!(
+        fs.last_durable_token().unwrap().unwrap().committed_txg(),
+        destroyed_token.committed_txg()
+    );
+
+    fs.create_snapshot(&cx, b"before").unwrap();
+    let replacement = lookup(&fs, &cx, snapshots.ino, "before");
+    assert_ne!(replacement.ino, snapshot.ino);
+    for attr in [&snapshot, &historical_dir, &historical] {
+        assert_eq!(
+            fs.pin_lookup_inode(&cx, attr).unwrap_err().to_errno(),
+            libc::ESTALE
+        );
+    }
+    let replacement_pin = fs.pin_lookup_inode(&cx, &replacement).unwrap();
+    assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"before");
+    drop(replacement_pin);
+    // Failed, stale and cancelled admissions must leave no phantom pin on the
+    // name's replacement or the old snapshot identity.
+    fs.destroy_snapshot(&cx, b"before", false).unwrap();
+    let token = fs.last_durable_token().unwrap().unwrap();
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(token.published_slot()));
+}
+
+#[test]
+fn snapshot_lookup_reply_pins_follow_rename_and_release_after_cancellation() {
+    let cx = Cx::for_testing();
+    let (engine, devices) = writer_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let fs = ZfsFs::with_writer(&cx, engine, vec![b"data".to_vec()]).unwrap();
+    let control = lookup(&fs, &cx, ROOT, ".zfs");
+    let snapshots = lookup(&fs, &cx, control.ino, "snapshot");
+    let snapshot = lookup(&fs, &cx, snapshots.ino, "before");
+    let historical = lookup(&fs, &cx, snapshot.ino, "hello.txt");
+    let original = read(&fs, &cx, historical.ino);
+    let root_pin = fs.pin_lookup_inode(&cx, &snapshot).unwrap();
+    let reply_cx = Cx::for_testing();
+    let file_pin = fs.pin_lookup_inode(&reply_cx, &historical).unwrap();
+
+    fs.rename_snapshot(&cx, b"before", b"renamed").unwrap();
+    assert_eq!(lookup(&fs, &cx, snapshots.ino, "renamed").ino, snapshot.ino);
+    assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"renamed");
+    fs.create_snapshot(&cx, b"before").unwrap();
+    let replacement = lookup(&fs, &cx, snapshots.ino, "before");
+    assert_ne!(replacement.ino, snapshot.ino);
+    fs.destroy_snapshot(&cx, b"before", false).unwrap();
+    assert_eq!(read(&fs, &cx, historical.ino), original);
+
+    drop(root_pin);
+    assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"renamed");
+    reply_cx.cancel_with(
+        asupersync::types::CancelKind::User,
+        Some("cancel after snapshot reply admission"),
+    );
+    assert!(matches!(
+        fs.pin_lookup_inode(&reply_cx, &historical),
+        Err(FfsError::Cancelled)
+    ));
+    assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"renamed");
+    // A dropped reply (including a full READDIRPLUS buffer) releases its
+    // temporary pin without I/O or a cancellable backend call.
+    let before_drop = io_counts(&devices);
+    drop(file_pin);
+    assert_eq!(io_counts(&devices), before_drop);
+    fs.destroy_snapshot(&cx, b"renamed", false).unwrap();
+    assert_eq!(
+        fs.pin_lookup_inode(&cx, &historical)
+            .unwrap_err()
+            .to_errno(),
+        libc::ESTALE
+    );
+    let token = fs.last_durable_token().unwrap().unwrap();
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(token.published_slot()));
 }
 
 #[test]
@@ -3755,8 +3988,7 @@ fn snapshot_destroy_transport_pins_follow_guid_across_rename_and_name_reuse() {
                 .any(|entry| entry.name == b"payload")
         );
 
-        fs.rename_snapshot(&cx, b"retained", b"renamed")
-            .unwrap();
+        fs.rename_snapshot(&cx, b"retained", b"renamed").unwrap();
         assert_eq!(lookup(&fs, &cx, snapshots.ino, "renamed").ino, snapshot.ino);
         assert_snapshot_transport_pin_blocks_destruction(&fs, &cx, &devices, b"renamed");
         fs.create_snapshot(&cx, b"retained").unwrap();
@@ -3931,9 +4163,7 @@ fn snapshot_destroy_transport_root_pin_precedes_view_materialization() {
     }
     fs.destroy_snapshot(&cx, b"before", false).unwrap();
     assert_eq!(
-        fs.readdir(&cx, &mut scope, snapshots.ino, 0)
-            .unwrap()
-            .len(),
+        fs.readdir(&cx, &mut scope, snapshots.ino, 0).unwrap().len(),
         2
     );
     assert!(matches!(
@@ -6986,7 +7216,7 @@ fn legacy_xattr_lifecycle_preserves_native_objects_data_and_empty_values() {
         let dir = native_zpl_file_dnode(&cx, &reopened, &fresh[0], &dataset, directory);
         assert_eq!(Metadata::legacy(dir.bonus(), dir.order()).unwrap().size, 2);
         let mut head = file_range_head(&cx, &reopened);
-        assert!(head.listxattr(&cx, 4).unwrap().is_empty());
+        assert_eq!(head.listxattr(&cx, 4).unwrap().len(), 0);
         let mut snapshot = head.open_snapshot(&cx, b"before").unwrap();
         assert_eq!(snapshot.getxattr(&cx, 4, "user.legacy").unwrap(), None);
         assert_eq!(
@@ -7736,12 +7966,8 @@ fn sa_xattr_fallback_boundaries_migrate_both_ways_and_reopen() {
         let original = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 4);
         let original_metadata = file_range_head(&cx, &engine).stat(&cx, 4).unwrap().0;
         let mut retained_private: Option<(u64, u64, Vec<u8>)> = None;
-        for (length, in_directory) in [
-            (32_768, false),
-            (32_769, true),
-            (65_536, true),
-            (0, false),
-        ] {
+        for (length, in_directory) in [(32_768, false), (32_769, true), (65_536, true), (0, false)]
+        {
             let value = vec![0x73; length];
             engine
                 .set_xattr(
@@ -7801,7 +8027,10 @@ fn sa_xattr_fallback_boundaries_migrate_both_ways_and_reopen() {
                     native_zpl_file_slot(&cx, &engine, &devices[0], &dataset, *object).is_none(),
                 );
             } else {
-                assert!(directory.is_none(), "32 KiB must still use native SA storage");
+                assert!(
+                    directory.is_none(),
+                    "32 KiB must still use native SA storage"
+                );
             }
             if length == 65_536 {
                 engine
@@ -7819,7 +8048,10 @@ fn sa_xattr_fallback_boundaries_migrate_both_ways_and_reopen() {
         let reopened =
             open_engine_on_devices(&cx, &fresh, default_write_opts(POOL_GUID, slot)).unwrap();
         let mut head = file_range_head(&cx, &reopened);
-        assert_eq!(head.getxattr(&cx, 4, "user.value").unwrap(), Some(Vec::new()));
+        assert_eq!(
+            head.getxattr(&cx, 4, "user.value").unwrap(),
+            Some(Vec::new())
+        );
         assert_eq!(
             head.open_snapshot(&cx, b"before")
                 .unwrap()
@@ -7892,9 +8124,7 @@ fn sa_xattr_fallback_boundaries_migrate_both_ways_and_reopen() {
             .unlink_entry(&cx, &dataset, 2, b"hello.txt", false, timestamp)
             .into_result()
             .unwrap();
-        assert!(
-            native_zpl_file_slot(&cx, &reopened, &cold[0], &dataset, directory).is_none(),
-        );
+        assert!(native_zpl_file_slot(&cx, &reopened, &cold[0], &dataset, directory).is_none(),);
         assert_eq!(
             file_range_head(&cx, &reopened)
                 .open_snapshot(&cx, b"large-xattr")
@@ -7959,7 +8189,10 @@ fn sa_xattr_fallback_honors_the_packed_list_boundary_without_evicting_other_valu
             .into_result()
             .unwrap();
         let mut head = file_range_head(&cx, &engine);
-        assert_eq!(head.getxattr(&cx, 4, "user.a").unwrap(), Some(first.clone()));
+        assert_eq!(
+            head.getxattr(&cx, 4, "user.a").unwrap(),
+            Some(first.clone())
+        );
         assert_eq!(head.getxattr(&cx, 4, "user.b").unwrap(), Some(second));
         let directory = private_xattr_directory(&cx, &engine, 4);
         let entries =
@@ -7973,13 +8206,11 @@ fn sa_xattr_fallback_honors_the_packed_list_boundary_without_evicting_other_valu
         .remove_xattr(&cx, &dataset, 4, "user.b", timestamp)
         .into_result()
         .unwrap();
-    assert_eq!(file_range_head(&cx, &engine).listxattr(&cx, 4).unwrap(), ["user.a"]);
-    assert_pool_scrub_and_allocation_clean(
-        &cx,
-        &devices,
-        POOL_GUID,
-        Some(engine.committed_slot()),
+    assert_eq!(
+        file_range_head(&cx, &engine).listxattr(&cx, 4).unwrap(),
+        ["user.a"]
     );
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(engine.committed_slot()));
 }
 
 #[test]
@@ -8071,7 +8302,10 @@ fn sa_xattr_fallback_preserves_retained_private_owners_and_retires_all_aliases()
         (entries[0].name.as_slice(), entries[0].object),
         (b"user.retained".as_slice(), 15),
     );
-    assert_eq!(head.getxattr(&cx, 4, "user.retained").unwrap(), Some(replacement));
+    assert_eq!(
+        head.getxattr(&cx, 4, "user.retained").unwrap(),
+        Some(replacement)
+    );
     assert_eq!(
         head.getxattr(&cx, 4, "user.keep").unwrap(),
         Some(b"untouched".to_vec()),
@@ -8104,12 +8338,7 @@ fn sa_xattr_fallback_preserves_retained_private_owners_and_retires_all_aliases()
     assert_eq!(head.getxattr(&cx, 4, "user.retained").unwrap(), None);
     assert_eq!(head.listxattr(&cx, 4).unwrap(), ["user.keep"]);
     assert!(head.list(&cx, 13).unwrap().is_empty());
-    assert_pool_scrub_and_allocation_clean(
-        &cx,
-        &fresh,
-        POOL_GUID,
-        Some(reopened.committed_slot()),
-    );
+    assert_pool_scrub_and_allocation_clean(&cx, &fresh, POOL_GUID, Some(reopened.committed_slot()));
 }
 
 #[test]
@@ -8133,10 +8362,7 @@ fn sa_xattr_fallback_refuses_private_flag_inheritance_and_quota_failures_before_
                 zpl_flags: BTreeMap::from([(object, flags)]),
                 auxiliary_ownership: (object == 14)
                     .then_some((4, AuxiliaryOwnership::XattrDirectory)),
-                hello_sa_xattrs: BTreeMap::from([(
-                    "user.retained".to_owned(),
-                    b"old SA".to_vec(),
-                )]),
+                hello_sa_xattrs: BTreeMap::from([("user.retained".to_owned(), b"old SA".to_vec())]),
                 ..PoolFixtureSpec::default()
             },
         );
@@ -8163,10 +8389,7 @@ fn sa_xattr_fallback_refuses_private_flag_inheritance_and_quota_failures_before_
         &PoolFixtureSpec {
             user_accounting: true,
             owner_quota_objects: vec![(b"userobjquota@", 11)],
-            hello_sa_xattrs: BTreeMap::from([(
-                "user.retained".to_owned(),
-                b"old SA".to_vec(),
-            )]),
+            hello_sa_xattrs: BTreeMap::from([("user.retained".to_owned(), b"old SA".to_vec())]),
             ..PoolFixtureSpec::default()
         },
     );
@@ -8204,10 +8427,7 @@ fn sa_xattr_fallback_nounlink_preserves_overwrite_but_refuses_migration_and_remo
         &PoolFixtureSpec {
             auxiliary_ownership: Some((4, AuxiliaryOwnership::XattrDirectory)),
             zpl_flags: BTreeMap::from([(14, 1 | 0x0000_0020_0000_0000)]),
-            hello_sa_xattrs: BTreeMap::from([(
-                "user.retained".to_owned(),
-                b"SA shadow".to_vec(),
-            )]),
+            hello_sa_xattrs: BTreeMap::from([("user.retained".to_owned(), b"SA shadow".to_vec())]),
             deadlist_mode: DeadlistMode::NativeDeadlist,
             ..PoolFixtureSpec::default()
         },
@@ -8253,12 +8473,7 @@ fn sa_xattr_fallback_nounlink_preserves_overwrite_but_refuses_migration_and_remo
     let after = native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, 14);
     assert_eq!(after.pointers(), retained.pointers());
     assert_eq!(after.bonus(), retained.bonus());
-    assert_pool_scrub_and_allocation_clean(
-        &cx,
-        &devices,
-        POOL_GUID,
-        Some(engine.committed_slot()),
-    );
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(engine.committed_slot()));
 }
 
 #[test]
@@ -8317,7 +8532,10 @@ fn sa_xattr_fallback_inherits_native_project_owners_and_enforces_their_quota() {
     }
     let after = native_accounting_snapshot(&cx, &engine, &devices[0]).1;
     assert_eq!(after[2][b"obj-2a".as_slice()], 3);
-    assert_eq!(after[2][b"obj-0".as_slice()], before[2][b"obj-0".as_slice()]);
+    assert_eq!(
+        after[2][b"obj-0".as_slice()],
+        before[2][b"obj-0".as_slice()]
+    );
     assert_native_write_refused(&mut engine, &devices, libc::EDQUOT, |writer| {
         writer.set_xattr(
             &cx,
@@ -8382,8 +8600,14 @@ fn sa_xattr_fallback_inherits_native_project_owners_and_enforces_their_quota() {
     )
     .unwrap();
     let mut head = file_range_head(&cx, &reopened);
-    assert_eq!(head.getxattr(&cx, 4, "user.next").unwrap(), Some(value.clone()));
-    assert_eq!(head.getxattr(&cx, 4, "user.first").unwrap(), Some(b"small".to_vec()));
+    assert_eq!(
+        head.getxattr(&cx, 4, "user.next").unwrap(),
+        Some(value.clone())
+    );
+    assert_eq!(
+        head.getxattr(&cx, 4, "user.first").unwrap(),
+        Some(b"small".to_vec())
+    );
     assert_eq!(
         native_accounting_snapshot(&cx, &reopened, &fresh[0]).1[2][b"obj-2a".as_slice()],
         3,
@@ -8403,12 +8627,7 @@ fn sa_xattr_fallback_inherits_native_project_owners_and_enforces_their_quota() {
             .unwrap(),
         Some(value),
     );
-    assert_pool_scrub_and_allocation_clean(
-        &cx,
-        &fresh,
-        POOL_GUID,
-        Some(reopened.committed_slot()),
-    );
+    assert_pool_scrub_and_allocation_clean(&cx, &fresh, POOL_GUID, Some(reopened.committed_slot()));
 }
 
 #[test]

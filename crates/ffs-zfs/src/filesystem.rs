@@ -1328,8 +1328,7 @@ impl FsOps for ZfsFs {
                     return Ok(());
                 }
                 let metadata = state.head.metadata(cx, target)?.0;
-                ((metadata.kind == Kind::Directory
-                    || (metadata.kind == Kind::Regular && metadata.links <= 1))
+                ((metadata.kind == Kind::Directory || metadata.links <= 1)
                     && state.has_lifetime_references(target))
                 .then(|| {
                     (
@@ -1584,6 +1583,10 @@ impl FsOps for ZfsFs {
             return state.sync(cx);
         }
         checkpoint(cx)
+    }
+
+    fn pin_lookup_inode(&self, cx: &Cx, attr: &InodeAttr) -> Result<ffs_core::vfs::LookupPin> {
+        self.pin_snapshot_lookup(cx, attr)
     }
 
     fn install_open_handle_oracle(&self, oracle: ffs_core::vfs::OpenHandleOracle) {

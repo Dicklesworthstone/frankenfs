@@ -97,6 +97,7 @@ impl NtfsTransactionEngine {
             if cat_ro.is_directory {
                 return Err(FfsError::IsDirectory);
             }
+            self.admit_named_stream_mutation(&cat_ro, stream_utf16)?;
             if stream_utf16.is_empty() && (cat_ro.std_flags() & FILE_ATTR_ENCRYPTED) != 0 {
                 return Err(unsupported(
                     "cannot toggle SPARSE on an encrypted NTFS file",
