@@ -1,5 +1,14 @@
 # FEATURE_PARITY
 
+> **Cache write admission (2026-12-01):** Direct and staged cache writes
+> now validate both exact block length and backing-device bounds before changing
+> residents, dirty queues or transaction ownership. Invalid writes cannot replace
+> acknowledged bytes or poison later flushes. File-backed regressions cover both
+> cache policies, empty/short/oversized payloads, the end-of-device boundary and
+> maximal block numbers, then verify retained transactions and complete disk
+> contents after sync. These are bounded cache tests; native crash and mounted
+> qualification remain separate.
+
 > **ZFS referenced symlink and special-file retention (2026-11-30):**
 > Final unlink and rename replacement now retain referenced symlinks, FIFOs,
 > sockets and device nodes until their last transport reference is released.

@@ -122934,7 +122934,9 @@ pub(crate) mod scrub;\n";
                 offset: 0,
             };
             match fault {
-                "payload" => alloc.fs_tree.update(&marker, &[1]).unwrap(),
+                "payload" => {
+                    alloc.fs_tree.update(&marker, &[1]).unwrap();
+                }
                 "key_type" | "root" | "reserved" => {
                     alloc.fs_tree.delete(&marker).unwrap();
                     let changed = match fault {
