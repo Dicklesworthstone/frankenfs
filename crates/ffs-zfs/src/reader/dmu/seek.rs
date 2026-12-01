@@ -67,7 +67,7 @@ impl Objects {
         start: u64,
         want_data: bool,
     ) -> Result<u64> {
-        checkpoint(cx)?;
+        self.check_key_access(cx)?;
         if start >= file_size {
             return Err(no_data());
         }
