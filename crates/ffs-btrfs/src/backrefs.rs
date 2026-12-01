@@ -442,6 +442,67 @@ impl BtrfsExtentAllocator {
         Ok(())
     }
 
+    /// Validate a live file mapping before destructive data-extent recovery.
+    ///
+    /// Reconcile the complete inline/keyed inventory, including references
+    /// held by other files, snapshots and parent blocks, then prove that the
+    /// requested mapping has a positive reference the ordinary remover can
+    /// consume. This inspection does not change allocation or backref state.
+    ///
+    /// # Errors
+    /// A missing extent or mapping, zero/mismatched counts, ambiguous extent
+    /// descriptors, invalid data flags, malformed backrefs, or tree errors.
+    pub fn validate_data_extent_reference(
+        &self,
+        bytenr: u64,
+        num_bytes: u64,
+        root: u64,
+        objectid: u64,
+        offset: u64,
+    ) -> Result<(), BtrfsMutationError> {
+        let key = BtrfsKey {
+            objectid: bytenr,
+            item_type: BTRFS_ITEM_EXTENT_ITEM,
+            offset: num_bytes,
+        };
+        let item = self.load_extent_item(key)?;
+        if bytenr == 0 || num_bytes == 0 || item.refs == 0 {
+            return Err(BtrfsMutationError::BrokenInvariant(
+                "data extent recovery requires a nonempty allocation with live references",
+            ));
+        }
+        self.validate_final_backref(key, &item, false)?;
+        let matches = |data_ref: &BtrfsExtentDataRef| {
+            data_ref.root == root
+                && data_ref.objectid == objectid
+                && data_ref.offset == offset
+                && data_ref.count != 0
+        };
+        if item
+            .inline
+            .iter()
+            .any(|entry| matches!(entry, InlineRef::Data(data_ref) if matches(data_ref)))
+        {
+            return Ok(());
+        }
+        let ref_key = BtrfsKey {
+            objectid: bytenr,
+            item_type: BTRFS_ITEM_EXTENT_DATA_REF,
+            offset: crate::hash_extent_data_ref(root, objectid, offset),
+        };
+        if self
+            .extent_tree
+            .get(&ref_key)
+            .and_then(|value| BtrfsExtentDataRef::from_bytes(&value))
+            .is_some_and(|data_ref| matches(&data_ref))
+        {
+            return Ok(());
+        }
+        Err(BtrfsMutationError::BrokenInvariant(
+            "data extent recovery has no matching positive file reference",
+        ))
+    }
+
     /// Refcount and flags of the tree block at `bytenr`, if it has an item.
     ///
     /// # Errors
@@ -1403,6 +1464,209 @@ mod tests {
                 .remove_shared_data_backref(40 << 20, 4096, 200 << 20, 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn data_extent_reference_admission_preserves_valid_shared_owners() {
+        for inline in [false, true] {
+            for shared_parent in [0, 1, 2] {
+                let mut alloc = allocator();
+                let key = BtrfsKey {
+                    objectid: 40 << 20,
+                    item_type: BTRFS_ITEM_EXTENT_ITEM,
+                    offset: 4096,
+                };
+                let target = BtrfsExtentDataRef {
+                    root: 5,
+                    objectid: 257,
+                    offset: 4096,
+                    count: 2,
+                };
+                let mut item = ExtentItem {
+                    refs: 2,
+                    generation: 5,
+                    flags: BTRFS_EXTENT_FLAG_DATA,
+                    tree_block_info: None,
+                    inline: vec![InlineRef::Owner(5)],
+                };
+                if inline {
+                    item.inline.push(InlineRef::Data(target));
+                } else {
+                    alloc
+                        .extent_tree
+                        .insert(
+                            BtrfsKey {
+                                objectid: key.objectid,
+                                item_type: BTRFS_ITEM_EXTENT_DATA_REF,
+                                offset: crate::hash_extent_data_ref(5, 257, 4096),
+                            },
+                            &target.to_bytes(),
+                        )
+                        .unwrap();
+                }
+                if shared_parent != 0 {
+                    item.refs += 3;
+                    if shared_parent == 1 {
+                        item.inline.push(InlineRef::SharedData {
+                            parent: 100 << 20,
+                            count: 3,
+                        });
+                    } else {
+                        alloc
+                            .extent_tree
+                            .insert(
+                                BtrfsKey {
+                                    objectid: key.objectid,
+                                    item_type: BTRFS_ITEM_SHARED_DATA_REF,
+                                    offset: 100 << 20,
+                                },
+                                &3_u32.to_le_bytes(),
+                            )
+                            .unwrap();
+                    }
+                }
+                alloc.extent_tree.insert(key, &item.encode()).unwrap();
+                let before = tree_state(&alloc.extent_tree);
+                alloc
+                    .validate_data_extent_reference(key.objectid, key.offset, 5, 257, 4096)
+                    .unwrap();
+                for (root, objectid, offset) in [(6, 257, 4096), (5, 258, 4096), (5, 257, 0)] {
+                    assert!(
+                        alloc
+                            .validate_data_extent_reference(
+                                key.objectid,
+                                key.offset,
+                                root,
+                                objectid,
+                                offset,
+                            )
+                            .is_err()
+                    );
+                }
+                assert!(
+                    alloc
+                        .validate_data_extent_reference(key.objectid, 8192, 5, 257, 4096)
+                        .is_err()
+                );
+                assert_eq!(tree_state(&alloc.extent_tree), before);
+                assert!(!alloc.is_pinned(key.objectid));
+                // Validation must remain correct after a prior orphan view
+                // consumes one of this mapping's counted references.
+                alloc
+                    .remove_data_extent_ref(key.objectid, key.offset, 5, 257, 4096)
+                    .unwrap();
+                alloc
+                    .validate_data_extent_reference(key.objectid, key.offset, 5, 257, 4096)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn data_extent_reference_admission_refuses_corrupt_inventory_without_edits() {
+        for inline in [false, true] {
+            for fault in [
+                "zero_target",
+                "zero_total",
+                "total_under",
+                "total_over",
+                "wrong_mapping",
+                "wrong_offset",
+                "wrong_kind",
+                "ambiguous_extent",
+                "truncated_target",
+                "zero_parent",
+            ] {
+                let mut alloc = allocator();
+                let key = BtrfsKey {
+                    objectid: 40 << 20,
+                    item_type: BTRFS_ITEM_EXTENT_ITEM,
+                    offset: 4096,
+                };
+                let mut target = BtrfsExtentDataRef {
+                    root: 5,
+                    objectid: 257,
+                    offset: 4096,
+                    count: 1,
+                };
+                let mut item = ExtentItem {
+                    refs: 3,
+                    generation: 5,
+                    flags: BTRFS_EXTENT_FLAG_DATA,
+                    tree_block_info: None,
+                    inline: vec![InlineRef::SharedData {
+                        parent: 100 << 20,
+                        count: 2,
+                    }],
+                };
+                match fault {
+                    "zero_target" => {
+                        target.count = 0;
+                        item.refs = 2;
+                    }
+                    "zero_total" => item.refs = 0,
+                    "total_under" => item.refs = 2,
+                    "total_over" => item.refs = 4,
+                    "wrong_mapping" => target.objectid += 1,
+                    "wrong_offset" => target.offset += 4096,
+                    "wrong_kind" => {
+                        item.flags |= BTRFS_EXTENT_FLAG_TREE_BLOCK;
+                        item.tree_block_info = Some(vec![0; TREE_BLOCK_INFO]);
+                    }
+                    "zero_parent" => {
+                        item.refs = 1;
+                        item.inline = vec![InlineRef::SharedData {
+                            parent: 100 << 20,
+                            count: 0,
+                        }];
+                    }
+                    _ => {}
+                }
+                if inline {
+                    item.inline.push(InlineRef::Data(target));
+                } else {
+                    let mut bytes = target.to_bytes().to_vec();
+                    if fault == "truncated_target" {
+                        bytes.pop();
+                    }
+                    alloc
+                        .extent_tree
+                        .insert(
+                            BtrfsKey {
+                                objectid: key.objectid,
+                                item_type: BTRFS_ITEM_EXTENT_DATA_REF,
+                                offset: crate::hash_extent_data_ref(
+                                    target.root,
+                                    target.objectid,
+                                    target.offset,
+                                ),
+                            },
+                            &bytes,
+                        )
+                        .unwrap();
+                }
+                let mut bytes = item.encode();
+                if inline && fault == "truncated_target" {
+                    bytes.pop();
+                }
+                alloc.extent_tree.insert(key, &bytes).unwrap();
+                if fault == "ambiguous_extent" {
+                    alloc
+                        .extent_tree
+                        .insert(BtrfsKey { offset: 8192, ..key }, &bytes)
+                        .unwrap();
+                }
+                let before = tree_state(&alloc.extent_tree);
+                assert!(
+                    alloc
+                        .validate_data_extent_reference(key.objectid, key.offset, 5, 257, 4096)
+                        .is_err(),
+                    "inline={inline} fault={fault}"
+                );
+                assert_eq!(tree_state(&alloc.extent_tree), before, "{fault}");
+                assert!(!alloc.is_pinned(key.objectid), "{fault}");
+            }
+        }
     }
 
     #[test]
