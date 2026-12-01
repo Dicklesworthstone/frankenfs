@@ -905,8 +905,18 @@ fn replay_jbd2_inner(
     // Revoked and superseded payloads are not part of the effective replay plan.
     let planned: Vec<(BlockNumber, StagedWrite, BlockNumber)> = {
         let mut planned = Vec::with_capacity(final_writes.len());
+        let block_count = dev.block_count();
         for (target, staged) in final_writes {
             let absolute = resolve_block(staged.journal_idx)?;
+            if target.0 >= block_count {
+                return Err(FfsError::Corruption {
+                    block: absolute.0,
+                    detail: format!(
+                        "JBD2 replay target {} is out of range for device with {block_count} blocks",
+                        target.0
+                    ),
+                });
+            }
             planned.push((target, staged, absolute));
         }
         planned
@@ -6059,6 +6069,63 @@ mod tests {
                 assert!(matches!(error, FfsError::Corruption { block: 102, .. }));
             }
             assert_eq!(*dev.blocks.read(), before, "preflight must not apply a prefix");
+        }
+    }
+
+    #[test]
+    fn replay_jbd2_preflights_target_bounds_before_home_writes() {
+        for verify_checksums in [false, true] {
+            for invalid_target in [256, u64::MAX] {
+                let cx = test_cx();
+                let dev = MemBlockDevice::new(512, 256);
+                let region = JournalRegion {
+                    start: BlockNumber(100),
+                    blocks: 32,
+                };
+                dev.raw_write(
+                    region.start,
+                    jbd2_superblock_block(
+                        512,
+                        1,
+                        1,
+                        0,
+                        JBD2_FEATURE_INCOMPAT_CSUM_V3 | JBD2_FEATURE_INCOMPAT_64BIT,
+                        *b"ffs-jbd2-writer!",
+                    ),
+                );
+                dev.raw_write(BlockNumber(5), vec![0x31; 512]);
+                let mut writer = Jbd2Writer::open(&cx, &dev, region, 1).unwrap();
+                let mut txn = writer.begin_transaction();
+                txn.add_write(BlockNumber(5), vec![0xAA; 512]);
+                txn.add_write(BlockNumber(invalid_target), vec![0xBB; 512]);
+                writer.commit_transaction(&cx, &dev, &txn).unwrap();
+                let before = dev.blocks.read().clone();
+                let options = ReplayOptions { verify_checksums };
+                let error = replay_jbd2_with_options(&cx, &dev, region, options)
+                    .expect_err("an invalid effective target must fail before any home write");
+                assert!(
+                    matches!(error, FfsError::Corruption { block: 103, .. }),
+                    "wrong source corruption witness: {error:?}"
+                );
+                assert_eq!(
+                    *dev.blocks.read(),
+                    before,
+                    "a later invalid target must not permit a valid write prefix"
+                );
+
+                // A later committed revoke removes the invalid address from
+                // the effective plan, so the remaining valid write can replay.
+                let mut txn = writer.begin_transaction();
+                txn.add_revoke(BlockNumber(invalid_target));
+                writer.commit_transaction(&cx, &dev, &txn).unwrap();
+                let outcome = replay_jbd2_with_options(&cx, &dev, region, options).unwrap();
+                assert_eq!(outcome.committed_sequences, vec![1, 2]);
+                assert_eq!(outcome.stats.replayed_blocks, 1);
+                assert_eq!(
+                    dev.read_block(&cx, BlockNumber(5)).unwrap().as_slice(),
+                    &[0xAA; 512]
+                );
+            }
         }
     }
 

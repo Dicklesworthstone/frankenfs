@@ -149,18 +149,26 @@ impl PageLockTable {
             .sum()
     }
 
-    fn acquire(&self, block: BlockNumber) -> PageLockPermit<'_> {
+    fn acquire(&self, cx: &Cx, block: BlockNumber) -> Result<PageLockPermit<'_>> {
+        cx_checkpoint(cx)?;
         let shard = &self.shards[self.shard_index(block)];
         let mut in_flight = shard.in_flight.lock();
         while in_flight.contains(block) {
+            cx_checkpoint(cx)?;
             shard.waiters.fetch_add(1, Ordering::AcqRel);
-            shard.ready.wait(&mut in_flight);
+            // The leader may be blocked in device I/O indefinitely. A follower
+            // owns no I/O and must observe its own cancellation independently.
+            // Preserve the predicate/notify protocol while bounding each park.
+            shard
+                .ready
+                .wait_for(&mut in_flight, Duration::from_millis(10));
             shard.waiters.fetch_sub(1, Ordering::AcqRel);
         }
+        cx_checkpoint(cx)?;
         let inserted = in_flight.insert(block);
         debug_assert!(inserted, "block should not already be in flight");
         drop(in_flight);
-        PageLockPermit { shard, block }
+        Ok(PageLockPermit { shard, block })
     }
 
     fn shard_index(&self, block: BlockNumber) -> usize {
@@ -3755,7 +3763,7 @@ impl<D: BlockDevice> BlockDevice for ArcCache<D> {
             }
         }
 
-        let page_lock = self.page_locks.acquire(block);
+        let page_lock = self.page_locks.acquire(cx, block)?;
         let miss_guard = CacheReadMissGuard {
             state: &self.state,
             block,

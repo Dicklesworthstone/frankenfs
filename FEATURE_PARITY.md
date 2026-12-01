@@ -1,5 +1,28 @@
 # FEATURE_PARITY
 
+> **Validation status for the 2026-12-01 changes:** Focused regression
+> tests are included, but runtime and workspace compiler/Clippy qualification
+> remain pending after repeated executor failures and hosted runner queuing.
+> Source review is complete. The commits record this limitation explicitly;
+> these changes do not close broader native, mounted or crash-recovery acceptance.
+
+> **Recovered ZFS sparse seeks (2026-12-01):** Files with admitted ZIL
+> data edits now report data through the recovered EOF, so sparse-copy callers
+> cannot skip log writes in old holes or consult a newly created file's unrelated
+> placeholder dnode. Untouched files and metadata-only overlays retain exact
+> native hole reporting. Constructed recovered-view regressions copy the visible
+> bytes and cover writes, truncate/regrowth, freed ranges, empty files, EOF and
+> both byte orders. This conservative interpretation can copy additional zeros;
+> it does not claim reconstructed physical allocation or native-log admission.
+
+> **Cancellation while waiting for a cache miss (2026-12-01):** A reader
+> waiting behind another reader's device I/O now observes its own cancellation
+> without waiting for that I/O to finish. Cancellation leaves the leader's page
+> permit and cache-fill witness intact. Real-file regressions pause the leader,
+> cancel its follower, then verify one successful physical read and later cache
+> reuse under both cache policies; an already-cancelled first reader performs
+> no I/O and leaves no tracking state. This changes follower waiting only.
+
 > **ZFS logical-view key revocation (2026-12-01):** Encrypted logical
 > readers now check the loaded key before returning recovered ZIL plaintext,
 > cached metadata, sparse/empty reads, root-path resolution or seek results.
@@ -14,7 +37,8 @@
 > every effective committed payload before applying any home block. A bad data
 > checksum returns a corruption error with the absolute journal-block witness;
 > it cannot silently skip one part of a committed transaction and report success.
-> Read errors and invalid payload lengths also leave home blocks unchanged.
+> Read errors, invalid payload lengths and out-of-device targets also leave home
+> blocks unchanged.
 > Regressions cover checksum v2/v3, escaped payloads, contiguous/segmented logs,
 > early/later corruption, repair-and-retry, revocation and explicit checksum
 > opt-out. Write-phase I/O or cancellation may still apply a prefix, so callers

@@ -753,3 +753,100 @@ fn slow_miss_error_and_cancellation_release_tracking_and_page_permit() {
         assert!(cache.state.lock().in_flight_reads.is_empty());
     }
 }
+
+#[test]
+fn cancelled_cache_miss_waiter_returns_before_the_leader_io_completes() {
+    for policy in [ArcWritePolicy::WriteBack, ArcWritePolicy::WriteThrough] {
+        let (cache, control) = paused_read_fixture(policy);
+        let block = BlockNumber(2);
+        let waiter_cx = Cx::for_testing();
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| cache.read_block(&Cx::for_testing(), block));
+            control
+                .captured
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let waiter = scope.spawn(|| {
+                done_tx
+                    .send(cache.read_block(&waiter_cx, block))
+                    .unwrap();
+            });
+            let shard = &cache.page_locks.shards[cache.page_locks.shard_index(block)];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while shard.waiters.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let parked = shard.waiters.load(Ordering::Acquire) == 1;
+            waiter_cx.set_cancel_requested(true);
+            // Capture completion while the unrelated leader remains paused.
+            // Release it before assertions so even a regression cannot strand
+            // either scoped thread during test failure.
+            let result = done_rx.recv_timeout(Duration::from_secs(2));
+            let remaining_owners = cache.page_locks.in_flight_len();
+            let remaining_waiters = shard.waiters.load(Ordering::Acquire);
+            let leader_witness = cache.state.lock().in_flight_reads.get(&block).copied();
+            control.resume.send(()).unwrap();
+            let leader_result = leader.join().unwrap();
+            waiter.join().unwrap();
+
+            assert!(parked, "the follower must have waited for the leader");
+            assert!(matches!(
+                result.expect("cancelled follower must finish before leader device release"),
+                Err(FfsError::Cancelled)
+            ));
+            assert_eq!(remaining_waiters, 0, "cancelled follower leaked its waiter count");
+            assert_eq!(remaining_owners, 1, "cancellation released the leader's permit");
+            assert_eq!(
+                leader_witness,
+                Some(false),
+                "cancellation erased the leader's cache-fill witness"
+            );
+            assert_eq!(leader_result.unwrap().as_slice(), &[0; BLOCK_BYTES]);
+        });
+        assert_eq!(cache.inner().read_count.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.page_locks.in_flight_len(), 0);
+        assert!(cache.state.lock().in_flight_reads.is_empty());
+        assert_eq!(
+            cache
+                .read_block(&Cx::for_testing(), block)
+                .unwrap()
+                .as_slice(),
+            &[0; BLOCK_BYTES]
+        );
+        assert_eq!(cache.inner().read_count.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn cancelled_cache_miss_first_loader_leaves_no_tracking() {
+    for policy in [ArcWritePolicy::WriteBack, ArcWritePolicy::WriteThrough] {
+        let (cache, _control) = paused_read_fixture(policy);
+        let block = BlockNumber(2);
+        let cancelled_cx = Cx::for_testing();
+        cancelled_cx.set_cancel_requested(true);
+        assert!(matches!(
+            cache.read_block(&cancelled_cx, block),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(cache.inner().read_count.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.page_locks.in_flight_len(), 0);
+        {
+            let state = cache.state.lock();
+            assert!(state.in_flight_reads.is_empty());
+            assert!(state.resident.is_empty());
+        }
+
+        cache.inner().pause_once.store(false, Ordering::Release);
+        assert_eq!(
+            cache
+                .read_block(&Cx::for_testing(), block)
+                .unwrap()
+                .as_slice(),
+            &[0; BLOCK_BYTES]
+        );
+        assert_eq!(cache.inner().read_count.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.page_locks.in_flight_len(), 0);
+        assert!(cache.state.lock().in_flight_reads.is_empty());
+    }
+}

@@ -20295,13 +20295,11 @@ impl OpenFs {
             let bytenr = sector_floor
                 .checked_add(delta)
                 .ok_or_else(|| FfsError::Format("btrfs csum sector bytenr overflow".into()))?;
-            let expected =
-                lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size).ok_or_else(
-                    || FfsError::Corruption {
-                        block: bytenr,
-                        detail: format!("btrfs data checksum missing at logical {bytenr}"),
-                    },
-                )?;
+            let expected = lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size)
+                .ok_or_else(|| FfsError::Corruption {
+                    block: bytenr,
+                    detail: format!("btrfs data checksum missing at logical {bytenr}"),
+                })?;
             if !ffs_btrfs::btrfs_data_csum_matches(csum_type, sector_bytes, expected) {
                 let devid = self
                     .btrfs_context()
@@ -20427,12 +20425,11 @@ impl OpenFs {
             let within = usize::try_from(logical - sector_start)
                 .map_err(|_| FfsError::Format("btrfs sector offset overflow".into()))?;
             let count = out.len().min(sectorsize - within);
-            let expected =
-                lookup_data_block_csum(csum_items, sector_start, sectorsize, csum_size)
-                    .ok_or_else(|| FfsError::Corruption {
-                        block: sector_start,
-                        detail: format!("btrfs data checksum missing at logical {sector_start}"),
-                    })?;
+            let expected = lookup_data_block_csum(csum_items, sector_start, sectorsize, csum_size)
+                .ok_or_else(|| FfsError::Corruption {
+                    block: sector_start,
+                    detail: format!("btrfs data checksum missing at logical {sector_start}"),
+                })?;
             let mapping = ffs_ondisk::map_logical_to_stripes(&ctx.chunks, sector_start)
                 .map_err(|error| parse_to_ffs_error(&error))?
                 .ok_or_else(|| FfsError::Corruption {
@@ -20539,32 +20536,36 @@ impl OpenFs {
             return Ok(None);
         }
         let (logical, length) = if *compression == 0 {
-            let view_end = extent_offset.checked_add(*num_bytes).ok_or_else(|| {
-                FfsError::Corruption {
-                    block: *disk_bytenr,
-                    detail: "btrfs uncompressed extent view overflow".into(),
-                }
-            })?;
+            let view_end =
+                extent_offset
+                    .checked_add(*num_bytes)
+                    .ok_or_else(|| FfsError::Corruption {
+                        block: *disk_bytenr,
+                        detail: "btrfs uncompressed extent view overflow".into(),
+                    })?;
             if view_end > *disk_num_bytes {
                 return Err(FfsError::Corruption {
                     block: *disk_bytenr,
                     detail: "btrfs uncompressed extent view exceeds its disk allocation".into(),
                 });
             }
-            let logical = disk_bytenr.checked_add(*extent_offset).ok_or_else(|| {
-                FfsError::Corruption {
-                    block: *disk_bytenr,
-                    detail: "btrfs uncompressed extent address overflow".into(),
-                }
-            })?;
+            let logical =
+                disk_bytenr
+                    .checked_add(*extent_offset)
+                    .ok_or_else(|| FfsError::Corruption {
+                        block: *disk_bytenr,
+                        detail: "btrfs uncompressed extent address overflow".into(),
+                    })?;
             (logical, *num_bytes)
         } else {
             (*disk_bytenr, *disk_num_bytes)
         };
-        logical.checked_add(length).ok_or_else(|| FfsError::Corruption {
-            block: logical,
-            detail: "btrfs data checksum range overflow".into(),
-        })?;
+        logical
+            .checked_add(length)
+            .ok_or_else(|| FfsError::Corruption {
+                block: logical,
+                detail: "btrfs data checksum range overflow".into(),
+            })?;
         Ok(Some((logical, length)))
     }
 
@@ -20601,24 +20602,23 @@ impl OpenFs {
             ))
         })?;
         let sector_floor = logical - logical % sector_len;
-        let end = logical.checked_add(length).ok_or_else(|| {
-            FfsError::Format("btrfs data checksum range overflow".into())
-        })?;
+        let end = logical
+            .checked_add(length)
+            .ok_or_else(|| FfsError::Format("btrfs data checksum range overflow".into()))?;
         let sectors = (end - sector_floor).div_ceil(sector_len);
         let mut sector = vec![0_u8; sectorsize];
         for index in 0..sectors {
-            let bytenr = sector_floor
-                .checked_add(index.checked_mul(sector_len).ok_or_else(|| {
-                    FfsError::Format("btrfs csum sector offset overflow".into())
-                })?)
-                .ok_or_else(|| FfsError::Format("btrfs csum sector bytenr overflow".into()))?;
-            let expected =
-                lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size).ok_or_else(
-                    || FfsError::Corruption {
-                        block: bytenr,
-                        detail: format!("btrfs data checksum missing at logical {bytenr}"),
-                    },
-                )?;
+            let bytenr =
+                sector_floor
+                    .checked_add(index.checked_mul(sector_len).ok_or_else(|| {
+                        FfsError::Format("btrfs csum sector offset overflow".into())
+                    })?)
+                    .ok_or_else(|| FfsError::Format("btrfs csum sector bytenr overflow".into()))?;
+            let expected = lookup_data_block_csum(csum_items, bytenr, sectorsize, csum_size)
+                .ok_or_else(|| FfsError::Corruption {
+                    block: bytenr,
+                    detail: format!("btrfs data checksum missing at logical {bytenr}"),
+                })?;
             self.btrfs_read_checksummed_into(cx, csum_items, sectorsize, bytenr, &mut sector)?;
             if !ffs_btrfs::btrfs_data_csum_matches(csum_type, &sector, expected) {
                 let devid = self
@@ -50347,12 +50347,8 @@ impl OpenFs {
         )?;
         Self::btrfs_preflight_inode_ref_insert(&alloc, src.child_objectid, new_parent_oid)?;
 
-        let mut alloc = BtrfsNamespaceTransaction::begin(
-            self,
-            &mut alloc,
-            [parent_oid, new_parent_oid],
-            None,
-        );
+        let mut alloc =
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, new_parent_oid], None);
         // Remove both entries and their INODE_REFs, then reinsert each name
         // pointing at the other entry's inode. Removing both before inserting
         // keeps a same-parent swap from colliding on the in-flight names.
@@ -52800,12 +52796,8 @@ impl OpenFs {
             if inode.nlink != 0 && alloc.fs_tree.get(&orphan_key).is_none() {
                 return Ok(false);
             }
-            let mut alloc = BtrfsNamespaceTransaction::begin(
-                self,
-                &mut alloc,
-                [ino.0, ino.0],
-                None,
-            );
+            let mut alloc =
+                BtrfsNamespaceTransaction::begin(self, &mut alloc, [ino.0, ino.0], None);
             // A previous full commit may have cleared this flag since unlink.
             // Reclamation also deletes keys that the tree log cannot encode.
             alloc.btrfs_tree_log_has_deletions = true;
@@ -73047,8 +73039,7 @@ mod tests {
         image[leaf..leaf + BTRFS_TEST_NODESIZE].fill(0);
         image[leaf + 0x30..leaf + 0x38].copy_from_slice(&(leaf as u64).to_le_bytes());
         image[leaf + 0x50..leaf + 0x58].copy_from_slice(&1_u64.to_le_bytes());
-        image[leaf + 0x58..leaf + 0x60]
-            .copy_from_slice(&BTRFS_CSUM_TREE_OBJECTID.to_le_bytes());
+        image[leaf + 0x58..leaf + 0x60].copy_from_slice(&BTRFS_CSUM_TREE_OBJECTID.to_le_bytes());
         image[leaf + 0x60..leaf + 0x64]
             .copy_from_slice(&u32::try_from(ranges.len()).unwrap().to_le_bytes());
         let mut payload_offset = BTRFS_TEST_NODESIZE;
@@ -75821,8 +75812,7 @@ mod tests {
                     _ => unreachable!(),
                 }
                 for writable in [false, true] {
-                    let context =
-                        format!("compressed={compressed}, {fault}, writable={writable}");
+                    let context = format!("compressed={compressed}, {fault}, writable={writable}");
                     let cx = Cx::for_testing();
                     let dev = TestDevice::from_vec(image.clone());
                     let mut fs = OpenFs::from_device(
@@ -75884,7 +75874,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    fs.read(&cx, InodeNumber(257), 0, payload.len() as u32).unwrap(),
+                    fs.read(&cx, InodeNumber(257), 0, payload.len() as u32)
+                        .unwrap(),
                     payload
                 );
             }
@@ -76063,7 +76054,14 @@ mod tests {
         .unwrap();
         fs.enable_writes(&cx).unwrap();
         let ino = fs
-            .create(&cx, InodeNumber(1), OsStr::new("initialized-view"), 0o644, 0, 0)
+            .create(
+                &cx,
+                InodeNumber(1),
+                OsStr::new("initialized-view"),
+                0o644,
+                0,
+                0,
+            )
             .unwrap()
             .ino;
         fs.fallocate(&cx, ino, 0, (3 * BS) as u64, 0).unwrap();
@@ -76107,11 +76105,8 @@ mod tests {
                     && extent_offset == BS as u64
                     && num_bytes == BS as u64
             ));
-            let csums = OpenFs::btrfs_csum_items_covering(
-                &alloc,
-                &[(allocation, (3 * BS) as u64)],
-            )
-            .unwrap();
+            let csums = OpenFs::btrfs_csum_items_covering(&alloc, &[(allocation, (3 * BS) as u64)])
+                .unwrap();
             for index in 0..3 {
                 assert_eq!(
                     lookup_data_block_csum(
@@ -76130,8 +76125,7 @@ mod tests {
             fs.btrfs_verify_file_data_csums(&cx, ino).unwrap();
             let expected = [vec![0; BS], vec![0x44; BS], vec![0; BS]].concat();
             assert_eq!(fs.read(&cx, ino, 0, (3 * BS) as u32).unwrap(), expected);
-            for (offset, value, unencoded_offset) in
-                [(0, 0, 0), (BS + 7, 0x44, 7), (2 * BS, 0, 0)]
+            for (offset, value, unencoded_offset) in [(0, 0, 0), (BS + 7, 0x44, 7), (2 * BS, 0, 0)]
             {
                 let mut args = [0_u8; 64];
                 args[16..24].copy_from_slice(&(offset as u64).to_le_bytes());
@@ -76230,7 +76224,10 @@ mod tests {
                 other => panic!("expected regular extent, got {other:?}"),
             }
         };
-        assert_eq!(fs.read(&cx, InodeNumber(257), 0, 3 * 4096).unwrap(), payload);
+        assert_eq!(
+            fs.read(&cx, InodeNumber(257), 0, 3 * 4096).unwrap(),
+            payload
+        );
         fs.btrfs_verify_file_data_csums(&cx, InodeNumber(257))
             .unwrap();
         fs.flush_mvcc_to_device(&cx).unwrap();
@@ -76298,7 +76295,8 @@ mod tests {
                         }
                         if fault == "missing" {
                             let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
-                            for (_, extent) in OpenFs::btrfs_extent_data_items(&alloc, 257).unwrap() {
+                            for (_, extent) in OpenFs::btrfs_extent_data_items(&alloc, 257).unwrap()
+                            {
                                 if let BtrfsExtentData::Regular {
                                     disk_bytenr,
                                     disk_num_bytes,
@@ -122011,8 +122009,7 @@ pub(crate) mod scrub;\n";
         let extent = 0x18_000_usize;
         let header = root + BTRFS_TEST_LEAF_HEADER_SIZE;
         let item_size = BTRFS_TEST_LEAF_ITEM_SIZE;
-        let root_count =
-            u32::from_le_bytes(image[root + 0x60..root + 0x64].try_into().unwrap());
+        let root_count = u32::from_le_bytes(image[root + 0x60..root + 0x64].try_into().unwrap());
         assert!(
             matches!(root_count, 1 | 2),
             "fixtures have FS_TREE and, for regular DATASUM data, CSUM_TREE"
@@ -122698,17 +122695,9 @@ pub(crate) mod scrub;\n";
             .unwrap()
             .ino;
         fs.write(&cx, gone, 0, &[0x41; 8192]).unwrap();
-        let temporary = FsOps::tmpfile(
-            &fs,
-            &cx,
-            &mut RequestScope::empty(),
-            root,
-            0o600,
-            0,
-            0,
-        )
-        .unwrap()
-        .ino;
+        let temporary = FsOps::tmpfile(&fs, &cx, &mut RequestScope::empty(), root, 0o600, 0, 0)
+            .unwrap()
+            .ino;
         fs.write(&cx, temporary, 0, &[0x52; 8192]).unwrap();
         let linked = fs
             .create(&cx, root, OsStr::new("still-linked"), 0o600, 0, 0)
@@ -122776,11 +122765,18 @@ pub(crate) mod scrub;\n";
         drop(prior);
 
         fs.enable_writes(&cx).unwrap();
-        assert_eq!(fs.current_snapshot(), snapshot, "admission must not publish MVCC");
+        assert_eq!(
+            fs.current_snapshot(),
+            snapshot,
+            "admission must not publish MVCC"
+        );
         assert_eq!(device.snapshot_bytes(), before, "recovery is still staged");
         for ino in [gone, temporary] {
             assert!(matches!(fs.getattr(&cx, ino), Err(FfsError::NotFound(_))));
-            assert!(matches!(fs.read(&cx, ino, 0, 8192), Err(FfsError::NotFound(_))));
+            assert!(matches!(
+                fs.read(&cx, ino, 0, 8192),
+                Err(FfsError::NotFound(_))
+            ));
             assert!(!fs.btrfs_pending_orphans.lock().contains(&ino.0));
         }
         assert_eq!(fs.getattr(&cx, linked).unwrap().nlink, 2);
@@ -122794,7 +122790,10 @@ pub(crate) mod scrub;\n";
                 used_before - allocations.iter().map(|(_, length)| length).sum::<u64>()
             );
             for &(bytenr, length) in &allocations {
-                assert_eq!(alloc.extent_alloc.extent_item_refs(bytenr, length).unwrap(), None);
+                assert_eq!(
+                    alloc.extent_alloc.extent_item_refs(bytenr, length).unwrap(),
+                    None
+                );
                 assert!(alloc.extent_alloc.is_pinned(bytenr));
                 for logical in (bytenr..bytenr + length).step_by(4096) {
                     assert!(
@@ -122809,28 +122808,48 @@ pub(crate) mod scrub;\n";
                 }
             }
             for ino in [gone, temporary] {
-                assert!(alloc.fs_tree.get(&OpenFs::btrfs_orphan_item_key(ino.0)).is_none());
+                assert!(
+                    alloc
+                        .fs_tree
+                        .get(&OpenFs::btrfs_orphan_item_key(ino.0))
+                        .is_none()
+                );
             }
             alloc.pending_metadata_bytes()
         };
         fs.enable_writes(&cx).unwrap();
         assert_eq!(
-            fs.require_btrfs_alloc_state().unwrap().read().pending_metadata_bytes(),
+            fs.require_btrfs_alloc_state()
+                .unwrap()
+                .read()
+                .pending_metadata_bytes(),
             metadata_before_repeat,
             "repeated enable must preserve the already installed state"
         );
-        assert!(fs.periodic_commit(&cx).unwrap(), "idle recovery must reach disk");
-        assert!(!fs.periodic_commit(&cx).unwrap(), "recovery is committed exactly once");
+        assert!(
+            fs.periodic_commit(&cx).unwrap(),
+            "idle recovery must reach disk"
+        );
+        assert!(
+            !fs.periodic_commit(&cx).unwrap(),
+            "recovery is committed exactly once"
+        );
         drop(fs);
 
         let committed = device.snapshot_bytes();
         let mut reopened = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
         reopened.enable_writes(&cx).unwrap();
         for ino in [gone, temporary] {
-            assert!(matches!(reopened.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+            assert!(matches!(
+                reopened.getattr(&cx, ino),
+                Err(FfsError::NotFound(_))
+            ));
         }
         assert_eq!(reopened.getattr(&cx, linked).unwrap().nlink, 2);
-        assert_eq!(reopened.read(&cx, linked, 0, 8192).unwrap(), vec![0x63; 8192]);
+        assert_eq!(
+            reopened.read(&cx, linked, 0, 8192).unwrap(),
+            vec![0x63; 8192]
+        );
         assert!(!reopened.periodic_commit(&cx).unwrap());
         assert_eq!(device.snapshot_bytes(), committed);
     }
@@ -122858,7 +122877,10 @@ pub(crate) mod scrub;\n";
             assert_eq!(observer.read(&cx, ino, 0, 8192).unwrap(), vec![byte; 8192]);
             assert!(!observer.finalize_unlinked_inode_public(&cx, ino).unwrap());
         }
-        assert!(matches!(observer.enable_writes(&cx), Err(FfsError::ReadOnly)));
+        assert!(matches!(
+            observer.enable_writes(&cx),
+            Err(FfsError::ReadOnly)
+        ));
         assert!(!observer.periodic_commit(&cx).unwrap());
         FsOps::flush_on_destroy(&observer, &cx).unwrap();
         assert_eq!(observer.current_snapshot(), snapshot);
@@ -122893,7 +122915,10 @@ pub(crate) mod scrub;\n";
         drop(fs);
         let reopened = OpenFs::from_device(&cx, Box::new(device), &options).unwrap();
         for ino in [gone, temporary] {
-            assert!(matches!(reopened.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+            assert!(matches!(
+                reopened.getattr(&cx, ino),
+                Err(FfsError::NotFound(_))
+            ));
         }
     }
 
@@ -122956,14 +122981,18 @@ pub(crate) mod scrub;\n";
                             .unwrap();
                     payload[168..176].copy_from_slice(&temporary.0.to_le_bytes());
                     alloc.root_tree.update(&key, &payload).unwrap();
-                    let mut inode = writer.btrfs_read_inode_from_tree(&alloc, temporary.0).unwrap();
+                    let mut inode = writer
+                        .btrfs_read_inode_from_tree(&alloc, temporary.0)
+                        .unwrap();
                     inode.mode = u32::from(ffs_types::S_IFDIR) | 0o700;
                     OpenFs::btrfs_store_inode_item(&mut alloc, temporary.0, &inode).unwrap();
                 }
                 "dangling" => alloc.fs_tree.delete(&inode_key).unwrap(),
                 "inode_body" => alloc.fs_tree.update(&inode_key, &[0; 8]).unwrap(),
                 "inode_mode" | "linked_truncate" => {
-                    let mut inode = writer.btrfs_read_inode_from_tree(&alloc, temporary.0).unwrap();
+                    let mut inode = writer
+                        .btrfs_read_inode_from_tree(&alloc, temporary.0)
+                        .unwrap();
                     if fault == "inode_mode" {
                         inode.mode = 0;
                     } else {
@@ -123037,25 +123066,40 @@ pub(crate) mod scrub;\n";
                 _ => unreachable!(),
             }
             writer.btrfs_alloc_state = Some(RwLock::new(alloc));
-            writer.btrfs_full_transaction_commit(&cx, "orphan-admission-fixture").unwrap();
+            writer
+                .btrfs_full_transaction_commit(&cx, "orphan-admission-fixture")
+                .unwrap();
             drop(writer);
 
             let before = device.snapshot_bytes();
             let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
             if fault == "root_alias" {
-                assert_eq!(fs.btrfs_canonical_inode(InodeNumber(1)).unwrap(), temporary.0);
+                assert_eq!(
+                    fs.btrfs_canonical_inode(InodeNumber(1)).unwrap(),
+                    temporary.0
+                );
                 fs.install_open_handle_oracle(Arc::new(|ino| u64::from(ino == InodeNumber(1))));
             }
             let snapshot = fs.current_snapshot();
             let epoch = fs.mutation_epoch.load(Ordering::Acquire);
-            let used = fs.load_btrfs_alloc_state(&cx).unwrap().extent_alloc.total_used();
+            let used = fs
+                .load_btrfs_alloc_state(&cx)
+                .unwrap()
+                .extent_alloc
+                .total_used();
             for _ in 0..2 {
                 let error = fs.enable_writes(&cx).expect_err(fault);
                 if fault == "linked_truncate" {
                     assert!(matches!(error, FfsError::UnsupportedFeature(_)), "{error}");
-                    assert!(error.to_string().contains("interrupted-truncate"), "{error}");
+                    assert!(
+                        error.to_string().contains("interrupted-truncate"),
+                        "{error}"
+                    );
                 } else {
-                    assert!(matches!(error, FfsError::Corruption { .. }), "{fault}: {error}");
+                    assert!(
+                        matches!(error, FfsError::Corruption { .. }),
+                        "{fault}: {error}"
+                    );
                 }
                 assert!(!fs.is_writable(), "{fault}");
                 assert!(fs.btrfs_pending_orphans.lock().is_empty(), "{fault}");
@@ -123063,12 +123107,19 @@ pub(crate) mod scrub;\n";
                 assert_eq!(fs.mutation_epoch.load(Ordering::Acquire), epoch, "{fault}");
                 assert_eq!(device.snapshot_bytes(), before, "{fault}");
                 assert_eq!(
-                    fs.load_btrfs_alloc_state(&cx).unwrap().extent_alloc.total_used(),
+                    fs.load_btrfs_alloc_state(&cx)
+                        .unwrap()
+                        .extent_alloc
+                        .total_used(),
                     used,
                     "{fault}"
                 );
                 assert_eq!(fs.getattr(&cx, gone).unwrap().nlink, 0, "{fault}");
-                assert_eq!(fs.read(&cx, gone, 0, 8192).unwrap(), vec![0x41; 8192], "{fault}");
+                assert_eq!(
+                    fs.read(&cx, gone, 0, 8192).unwrap(),
+                    vec![0x41; 8192],
+                    "{fault}"
+                );
             }
         }
     }
@@ -123078,12 +123129,20 @@ pub(crate) mod scrub;\n";
         let (fs, cx, device) = open_writable_btrfs_with_device();
         fs.set_btrfs_dirty_bytes_threshold(0);
         let gone = fs
-            .create(&cx, InodeNumber(1), OsStr::new("logged-orphan"), 0o600, 0, 0)
+            .create(
+                &cx,
+                InodeNumber(1),
+                OsStr::new("logged-orphan"),
+                0o600,
+                0,
+                0,
+            )
             .unwrap()
             .ino;
         fs.write(&cx, gone, 0, &[0x74; 8192]).unwrap();
         fs.install_open_handle_oracle(Arc::new(move |ino| u64::from(ino == gone)));
-        fs.unlink(&cx, InodeNumber(1), OsStr::new("logged-orphan")).unwrap();
+        fs.unlink(&cx, InodeNumber(1), OsStr::new("logged-orphan"))
+            .unwrap();
         fs.sync_all_to_device(&cx).unwrap();
         fs.write(&cx, gone, 0, b"later").unwrap();
         fs.fsync(&cx, gone, 0, false).unwrap();
@@ -123126,7 +123185,10 @@ pub(crate) mod scrub;\n";
             );
             drop(fs);
             let reopened = OpenFs::from_device(&cx, Box::new(device), &options).unwrap();
-            assert!(matches!(reopened.getattr(&cx, gone), Err(FfsError::NotFound(_))));
+            assert!(matches!(
+                reopened.getattr(&cx, gone),
+                Err(FfsError::NotFound(_))
+            ));
             assert!(
                 reopened
                     .walk_btrfs_fs_tree(&cx)
@@ -123153,7 +123215,8 @@ pub(crate) mod scrub;\n";
                 .ino;
             let payload = vec![0x85; 16384];
             fs.write(&cx, source, 0, &payload).unwrap();
-            fs.link(&cx, source, root, OsStr::new("shared-hardlink")).unwrap();
+            fs.link(&cx, source, root, OsStr::new("shared-hardlink"))
+                .unwrap();
             let peer = fs
                 .create(&cx, root, OsStr::new("reflink"), 0o600, 0, 0)
                 .unwrap()
@@ -123176,17 +123239,9 @@ pub(crate) mod scrub;\n";
             let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
             fs.enable_writes(&cx).unwrap();
             fs.set_btrfs_dirty_bytes_threshold(0);
-            let temporary = FsOps::tmpfile(
-                &fs,
-                &cx,
-                &mut RequestScope::empty(),
-                root,
-                0o600,
-                0,
-                0,
-            )
-            .unwrap()
-            .ino;
+            let temporary = FsOps::tmpfile(&fs, &cx, &mut RequestScope::empty(), root, 0o600, 0, 0)
+                .unwrap()
+                .ino;
             FsOps::clone_file(&fs, &cx, &mut RequestScope::empty(), temporary, source).unwrap();
             let private = fs
                 .create(&cx, root, OsStr::new("private-orphan"), 0o600, 0, 0)
@@ -123231,9 +123286,16 @@ pub(crate) mod scrub;\n";
             let mut recovered =
                 OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
             recovered.enable_writes(&cx).unwrap();
-            assert_eq!(device.snapshot_bytes(), before, "recovery stages before publication");
+            assert_eq!(
+                device.snapshot_bytes(),
+                before,
+                "recovery stages before publication"
+            );
             for ino in [source, temporary, private] {
-                assert!(matches!(recovered.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+                assert!(matches!(
+                    recovered.getattr(&cx, ino),
+                    Err(FfsError::NotFound(_))
+                ));
             }
             assert_eq!(recovered.read(&cx, peer, 0, 16384).unwrap(), payload);
             assert_extent_refs(
@@ -123246,7 +123308,10 @@ pub(crate) mod scrub;\n";
             {
                 let alloc = recovered.require_btrfs_alloc_state().unwrap().read();
                 assert_eq!(
-                    alloc.extent_alloc.extent_item_refs(private_disk, private_len).unwrap(),
+                    alloc
+                        .extent_alloc
+                        .extent_item_refs(private_disk, private_len)
+                        .unwrap(),
                     None
                 );
                 assert!(alloc.extent_alloc.is_pinned(private_disk));
@@ -123277,7 +123342,10 @@ pub(crate) mod scrub;\n";
                 OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
             reopened.enable_writes(&cx).unwrap();
             for ino in [source, temporary, private] {
-                assert!(matches!(reopened.getattr(&cx, ino), Err(FfsError::NotFound(_))));
+                assert!(matches!(
+                    reopened.getattr(&cx, ino),
+                    Err(FfsError::NotFound(_))
+                ));
             }
             assert_eq!(reopened.read(&cx, peer, 0, 16384).unwrap(), payload);
             assert_extent_refs(
@@ -123300,7 +123368,10 @@ pub(crate) mod scrub;\n";
                 Vec::new(),
             )
             .unwrap();
-            assert_eq!(control.lookup(&cx, root, OsStr::new("shared")).unwrap().ino, source);
+            assert_eq!(
+                control.lookup(&cx, root, OsStr::new("shared")).unwrap().ino,
+                source
+            );
             assert_eq!(control.getattr(&cx, source).unwrap().nlink, 2);
             for ino in [source, peer] {
                 assert_eq!(control.read(&cx, ino, 0, 16384).unwrap(), payload);
@@ -123309,7 +123380,10 @@ pub(crate) mod scrub;\n";
             drop(control);
             std::fs::write(&image, device.snapshot_bytes()).unwrap();
             if let Some((clean, output)) = run_btrfs_check(&image) {
-                assert!(clean, "cold orphan recovery snapshot={recover_snapshot}: {output}");
+                assert!(
+                    clean,
+                    "cold orphan recovery snapshot={recover_snapshot}: {output}"
+                );
             }
         }
     }
@@ -147420,7 +147494,10 @@ pub(crate) mod scrub;\n";
                 .validate_invariants()
                 .unwrap();
             if !failed {
-                assert!(failures > 1, "must exercise errors after partial COW progress");
+                assert!(
+                    failures > 1,
+                    "must exercise errors after partial COW progress"
+                );
                 return;
             }
         }
@@ -147517,9 +147594,7 @@ pub(crate) mod scrub;\n";
         };
         let assert_names = |view: &OpenFs, moved: bool| {
             let old = view.lookup(&cx, root, OsStr::new("source")).unwrap();
-            let target = view
-                .lookup(&cx, destination, OsStr::new("target"))
-                .unwrap();
+            let target = view.lookup(&cx, destination, OsStr::new("target")).unwrap();
             if moved {
                 assert_eq!(old.kind, FileType::CharDevice);
                 assert_eq!((old.uid, old.gid, old.rdev), (123, 456, 0));
@@ -147555,7 +147630,10 @@ pub(crate) mod scrub;\n";
         assert_names(&reopened, true);
         std::fs::write(&image, device.snapshot_bytes()).unwrap();
         let (clean, output) = run_btrfs_check(&image).expect("btrfs check oracle");
-        assert!(clean, "rename rollback/retry damaged the native image: {output}");
+        assert!(
+            clean,
+            "rename rollback/retry damaged the native image: {output}"
+        );
     }
 
     #[derive(Debug)]
@@ -147581,7 +147659,10 @@ pub(crate) mod scrub;\n";
                 // state, then fail; no timing-based interleaving is assumed.
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while fs.btrfs_pending_orphans.lock().contains(&self.reclaim) {
-                    assert!(Instant::now() < deadline, "finalizer did not reach the lock");
+                    assert!(
+                        Instant::now() < deadline,
+                        "finalizer did not reach the lock"
+                    );
                     std::thread::yield_now();
                 }
                 return Err(BtrfsMutationError::NoSpace);
@@ -147736,16 +147817,27 @@ pub(crate) mod scrub;\n";
                 | BtrfsRemoveCase::PinnedFile
         );
         let retained = finalizing
-            || matches!(case, BtrfsRemoveCase::PinnedFile | BtrfsRemoveCase::PinnedDirectory);
+            || matches!(
+                case,
+                BtrfsRemoveCase::PinnedFile | BtrfsRemoveCase::PinnedDirectory
+            );
         assert!(!finalizing || !linked);
         let mut failures = 0;
         for allowed in 0..128 {
             let model = BtrfsReflinkModel::new();
             model.fs.set_btrfs_dirty_bytes_threshold(0);
             let root = InodeNumber(1);
-            let name = OsStr::new(if directory { "empty-directory" } else { "rl0.bin" });
+            let name = OsStr::new(if directory {
+                "empty-directory"
+            } else {
+                "rl0.bin"
+            });
             let victim = if directory {
-                model.fs.mkdir(&model.cx, root, name, 0o750, 0, 0).unwrap().ino
+                model
+                    .fs
+                    .mkdir(&model.cx, root, name, 0o750, 0, 0)
+                    .unwrap()
+                    .ino
             } else {
                 model.inos[0]
             };
@@ -147754,28 +147846,36 @@ pub(crate) mod scrub;\n";
             payload[4096..8192].fill(0);
             payload[8192..].fill(0xA4);
             if has_data {
-                model.fs.write(&model.cx, victim, 0, &payload[..4096]).unwrap();
-                model.fs.write(&model.cx, victim, 8192, &payload[8192..]).unwrap();
-                model.fs.setxattr(
-                    &model.cx,
-                    victim,
-                    "user.atomic-remove",
-                    b"retained metadata",
-                    XattrSetMode::Set,
-                ).unwrap();
+                model
+                    .fs
+                    .write(&model.cx, victim, 0, &payload[..4096])
+                    .unwrap();
+                model
+                    .fs
+                    .write(&model.cx, victim, 8192, &payload[8192..])
+                    .unwrap();
+                model
+                    .fs
+                    .setxattr(
+                        &model.cx,
+                        victim,
+                        "user.atomic-remove",
+                        b"retained metadata",
+                        XattrSetMode::Set,
+                    )
+                    .unwrap();
             }
             if shared {
-                model.fs.clone_file(
-                    &model.cx,
-                    &mut RequestScope::empty(),
-                    peer,
-                    victim,
-                ).unwrap();
+                model
+                    .fs
+                    .clone_file(&model.cx, &mut RequestScope::empty(), peer, victim)
+                    .unwrap();
             }
             if linked {
-                model.fs.link(
-                    &model.cx, victim, root, OsStr::new("surviving-link"),
-                ).unwrap();
+                model
+                    .fs
+                    .link(&model.cx, victim, root, OsStr::new("surviving-link"))
+                    .unwrap();
             }
             let pinned = Arc::new(AtomicBool::new(retained));
             let observed_pin = Arc::clone(&pinned);
@@ -147795,15 +147895,22 @@ pub(crate) mod scrub;\n";
                 pinned.store(false, Ordering::Release);
                 // Model the log-admission state after an earlier full commit;
                 // the native reopen regression below exercises that boundary.
-                model.fs.require_btrfs_alloc_state().unwrap().write()
+                model
+                    .fs
+                    .require_btrfs_alloc_state()
+                    .unwrap()
+                    .write()
                     .btrfs_tree_log_has_deletions = false;
             }
             let remaining = btrfs_rename_inject_allocator(&model.fs);
             let operation = || {
                 if finalizing {
-                    model.fs.finalize_unlinked_inode_public(&model.cx, victim).map(|reclaimed| {
-                        assert!(reclaimed, "the queued orphan must be reclaimed");
-                    })
+                    model
+                        .fs
+                        .finalize_unlinked_inode_public(&model.cx, victim)
+                        .map(|reclaimed| {
+                            assert!(reclaimed, "the queued orphan must be reclaimed");
+                        })
                 } else {
                     remove_name()
                 }
@@ -147815,7 +147922,11 @@ pub(crate) mod scrub;\n";
             remaining.store(usize::MAX, Ordering::Relaxed);
             let failed = outcome.is_err();
             if let Err(error) = outcome {
-                assert_eq!(error.to_errno(), libc::ENOSPC, "{case:?}, {finalizing}, {allowed}: {error}");
+                assert_eq!(
+                    error.to_errno(),
+                    libc::ENOSPC,
+                    "{case:?}, {finalizing}, {allowed}: {error}"
+                );
                 assert_eq!(
                     btrfs_rename_observed(&model),
                     before,
@@ -147826,17 +147937,29 @@ pub(crate) mod scrub;\n";
                     assert_eq!(model.fs.lookup(&model.cx, root, name).unwrap().ino, victim);
                 }
                 if has_data {
-                    assert_eq!(model.fs.read(&model.cx, victim, 0, 16_384).unwrap(), payload);
                     assert_eq!(
-                        model.fs.getxattr(&model.cx, victim, "user.atomic-remove").unwrap(),
+                        model.fs.read(&model.cx, victim, 0, 16_384).unwrap(),
+                        payload
+                    );
+                    assert_eq!(
+                        model
+                            .fs
+                            .getxattr(&model.cx, victim, "user.atomic-remove")
+                            .unwrap(),
                         Some(b"retained metadata".to_vec())
                     );
                 }
                 failures += 1;
                 operation().expect("failed removal or reclamation must remain retryable");
             }
-            assert!(model.fs.require_btrfs_alloc_state().unwrap().read()
-                .btrfs_tree_log_has_deletions);
+            assert!(
+                model
+                    .fs
+                    .require_btrfs_alloc_state()
+                    .unwrap()
+                    .read()
+                    .btrfs_tree_log_has_deletions
+            );
             assert!(matches!(
                 model.fs.lookup(&model.cx, root, name),
                 Err(FfsError::NotFound(_))
@@ -147844,18 +147967,33 @@ pub(crate) mod scrub;\n";
             if linked {
                 assert_eq!(model.fs.getattr(&model.cx, victim).unwrap().nlink, 1);
                 assert_eq!(
-                    model.fs.lookup(&model.cx, root, OsStr::new("surviving-link")).unwrap().ino,
+                    model
+                        .fs
+                        .lookup(&model.cx, root, OsStr::new("surviving-link"))
+                        .unwrap()
+                        .ino,
                     victim
                 );
-                assert_eq!(model.fs.read(&model.cx, victim, 0, 16_384).unwrap(), payload);
+                assert_eq!(
+                    model.fs.read(&model.cx, victim, 0, 16_384).unwrap(),
+                    payload
+                );
             } else if retained && !finalizing {
                 assert_eq!(model.fs.getattr(&model.cx, victim).unwrap().nlink, 0);
                 assert!(model.fs.btrfs_pending_orphans.lock().contains(&victim.0));
                 if has_data {
-                    assert_eq!(model.fs.read(&model.cx, victim, 0, 16_384).unwrap(), payload);
+                    assert_eq!(
+                        model.fs.read(&model.cx, victim, 0, 16_384).unwrap(),
+                        payload
+                    );
                 }
                 pinned.store(false, Ordering::Release);
-                assert!(model.fs.finalize_unlinked_inode_public(&model.cx, victim).unwrap());
+                assert!(
+                    model
+                        .fs
+                        .finalize_unlinked_inode_public(&model.cx, victim)
+                        .unwrap()
+                );
             }
             if !linked {
                 assert!(matches!(
@@ -147863,15 +148001,29 @@ pub(crate) mod scrub;\n";
                     Err(FfsError::NotFound(_))
                 ));
                 assert!(!model.fs.btrfs_pending_orphans.lock().contains(&victim.0));
-                assert!(!model.fs.finalize_unlinked_inode_public(&model.cx, victim).unwrap());
+                assert!(
+                    !model
+                        .fs
+                        .finalize_unlinked_inode_public(&model.cx, victim)
+                        .unwrap()
+                );
             }
             if shared {
                 assert_eq!(model.fs.read(&model.cx, peer, 0, 16_384).unwrap(), payload);
             }
-            model.fs.require_btrfs_alloc_state().unwrap().read()
-                .fs_tree.validate_invariants().unwrap();
+            model
+                .fs
+                .require_btrfs_alloc_state()
+                .unwrap()
+                .read()
+                .fs_tree
+                .validate_invariants()
+                .unwrap();
             if !failed {
-                assert!(failures > 1, "must exercise every partial COW allocation prefix");
+                assert!(
+                    failures > 1,
+                    "must exercise every partial COW allocation prefix"
+                );
                 return;
             }
         }
@@ -147898,7 +148050,10 @@ pub(crate) mod scrub;\n";
 
     #[test]
     fn btrfs_remove_atomic_retained_files_and_directories() {
-        for case in [BtrfsRemoveCase::PinnedFile, BtrfsRemoveCase::PinnedDirectory] {
+        for case in [
+            BtrfsRemoveCase::PinnedFile,
+            BtrfsRemoveCase::PinnedDirectory,
+        ] {
             btrfs_remove_atomic_failure_sweep(case, false);
         }
     }
@@ -147919,7 +148074,10 @@ pub(crate) mod scrub;\n";
         let (fs, cx) = open_writable_btrfs();
         fs.set_btrfs_dirty_bytes_threshold(0);
         let root = InodeNumber(1);
-        let victim = fs.create(&cx, root, OsStr::new("orphan"), 0o644, 0, 0).unwrap().ino;
+        let victim = fs
+            .create(&cx, root, OsStr::new("orphan"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
         fs.write(&cx, victim, 0, b"retained orphan").unwrap();
         let pinned = Arc::new(AtomicBool::new(true));
         let observed_pin = Arc::clone(&pinned);
@@ -147943,7 +148101,12 @@ pub(crate) mod scrub;\n";
         assert!(fs.btrfs_pending_orphans.lock().contains(&victim.0));
         {
             let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
-            assert!(alloc.fs_tree.get(&OpenFs::btrfs_orphan_item_key(victim.0)).is_some());
+            assert!(
+                alloc
+                    .fs_tree
+                    .get(&OpenFs::btrfs_orphan_item_key(victim.0))
+                    .is_some()
+            );
             assert_eq!(alloc.fs_tree.get(&inode_key).unwrap(), vec![0x5A]);
             alloc.fs_tree.update(&inode_key, &old_inode).unwrap();
         }
@@ -147964,14 +148127,26 @@ pub(crate) mod scrub;\n";
             let cx = Cx::for_testing();
             fs.set_btrfs_dirty_bytes_threshold(0);
             let root = InodeNumber(1);
-            let victim = fs.create(&cx, root, OsStr::new("victim"), 0o644, 0, 0).unwrap().ino;
-            let peer = fs.create(&cx, root, OsStr::new("peer"), 0o644, 0, 0).unwrap().ino;
+            let victim = fs
+                .create(&cx, root, OsStr::new("victim"), 0o644, 0, 0)
+                .unwrap()
+                .ino;
+            let peer = fs
+                .create(&cx, root, OsStr::new("peer"), 0o644, 0, 0)
+                .unwrap()
+                .ino;
             let payload = vec![0x73; 12_288];
             fs.write(&cx, victim, 0, &payload).unwrap();
             fs.setxattr(
-                &cx, victim, "user.atomic-remove", b"native metadata", XattrSetMode::Set,
-            ).unwrap();
-            fs.clone_file(&cx, &mut RequestScope::empty(), peer, victim).unwrap();
+                &cx,
+                victim,
+                "user.atomic-remove",
+                b"native metadata",
+                XattrSetMode::Set,
+            )
+            .unwrap();
+            fs.clone_file(&cx, &mut RequestScope::empty(), peer, victim)
+                .unwrap();
             let pinned = Arc::new(AtomicBool::new(finalizing));
             let observed_pin = Arc::clone(&pinned);
             fs.install_open_handle_oracle(Arc::new(move |ino| {
@@ -147984,9 +148159,10 @@ pub(crate) mod scrub;\n";
             let remaining = btrfs_rename_inject_allocator(&fs);
             let operation = || {
                 if finalizing {
-                    fs.finalize_unlinked_inode_public(&cx, victim).map(|reclaimed| {
-                        assert!(reclaimed);
-                    })
+                    fs.finalize_unlinked_inode_public(&cx, victim)
+                        .map(|reclaimed| {
+                            assert!(reclaimed);
+                        })
                 } else {
                     fs.unlink(&cx, root, OsStr::new("victim"))
                 }
@@ -147999,42 +148175,69 @@ pub(crate) mod scrub;\n";
                     assert_eq!(found.unwrap().ino, victim);
                 }
                 if reclaimed {
-                    assert!(matches!(view.getattr(&cx, victim), Err(FfsError::NotFound(_))));
+                    assert!(matches!(
+                        view.getattr(&cx, victim),
+                        Err(FfsError::NotFound(_))
+                    ));
                 } else {
-                    assert_eq!(view.getattr(&cx, victim).unwrap().nlink, u32::from(!finalizing));
+                    assert_eq!(
+                        view.getattr(&cx, victim).unwrap().nlink,
+                        u32::from(!finalizing)
+                    );
                     assert_eq!(view.read(&cx, victim, 0, 12_288).unwrap(), payload);
                     assert_eq!(
                         view.getxattr(&cx, victim, "user.atomic-remove").unwrap(),
                         Some(b"native metadata".to_vec())
                     );
                 }
-                assert_eq!(view.lookup(&cx, root, OsStr::new("peer")).unwrap().ino, peer);
+                assert_eq!(
+                    view.lookup(&cx, root, OsStr::new("peer")).unwrap().ino,
+                    peer
+                );
                 assert_eq!(view.read(&cx, peer, 0, 12_288).unwrap(), payload);
             };
             remaining.store(1, Ordering::Relaxed);
             let error = operation().expect_err("injected COW allocation failure");
             remaining.store(usize::MAX, Ordering::Relaxed);
             assert_eq!(error.to_errno(), libc::ENOSPC);
-            assert_eq!(fs.btrfs_pending_orphans.lock().contains(&victim.0), finalizing);
+            assert_eq!(
+                fs.btrfs_pending_orphans.lock().contains(&victim.0),
+                finalizing
+            );
             assert_view(&fs, false);
-            fs.btrfs_full_transaction_commit(&cx, "remove-refusal-retained-view").unwrap();
-            assert!(!fs.require_btrfs_alloc_state().unwrap().read()
-                .btrfs_tree_log_has_deletions);
+            fs.btrfs_full_transaction_commit(&cx, "remove-refusal-retained-view")
+                .unwrap();
+            assert!(
+                !fs.require_btrfs_alloc_state()
+                    .unwrap()
+                    .read()
+                    .btrfs_tree_log_has_deletions
+            );
             let reopened =
-                OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default()).unwrap();
+                OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default())
+                    .unwrap();
             assert_view(&reopened, false);
             drop(reopened);
             operation().expect("retry after committing the refused operation's retained view");
-            assert!(fs.require_btrfs_alloc_state().unwrap().read()
-                .btrfs_tree_log_has_deletions);
+            assert!(
+                fs.require_btrfs_alloc_state()
+                    .unwrap()
+                    .read()
+                    .btrfs_tree_log_has_deletions
+            );
             assert_view(&fs, true);
-            fs.btrfs_full_transaction_commit(&cx, "remove-retry-reclaimed-view").unwrap();
+            fs.btrfs_full_transaction_commit(&cx, "remove-retry-reclaimed-view")
+                .unwrap();
             let reopened =
-                OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default()).unwrap();
+                OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default())
+                    .unwrap();
             assert_view(&reopened, true);
             std::fs::write(&image, device.snapshot_bytes()).unwrap();
             let (clean, output) = run_btrfs_check(&image).expect("btrfs check oracle");
-            assert!(clean, "removal rollback/retry damaged the native image: {output}");
+            assert!(
+                clean,
+                "removal rollback/retry damaged the native image: {output}"
+            );
         }
     }
 
@@ -148045,16 +148248,20 @@ pub(crate) mod scrub;\n";
         let shared_fs = Arc::new(fs);
         let fs = shared_fs.as_ref();
         let root = InodeNumber(1);
-        let victim = fs.create(&cx, root, OsStr::new("victim"), 0o644, 0, 0).unwrap().ino;
-        let unrelated = fs.create(&cx, root, OsStr::new("unrelated"), 0o644, 0, 0).unwrap().ino;
+        let victim = fs
+            .create(&cx, root, OsStr::new("victim"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
+        let unrelated = fs
+            .create(&cx, root, OsStr::new("unrelated"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
         fs.write(&cx, victim, 0, b"retryable orphan").unwrap();
         fs.write(&cx, unrelated, 0, b"independent orphan").unwrap();
         let pinned = Arc::new(AtomicBool::new(true));
         let observed_pin = Arc::clone(&pinned);
         fs.install_open_handle_oracle(Arc::new(move |ino| {
-            u64::from(
-                (ino == victim || ino == unrelated) && observed_pin.load(Ordering::Acquire),
-            )
+            u64::from((ino == victim || ino == unrelated) && observed_pin.load(Ordering::Acquire))
         }));
         fs.unlink(&cx, root, OsStr::new("victim")).unwrap();
         fs.unlink(&cx, root, OsStr::new("unrelated")).unwrap();
@@ -148082,7 +148289,8 @@ pub(crate) mod scrub;\n";
             ready.recv_timeout(Duration::from_secs(10)).unwrap();
             other_fs.finalize_unlinked_inode_public(&Cx::for_testing(), unrelated)
         });
-        let error = fs.finalize_unlinked_inode_public(&cx, victim)
+        let error = fs
+            .finalize_unlinked_inode_public(&cx, victim)
             .expect_err("fail while independent reclamation waits for allocation");
         assert_eq!(error.to_errno(), libc::ENOSPC);
         assert!(worker.join().unwrap().expect("independent reclamation"));
@@ -148092,7 +148300,10 @@ pub(crate) mod scrub;\n";
         drop(pending);
         assert_eq!(fs.getattr(&cx, victim).unwrap().nlink, 0);
         assert_eq!(fs.read(&cx, victim, 0, 64).unwrap(), b"retryable orphan");
-        assert!(matches!(fs.getattr(&cx, unrelated), Err(FfsError::NotFound(_))));
+        assert!(matches!(
+            fs.getattr(&cx, unrelated),
+            Err(FfsError::NotFound(_))
+        ));
         assert!(fs.finalize_unlinked_inode_public(&cx, victim).unwrap());
         assert!(!fs.btrfs_pending_orphans.lock().contains(&victim.0));
     }

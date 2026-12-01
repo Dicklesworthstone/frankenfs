@@ -1091,4 +1091,5 @@ mod mirror;
 mod raidz;
 
 mod gang;
+mod seek;
 mod xattrs;
