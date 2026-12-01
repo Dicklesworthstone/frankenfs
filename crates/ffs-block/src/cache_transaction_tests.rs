@@ -192,7 +192,9 @@ fn invalid_cached_write_staged_preserves_transaction_and_can_still_sync() {
                     .unwrap(),
                 1
             );
-            cache.sync(&cx).expect("invalid staging must not poison sync");
+            cache
+                .sync(&cx)
+                .expect("invalid staging must not poison sync");
             assert_eq!(cache.dirty_count(), 0);
             drop(cache);
 
@@ -768,9 +770,7 @@ fn cancelled_cache_miss_waiter_returns_before_the_leader_io_completes() {
                 .unwrap();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let waiter = scope.spawn(|| {
-                done_tx
-                    .send(cache.read_block(&waiter_cx, block))
-                    .unwrap();
+                done_tx.send(cache.read_block(&waiter_cx, block)).unwrap();
             });
             let shard = &cache.page_locks.shards[cache.page_locks.shard_index(block)];
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -795,8 +795,14 @@ fn cancelled_cache_miss_waiter_returns_before_the_leader_io_completes() {
                 result.expect("cancelled follower must finish before leader device release"),
                 Err(FfsError::Cancelled)
             ));
-            assert_eq!(remaining_waiters, 0, "cancelled follower leaked its waiter count");
-            assert_eq!(remaining_owners, 1, "cancellation released the leader's permit");
+            assert_eq!(
+                remaining_waiters, 0,
+                "cancelled follower leaked its waiter count"
+            );
+            assert_eq!(
+                remaining_owners, 1,
+                "cancellation released the leader's permit"
+            );
             assert_eq!(
                 leader_witness,
                 Some(false),

@@ -5903,13 +5903,9 @@ mod tests {
         );
     }
 
-
     #[test]
     fn replay_jbd2_preflights_all_committed_checksums_before_any_home_write() {
-        for checksum_feature in [
-            JBD2_FEATURE_INCOMPAT_CSUM_V2,
-            JBD2_FEATURE_INCOMPAT_CSUM_V3,
-        ] {
+        for checksum_feature in [JBD2_FEATURE_INCOMPAT_CSUM_V2, JBD2_FEATURE_INCOMPAT_CSUM_V3] {
             for corrupt_index in [0, 1] {
                 for segmented in [false, true] {
                     let cx = test_cx();
@@ -5920,14 +5916,7 @@ mod tests {
                     };
                     dev.raw_write(
                         region.start,
-                        jbd2_superblock_block(
-                            512,
-                            1,
-                            1,
-                            0,
-                            checksum_feature,
-                            *b"ffs-jbd2-writer!",
-                        ),
+                        jbd2_superblock_block(512, 1, 1, 0, checksum_feature, *b"ffs-jbd2-writer!"),
                     );
                     let mut writer = Jbd2Writer::open(&cx, &dev, region, 1).unwrap();
                     // A bad later transaction must not permit an earlier one
@@ -6068,7 +6057,11 @@ mod tests {
             } else {
                 assert!(matches!(error, FfsError::Corruption { block: 102, .. }));
             }
-            assert_eq!(*dev.blocks.read(), before, "preflight must not apply a prefix");
+            assert_eq!(
+                *dev.blocks.read(),
+                before,
+                "preflight must not apply a prefix"
+            );
         }
     }
 

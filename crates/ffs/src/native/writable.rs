@@ -50,6 +50,11 @@ pub struct ZfsWriteSelection {
     /// Only the path-based entry point opens these paths.
     pub additional_images: Vec<ImageSource>,
     pub mount_options: ffs_zfs::ZfsMountWriteOptions,
+    /// Caller-owned keys for this pool only. Clones share key loading/revocation.
+    pub keyring: ffs_zfs::ZfsKeyRing,
+    /// Unlock the selected dataset's encryption root before writer admission.
+    /// Omit when `keyring` already contains the key. Never follows `keylocation`.
+    pub key_material: Option<ffs_zfs::ZfsKeyMaterial>,
 }
 
 /// Options for explicitly authorized native mutation of offline images.
@@ -402,7 +407,11 @@ fn open_admitted_writer(
                     slot: selection.slot,
                     reconcile_torn_uberblocks: false,
                 },
-            )?;
+            )?
+            .with_keyring(selection.keyring.clone());
+            if let Some(material) = &selection.key_material {
+                engine.load_key(cx, &selection.dataset, material)?;
+            }
             Box::new(ffs_zfs::ZfsFs::with_writer_options(
                 cx,
                 engine,

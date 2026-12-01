@@ -7,13 +7,16 @@ mod pool_commands;
 mod properties_commands;
 mod send_recv_commands;
 mod write_commands;
+#[path = "../../zfs_key_files.rs"]
+mod zfs_key_files;
+
+pub use zfs_key_files::load_key_material_from_files;
 
 use anyhow::{Context, Result, bail};
 use asupersync::Cx;
 use clap::{Args, Parser, Subcommand};
 use ffs_error::FfsError;
 use ffs_ondisk::zfs::UBERBLOCK_RING_BYTES;
-use ffs_ondisk::zfs::crypto::{ZFS_WRAPPING_KEY_LEN, scrub_bytes};
 use ffs_zfs::{ZfsKeyMaterial, ZfsTransactionEngine, filesystem, reader};
 use reader::{Leaf, Pool};
 use std::io::{self, Write};
@@ -33,69 +36,6 @@ pub struct KeyArgs {
     /// Optional pool-relative dataset whose encryption root should be unlocked (defaults to `--dataset`).
     #[arg(long)]
     pub key_dataset: Option<String>,
-}
-
-pub fn load_key_material_from_files(
-    raw_file: Option<&Path>,
-    hex_file: Option<&Path>,
-    passphrase_file: Option<&Path>,
-) -> Result<Option<ZfsKeyMaterial>> {
-    match (raw_file, hex_file, passphrase_file) {
-        (None, None, None) => Ok(None),
-        (Some(path), None, None) => {
-            let mut bytes = std::fs::read(path)
-                .with_context(|| format!("reading raw ZFS key file {}", path.display()))?;
-            if bytes.len() != ZFS_WRAPPING_KEY_LEN {
-                let len = bytes.len();
-                scrub_bytes(&mut bytes);
-                bail!(
-                    "raw ZFS key file {} must be exactly {ZFS_WRAPPING_KEY_LEN} bytes (got {len})",
-                    path.display()
-                );
-            }
-            let mut key = [0_u8; ZFS_WRAPPING_KEY_LEN];
-            key.copy_from_slice(&bytes);
-            scrub_bytes(&mut bytes);
-            Ok(Some(ZfsKeyMaterial::Raw(key)))
-        }
-        (None, Some(path), None) => {
-            let mut raw = std::fs::read(path)
-                .with_context(|| format!("reading hex ZFS key file {}", path.display()))?;
-            let text = if let Ok(s) = std::str::from_utf8(&raw) {
-                s.trim().to_owned()
-            } else {
-                scrub_bytes(&mut raw);
-                bail!("hex ZFS key file {} is not valid UTF-8", path.display());
-            };
-            scrub_bytes(&mut raw);
-            if text.len() != ZFS_WRAPPING_KEY_LEN * 2 || !text.is_ascii() {
-                bail!(
-                    "hex ZFS key file {} must contain exactly 64 ASCII hex characters",
-                    path.display()
-                );
-            }
-            Ok(Some(ZfsKeyMaterial::Hex(text)))
-        }
-        (None, None, Some(path)) => {
-            let mut bytes = std::fs::read(path)
-                .with_context(|| format!("reading ZFS passphrase file {}", path.display()))?;
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
-                if bytes.last() == Some(&b'\r') {
-                    bytes.pop();
-                }
-            }
-            if bytes.len() < 8 {
-                scrub_bytes(&mut bytes);
-                bail!(
-                    "ZFS passphrase file {} must contain at least 8 bytes",
-                    path.display()
-                );
-            }
-            Ok(Some(ZfsKeyMaterial::Passphrase(bytes)))
-        }
-        _ => bail!("specify at most one key source file"),
-    }
 }
 
 fn parse_key_dataset(name: &str) -> Result<Vec<Vec<u8>>> {

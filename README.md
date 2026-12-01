@@ -195,6 +195,30 @@ slot, dataset and complete mirror members; it does not guess a writable root.
 External ext4 journals, unsupported btrfs topologies and native engine feature
 refusals remain outside this writable profile.
 
+For encrypted ZFS datasets, set `ZfsReadOptions::key_material` or
+`ZfsWriteSelection::key_material` to explicit raw, hex, or passphrase material.
+The facade unlocks the selected dataset's encryption root before opening the
+head, snapshot, replay view, or writer. Applications can instead supply an
+already loaded `keyring`; clones share key loading and revocation. Keep each
+ring scoped to one pool because its entries use pool-local DSL object IDs.
+On-disk `keylocation` properties never authorize reading a host file or URL.
+
+The main CLI accepts `--zfs-key-file` (32 raw bytes), `--zfs-key-hex-file`
+(64 ASCII hex digits), or `--zfs-passphrase-file` (8–512 bytes, with one trailing
+LF or CRLF removed). The options are mutually exclusive and require a regular
+host file; key bytes do not appear in command arguments or debug output:
+
+```bash
+ffs --offline-image --zfs-dataset vault --zfs-key-file /secure/vault.raw mount pool.img /mnt/vault
+ffs --offline-image --zfs-key-hex-file /secure/vault.hex dataset scrub pool.img vault
+```
+
+Dataset subcommands unlock their positional dataset; other ZFS consumers use
+`--zfs-dataset`. Writable mounts retain the explicit pool GUID, label, current
+slot and `--rw` requirements above. Newly formatted native pools enable the
+inactive encryption prerequisites, so explicit encrypted dataset creation can
+activate them; pool creation itself does not encrypt a dataset.
+
 Admission may apply authorized native recovery. Caller-owned devices must
 already have exclusive offline ownership and writable capability. Call
 `ReadWriteFs::sync` or the applicable filesystem `fsync` operation to reach

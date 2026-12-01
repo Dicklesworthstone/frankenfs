@@ -104,6 +104,15 @@ pub struct SixFormatCliArgs {
     /// Replay uncommitted ZFS ZIL records into a volatile read-only overlay.
     #[arg(long = "zfs-replay-zil", global = true)]
     pub zfs_replay_zil: bool,
+    /// Host file containing the selected ZFS dataset's exact 32-byte raw wrapping key.
+    #[arg(long, global = true, value_name = "PATH", conflicts_with_all = ["zfs_key_hex_file", "zfs_passphrase_file"])]
+    pub zfs_key_file: Option<PathBuf>,
+    /// Host file containing 64 ASCII hexadecimal digits for the selected ZFS dataset.
+    #[arg(long, global = true, value_name = "PATH", conflicts_with_all = ["zfs_key_file", "zfs_passphrase_file"])]
+    pub zfs_key_hex_file: Option<PathBuf>,
+    /// Host file containing the selected ZFS dataset's 8..=512-byte passphrase.
+    #[arg(long, global = true, value_name = "PATH", conflicts_with_all = ["zfs_key_file", "zfs_key_hex_file"])]
+    pub zfs_passphrase_file: Option<PathBuf>,
 }
 
 impl SixFormatCliArgs {
@@ -138,6 +147,9 @@ impl SixFormatCliArgs {
             || self.zfs_dataset.is_some()
             || self.zfs_snapshot.is_some()
             || self.zfs_replay_zil
+            || self.zfs_key_file.is_some()
+            || self.zfs_key_hex_file.is_some()
+            || self.zfs_passphrase_file.is_some()
     }
 
     #[must_use]
@@ -168,6 +180,7 @@ impl SixFormatCliArgs {
     }
 
     pub fn build_zfs_read_options(&self) -> Result<ZfsReadOptions> {
+        self.validate_format_compatibility(FsFormatKind::Zfs)?;
         if !self.missing_mirror_members.is_empty() && !self.missing_raidz_members.is_empty() {
             bail!("--missing-mirror-member and --missing-raidz-member are mutually exclusive");
         }
@@ -207,7 +220,17 @@ impl SixFormatCliArgs {
             snapshot: self.zfs_snapshot.as_ref().map(|s| s.as_bytes().to_vec()),
             replay_zil: self.zfs_replay_zil,
             missing,
+            key_material: self.load_zfs_key_material()?,
+            keyring: ffs_zfs::ZfsKeyRing::default(),
         })
+    }
+
+    fn load_zfs_key_material(&self) -> Result<Option<ffs_zfs::ZfsKeyMaterial>> {
+        crate::zfs_key_files::load_key_material_from_files(
+            self.zfs_key_file.as_deref(),
+            self.zfs_key_hex_file.as_deref(),
+            self.zfs_passphrase_file.as_deref(),
+        )
     }
 
     pub fn build_read_only_options(
@@ -341,6 +364,8 @@ impl SixFormatCliArgs {
                     mount_options: ffs_zfs::ZfsMountWriteOptions {
                         allow_mode_and_owner_setattr: true,
                     },
+                    key_material: self.load_zfs_key_material()?,
+                    keyring: ffs_zfs::ZfsKeyRing::default(),
                 })
             }
         };
@@ -1253,9 +1278,17 @@ pub fn open_zfs_pool_and_objects(
     part_entry: Option<&PartitionEntry>,
     six: &SixFormatCliArgs,
 ) -> Result<(ffs_zfs::reader::Pool, ffs_zfs::reader::dmu::Objects)> {
-    if !six.offline_image {
-        bail!("--offline-image is required for ZFS pool and dataset operations");
-    }
+    open_zfs_pool_and_objects_for_dataset(cx, path, part_entry, six, None)
+}
+
+fn open_zfs_pool_and_objects_for_dataset(
+    cx: &Cx,
+    path: &Path,
+    part_entry: Option<&PartitionEntry>,
+    six: &SixFormatCliArgs,
+    dataset: Option<&[Vec<u8>]>,
+) -> Result<(ffs_zfs::reader::Pool, ffs_zfs::reader::dmu::Objects)> {
+    let selection = six.build_zfs_read_options()?;
     let (offset, length) = part_entry.map_or((0, None), |p| (p.start_byte, Some(p.byte_len)));
     let primary = ffs_zfs::reader::Leaf::open(cx, path, offset, length)
         .with_context(|| format!("opening ZFS leaf {}", path.display()))?;
@@ -1289,6 +1322,10 @@ pub fn open_zfs_pool_and_objects(
             "explicit ZFS candidate selection requires all three of --pool-guid, --zfs-label, and --zfs-slot"
         ),
     };
+    let mut objects = objects.with_keyring(selection.keyring);
+    if let Some(material) = &selection.key_material {
+        objects.load_key(cx, dataset.unwrap_or(&selection.dataset), material)?;
+    }
     Ok((pool, objects))
 }
 
@@ -2686,9 +2723,14 @@ pub fn dataset_cmd(command: &DatasetCommand, six: &SixFormatCliArgs) -> Result<(
                     kind.as_str()
                 );
             }
-            let (_pool, mut objects) =
-                open_zfs_pool_and_objects(&cx, image, part_entry.as_ref(), six)?;
             let comps = parse_zfs_dataset_components(dataset)?;
+            let (_pool, mut objects) = open_zfs_pool_and_objects_for_dataset(
+                &cx,
+                image,
+                part_entry.as_ref(),
+                six,
+                Some(&comps),
+            )?;
             let snaps: Vec<_> = objects
                 .snapshots(&cx, &comps)?
                 .into_iter()
@@ -2743,9 +2785,14 @@ pub fn dataset_cmd(command: &DatasetCommand, six: &SixFormatCliArgs) -> Result<(
                     kind.as_str()
                 );
             }
-            let (_pool, mut objects) =
-                open_zfs_pool_and_objects(&cx, image, part_entry.as_ref(), six)?;
             let comps = parse_zfs_dataset_components(dataset)?;
+            let (_pool, mut objects) = open_zfs_pool_and_objects_for_dataset(
+                &cx,
+                image,
+                part_entry.as_ref(),
+                six,
+                Some(&comps),
+            )?;
             let zpl = match snapshot.as_deref() {
                 Some(snap) => objects.zpl_snapshot(&cx, &comps, snap.as_bytes())?,
                 None => objects.zpl(&cx, &comps)?,
@@ -3599,6 +3646,160 @@ pub fn synthesize_six_format_fixtures_cmd(output_dir: &Path, json: bool) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct KeyOptionsCli {
+        #[command(flatten)]
+        six: SixFormatCliArgs,
+    }
+
+    #[test]
+    fn zfs_key_flags_route_material_and_reject_unsafe_selections_before_key_io() {
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("key");
+        fs::write(&key_path, [0x7B; 32]).unwrap();
+        let args = KeyOptionsCli::try_parse_from([
+            "ffs",
+            "--offline-image",
+            "--zfs-dataset",
+            "vault/child",
+            "--zfs-key-file",
+            key_path.to_str().unwrap(),
+        ])
+        .unwrap()
+        .six;
+        let options = args
+            .build_read_only_options(FsFormatKind::Zfs, None, &[], 0, 0)
+            .unwrap();
+        let ReadOnlyBackend::Zfs(selection) = options.backend else {
+            panic!("ZFS backend")
+        };
+        assert_eq!(
+            selection.dataset,
+            vec![b"vault".to_vec(), b"child".to_vec()]
+        );
+        assert!(
+            matches!(selection.key_material.as_ref(), Some(ffs_zfs::ZfsKeyMaterial::Raw(bytes)) if *bytes == [0x7B; 32])
+        );
+
+        let mut writable = args.clone();
+        writable.pool_guid = Some(123);
+        writable.zfs_label = Some(0);
+        writable.zfs_slot = Some(7);
+        let options = writable
+            .build_read_write_options(FsFormatKind::Zfs, None, &[], 0, 0)
+            .unwrap();
+        let ReadWriteBackend::Zfs(selection) = options.backend else {
+            panic!("ZFS writer")
+        };
+        assert!(
+            matches!(selection.key_material.as_ref(), Some(ffs_zfs::ZfsKeyMaterial::Raw(bytes)) if *bytes == [0x7B; 32])
+        );
+
+        for (left, right) in [
+            ("--zfs-key-file", "--zfs-key-hex-file"),
+            ("--zfs-key-file", "--zfs-passphrase-file"),
+            ("--zfs-key-hex-file", "--zfs-passphrase-file"),
+        ] {
+            assert!(KeyOptionsCli::try_parse_from(["ffs", left, "a", right, "b"]).is_err());
+        }
+        let mut missing = args;
+        missing.zfs_key_file = Some(directory.path().join("absent"));
+        let error = missing
+            .build_read_only_options(FsFormatKind::Fat32, None, &[], 0, 0)
+            .unwrap_err();
+        assert!(error.to_string().contains("only valid for ZFS"));
+        missing.offline_image = false;
+        assert!(
+            missing
+                .build_zfs_read_options()
+                .unwrap_err()
+                .to_string()
+                .contains("--offline-image")
+        );
+        missing.offline_image = true;
+        let error = missing
+            .build_read_write_options(FsFormatKind::Zfs, None, &[], 0, 0)
+            .unwrap_err();
+        assert!(error.to_string().contains("requires explicit"));
+    }
+
+    #[test]
+    fn zfs_dataset_command_unlocks_its_positional_target_with_explicit_key_file() {
+        let cx = Cx::for_testing();
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("pool.img");
+        File::create(&image)
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+        let pool_guid = 0xC11C_CAFE_2026_1201;
+        let created = ffs_zfs::create_pool_files(
+            &cx,
+            &[&image],
+            &ffs_zfs::ZfsPoolCreateSpec::single_leaf("cli-crypto", pool_guid),
+        )
+        .unwrap();
+        let mut engine = ffs_zfs::ZfsTransactionEngine::open_files(
+            &cx,
+            &[&image],
+            ffs_zfs::ZfsWriteOptions {
+                offline_image: true,
+                allow_write: true,
+                pool_guid,
+                label: 0,
+                slot: created.initial_slot,
+                reconcile_torn_uberblocks: false,
+            },
+        )
+        .unwrap();
+        let time = ffs_ondisk::zfs_zpl::Timestamp {
+            seconds: 1_736_500_001,
+            nanos: 0,
+        };
+        engine
+            .create_encrypted_dataset(
+                &cx,
+                &[],
+                b"vault",
+                &[],
+                &ffs_zfs::ZfsEncryptionCreateOptions {
+                    suite: ffs_ondisk::zfs::crypto::ZioEncrypt::Aes256Gcm,
+                    key_material: Some(ffs_zfs::ZfsKeyMaterial::Raw([0x7B; 32])),
+                    keylocation: Some(b"prompt".to_vec()),
+                    pbkdf2_iters: None,
+                    extra_entropy: b"six-format-key-file-regression".to_vec(),
+                },
+                time,
+            )
+            .into_result()
+            .unwrap();
+        drop(engine);
+        let key_path = directory.path().join("key");
+        fs::write(&key_path, [0x7B; 32]).unwrap();
+        let args = SixFormatCliArgs {
+            offline_image: true,
+            zfs_key_file: Some(key_path.clone()),
+            ..SixFormatCliArgs::default()
+        };
+        let before = sha256_regular_file(&image).unwrap();
+        let dataset = vec![b"vault".to_vec()];
+        // The global selector defaults to the unencrypted pool root. A dataset
+        // command must unlock its positional target instead of that default.
+        let (_, mut objects) =
+            open_zfs_pool_and_objects_for_dataset(&cx, &image, None, &args, Some(&dataset))
+                .unwrap();
+        assert!(objects.zpl(&cx, &dataset).is_ok());
+        drop(objects);
+        assert!(open_zfs_pool_and_objects(&cx, &image, None, &args).is_err());
+        fs::write(&key_path, [0x7C; 32]).unwrap();
+        assert!(
+            open_zfs_pool_and_objects_for_dataset(&cx, &image, None, &args, Some(&dataset))
+                .is_err()
+        );
+        assert_eq!(sha256_regular_file(&image).unwrap(), before);
+    }
 
     #[test]
     fn synthetic_ntfs_and_zfs_fixtures_pass_full_consistency_and_ads_dataset_workflows() {

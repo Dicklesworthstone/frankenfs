@@ -89,6 +89,7 @@ mod loop_device;
 mod mount_console;
 mod mount_worker;
 mod repair_btrfs_parsers;
+mod zfs_key_files;
 
 use cmd_dump::dump_cmd;
 #[cfg(test)]

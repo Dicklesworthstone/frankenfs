@@ -6,6 +6,25 @@
 > Source review is complete. The commits record this limitation explicitly;
 > these changes do not close broader native, mounted or crash-recovery acceptance.
 
+> **Encrypted ZFS through the unified facade and CLI (2026-12-01):**
+> Read-only and writable selections accept explicit key material or a shared,
+> pool-scoped keyring. The key is verified before opening an encrypted head,
+> snapshot, volatile replay view or writable filesystem. The six-format CLI
+> accepts bounded regular files for raw/hex/passphrase keys, including positional
+> dataset commands; the native companion uses the same loader. Key bytes stay
+> out of argument/debug/error text, hex material is zeroized on drop, and
+> on-disk key locations are never followed. Native pool creation now enables
+> inactive encryption/bookmark dependencies so explicit encrypted dataset
+> creation can succeed. Authored native-image regressions cover GCM/CCM,
+> all three key formats, head/snapshot/inherited-root reads, clean-log replay
+> admission, shared-ring
+> revocation/reload, bad or missing keys with byte-preserving refusal, and
+> durable facade writes with snapshot preservation. CLI regressions cover
+> target routing, conflicts, bounded file input and admission before key I/O.
+> These tests remain unexecuted while local compiler resources and hosted
+> runners are unavailable; this increment does not close native-oracle or
+> mounted encryption qualification.
+
 > **Recovered ZFS sparse seeks (2026-12-01):** Files with admitted ZIL
 > data edits now report data through the recovered EOF, so sparse-copy callers
 > cannot skip log writes in old holes or consult a newly created file's unrelated
