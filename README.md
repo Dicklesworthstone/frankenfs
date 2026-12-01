@@ -219,6 +219,16 @@ slot and `--rw` requirements above. Newly formatted native pools enable the
 inactive encryption prerequisites, so explicit encrypted dataset creation can
 activate them; pool creation itself does not encrypt a dataset.
 
+Writable Btrfs implements `BTRFS_IOC_SNAP_DESTROY` and
+`BTRFS_IOC_SNAP_DESTROY_V2` for administrator deletion of child subvolumes and
+snapshots. V1 selects a name; V2 also supports a root ID with its parent in the
+mounted writable tree. Existing readers retain access until the final
+reference leaves, and native orphan markers support cleanup on writable
+reopen. Read-only snapshots can be deleted, but immutable or append-only root
+inodes are protected. Current/default roots, subvolumes containing child
+subvolumes, quota trees and imported partial-drop cursors remain outside this
+deletion profile.
+
 Native NTFS primary boot recovery is available through
 `ffs_ntfs::reader::check::repair::plan_primary_boot_repair` and
 `apply_primary_boot_repair`, or `ffs-ntfs check IMAGE --offline-image

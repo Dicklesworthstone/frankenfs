@@ -2512,14 +2512,19 @@ pub trait FsOps: Send + Sync {
 
     /// Delete a snapshot for `BTRFS_IOC_SNAP_DESTROY`.
     ///
-    /// Takes raw vol_args struct bytes containing the snapshot name.
+    /// `parent` is the caller's directory and `uid` is the caller's user ID.
+    /// Raw vol_args bytes contain the subvolume name. The backend enforces
+    /// privileged deletion and returns the removed parent/name for cache
+    /// invalidation after the request commits.
     /// Non-btrfs backends must return `FfsError::UnsupportedFeature`.
     fn btrfs_snap_destroy(
         &self,
         _cx: &Cx,
         _scope: &mut RequestScope,
+        _parent: InodeNumber,
+        _uid: u32,
         _vol_args: &[u8],
-    ) -> ffs_error::Result<()> {
+    ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
         Err(FfsError::UnsupportedFeature(
             "btrfs_snap_destroy is not supported by this backend".to_owned(),
         ))
@@ -2527,14 +2532,18 @@ pub trait FsOps: Send + Sync {
 
     /// Delete a snapshot for `BTRFS_IOC_SNAP_DESTROY_V2`.
     ///
-    /// V2 variant takes vol_args_v2 with subvolid field.
+    /// V2 selects a name relative to `parent` or an explicit subvolume ID.
+    /// The backend enforces privileged deletion using `uid` and returns the
+    /// actual removed parent/name, which may differ from `parent` for an ID.
     /// Non-btrfs backends must return `FfsError::UnsupportedFeature`.
     fn btrfs_snap_destroy_v2(
         &self,
         _cx: &Cx,
         _scope: &mut RequestScope,
+        _parent: InodeNumber,
+        _uid: u32,
         _vol_args: &[u8],
-    ) -> ffs_error::Result<()> {
+    ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
         Err(FfsError::UnsupportedFeature(
             "btrfs_snap_destroy_v2 is not supported by this backend".to_owned(),
         ))
@@ -4044,9 +4053,12 @@ impl<T: FsOps + ?Sized> FsOps for Arc<T> {
         &self,
         cx: &Cx,
         scope: &mut RequestScope,
+        parent: InodeNumber,
+        uid: u32,
         vol_args: &[u8],
-    ) -> ffs_error::Result<()> {
-        self.as_ref().btrfs_snap_destroy(cx, scope, vol_args)
+    ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
+        self.as_ref()
+            .btrfs_snap_destroy(cx, scope, parent, uid, vol_args)
     }
 
     fn btrfs_encoded_write(
@@ -4281,9 +4293,12 @@ impl<T: FsOps + ?Sized> FsOps for Arc<T> {
         &self,
         cx: &Cx,
         scope: &mut RequestScope,
+        parent: InodeNumber,
+        uid: u32,
         vol_args: &[u8],
-    ) -> ffs_error::Result<()> {
-        self.as_ref().btrfs_snap_destroy_v2(cx, scope, vol_args)
+    ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
+        self.as_ref()
+            .btrfs_snap_destroy_v2(cx, scope, parent, uid, vol_args)
     }
 
     fn btrfs_encoded_read(
@@ -5340,9 +5355,14 @@ macro_rules! delegate_fs_ops {
             &$self,
             cx: &$crate::vfs::__delegate_support::Cx,
             scope: &mut $crate::vfs::__delegate_support::RequestScope,
+            parent: $crate::vfs::__delegate_support::InodeNumber,
+            uid: u32,
             vol_args: &[u8],
-        ) -> $crate::vfs::__delegate_support::Result<()> {
-            ($target).btrfs_snap_destroy(cx, scope, vol_args)
+        ) -> $crate::vfs::__delegate_support::Result<(
+            $crate::vfs::__delegate_support::InodeNumber,
+            ::std::vec::Vec<u8>,
+        )> {
+            ($target).btrfs_snap_destroy(cx, scope, parent, uid, vol_args)
         }
 
         fn btrfs_encoded_write(
@@ -5590,9 +5610,14 @@ macro_rules! delegate_fs_ops {
             &$self,
             cx: &$crate::vfs::__delegate_support::Cx,
             scope: &mut $crate::vfs::__delegate_support::RequestScope,
+            parent: $crate::vfs::__delegate_support::InodeNumber,
+            uid: u32,
             vol_args: &[u8],
-        ) -> $crate::vfs::__delegate_support::Result<()> {
-            ($target).btrfs_snap_destroy_v2(cx, scope, vol_args)
+        ) -> $crate::vfs::__delegate_support::Result<(
+            $crate::vfs::__delegate_support::InodeNumber,
+            ::std::vec::Vec<u8>,
+        )> {
+            ($target).btrfs_snap_destroy_v2(cx, scope, parent, uid, vol_args)
         }
 
         fn btrfs_encoded_read(
@@ -7342,10 +7367,12 @@ mod fs_ops_wrapper_completeness_pins {
             &self,
             _cx: &Cx,
             _scope: &mut RequestScope,
+            parent: InodeNumber,
+            _uid: u32,
             _vol_args: &[u8],
-        ) -> ffs_error::Result<()> {
+        ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
             self.record("btrfs_snap_destroy");
-            Ok(())
+            Ok((parent, b"snap".to_vec()))
         }
         fn btrfs_encoded_write(
             &self,
@@ -7599,10 +7626,12 @@ mod fs_ops_wrapper_completeness_pins {
             &self,
             _cx: &Cx,
             _scope: &mut RequestScope,
+            parent: InodeNumber,
+            _uid: u32,
             _vol_args: &[u8],
-        ) -> ffs_error::Result<()> {
+        ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
             self.record("btrfs_snap_destroy_v2");
-            Ok(())
+            Ok((parent, b"snap".to_vec()))
         }
         fn btrfs_encoded_read(
             &self,
@@ -8001,7 +8030,7 @@ mod fs_ops_wrapper_completeness_pins {
         let _ = ops.btrfs_scrub_progress(&cx, &mut s, 1);
         let _ = ops.btrfs_defrag_range(&cx, &mut s, 0, 0, 4096);
         let _ = ops.btrfs_snap_create(&cx, &mut s, InodeNumber(1), InodeNumber(1), 0, &[0; 4096]);
-        let _ = ops.btrfs_snap_destroy(&cx, &mut s, &[0; 4096]);
+        let _ = ops.btrfs_snap_destroy(&cx, &mut s, ino, 0, &[0; 4096]);
         let _ = ops.btrfs_encoded_write(&cx, &mut s, 256, &[0; 64]);
         let _ = ops.btrfs_defrag(&cx, &mut s, 256);
         let _ = ops.btrfs_scan_dev(&cx, &mut s, &[0; 4096]);
@@ -8028,7 +8057,7 @@ mod fs_ops_wrapper_completeness_pins {
         let _ = ops.btrfs_create_qgroup(&cx, &mut s, 1, 256);
         let _ = ops.btrfs_limit_qgroup(&cx, &mut s, BtrfsQgroupLimitRequest::default());
         let _ = ops.btrfs_rm_dev_v2(&cx, &mut s, &[0; 4096]);
-        let _ = ops.btrfs_snap_destroy_v2(&cx, &mut s, &[0; 4096]);
+        let _ = ops.btrfs_snap_destroy_v2(&cx, &mut s, ino, 0, &[0; 4096]);
         let _ = ops.btrfs_encoded_read(&cx, &mut s, 256, &[0; 64]);
         let _ = ops.btrfs_add_dev(&cx, &mut s, &[0; 4096]);
         let _ = ops.btrfs_rm_dev(&cx, &mut s, &[0; 4096]);

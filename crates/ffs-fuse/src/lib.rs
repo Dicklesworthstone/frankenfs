@@ -4815,8 +4815,7 @@ impl EntryLifetimeGate {
                 permit.registration = EntryLifetimeRegistration::Active;
                 return Ok(permit);
             }
-            self.changed
-                .wait_for(&mut state, Duration::from_millis(10));
+            self.changed.wait_for(&mut state, Duration::from_millis(10));
         }
     }
 }
@@ -12727,9 +12726,11 @@ mod tests {
         let deadline = Instant::now() + ENTRY_LIFETIME_TEST_TIMEOUT;
         let mut state = gate.state.lock();
         while state.waiting[phase.index()] == 0 {
-            assert!(Instant::now() < deadline, "lifetime participant did not queue");
-            gate.changed
-                .wait_for(&mut state, Duration::from_millis(10));
+            assert!(
+                Instant::now() < deadline,
+                "lifetime participant did not queue"
+            );
+            gate.changed.wait_for(&mut state, Duration::from_millis(10));
         }
     }
 
@@ -13062,7 +13063,9 @@ mod tests {
                     .lock()
                     .expect("scope resume")
                     .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
-                    .map_err(|_| FfsError::Io(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)))?;
+                    .map_err(|_| {
+                        FfsError::Io(std::io::Error::from_raw_os_error(libc::ETIMEDOUT))
+                    })?;
                 if self.fail_scope {
                     return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
                 }
@@ -13178,9 +13181,7 @@ mod tests {
                 Self::Unlink => fuse
                     .dispatch_unlink(1, OsStr::new("entry"))
                     .expect("unlink"),
-                Self::Rmdir => fuse
-                    .dispatch_rmdir(1, OsStr::new("entry"))
-                    .expect("rmdir"),
+                Self::Rmdir => fuse.dispatch_rmdir(1, OsStr::new("entry")).expect("rmdir"),
                 Self::Rename => fuse
                     .dispatch_rename(2, OsStr::new("source"), 1, OsStr::new("entry"), 0, (0, 0))
                     .expect("rename replacement"),
@@ -13221,18 +13222,25 @@ mod tests {
                 &fuse.inner.lookup_refcounts.gate,
                 EntryLifetimePhase::Reclamation,
             );
-            assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+            assert_eq!(
+                fixture.state.reclaim_calls.load(Ordering::SeqCst),
+                earlier_calls
+            );
             assert!(fixture.state.live.load(Ordering::SeqCst));
             fixture.resume.send(()).expect("finish producer scope");
         });
         assert_eq!(sender.errno(), None, "{source:?} against {reclaim:?}");
         assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
         if matches!(reclaim, EntryReclamationSource::Forget) {
-            assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+            assert_eq!(
+                fixture.state.reclaim_calls.load(Ordering::SeqCst),
+                earlier_calls
+            );
         }
         assert!(!fixture.state.linked.load(Ordering::SeqCst));
         assert_eq!(
-            fuse.read_for_fuzzing(7, 0, 64).expect("retained inode remains readable"),
+            fuse.read_for_fuzzing(7, 0, 64)
+                .expect("retained inode remains readable"),
             b"preserved bytes"
         );
         if matches!(source, EntryPublicationSource::Create) {
@@ -13267,7 +13275,10 @@ mod tests {
 
     #[test]
     fn entry_publication_survives_final_forget_and_release_of_an_unlinked_inode() {
-        for reclaim in [EntryReclamationSource::Forget, EntryReclamationSource::Release] {
+        for reclaim in [
+            EntryReclamationSource::Forget,
+            EntryReclamationSource::Release,
+        ] {
             entry_publication_race(EntryPublicationSource::ExportLookup, reclaim);
         }
     }
@@ -13339,9 +13350,15 @@ mod tests {
             .store(true, Ordering::Release);
         fuse.forget_and_finalize(7, 1);
         assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
-        assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+        assert_eq!(
+            fixture.state.reclaim_calls.load(Ordering::SeqCst),
+            earlier_calls
+        );
         assert!(fixture.state.live.load(Ordering::SeqCst));
-        assert_eq!(fuse.inner.lookup_refcounts.gate.state.lock().waiting, [0, 0]);
+        assert_eq!(
+            fuse.inner.lookup_refcounts.gate.state.lock().waiting,
+            [0, 0]
+        );
     }
 
     #[test]
@@ -13376,7 +13393,10 @@ mod tests {
         });
         assert_eq!(sender.errno(), Some(libc::EINTR));
         assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
-        assert_eq!(fuse.inner.lookup_refcounts.gate.state.lock().waiting, [0, 0]);
+        assert_eq!(
+            fuse.inner.lookup_refcounts.gate.state.lock().waiting,
+            [0, 0]
+        );
         assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -17745,7 +17765,8 @@ mod tests {
         BtrfsCreateQgroup(u64, u64),
         BtrfsLimitQgroup(BtrfsQgroupLimitRequest),
         BtrfsRemoveDeviceV2(Vec<u8>),
-        BtrfsSnapDestroyV2(Vec<u8>),
+        BtrfsSnapDestroy(InodeNumber, u32, Vec<u8>),
+        BtrfsSnapDestroyV2(InodeNumber, u32, Vec<u8>),
         BtrfsSnapCreate(InodeNumber, InodeNumber, u32, Vec<u8>),
         BtrfsSubvolCreate(InodeNumber, u16, u32, u32, Vec<u8>),
         BtrfsAddDevice(Vec<u8>),
@@ -18675,17 +18696,39 @@ mod tests {
             Ok(vec![0_u8; 16])
         }
 
+        fn btrfs_snap_destroy(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            parent: InodeNumber,
+            uid: u32,
+            vol_args: &[u8],
+        ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
+            self.calls
+                .lock()
+                .expect("lock ioctl calls")
+                .push(IoctlCall::BtrfsSnapDestroy(parent, uid, vol_args.to_vec()));
+            Ok((parent, b"snap".to_vec()))
+        }
+
         fn btrfs_snap_destroy_v2(
             &self,
             _cx: &Cx,
             _scope: &mut RequestScope,
+            parent: InodeNumber,
+            uid: u32,
             vol_args: &[u8],
-        ) -> ffs_error::Result<()> {
+        ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
             self.calls
                 .lock()
                 .expect("lock ioctl calls")
-                .push(IoctlCall::BtrfsSnapDestroyV2(vol_args.to_vec()));
-            Ok(())
+                .push(IoctlCall::BtrfsSnapDestroyV2(
+                    parent,
+                    uid,
+                    vol_args.to_vec(),
+                ));
+            // A by-ID request can remove an entry below a different parent.
+            Ok((InodeNumber(77), b"snap".to_vec()))
         }
 
         fn btrfs_snap_create(
@@ -21060,65 +21103,139 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_ioctl_btrfs_snap_destroy_v2_uses_write_scope() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let fuse = FrankenFuse::with_options(
-            Box::new(IoctlRecordingFs::new(0, Arc::clone(&calls))),
-            &MountOptions {
-                read_only: false,
-                ..MountOptions::default()
-            },
-        );
-        let mut input = vec![0_u8; BTRFS_VOL_ARGS_SIZE as usize];
-        input[16..24].copy_from_slice(&256_u64.to_le_bytes());
-        input[64..68].copy_from_slice(b"snap");
+    fn dispatch_ioctl_btrfs_snap_destroy_routes_identity_commits_and_invalidates_resolved_name() {
+        for cmd in [BTRFS_IOC_SNAP_DESTROY, BTRFS_IOC_SNAP_DESTROY_V2] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let fuse = FrankenFuse::with_options(
+                Box::new(Arc::new(IoctlRecordingFs::new(0, Arc::clone(&calls)))),
+                &MountOptions {
+                    read_only: false,
+                    ..MountOptions::default()
+                },
+            );
+            let (notifier, mut receiver) = KernelNotifyQueue::for_test();
+            *fuse.inner.kernel_notifier.lock().unwrap() = Some(notifier);
+            let mut input = vec![0_u8; BTRFS_VOL_ARGS_SIZE as usize];
+            let (call, removed_parent) = if cmd == BTRFS_IOC_SNAP_DESTROY {
+                input[8..12].copy_from_slice(b"snap");
+                (
+                    IoctlCall::BtrfsSnapDestroy(InodeNumber(42), 0, input.clone()),
+                    42,
+                )
+            } else {
+                input[16..24].copy_from_slice(&(1_u64 << 4).to_ne_bytes());
+                input[56..64].copy_from_slice(&256_u64.to_ne_bytes());
+                (
+                    IoctlCall::BtrfsSnapDestroyV2(InodeNumber(42), 0, input.clone()),
+                    77,
+                )
+            };
 
-        let response =
-            dispatch_ioctl_for_testing(&fuse, 1, 0, BTRFS_IOC_SNAP_DESTROY_V2, &input, 0);
-        assert_eq!(response, IoctlResult::Data(Vec::new()));
-        assert_eq!(
-            calls.lock().expect("lock ioctl calls").as_slice(),
-            &[
-                IoctlCall::Begin(RequestOp::IoctlWrite),
-                IoctlCall::BtrfsSnapDestroyV2(input),
-                IoctlCall::End(RequestOp::IoctlWrite),
-            ]
-        );
+            let response = dispatch_ioctl_for_testing(&fuse, 42, 0, cmd, &input, 0);
+            assert_eq!(response, IoctlResult::Data(Vec::new()));
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                &[
+                    IoctlCall::Begin(RequestOp::IoctlWrite),
+                    call,
+                    IoctlCall::Commit,
+                    IoctlCall::End(RequestOp::IoctlWrite),
+                ]
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(KernelNotification::Entry { parent, name })
+                    if parent == removed_parent && name == OsStr::new("snap")
+            ));
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(KernelNotification::Inode { ino }) if ino == removed_parent
+            ));
+        }
     }
 
     #[test]
-    fn dispatch_ioctl_btrfs_snap_destroy_v2_rejects_short_input() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let fuse = FrankenFuse::with_options(
-            Box::new(IoctlRecordingFs::new(0, Arc::clone(&calls))),
-            &MountOptions {
-                read_only: false,
-                ..MountOptions::default()
-            },
-        );
-
-        let response = dispatch_ioctl_for_testing(
-            &fuse,
-            1,
-            0,
-            BTRFS_IOC_SNAP_DESTROY_V2,
-            &[0_u8; BTRFS_VOL_ARGS_SIZE as usize - 1],
-            0,
-        );
-        assert_eq!(response, IoctlResult::Error(libc::EINVAL));
-        assert!(calls.lock().expect("lock ioctl calls").is_empty());
+    fn dispatch_ioctl_btrfs_snap_destroy_refuses_short_readonly_and_unprivileged_requests() {
+        for cmd in [BTRFS_IOC_SNAP_DESTROY, BTRFS_IOC_SNAP_DESTROY_V2] {
+            for (read_only, uid, input_len, errno) in [
+                (false, 0, 4095, libc::EINVAL),
+                (true, 0, 4096, libc::EROFS),
+                (false, 1000, 4096, libc::EPERM),
+            ] {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let fuse = FrankenFuse::with_options(
+                    Box::new(IoctlRecordingFs::new(0, Arc::clone(&calls))),
+                    &MountOptions {
+                        read_only,
+                        ..MountOptions::default()
+                    },
+                );
+                assert_eq!(
+                    fuse.dispatch_ioctl(1, uid, 0, 42, 0, cmd, &vec![0; input_len], 0),
+                    IoctlResult::Error(errno)
+                );
+                assert!(calls.lock().unwrap().is_empty());
+            }
+        }
     }
 
     #[test]
-    fn dispatch_ioctl_btrfs_snap_destroy_v2_read_only_returns_erofs() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let fuse = FrankenFuse::new(Box::new(IoctlRecordingFs::new(0, Arc::clone(&calls))));
-        let input = vec![0_u8; BTRFS_VOL_ARGS_SIZE as usize];
+    fn dispatch_ioctl_btrfs_snap_destroy_commit_error_does_not_acknowledge_or_notify() {
+        for cmd in [BTRFS_IOC_SNAP_DESTROY, BTRFS_IOC_SNAP_DESTROY_V2] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut backend = IoctlRecordingFs::new(0, Arc::clone(&calls));
+            backend.commit_errno = Some(libc::EIO);
+            let fuse = FrankenFuse::with_options(
+                Box::new(backend),
+                &MountOptions {
+                    read_only: false,
+                    ..MountOptions::default()
+                },
+            );
+            let (notifier, mut receiver) = KernelNotifyQueue::for_test();
+            *fuse.inner.kernel_notifier.lock().unwrap() = Some(notifier);
+            let input = vec![0_u8; BTRFS_VOL_ARGS_SIZE as usize];
+            assert_eq!(
+                dispatch_ioctl_for_testing(&fuse, 42, 0, cmd, &input, 0),
+                IoctlResult::Error(libc::EIO)
+            );
+            assert!(calls.lock().unwrap().contains(&IoctlCall::Commit));
+            assert_eq!(
+                calls.lock().unwrap().last(),
+                Some(&IoctlCall::End(RequestOp::IoctlWrite))
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(asupersync::channel::mpsc::RecvError::Empty)
+            ));
+        }
+    }
 
-        let response =
-            dispatch_ioctl_for_testing(&fuse, 1, 0, BTRFS_IOC_SNAP_DESTROY_V2, &input, 0);
-        assert_eq!(response, IoctlResult::Error(libc::EROFS));
-        assert!(calls.lock().expect("lock ioctl calls").is_empty());
+    #[test]
+    fn dispatch_ioctl_btrfs_snap_destroy_applies_write_backpressure_before_mutation() {
+        for cmd in [BTRFS_IOC_SNAP_DESTROY, BTRFS_IOC_SNAP_DESTROY_V2] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let config = MountConfig {
+                options: MountOptions {
+                    read_only: false,
+                    ..MountOptions::default()
+                },
+                backpressure: Some(backpressure_gate_for_headroom(0.02)),
+                ..MountConfig::default()
+            };
+            let fuse = FrankenFuse::with_mount_config(
+                Box::new(IoctlRecordingFs::new(0, Arc::clone(&calls))),
+                None,
+                &config,
+            );
+            let input = vec![0_u8; BTRFS_VOL_ARGS_SIZE as usize];
+            assert_eq!(
+                dispatch_ioctl_for_testing(&fuse, 42, 0, cmd, &input, 0),
+                IoctlResult::Error(libc::EBUSY)
+            );
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(fuse.metrics().snapshot().requests_shed, 1);
+        }
     }
 
     #[test]

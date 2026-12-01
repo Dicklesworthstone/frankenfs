@@ -6,6 +6,28 @@
 > Source review is complete. The commits record this limitation explicitly;
 > these changes do not close broader native, mounted or crash-recovery acceptance.
 
+> **Btrfs subvolume and snapshot deletion (2026-12-01):** Native
+> `SNAP_DESTROY` and `SNAP_DESTROY_V2` replace the former unsupported stubs.
+> Administrator requests can select a name or a V2 root ID whose parent belongs
+> to the mounted writable tree. Namespace entries, root refs, packed UUID lists,
+> extent references and checksum retirement use the existing COW transaction
+> and durable superblock boundary. Deleted roots with live lookups or in-flight
+> readers retain a zero-reference ROOT_ITEM and native root-tree orphan marker;
+> final FORGET/sync or writable reopen retires them after readers leave.
+> Reclaimed root IDs and synthetic inode identities stay reserved for the mount.
+> Freed predecessor storage remains pinned until the replacement superblock is
+> durable. Current/default/system roots, immutable or append-only root inodes,
+> nested child subvolumes, quota trees, ambiguous references and imported
+> partial-drop cursors are refused; read-only snapshots remain deletable.
+> Authored core and transport regressions cover durable name/ID deletion,
+> shared-snapshot survival, retained-reader/reopen cleanup, recreation without
+> stale-inode aliasing, UUID list preservation, refusal paths and commit ordering.
+> The new snapshot regression uses FrankenFS-created copies of metadata trees;
+> retirement of imported snapshots sharing metadata blocks has source review
+> but no dedicated new end-to-end regression. Targeted formatting and source
+> review do not establish runtime, mounted-kernel or crash-cut qualification;
+> those checks remain pending.
+
 > **NTFS primary boot-sector recovery (2026-12-01):** The public repair
 > API and `ffs-ntfs check --backup-boot-offset` can restore an invalid primary
 > VBR from an explicitly selected native backup. Planning validates the backup's
