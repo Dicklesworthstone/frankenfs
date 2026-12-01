@@ -6,6 +6,22 @@
 > Source review is complete. The commits record this limitation explicitly;
 > these changes do not close broader native, mounted or crash-recovery acceptance.
 
+> **NTFS primary boot-sector recovery (2026-12-01):** The public repair
+> API and `ffs-ntfs check --backup-boot-offset` can restore an invalid primary
+> VBR from an explicitly selected native backup. Planning validates the backup's
+> own geometry and the complete volume through a read-only overlay; it refuses
+> competing valid boot copies, dirty/hibernated state, corruption and incomplete
+> checks. Apply binds/revalidates image identity and both boot hashes under an
+> exclusive descriptor, writes only the primary sector, flushes, checks exact
+> readback, preserves the backup and runs a fresh complete structural check.
+> Cancellation after publication starts is deferred through verification.
+> Nine authored regression groups cover NTFS 3.0/3.1, 512/4096-byte sectors,
+> bounded partition sentinels, user data and ADS, rounded backup geometry,
+> stale plans/authority, and publication/readback/post-check failures.
+> Targeted formatting and independent source review passed; runtime/compiler
+> qualification remains pending. This does not establish Windows interoperability
+> or recover volumes with damage beyond the primary boot sector.
+
 > **Encrypted ZFS through the unified facade and CLI (2026-12-01):**
 > Read-only and writable selections accept explicit key material or a shared,
 > pool-scoped keyring. The key is verified before opening an encrypted head,

@@ -209,8 +209,8 @@ LF or CRLF removed). The options are mutually exclusive and require a regular
 host file; key bytes do not appear in command arguments or debug output:
 
 ```bash
-ffs --offline-image --zfs-dataset vault --zfs-key-file /secure/vault.raw mount pool.img /mnt/vault
-ffs --offline-image --zfs-key-hex-file /secure/vault.hex dataset scrub pool.img vault
+cargo run -p ffs-cli --bin ffs-cli -- --offline-image --zfs-dataset vault --zfs-key-file /secure/vault.raw mount pool.img /mnt/vault
+cargo run -p ffs-cli --bin ffs-cli -- --offline-image --zfs-key-hex-file /secure/vault.hex dataset scrub pool.img vault
 ```
 
 Dataset subcommands unlock their positional dataset; other ZFS consumers use
@@ -218,6 +218,17 @@ Dataset subcommands unlock their positional dataset; other ZFS consumers use
 slot and `--rw` requirements above. Newly formatted native pools enable the
 inactive encryption prerequisites, so explicit encrypted dataset creation can
 activate them; pool creation itself does not encrypt a dataset.
+
+Native NTFS primary boot recovery is available through
+`ffs_ntfs::reader::check::repair::plan_primary_boot_repair` and
+`apply_primary_boot_repair`, or `ffs-ntfs check IMAGE --offline-image
+--backup-boot-offset OFFSET --repair-plan`. The offset is in bytes relative
+to the selected volume (`--offset`/`--length` retain partition bounds).
+Apply with `--apply-repair --allow-write` after selecting the backup explicitly.
+The candidate must pass the complete structural checker; a differing valid
+primary, conflicting backup, dirty/hibernated state or incomplete check refuses
+repair. Application revalidates the plan under an exclusive descriptor and
+requires a flushed primary-sector write, exact readback and clean post-check.
 
 Admission may apply authorized native recovery. Caller-owned devices must
 already have exclusive offline ownership and writable capability. Call

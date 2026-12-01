@@ -16,7 +16,8 @@ use ffs_ntfs::formatter::{
     format_image_file,
 };
 use ffs_ntfs::reader::check::repair::{
-    NtfsRepairAction, apply_bounded_repair, plan_bounded_repair,
+    NtfsRepairAction, apply_bounded_repair, apply_primary_boot_repair, plan_bounded_repair,
+    plan_primary_boot_repair,
 };
 use ffs_ntfs::reader::check::{
     NtfsCheckCategory, NtfsCheckLimits, NtfsCheckStatus, check_image_file,
@@ -33,6 +34,366 @@ use tempfile::tempdir;
 fn file_blake3(path: &std::path::Path) -> String {
     let bytes = fs::read(path).expect("read file for blake3");
     blake3::hash(&bytes).to_hex().to_string()
+}
+
+#[test]
+fn primary_boot_repair_recovers_selected_volumes_and_preserves_user_data() {
+    let cx = Cx::for_testing();
+    let dir = tempdir().unwrap();
+    for (version, sector) in [
+        (NtfsFormatVersion::V3_1, 512),
+        (NtfsFormatVersion::V3_0, 4096),
+    ] {
+        let image = dir.path().join(format!("boot-source-{sector}.img"));
+        let mut opts = NtfsFormatOptions::new_image(image.clone(), 16);
+        opts.version = version;
+        opts.sector_bytes = sector;
+        opts.cluster_bytes = Some(4096);
+        format_image_file(&cx, &opts, None).unwrap();
+        let payload = vec![0xA7; 12_345];
+        if sector == 512 {
+            let mut engine = NtfsTransactionEngine::open(
+                &cx,
+                &image,
+                0,
+                None,
+                NtfsWriteOptions {
+                    offline_image: true,
+                    allow_write: true,
+                    recover_dirty: false,
+                },
+            )
+            .unwrap();
+            engine
+                .create_file(&cx, "/", "kept.bin", &payload)
+                .into_result()
+                .unwrap();
+            engine
+                .create_file_stream(&cx, "/kept.bin", &[0xD800, 0x61], b"native ADS")
+                .into_result()
+                .unwrap();
+        }
+        let volume = fs::read(&image).unwrap();
+        let backup = volume.len() as u64 - u64::from(sector);
+        let prefix = [0xB5; 4096];
+        let suffix = [0xDA; 4096];
+        let intact = [&prefix[..], &volume, &suffix[..]].concat();
+        let container = dir.path().join(format!("boot-container-{sector}.img"));
+        fs::write(&container, &intact).unwrap();
+        let file = OpenOptions::new().write(true).open(&container).unwrap();
+        file.write_all_at(&vec![0; sector as usize], prefix.len() as u64)
+            .unwrap();
+        drop(file);
+        let damaged = file_blake3(&container);
+        let before = check_image_file(
+            &cx,
+            &container,
+            prefix.len() as u64,
+            Some(volume.len() as u64),
+            NtfsCheckLimits::default(),
+        )
+        .unwrap();
+        assert!(!before.clean && !before.complete);
+        let plan = plan_primary_boot_repair(
+            &cx,
+            &container,
+            prefix.len() as u64,
+            Some(volume.len() as u64),
+            backup,
+            NtfsCheckLimits::default(),
+        )
+        .unwrap();
+        assert!(plan.needs_repair());
+        assert!(plan.candidate_check().clean && plan.candidate_check().complete);
+        assert_eq!(plan.candidate_check().write_calls, 0);
+        assert_eq!(plan.candidate_check().sync_calls, 0);
+        assert_eq!(file_blake3(&container), damaged, "planning must not write");
+        let after = apply_primary_boot_repair(&cx, &container, &plan, true, true).unwrap();
+        assert!(after.clean && after.complete);
+        assert_eq!(
+            fs::read(&container).unwrap(),
+            intact,
+            "only the primary sector is restored"
+        );
+        let vol = NtfsVolume::open(
+            &cx,
+            &container,
+            prefix.len() as u64,
+            Some(volume.len() as u64),
+        )
+        .unwrap();
+        assert_eq!(vol.version(), version.pair());
+        if sector == 512 {
+            let record = vol.resolve(&cx, "/kept.bin").unwrap();
+            let stream = vol.data_stream(&cx, &record, &[]).unwrap();
+            assert_eq!(vol.read(&cx, &stream, 0, payload.len()).unwrap(), payload);
+            let ads = vol.data_stream(&cx, &record, &[0xD800, 0x61]).unwrap();
+            assert_eq!(vol.read(&cx, &ads, 0, 10).unwrap(), b"native ADS");
+        }
+        drop(vol);
+        let no_op = plan_primary_boot_repair(
+            &cx,
+            &container,
+            prefix.len() as u64,
+            Some(volume.len() as u64),
+            backup,
+            NtfsCheckLimits::default(),
+        )
+        .unwrap();
+        assert!(!no_op.needs_repair());
+        let modified = fs::metadata(&container).unwrap().modified().unwrap();
+        assert!(
+            apply_primary_boot_repair(&cx, &container, &no_op, true, true)
+                .unwrap()
+                .clean
+        );
+        assert_eq!(
+            fs::metadata(&container).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_eq!(fs::read(&container).unwrap(), intact);
+    }
+}
+
+#[test]
+fn primary_boot_repair_validates_backup_location_and_refuses_conflicting_authority() {
+    let cx = Cx::for_testing();
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("backup-location.img");
+    format_image_file(&cx, &NtfsFormatOptions::new_image(image.clone(), 8), None).unwrap();
+    let original = fs::read(&image).unwrap();
+    let backup = original.len() as u64 - 512;
+    let mut damaged = original.clone();
+    damaged[..512].fill(0);
+    damaged[512..1024].copy_from_slice(&original[..512]);
+    damaged.extend_from_slice(&[0xDA; 4096]);
+    damaged.extend_from_slice(&original[..512]);
+    fs::write(&image, &damaged).unwrap();
+    for selected in [0, 512, backup + 1, original.len() as u64 + 4096, u64::MAX] {
+        assert!(
+            plan_primary_boot_repair(&cx, &image, 0, None, selected, NtfsCheckLimits::default(),)
+                .is_err(),
+            "invalid backup location {selected}"
+        );
+        assert_eq!(fs::read(&image).unwrap(), damaged);
+    }
+    assert!(
+        plan_primary_boot_repair(
+            &cx,
+            &image,
+            0,
+            Some(backup),
+            backup,
+            NtfsCheckLimits::default(),
+        )
+        .is_err()
+    );
+    let mut conflicting = original.clone();
+    conflicting[72] ^= 1;
+    conflicting[80..84].fill(0);
+    fs::write(&image, &conflicting).unwrap();
+    let error = plan_primary_boot_repair(&cx, &image, 0, None, backup, NtfsCheckLimits::default())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("both valid but disagree"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&image).unwrap(), conflicting);
+
+    // ntfsresize may round declared sectors down to a cluster and retain the
+    // backup at the real partition end. Admit that exact selected location.
+    let mut rounded = original;
+    let sectors_per_cluster = u64::from(rounded[13]);
+    let declared_sectors = (backup / 512 / sectors_per_cluster) * sectors_per_cluster;
+    rounded[40..48].copy_from_slice(&declared_sectors.to_le_bytes());
+    rounded[80..84].fill(0);
+    let boot = rounded[..512].to_vec();
+    rounded[backup as usize..].copy_from_slice(&boot);
+    let intact = rounded.clone();
+    rounded[..512].fill(0);
+    fs::write(&image, &rounded).unwrap();
+    let plan =
+        plan_primary_boot_repair(&cx, &image, 0, None, backup, NtfsCheckLimits::default()).unwrap();
+    assert!(
+        apply_primary_boot_repair(&cx, &image, &plan, true, true)
+            .unwrap()
+            .clean
+    );
+    assert_eq!(fs::read(&image).unwrap(), intact);
+
+    rounded[(declared_sectors * 512) as usize..][..512].copy_from_slice(&boot);
+    rounded[(declared_sectors * 512) as usize + 72] ^= 1;
+    fs::write(&image, &rounded).unwrap();
+    let error = plan_primary_boot_repair(&cx, &image, 0, None, backup, NtfsCheckLimits::default())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("conflicting valid NTFS backup"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&image).unwrap(), rounded);
+}
+
+#[test]
+fn primary_boot_repair_refuses_dirty_hibernated_corrupt_and_incomplete_candidates() {
+    let cx = Cx::for_testing();
+    let dir = tempdir().unwrap();
+    let seed = dir.path().join("boot-admission-seed.img");
+    format_image_file(&cx, &NtfsFormatOptions::new_image(seed.clone(), 8), None).unwrap();
+    let clean = fs::read(&seed).unwrap();
+    let geometry = NtfsGeometry::parse(&clean[..512], clean.len() as u64).unwrap();
+    let backup = clean.len() as u64 - 512;
+    for case in ["dirty", "hibernated", "mirror", "incomplete"] {
+        let image = dir.path().join(format!("boot-admission-{case}.img"));
+        fs::write(&image, &clean).unwrap();
+        if case == "hibernated" {
+            let mut engine = NtfsTransactionEngine::open(
+                &cx,
+                &image,
+                0,
+                None,
+                NtfsWriteOptions {
+                    offline_image: true,
+                    allow_write: true,
+                    recover_dirty: false,
+                },
+            )
+            .unwrap();
+            engine
+                .create_file(&cx, "/", "hiberfil.sys", b"")
+                .into_result()
+                .unwrap();
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&image)
+            .unwrap();
+        if case == "dirty" {
+            let record_bytes = u64::from(geometry.record_bytes());
+            let at = geometry.cluster_offset(geometry.mft_cluster()).unwrap() + 3 * record_bytes;
+            let mut raw = vec![0; record_bytes as usize];
+            file.read_exact_at(&mut raw, at).unwrap();
+            let mut restored = ffs_ondisk::ntfs::restore_record(&raw, b"FILE").unwrap();
+            let mut attr = usize::from(u16::from_le_bytes(restored[20..22].try_into().unwrap()));
+            loop {
+                let kind = u32::from_le_bytes(restored[attr..attr + 4].try_into().unwrap());
+                assert_ne!(kind, u32::MAX, "fixture must contain VOLUME_INFORMATION");
+                if kind == ffs_ondisk::ntfs::VOLUME_INFORMATION {
+                    let value = attr
+                        + usize::from(u16::from_le_bytes(
+                            restored[attr + 20..attr + 22].try_into().unwrap(),
+                        ));
+                    restored[value + 10..value + 12].copy_from_slice(&1_u16.to_le_bytes());
+                    break;
+                }
+                attr +=
+                    u32::from_le_bytes(restored[attr + 4..attr + 8].try_into().unwrap()) as usize;
+            }
+            let protected = ffs_ondisk::ntfs::protect_record(&restored).unwrap();
+            file.write_all_at(&protected, at).unwrap();
+            file.write_all_at(
+                &protected,
+                geometry.cluster_offset(geometry.mirror_cluster()).unwrap() + 3 * record_bytes,
+            )
+            .unwrap();
+        } else if case == "mirror" {
+            file.write_all_at(
+                &[0; 4],
+                geometry.cluster_offset(geometry.mirror_cluster()).unwrap(),
+            )
+            .unwrap();
+        }
+        file.write_all_at(&[0; 512], 0).unwrap();
+        drop(file);
+        let before = file_blake3(&image);
+        let mut limits = NtfsCheckLimits::default();
+        if case == "incomplete" {
+            limits.records = 1;
+        }
+        assert!(
+            plan_primary_boot_repair(&cx, &image, 0, None, backup, limits).is_err(),
+            "{case}"
+        );
+        assert_eq!(
+            file_blake3(&image),
+            before,
+            "{case} must be refused without writes"
+        );
+    }
+}
+
+#[test]
+fn primary_boot_repair_revalidates_identity_content_authority_and_cancellation() {
+    let cx = Cx::for_testing();
+    let dir = tempdir().unwrap();
+    let seed = dir.path().join("boot-stale-seed.img");
+    format_image_file(&cx, &NtfsFormatOptions::new_image(seed.clone(), 8), None).unwrap();
+    let mut damaged = fs::read(&seed).unwrap();
+    damaged[..512].fill(0);
+    let backup = damaged.len() as u64 - 512;
+    for case in [
+        "primary",
+        "backup",
+        "metadata",
+        "replace",
+        "symlink",
+        "authority",
+        "cancel",
+        "lock",
+    ] {
+        let image = dir.path().join(format!("boot-stale-{case}.img"));
+        fs::write(&image, &damaged).unwrap();
+        let plan =
+            plan_primary_boot_repair(&cx, &image, 0, None, backup, NtfsCheckLimits::default())
+                .unwrap();
+        let mut shared_lock = None;
+        match case {
+            "primary" | "backup" | "metadata" => {
+                let at = match case {
+                    "primary" => 0,
+                    "backup" => backup,
+                    _ => 4096,
+                };
+                OpenOptions::new()
+                    .write(true)
+                    .open(&image)
+                    .unwrap()
+                    .write_all_at(&[0xAB], at)
+                    .unwrap();
+            }
+            "replace" | "symlink" => {
+                let retained = image.with_extension("retained");
+                fs::rename(&image, &retained).unwrap();
+                if case == "symlink" {
+                    std::os::unix::fs::symlink(&retained, &image).unwrap();
+                } else {
+                    fs::write(&image, &damaged).unwrap();
+                }
+            }
+            "lock" => {
+                let file = fs::File::open(&image).unwrap();
+                file.try_lock_shared().unwrap();
+                shared_lock = Some(file);
+            }
+            _ => {}
+        }
+        let before = file_blake3(&image);
+        let operation_cx = Cx::for_testing();
+        if case == "cancel" {
+            operation_cx.cancel_with(CancelKind::User, Some("before primary recovery"));
+        }
+        assert!(
+            apply_primary_boot_repair(&operation_cx, &image, &plan, true, case != "authority")
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(
+            file_blake3(&image),
+            before,
+            "{case} must not issue repair writes"
+        );
+        drop(shared_lock);
+    }
 }
 
 #[derive(Default, Debug)]
