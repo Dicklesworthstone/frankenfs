@@ -4643,11 +4643,17 @@ impl ReaddirplusAttrMemo {
 ///
 /// # Subsystem lock-ordering invariant (bd-omus6)
 ///
-/// Five subsystem locks live inside this struct, each guarding
-/// independent state:
+/// The entry lifetime permit is outermost: publication and reclamation may
+/// each run concurrently, but never overlap. Acquire it before inode locks,
+/// writeback flushing, and backend scopes. Never acquire it from the backend
+/// lifetime oracle, which reads only the lookup count mutex.
+///
+/// The remaining subsystem locks guard independent state:
 ///
 /// | Field              | Inner lock                          | Rank |
 /// |--------------------|-------------------------------------|------|
+/// | `lookup_refcounts.gate` | entry lifetime phase permit | outermost |
+/// | `lookup_refcounts.counts` | lookup count mutex | leaf; oracle never enters gate |
 /// | `kernel_notifier`  | `Mutex<Option<Notifier>>`           | leaf |
 /// | `access_predictor` | `AccessPredictor.state: Mutex`      | leaf |
 /// | `readahead`        | `ReadaheadManager.pending: Mutex`   | leaf |
@@ -4655,13 +4661,16 @@ impl ReaddirplusAttrMemo {
 /// | `missing_capability_xattr` | `LastMissingCapabilityXattr.inode: AtomicU64` | leaf |
 /// | `inode_locks`      | `FuseInodeLocks.table: Mutex`       | 0 (see bd-pfv55 doc on FuseInodeLocks for the per-inode `held` rank-1 sublock) |
 ///
-/// Production callers comply by **never nesting two subsystem
-/// locks**: every method that touches one of these subsystems
-/// drains the value via clone or returns the guard immediately,
-/// so no caller holds two simultaneously. Specifically:
+/// Apart from the outer lifetime permit, callers avoid nesting subsystem
+/// locks: they drain a value via clone or release its guard before entering
+/// another subsystem. The permit's counter mutex is never held across those
+/// calls. In particular, failed CREATE cleanup releases its publication
+/// permit and inode guards before entering reclamation. Specifically:
 ///
 /// | Method                          | Touches            | Pattern                          |
 /// |---------------------------------|--------------------|----------------------------------|
+/// | entry-producing handlers      | lifetime publication | before backend through lookup retain |
+/// | unlink/rmdir/rename/release/finalize | lifetime reclamation | before inode/writeback/backend locks |
 /// | `install_kernel_notifier`       | kernel_notifier    | leaf-only                        |
 /// | `kernel_notifier`               | kernel_notifier    | drain-clone-release              |
 /// | `notify_*` family               | (notifier clone)   | no FUSE-inner lock held          |
@@ -4709,14 +4718,147 @@ impl ReaddirplusAttrMemo {
 /// arrive once zero-message open is negotiated (the default), leaving every
 /// open-then-unlinked inode to be freed under its open fd.
 ///
-/// Clones share one counter map: the oracle closure installed into `FsOps`
-/// and the `FuseInner` field must observe the same state.
+/// Clones share both the count map and the entry lifetime gate. The gate
+/// bridges backend scope cleanup to publication of a kernel reference, when
+/// the count map alone still reports zero.
 #[derive(Clone, Default)]
 struct LookupRefcounts {
     counts: Arc<Mutex<std::collections::HashMap<u64, u64>>>,
+    gate: Arc<EntryLifetimeGate>,
+}
+
+/// Keeps entry publication and storage reclamation in separate phases.
+///
+/// Participants in the same phase may run together, preserving parallel
+/// lookups and disjoint namespace mutations. Once the opposite phase waits,
+/// new arrivals stop joining the active phase so it can drain. An idle gate
+/// alternates between the waiting phases.
+///
+/// Acquire a permit before inode or writeback locks and before entering the
+/// backend. The gate mutex is held only while updating these counters; the
+/// backend lifetime oracle must use the separate lookup count mutex only.
+#[derive(Default)]
+struct EntryLifetimeGate {
+    state: parking_lot::Mutex<EntryLifetimeState>,
+    changed: parking_lot::Condvar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EntryLifetimePhase {
+    #[default]
+    Publication,
+    Reclamation,
+}
+
+impl EntryLifetimePhase {
+    fn index(self) -> usize {
+        match self {
+            Self::Publication => 0,
+            Self::Reclamation => 1,
+        }
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Publication => Self::Reclamation,
+            Self::Reclamation => Self::Publication,
+        }
+    }
+}
+
+#[derive(Default)]
+struct EntryLifetimeState {
+    active: [usize; 2],
+    waiting: [usize; 2],
+    preferred: EntryLifetimePhase,
+}
+
+enum EntryLifetimeRegistration {
+    Unregistered,
+    Waiting,
+    Active,
+}
+
+struct EntryLifetimePermit<'a> {
+    gate: &'a EntryLifetimeGate,
+    phase: EntryLifetimePhase,
+    registration: EntryLifetimeRegistration,
+}
+
+impl EntryLifetimeGate {
+    fn enter(
+        &self,
+        cx: &Cx,
+        phase: EntryLifetimePhase,
+    ) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        // Declare the permit before the mutex guard: cancellation or unwinding
+        // must release the mutex before the permit unregisters its waiter.
+        let mut permit = EntryLifetimePermit {
+            gate: self,
+            phase,
+            registration: EntryLifetimeRegistration::Unregistered,
+        };
+        let mut state = self.state.lock();
+        let own = phase.index();
+        let other = phase.opposite().index();
+        state.waiting[own] += 1;
+        permit.registration = EntryLifetimeRegistration::Waiting;
+        loop {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            if state.active[other] == 0
+                && (state.waiting[other] == 0
+                    || (state.active[own] == 0 && state.preferred == phase))
+            {
+                state.waiting[own] -= 1;
+                state.active[own] += 1;
+                permit.registration = EntryLifetimeRegistration::Active;
+                return Ok(permit);
+            }
+            self.changed
+                .wait_for(&mut state, Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for EntryLifetimePermit<'_> {
+    fn drop(&mut self) {
+        if matches!(self.registration, EntryLifetimeRegistration::Unregistered) {
+            return;
+        }
+        let mut state = self.gate.state.lock();
+        let own = self.phase.index();
+        let wake = match self.registration {
+            EntryLifetimeRegistration::Unregistered => false,
+            EntryLifetimeRegistration::Waiting => {
+                state.waiting[own] -= 1;
+                true
+            }
+            EntryLifetimeRegistration::Active => {
+                state.active[own] -= 1;
+                if state.active[own] == 0 {
+                    state.preferred = self.phase.opposite();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if wake {
+            self.gate.changed.notify_all();
+        }
+    }
 }
 
 impl LookupRefcounts {
+    fn begin_publication(&self, cx: &Cx) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        self.gate.enter(cx, EntryLifetimePhase::Publication)
+    }
+
+    fn begin_reclamation(&self, cx: &Cx) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        self.gate.enter(cx, EntryLifetimePhase::Reclamation)
+    }
+
     fn retain(&self, ino: u64) {
         let mut counts = self.counts.lock().expect("lookup refcounts poisoned");
         *counts.entry(ino).or_insert(0) += 1;
@@ -5099,6 +5241,10 @@ impl WritebackBatch {
 /// Per-inode lock registry shared across FUSE handler threads.
 ///
 /// # Lock ordering invariant (bd-pfv55)
+///
+/// Entry publication or reclamation permits, when required, must already
+/// be held before entering this registry. Never wait for a lifetime phase
+/// while holding an inode guard.
 ///
 /// The struct holds two nested lock layers — the `table` mutex
 /// guarding the inode → `Arc<FuseInodeLock>` map, and the per-inode
@@ -6545,6 +6691,18 @@ fn check_access_permission(
 }
 
 impl FrankenFuse {
+    /// Register a phase waiter with mount cancellation before it can block.
+    /// The registration ends on admission; the backend scope registers again.
+    fn begin_entry_publication(&self, cx: &Cx) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        let _active_request = self.mount_scope.register_active_request(cx);
+        self.inner.lookup_refcounts.begin_publication(cx)
+    }
+
+    fn begin_entry_reclamation(&self, cx: &Cx) -> ffs_error::Result<EntryLifetimePermit<'_>> {
+        let _active_request = self.mount_scope.register_active_request(cx);
+        self.inner.lookup_refcounts.begin_reclamation(cx)
+    }
+
     /// Return `nlookup` kernel references to `ino`, and finalize a deferred
     /// reclaim when that was the last one (bd-90aey orphan-on-unlink).
     ///
@@ -6555,7 +6713,22 @@ impl FrankenFuse {
         if !self.inner.lookup_refcounts.forget(ino, nlookup) {
             return;
         }
+        // FORGET has no reply and cannot be retried. Its count decrement
+        // above is unconditional, even if cancellation now prevents cleanup.
         let cx = self.cx_for_request();
+        let _reclamation = match self.begin_entry_reclamation(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                warn!(ino, %error, "deferred unlink reclaim admission failed");
+                return;
+            }
+        };
+        // A producer admitted before FORGET may have published a new
+        // reference while this request waited. Native finalizers may trust
+        // the transport's zero-reference precondition instead of the oracle.
+        if self.inner.lookup_refcounts.count(ino) != 0 {
+            return;
+        }
         match self.inner.ops.finalize_unlinked_inode(
             &cx,
             &mut RequestScope::empty(),
@@ -7336,6 +7509,13 @@ impl Filesystem for FrankenFuse {
             reply.error(errno);
             return;
         }
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         match self.with_request_scope(&cx, RequestOp::Symlink, |cx, scope| {
             let ttl = self.entry_reply_ttl(cx, scope, InodeNumber(parent))?;
             let attr = self.inner.ops.symlink(
@@ -7618,6 +7798,13 @@ impl Filesystem for FrankenFuse {
         reply: ReplyEntry,
     ) {
         let cx = self.cx_for_request();
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let mode = self.create_mode(&cx, parent, mode, umask);
         match self.dispatch_mknod(parent, name, mode, rdev, req.uid(), req.gid()) {
             Ok((attr, ttl)) => {
@@ -7660,6 +7847,13 @@ impl Filesystem for FrankenFuse {
         reply: ReplyEntry,
     ) {
         let cx = self.cx_for_request();
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let mode = self.create_mode(&cx, parent, mode, umask);
         match self.dispatch_mkdir(parent, name, mode as u16, req.uid(), req.gid()) {
             Ok((attr, ttl)) => {
@@ -7692,35 +7886,20 @@ impl Filesystem for FrankenFuse {
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        if self.inner.read_only {
-            reply.error(libc::EROFS);
-            return;
-        }
-        let cx = self.cx_for_request();
-        if let Some(errno) = self.backpressure_errno(&cx, RequestOp::Unlink) {
-            warn!(parent, "backpressure: shedding unlink");
-            reply.error(errno);
-            return;
-        }
-        match self.with_request_scope(&cx, RequestOp::Unlink, |cx, scope| {
-            self.inner
-                .ops
-                .unlink(cx, scope, InodeNumber(parent), name)?;
-            self.inner.ops.commit_request_scope(cx, scope)?;
-            Ok(())
-        }) {
+        match self.dispatch_unlink(parent, name) {
             Ok(()) => {
                 reply.ok();
                 self.notify_entry_invalidation(parent, name);
                 self.notify_parent_invalidation(parent);
             }
-            Err(e) => {
+            Err(MutationDispatchError::Errno(errno)) => reply.error(errno),
+            Err(MutationDispatchError::Operation { error, offset }) => {
                 Self::reply_error_empty(
                     &FuseErrorContext {
-                        error: &e,
+                        error: &error,
                         operation: "unlink",
                         ino: parent,
-                        offset: None,
+                        offset,
                     },
                     reply,
                 );
@@ -7813,6 +7992,13 @@ impl Filesystem for FrankenFuse {
             reply.error(errno);
             return;
         }
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         match self.with_request_scope(&cx, RequestOp::Link, |cx, scope| {
             let ttl = self.entry_reply_ttl(cx, scope, InodeNumber(newparent))?;
             let attr = self.inner.ops.link(
@@ -8188,6 +8374,13 @@ impl Filesystem for FrankenFuse {
         reply: ReplyEmpty,
     ) {
         let cx = self.cx_for_request();
+        let _reclamation = match self.begin_entry_reclamation(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let result = self.with_request_scope(&cx, RequestOp::Release, |cx, scope| {
             self.inner.ops.release(
                 cx,
@@ -8416,6 +8609,13 @@ impl Filesystem for FrankenFuse {
             reply.error(errno);
             return;
         }
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         match self.with_request_scope(&cx, RequestOp::Create, |cx, scope| {
             let attr = self.inner.ops.tmpfile(
                 cx,
@@ -8543,6 +8743,13 @@ impl FrankenFuse {
     /// tested without a live kernel request.
     fn lookup_impl(&self, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let cx = self.cx_for_request();
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
         let mut parent_casefold = false;
         let mut negative_ttl = Duration::ZERO;
         match self
@@ -8647,6 +8854,13 @@ impl FrankenFuse {
             warn!(ino, offset, "readdirplus: negative offset");
             reply.error(libc::EINVAL);
             return;
+        };
+        let _publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
         };
         let mut entry_ttl = Duration::ZERO;
         // bd-xfe7z census: counted at handler entry, BEFORE the prefetch gate,
@@ -12505,6 +12719,665 @@ mod tests {
         assert_eq!(read_u64(FUSE_OUT_HEADER_SIZE), 1);
         assert_eq!(read_u64(FUSE_OUT_HEADER_SIZE + 16), ATTR_TTL.as_secs());
         assert_eq!(read_u64(FUSE_OUT_HEADER_SIZE + 24), ATTR_TTL.as_secs());
+    }
+
+    const ENTRY_LIFETIME_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn wait_for_entry_lifetime_waiter(gate: &EntryLifetimeGate, phase: EntryLifetimePhase) {
+        let deadline = Instant::now() + ENTRY_LIFETIME_TEST_TIMEOUT;
+        let mut state = gate.state.lock();
+        while state.waiting[phase.index()] == 0 {
+            assert!(Instant::now() < deadline, "lifetime participant did not queue");
+            gate.changed
+                .wait_for(&mut state, Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn entry_lifetime_phases_share_members_and_yield_to_waiting_opposites() {
+        for phase in [
+            EntryLifetimePhase::Publication,
+            EntryLifetimePhase::Reclamation,
+        ] {
+            let gate = EntryLifetimeGate::default();
+            let cx = Cx::for_testing();
+            let first = gate.enter(&cx, phase).expect("first participant");
+            let second = gate.enter(&cx, phase).expect("parallel participant");
+            assert_eq!(gate.state.lock().active[phase.index()], 2);
+            let (opposite_entered, opposite_ready) = std::sync::mpsc::channel();
+            let (resume_opposite, opposite_resume) = std::sync::mpsc::channel();
+            let (late_entered, late_ready) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let gate = &gate;
+                scope.spawn(move || {
+                    let cx = Cx::for_testing();
+                    let _permit = gate.enter(&cx, phase.opposite()).expect("opposite phase");
+                    opposite_entered.send(()).expect("announce opposite");
+                    opposite_resume
+                        .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                        .expect("release opposite");
+                });
+                wait_for_entry_lifetime_waiter(gate, phase.opposite());
+                scope.spawn(move || {
+                    let cx = Cx::for_testing();
+                    let _permit = gate.enter(&cx, phase).expect("late participant");
+                    late_entered.send(()).expect("announce late participant");
+                });
+                wait_for_entry_lifetime_waiter(gate, phase);
+                drop(first);
+                assert_eq!(gate.state.lock().active[phase.index()], 1);
+                drop(second);
+                opposite_ready
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .expect("opposite gets the next turn");
+                assert!(matches!(
+                    late_ready.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                resume_opposite.send(()).expect("finish opposite phase");
+                late_ready
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .expect("late participant progresses");
+            });
+            let state = gate.state.lock();
+            assert_eq!(state.active, [0, 0]);
+            assert_eq!(state.waiting, [0, 0]);
+        }
+    }
+
+    #[test]
+    fn entry_lifetime_cancellation_removes_waiters_and_unblocks_the_active_phase() {
+        for phase in [
+            EntryLifetimePhase::Publication,
+            EntryLifetimePhase::Reclamation,
+        ] {
+            let gate = EntryLifetimeGate::default();
+            let cx = Cx::for_testing();
+            let first = gate.enter(&cx, phase).expect("active phase");
+            let cancelled = Cx::for_testing();
+            let (cancelled_done, cancelled_result) = std::sync::mpsc::channel();
+            let (joined, joined_result) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    cancelled_done
+                        .send(matches!(
+                            gate.enter(&cancelled, phase.opposite()),
+                            Err(FfsError::Cancelled)
+                        ))
+                        .expect("report cancellation");
+                });
+                wait_for_entry_lifetime_waiter(&gate, phase.opposite());
+                let joiner = scope.spawn(|| {
+                    let cx = Cx::for_testing();
+                    let _permit = gate.enter(&cx, phase).expect("join existing phase");
+                    joined.send(()).expect("report progress");
+                });
+                wait_for_entry_lifetime_waiter(&gate, phase);
+                cancelled.set_cancel_requested(true);
+                assert!(
+                    cancelled_result
+                        .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                        .expect("cancelled waiter exits")
+                );
+                joined_result
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .expect("cancellation wakes the blocked same-phase participant");
+                joiner.join().expect("same-phase participant finishes");
+                assert_eq!(gate.state.lock().active[phase.index()], 1);
+            });
+            drop(first);
+            let state = gate.state.lock();
+            assert_eq!(state.active, [0, 0]);
+            assert_eq!(state.waiting, [0, 0]);
+        }
+    }
+
+    #[test]
+    fn entry_lifetime_unwind_releases_the_active_phase() {
+        let gate = EntryLifetimeGate::default();
+        let cx = Cx::for_testing();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _permit = gate
+                .enter(&cx, EntryLifetimePhase::Publication)
+                .expect("publication");
+            panic!("abandoned entry reply");
+        }));
+        assert!(result.is_err());
+        let permit = gate
+            .enter(&cx, EntryLifetimePhase::Reclamation)
+            .expect("unwind must release publication");
+        drop(permit);
+        assert_eq!(gate.state.lock().active, [0, 0]);
+        assert_eq!(gate.state.lock().waiting, [0, 0]);
+    }
+
+    struct EntryPublicationState {
+        oracle: Mutex<Option<ffs_core::vfs::OpenHandleOracle>>,
+        live: AtomicBool,
+        linked: AtomicBool,
+        handles: AtomicUsize,
+        reclaim_calls: AtomicUsize,
+        reclaimed: AtomicUsize,
+        released: AtomicUsize,
+    }
+
+    impl EntryPublicationState {
+        fn reclaim(&self) -> bool {
+            let lookup_count = self
+                .oracle
+                .lock()
+                .expect("lifetime oracle")
+                .as_ref()
+                .map_or(0, |oracle| oracle(InodeNumber(7)));
+            self.reclaim_after_lookup_check(lookup_count)
+        }
+
+        fn reclaim_after_lookup_check(&self, lookup_count: u64) -> bool {
+            self.reclaim_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.linked.load(Ordering::SeqCst)
+                && self.handles.load(Ordering::SeqCst) == 0
+                && lookup_count == 0
+                && self.live.swap(false, Ordering::SeqCst)
+            {
+                self.reclaimed.fetch_add(1, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn remove_name(&self) {
+            self.linked.store(false, Ordering::SeqCst);
+            self.reclaim();
+        }
+    }
+
+    /// A backend with the default no-op admission hook and real oracle-based
+    /// reclamation. Scope cleanup pauses after attributes escape the backend,
+    /// exactly where an unprotected reply could otherwise publish freed storage.
+    struct EntryPublicationFs {
+        state: Arc<EntryPublicationState>,
+        pause_op: RequestOp,
+        paused: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+        fail_scope: bool,
+    }
+
+    impl FsOps for EntryPublicationFs {
+        fn getattr(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            ino: InodeNumber,
+        ) -> ffs_error::Result<InodeAttr> {
+            if ino == InodeNumber(7) && !self.state.live.load(Ordering::SeqCst) {
+                return Err(FfsError::NotFound("reclaimed entry".into()));
+            }
+            Ok(test_inode_attr(ino.0, FfsFileType::RegularFile, 0o644))
+        }
+
+        fn lookup(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+        ) -> ffs_error::Result<InodeAttr> {
+            if !self.state.linked.load(Ordering::SeqCst) {
+                return Err(FfsError::NotFound("removed namespace entry".into()));
+            }
+            self.getattr(cx, scope, InodeNumber(7))
+        }
+
+        fn readdir(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _ino: InodeNumber,
+            _offset: u64,
+        ) -> ffs_error::Result<ReaddirPage> {
+            Ok(ReaddirPage::new(vec![FfsDirEntry {
+                ino: InodeNumber(7),
+                name: b"entry".to_vec(),
+                kind: FfsFileType::RegularFile,
+                offset: 1,
+            }]))
+        }
+
+        fn read(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            ino: InodeNumber,
+            _offset: u64,
+            _size: u32,
+        ) -> ffs_error::Result<Vec<u8>> {
+            self.getattr(cx, scope, ino)?;
+            Ok(b"preserved bytes".to_vec())
+        }
+
+        fn readlink(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _ino: InodeNumber,
+        ) -> ffs_error::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn install_open_handle_oracle(&self, oracle: ffs_core::vfs::OpenHandleOracle) {
+            *self.state.oracle.lock().expect("install oracle") = Some(oracle);
+        }
+
+        fn requires_stateful_open(&self) -> bool {
+            true
+        }
+
+        fn create_open(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+            _mode: u16,
+            _uid: u32,
+            _gid: u32,
+            _flags: i32,
+        ) -> ffs_error::Result<(InodeAttr, u64, u32)> {
+            let attr = self.getattr(cx, scope, InodeNumber(7))?;
+            self.state.handles.fetch_add(1, Ordering::SeqCst);
+            Ok((attr, 11, 0))
+        }
+
+        fn unlink(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+        ) -> ffs_error::Result<()> {
+            self.state.remove_name();
+            Ok(())
+        }
+
+        fn rmdir(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            parent: InodeNumber,
+            name: &OsStr,
+        ) -> ffs_error::Result<()> {
+            self.unlink(cx, scope, parent, name)
+        }
+
+        fn rename(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+            new_parent: InodeNumber,
+            new_name: &OsStr,
+        ) -> ffs_error::Result<()> {
+            self.unlink(cx, scope, new_parent, new_name)
+        }
+
+        fn release(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            request: ReleaseRequest,
+        ) -> ffs_error::Result<()> {
+            assert_eq!(request.ino, InodeNumber(7));
+            assert_eq!(request.fh, 11);
+            assert_eq!(self.state.handles.fetch_sub(1, Ordering::SeqCst), 1);
+            self.state.released.fetch_add(1, Ordering::SeqCst);
+            self.state.reclaim();
+            Ok(())
+        }
+
+        fn finalize_unlinked_inode(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            ino: InodeNumber,
+        ) -> ffs_error::Result<bool> {
+            assert_eq!(ino, InodeNumber(7));
+            // Native core finalizers trust the transport's zero-count
+            // precondition instead of querying the oracle again.
+            Ok(self.state.reclaim_after_lookup_check(0))
+        }
+
+        fn end_request_scope(
+            &self,
+            _cx: &Cx,
+            op: RequestOp,
+            _scope: RequestScope,
+        ) -> ffs_error::Result<()> {
+            if op == self.pause_op
+                && let Some(paused) = self.paused.lock().expect("scope pause").take()
+            {
+                paused.send(()).expect("announce scope cleanup");
+                self.resume
+                    .lock()
+                    .expect("scope resume")
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .map_err(|_| FfsError::Io(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)))?;
+                if self.fail_scope {
+                    return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct EntryPublicationFixture {
+        fuse: FrankenFuse,
+        state: Arc<EntryPublicationState>,
+        paused: std::sync::mpsc::Receiver<()>,
+        resume: std::sync::mpsc::Sender<()>,
+    }
+
+    fn entry_publication_fixture(pause_op: RequestOp, fail_scope: bool) -> EntryPublicationFixture {
+        let state = Arc::new(EntryPublicationState {
+            oracle: Mutex::new(None),
+            live: AtomicBool::new(true),
+            linked: AtomicBool::new(true),
+            handles: AtomicUsize::new(0),
+            reclaim_calls: AtomicUsize::new(0),
+            reclaimed: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        });
+        let (pause_sender, paused) = std::sync::mpsc::channel();
+        let (resume, resume_receiver) = std::sync::mpsc::channel();
+        let fuse = FrankenFuse::with_options(
+            Box::new(EntryPublicationFs {
+                state: Arc::clone(&state),
+                pause_op,
+                paused: Mutex::new(Some(pause_sender)),
+                resume: Mutex::new(resume_receiver),
+                fail_scope,
+            }),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        EntryPublicationFixture {
+            fuse,
+            state,
+            paused,
+            resume,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EntryPublicationSource {
+        Lookup,
+        ExportLookup,
+        Readdirplus,
+        Create,
+    }
+
+    impl EntryPublicationSource {
+        fn pause_op(self) -> RequestOp {
+            match self {
+                Self::Lookup | Self::ExportLookup => RequestOp::Lookup,
+                Self::Readdirplus => RequestOp::Getattr,
+                Self::Create => RequestOp::Create,
+            }
+        }
+
+        fn reply(self, fuse: &FrankenFuse, sender: RecordingSender) {
+            match self {
+                Self::Lookup => {
+                    fuse.lookup_impl(
+                        1,
+                        OsStr::new("entry"),
+                        <ReplyEntry as fuser::Reply>::new(1, sender),
+                    );
+                }
+                Self::ExportLookup => {
+                    fuse.lookup_impl(
+                        7,
+                        OsStr::new("."),
+                        <ReplyEntry as fuser::Reply>::new(1, sender),
+                    );
+                }
+                Self::Readdirplus => {
+                    fuse.readdirplus_impl(1, 0, 0, ReplyDirectoryPlus::new(2, sender, 4096));
+                }
+                Self::Create => {
+                    fuse.create_impl(
+                        1,
+                        OsStr::new("entry"),
+                        0o644,
+                        0,
+                        libc::O_RDWR,
+                        0,
+                        0,
+                        <ReplyCreate as fuser::Reply>::new(3, sender),
+                    );
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EntryReclamationSource {
+        Unlink,
+        Rmdir,
+        Rename,
+        Forget,
+        Release,
+    }
+
+    impl EntryReclamationSource {
+        fn run(self, fuse: &FrankenFuse) {
+            match self {
+                Self::Unlink => fuse
+                    .dispatch_unlink(1, OsStr::new("entry"))
+                    .expect("unlink"),
+                Self::Rmdir => fuse
+                    .dispatch_rmdir(1, OsStr::new("entry"))
+                    .expect("rmdir"),
+                Self::Rename => fuse
+                    .dispatch_rename(2, OsStr::new("source"), 1, OsStr::new("entry"), 0, (0, 0))
+                    .expect("rename replacement"),
+                Self::Forget => fuse.forget_and_finalize(7, 1),
+                Self::Release => fuse
+                    .release_for_fuzzing(7, 11, libc::O_RDWR, None, false)
+                    .expect("release"),
+            }
+        }
+    }
+
+    fn entry_publication_race(source: EntryPublicationSource, reclaim: EntryReclamationSource) {
+        let fixture = entry_publication_fixture(source.pause_op(), false);
+        let fuse = &fixture.fuse;
+        match reclaim {
+            EntryReclamationSource::Forget => fuse.inner.lookup_refcounts.retain(7),
+            EntryReclamationSource::Release => fixture.state.handles.store(1, Ordering::SeqCst),
+            _ => {}
+        }
+        if matches!(
+            reclaim,
+            EntryReclamationSource::Forget | EntryReclamationSource::Release
+        ) {
+            fuse.dispatch_unlink(1, OsStr::new("entry"))
+                .expect("retain an already unlinked inode");
+            assert!(fixture.state.live.load(Ordering::SeqCst));
+        }
+        let earlier_calls = fixture.state.reclaim_calls.load(Ordering::SeqCst);
+        let sender = RecordingSender::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| source.reply(fuse, sender.clone()));
+            fixture
+                .paused
+                .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                .expect("attributes escaped the backend");
+            scope.spawn(|| reclaim.run(fuse));
+            wait_for_entry_lifetime_waiter(
+                &fuse.inner.lookup_refcounts.gate,
+                EntryLifetimePhase::Reclamation,
+            );
+            assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+            assert!(fixture.state.live.load(Ordering::SeqCst));
+            fixture.resume.send(()).expect("finish producer scope");
+        });
+        assert_eq!(sender.errno(), None, "{source:?} against {reclaim:?}");
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
+        if matches!(reclaim, EntryReclamationSource::Forget) {
+            assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+        }
+        assert!(!fixture.state.linked.load(Ordering::SeqCst));
+        assert_eq!(
+            fuse.read_for_fuzzing(7, 0, 64).expect("retained inode remains readable"),
+            b"preserved bytes"
+        );
+        if matches!(source, EntryPublicationSource::Create) {
+            fuse.release_for_fuzzing(7, 11, libc::O_RDWR, None, false)
+                .expect("close delivered CREATE handle");
+        }
+        assert!(fixture.state.live.load(Ordering::SeqCst));
+        fuse.forget_and_finalize(7, 1);
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.state.reclaimed.load(Ordering::SeqCst), 1);
+        assert!(!fixture.state.live.load(Ordering::SeqCst));
+        assert_eq!(fuse.getattr_for_fuzzing(7), Err(libc::ENOENT));
+    }
+
+    #[test]
+    fn entry_publication_survives_unlink_rmdir_and_rename_replacement() {
+        for source in [
+            EntryPublicationSource::Lookup,
+            EntryPublicationSource::Readdirplus,
+            EntryPublicationSource::Create,
+        ] {
+            for reclaim in [
+                EntryReclamationSource::Unlink,
+                EntryReclamationSource::Rmdir,
+                EntryReclamationSource::Rename,
+            ] {
+                entry_publication_race(source, reclaim);
+            }
+        }
+    }
+
+    #[test]
+    fn entry_publication_survives_final_forget_and_release_of_an_unlinked_inode() {
+        for reclaim in [EntryReclamationSource::Forget, EntryReclamationSource::Release] {
+            entry_publication_race(EntryPublicationSource::ExportLookup, reclaim);
+        }
+    }
+
+    #[test]
+    fn entry_publication_scope_failure_releases_reclamation_without_a_lookup_reference() {
+        let fixture = entry_publication_fixture(RequestOp::Lookup, true);
+        let fuse = &fixture.fuse;
+        let sender = RecordingSender::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| EntryPublicationSource::Lookup.reply(fuse, sender.clone()));
+            fixture
+                .paused
+                .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                .expect("lookup reaches scope cleanup");
+            scope.spawn(|| EntryReclamationSource::Unlink.run(fuse));
+            wait_for_entry_lifetime_waiter(
+                &fuse.inner.lookup_refcounts.gate,
+                EntryLifetimePhase::Reclamation,
+            );
+            fixture.resume.send(()).expect("fail lookup scope");
+        });
+        assert_eq!(sender.errno(), Some(libc::EIO));
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fixture.state.reclaimed.load(Ordering::SeqCst), 1);
+        assert!(!fixture.state.live.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn entry_publication_failed_create_releases_its_handle_without_a_phase_deadlock() {
+        let fixture = entry_publication_fixture(RequestOp::Create, true);
+        let fuse = &fixture.fuse;
+        let sender = RecordingSender::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| EntryPublicationSource::Create.reply(fuse, sender.clone()));
+            fixture
+                .paused
+                .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                .expect("CREATE reaches scope cleanup");
+            assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 1);
+            fixture.resume.send(()).expect("fail CREATE scope");
+        });
+        assert_eq!(sender.errno(), Some(libc::EIO));
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.state.released.load(Ordering::SeqCst), 1);
+        assert!(fixture.state.linked.load(Ordering::SeqCst));
+        assert!(fixture.state.live.load(Ordering::SeqCst));
+        // Failed delivery closes only the undelivered handle, not the already
+        // committed namespace entry. The next lookup can still publish it.
+        let next = RecordingSender::default();
+        EntryPublicationSource::Lookup.reply(fuse, next.clone());
+        assert_eq!(next.errno(), None);
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
+        fuse.forget_and_finalize(7, 1);
+    }
+
+    #[test]
+    fn entry_publication_cancelled_forget_still_returns_its_kernel_references() {
+        let fixture = entry_publication_fixture(RequestOp::Lookup, false);
+        let fuse = &fixture.fuse;
+        fuse.inner.lookup_refcounts.retain(7);
+        fuse.dispatch_unlink(1, OsStr::new("entry"))
+            .expect("retain unlinked inode");
+        let earlier_calls = fixture.state.reclaim_calls.load(Ordering::SeqCst);
+        fuse.mount_scope
+            .cancel_registry
+            .cancelled
+            .store(true, Ordering::Release);
+        fuse.forget_and_finalize(7, 1);
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), earlier_calls);
+        assert!(fixture.state.live.load(Ordering::SeqCst));
+        assert_eq!(fuse.inner.lookup_refcounts.gate.state.lock().waiting, [0, 0]);
+    }
+
+    #[test]
+    fn entry_publication_wait_observes_mount_cancellation_before_phase_admission() {
+        let fixture = entry_publication_fixture(RequestOp::Create, false);
+        let fuse = &fixture.fuse;
+        let cx = Cx::for_testing();
+        let holder = fuse
+            .inner
+            .lookup_refcounts
+            .begin_reclamation(&cx)
+            .expect("block publication");
+        let sender = RecordingSender::default();
+        let (finished, completion) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                EntryPublicationSource::Lookup.reply(fuse, sender.clone());
+                finished.send(()).expect("report lookup completion");
+            });
+            wait_for_entry_lifetime_waiter(
+                &fuse.inner.lookup_refcounts.gate,
+                EntryLifetimePhase::Publication,
+            );
+            fuse.mount_scope
+                .cancel_registry
+                .cancel_all(&asupersync::types::CancelReason::timeout());
+            let cancelled_while_blocked = completion.recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT);
+            // Release even on failure so a broken cancellation path cannot
+            // strand this test's scoped worker.
+            drop(holder);
+            cancelled_while_blocked.expect("mount cancellation must interrupt the queued lookup");
+        });
+        assert_eq!(sender.errno(), Some(libc::EINTR));
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        assert_eq!(fuse.inner.lookup_refcounts.gate.state.lock().waiting, [0, 0]);
+        assert_eq!(fixture.state.reclaim_calls.load(Ordering::SeqCst), 0);
     }
 
     #[derive(Clone, Copy, Debug)]

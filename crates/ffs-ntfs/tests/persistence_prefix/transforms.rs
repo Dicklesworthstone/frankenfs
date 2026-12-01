@@ -4303,7 +4303,11 @@ fn ntfs_wof_backing_refuses_generic_stream_mutations_without_publication() {
         }};
     }
 
-    for spelling in ["WofCompressedData", "wofcompresseddata", "WOFcOMPRESSEDdATA"] {
+    for spelling in [
+        "WofCompressedData",
+        "wofcompresseddata",
+        "WOFcOMPRESSEDdATA",
+    ] {
         let name = utf16(spelling);
         refuse!(engine.write_stream_range(&cx, reference, &name, 4, b"damage"));
         refuse!(engine.write_stream_at(
@@ -4323,25 +4327,10 @@ fn ntfs_wof_backing_refuses_generic_stream_mutations_without_publication() {
             DEFAULT_NTFS_FILETIME,
         ));
         refuse!(engine.truncate_stream(&cx, reference, &name, 0));
-        refuse!(engine.truncate_stream_at(
-            &cx,
-            reference,
-            &name,
-            1,
-            DEFAULT_NTFS_FILETIME,
-        ));
+        refuse!(engine.truncate_stream_at(&cx, reference, &name, 1, DEFAULT_NTFS_FILETIME,));
         refuse!(engine.remove_stream(&cx, reference, &name));
-        refuse!(engine.unlink_stream_at(
-            &cx,
-            reference,
-            &name,
-            DEFAULT_NTFS_FILETIME,
-        ));
-        for (source, destination) in [
-            (&name, &notes),
-            (&notes, &name),
-            (&backing_name, &name),
-        ] {
+        refuse!(engine.unlink_stream_at(&cx, reference, &name, DEFAULT_NTFS_FILETIME,));
+        for (source, destination) in [(&name, &notes), (&notes, &name), (&backing_name, &name)] {
             refuse!(engine.rename_stream_at(
                 &cx,
                 reference,
@@ -4369,37 +4358,12 @@ fn ntfs_wof_backing_refuses_generic_stream_mutations_without_publication() {
             true,
             DEFAULT_NTFS_FILETIME,
         ));
-        refuse!(engine.punch_hole_at(
-            &cx,
-            reference,
-            &name,
-            4096,
-            4096,
-            DEFAULT_NTFS_FILETIME,
-        ));
-        refuse!(engine.insert_range_at(
-            &cx,
-            reference,
-            &name,
-            4096,
-            4096,
-            DEFAULT_NTFS_FILETIME,
-        ));
-        refuse!(engine.collapse_range_at(
-            &cx,
-            reference,
-            &name,
-            4096,
-            4096,
-            DEFAULT_NTFS_FILETIME,
-        ));
-        refuse!(engine.set_sparse_at(
-            &cx,
-            reference,
-            &name,
-            true,
-            DEFAULT_NTFS_FILETIME,
-        ));
+        refuse!(engine.punch_hole_at(&cx, reference, &name, 4096, 4096, DEFAULT_NTFS_FILETIME,));
+        refuse!(engine.insert_range_at(&cx, reference, &name, 4096, 4096, DEFAULT_NTFS_FILETIME,));
+        refuse!(
+            engine.collapse_range_at(&cx, reference, &name, 4096, 4096, DEFAULT_NTFS_FILETIME,)
+        );
+        refuse!(engine.set_sparse_at(&cx, reference, &name, true, DEFAULT_NTFS_FILETIME,));
     }
 
     assert_eq!(device.snapshot_live(), before);
@@ -4408,7 +4372,10 @@ fn ntfs_wof_backing_refuses_generic_stream_mutations_without_publication() {
         read_stream_by_ref(&cx, &engine, reference, &backing_name),
         backing
     );
-    assert_eq!(read_stream_by_ref(&cx, &engine, reference, &notes), b"independent ADS");
+    assert_eq!(
+        read_stream_by_ref(&cx, &engine, reference, &notes),
+        b"independent ADS"
+    );
     assert_eq!(read_file_by_path(&cx, &engine, "/wof.bin"), initial);
     engine.check_clean_consistency(&cx).unwrap();
     drop(engine);
@@ -4422,7 +4389,10 @@ fn ntfs_wof_backing_refuses_generic_stream_mutations_without_publication() {
     );
     let volume = reopened.volume_view(&cx).unwrap();
     let record = volume.resolve(&cx, "/wof.bin").unwrap();
-    assert_eq!(volume.reparse_point(&cx, &record).unwrap().unwrap().tag, 0x8000_0017);
+    assert_eq!(
+        volume.reparse_point(&cx, &record).unwrap().unwrap().tag,
+        0x8000_0017
+    );
     reopened.check_clean_consistency(&cx).unwrap();
 }
 
@@ -4441,13 +4411,7 @@ fn ntfs_wof_unrelated_streams_and_materialized_data_remain_writable() {
         .into_result()
         .unwrap();
     engine
-        .replace_stream_at(
-            &cx,
-            reference,
-            &notes,
-            &[0x4A; 8192],
-            DEFAULT_NTFS_FILETIME,
-        )
+        .replace_stream_at(&cx, reference, &notes, &[0x4A; 8192], DEFAULT_NTFS_FILETIME)
         .into_result()
         .unwrap();
     engine
@@ -4459,7 +4423,15 @@ fn ntfs_wof_unrelated_streams_and_materialized_data_remain_writable() {
         .into_result()
         .unwrap();
     engine
-        .zero_range_at(&cx, reference, &notes, 4096, 4096, true, DEFAULT_NTFS_FILETIME)
+        .zero_range_at(
+            &cx,
+            reference,
+            &notes,
+            4096,
+            4096,
+            true,
+            DEFAULT_NTFS_FILETIME,
+        )
         .into_result()
         .unwrap();
     engine
@@ -4471,7 +4443,15 @@ fn ntfs_wof_unrelated_streams_and_materialized_data_remain_writable() {
         .into_result()
         .unwrap();
     engine
-        .allocate_range_at(&cx, reference, &notes, 8192, 4096, false, DEFAULT_NTFS_FILETIME)
+        .allocate_range_at(
+            &cx,
+            reference,
+            &notes,
+            8192,
+            4096,
+            false,
+            DEFAULT_NTFS_FILETIME,
+        )
         .into_result()
         .unwrap();
     engine
@@ -4595,17 +4575,29 @@ fn ntfs_wof_backing_refusals_reach_the_fsops_stream_projection() {
     let fs = NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
     let root = InodeNumber(1);
     let mut scope = RequestScope::empty();
-    let file = fs.lookup(&cx, &mut scope, root, OsStr::new("wof.bin")).unwrap();
+    let file = fs
+        .lookup(&cx, &mut scope, root, OsStr::new("wof.bin"))
+        .unwrap();
     let before = device.snapshot_live();
     let writes = device.write_bytes_total();
     let syncs = device.state.lock().unwrap().sync_calls;
-    for spelling in ["WofCompressedData", "wofcompresseddata", "WOFcOMPRESSEDdATA"] {
+    for spelling in [
+        "WofCompressedData",
+        "wofcompresseddata",
+        "WOFcOMPRESSEDdATA",
+    ] {
         let component = format!("wof.bin:{spelling}");
         let name = OsStr::new(&component);
         let stream = fs.lookup(&cx, &mut scope, root, name).unwrap();
         assert_eq!(
-            fs.read(&cx, &mut scope, stream.ino, 0, u32::try_from(backing.len()).unwrap())
-                .unwrap(),
+            fs.read(
+                &cx,
+                &mut scope,
+                stream.ino,
+                0,
+                u32::try_from(backing.len()).unwrap()
+            )
+            .unwrap(),
             backing
         );
         for operation in [
@@ -4621,7 +4613,9 @@ fn ntfs_wof_backing_refusals_reach_the_fsops_stream_projection() {
             "rename destination",
         ] {
             let result = match operation {
-                "write" => fs.write(&cx, &mut scope, stream.ino, 4, b"damage").map(|_| ()),
+                "write" => fs
+                    .write(&cx, &mut scope, stream.ino, 4, b"damage")
+                    .map(|_| ()),
                 "truncate" => fs
                     .setattr(
                         &cx,
@@ -4670,12 +4664,22 @@ fn ntfs_wof_backing_refusals_reach_the_fsops_stream_projection() {
                 "{spelling} {operation}: {result:?}"
             );
             assert_eq!(device.write_bytes_total(), writes, "{operation}");
-            assert_eq!(device.state.lock().unwrap().sync_calls, syncs, "{operation}");
+            assert_eq!(
+                device.state.lock().unwrap().sync_calls,
+                syncs,
+                "{operation}"
+            );
             assert!(fs.last_durable_token().unwrap().is_none());
         }
         assert_eq!(
-            fs.read(&cx, &mut scope, file.ino, 0, u32::try_from(initial.len()).unwrap())
-                .unwrap(),
+            fs.read(
+                &cx,
+                &mut scope,
+                file.ino,
+                0,
+                u32::try_from(initial.len()).unwrap()
+            )
+            .unwrap(),
             initial
         );
     }
