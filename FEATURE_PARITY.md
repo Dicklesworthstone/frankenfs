@@ -6,6 +6,14 @@
 > Source review is complete. The commits record this limitation explicitly;
 > these changes do not close broader native, mounted or crash-recovery acceptance.
 
+> **Cancellation while waiting for a cache miss (2026-12-01):** A reader
+> waiting behind another reader's device I/O now observes its own cancellation
+> without waiting for that I/O to finish. Cancellation leaves the leader's page
+> permit and cache-fill witness intact. Real-file regressions pause the leader,
+> cancel its follower, then verify one successful physical read and later cache
+> reuse under both cache policies; an already-cancelled first reader performs
+> no I/O and leaves no tracking state. This changes follower waiting only.
+
 > **ZFS logical-view key revocation (2026-12-01):** Encrypted logical
 > readers now check the loaded key before returning recovered ZIL plaintext,
 > cached metadata, sparse/empty reads, root-path resolution or seek results.

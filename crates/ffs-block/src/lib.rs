@@ -10285,10 +10285,12 @@ mod tests {
     fn page_lock_table_tracks_large_distinct_in_flight_set() {
         const IN_FLIGHT_BLOCKS: usize = 256;
 
+        let cx = Cx::for_testing();
         let table = PageLockTable::new(1);
         let mut permits = Vec::with_capacity(IN_FLIGHT_BLOCKS);
         for block in 0..IN_FLIGHT_BLOCKS {
-            permits.push(table.acquire(BlockNumber(u64::try_from(block).expect("block id fits"))));
+            let block = BlockNumber(u64::try_from(block).expect("block id fits"));
+            permits.push(table.acquire(&cx, block).expect("acquire page permit"));
         }
 
         assert_eq!(table.in_flight_len(), IN_FLIGHT_BLOCKS);
