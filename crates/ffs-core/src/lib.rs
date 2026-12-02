@@ -4,6 +4,7 @@
 pub mod btrfs_debug;
 /// Copy-on-write publication of the btrfs free-space tree (bd-l68g8 / bd-gedye).
 mod btrfs_free_space;
+mod btrfs_log_csum;
 /// Read-only parity recovery for btrfs data and metadata checksum units.
 mod btrfs_raid56;
 /// Degradation, backpressure, and compute-budget management for graceful overload handling.
@@ -15562,17 +15563,10 @@ impl OpenFs {
         for logged in &self.btrfs_tree_log_items {
             let key = logged.key;
             if key.objectid == ffs_btrfs::BTRFS_EXTENT_CSUM_OBJECTID {
-                let _ = alloc.fs_tree.delete(&key);
                 alloc
-                    .csum_tree
-                    .update(&key, &logged.data)
-                    .or_else(|err| match err {
-                        ffs_btrfs::BtrfsMutationError::KeyNotFound => {
-                            alloc.csum_tree.insert(key, &logged.data)
-                        }
-                        other => Err(other),
-                    })
-                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                    .fs_tree
+                    .delete(&key)
+                    .map_err(|error| btrfs_mutation_to_ffs(&error))?;
                 continue;
             }
             if key.item_type != BTRFS_ITEM_EXTENT_DATA {
@@ -15615,6 +15609,21 @@ impl OpenFs {
                     true,
                 )?;
             }
+        }
+        // Extent replacement above may have retired old checksums. Replay
+        // the logged sector ranges last, including where their keys split
+        // packed items from the committed tree.
+        let logged_csums = btrfs_log_csum::LoggedChecksums::new(
+            &self.btrfs_tree_log_items,
+            alloc.sectorsize,
+            alloc.csum_type,
+        )?;
+        for (entry, end) in logged_csums.items {
+            Self::btrfs_remove_extent_csums(alloc, entry.key.offset, end - entry.key.offset)?;
+            alloc
+                .csum_tree
+                .insert(entry.key, &entry.data)
+                .map_err(|error| btrfs_mutation_to_ffs(&error))?;
         }
         // A name the log removes (replay_dir_deletes) unlinks its inode: the
         // dir entries are already gone from the seeded tree, the INODE_REF
@@ -20387,9 +20396,27 @@ impl OpenFs {
                 Err(FfsError::NotFound(_)) => Vec::new(),
                 Err(e) => return Err(e),
             };
+        // Read-only recovery exposes the logged extents immediately. Their
+        // checksums have the same visibility, even without a committed csum root.
+        let items = self.btrfs_overlay_read_csums(items)?;
         let arc = std::sync::Arc::new(items);
         *self.btrfs_csum_read_cache.lock() = Some(arc.clone());
         Ok(arc)
+    }
+
+    fn btrfs_overlay_read_csums(&self, items: BtrfsCsumItems) -> Result<BtrfsCsumItems, FfsError> {
+        if !self.btrfs_tree_log_overlay_active.load(Ordering::Acquire) {
+            return Ok(items);
+        }
+        let sb = self
+            .btrfs_superblock()
+            .ok_or_else(|| FfsError::Format("not a btrfs filesystem".into()))?;
+        btrfs_log_csum::LoggedChecksums::new(
+            &self.btrfs_tree_log_items,
+            sb.sectorsize,
+            sb.csum_type,
+        )?
+        .overlay(items)
     }
 
     /// The csum items a read of the disk ranges `(bytenr, len)` can consult:
@@ -21026,7 +21053,7 @@ impl OpenFs {
                     .range(&csum_lo, &csum_hi)
                     .map_err(|e| btrfs_mutation_to_ffs(&e))?
             } else {
-                match self.btrfs_fs_tree_root_bytenr(cx, BTRFS_CSUM_TREE_OBJECTID) {
+                let committed = match self.btrfs_fs_tree_root_bytenr(cx, BTRFS_CSUM_TREE_OBJECTID) {
                     Ok(bytenr) => self
                         .walk_btrfs_tree_range(cx, bytenr, csum_lo, csum_hi)?
                         .into_iter()
@@ -21034,7 +21061,8 @@ impl OpenFs {
                         .collect(),
                     Err(FfsError::NotFound(_)) => Vec::new(),
                     Err(e) => return Err(e),
-                }
+                };
+                self.btrfs_overlay_read_csums(committed)?
             };
 
         for item in &items {
@@ -144697,6 +144725,56 @@ pub(crate) mod scrub;\n";
                 .is_some_and(|value| value >= 2),
             "missing tree-log item count in fsync applied log: {applied:?}"
         );
+    }
+
+    #[test]
+    fn btrfs_tree_log_cold_read_verifies_noninline_file_sectors() {
+        let cx = Cx::for_testing();
+        let payload = vec![0x6E; 9000];
+        let name = OsStr::new("logged-data.bin");
+        let (image, canonical) = fsync_btrfs_file_to_tree_log(name, &payload);
+        let reopen = |bytes| {
+            OpenFs::from_device(
+                &cx,
+                Box::new(TestDevice::from_vec(bytes)),
+                &OpenOptions::default(),
+            )
+            .expect("cold tree-log reopen")
+        };
+        let fs = reopen(image.clone());
+        let item = fs
+            .btrfs_tree_log_items
+            .iter()
+            .find(|item| {
+                item.key.objectid == canonical && item.key.item_type == BTRFS_ITEM_EXTENT_DATA
+            })
+            .expect("fsync published the file's extent in the log");
+        let BtrfsExtentData::Regular { disk_bytenr, .. } = parse_extent_data(&item.data).unwrap()
+        else {
+            panic!("expected a non-inline extent");
+        };
+        assert!(fs.btrfs_tree_log_items.iter().any(|item| {
+            item.key.objectid == ffs_btrfs::BTRFS_EXTENT_CSUM_OBJECTID
+                && item.key.item_type == ffs_btrfs::BTRFS_ITEM_EXTENT_CSUM
+        }));
+        let ino = InodeNumber(canonical);
+        assert_eq!(fs.read(&cx, ino, 0, 9000).unwrap(), payload);
+        fs.btrfs_verify_file_data_csums(&cx, ino).unwrap();
+
+        let mapping = map_logical_to_physical(&fs.btrfs_context().unwrap().chunks, disk_bytenr)
+            .unwrap()
+            .unwrap();
+        let mut damaged = image;
+        damaged[usize::try_from(mapping.physical).unwrap()] ^= 1;
+        let corrupt = reopen(damaged);
+        assert!(matches!(
+            corrupt.read(&cx, ino, 0, 9000),
+            Err(FfsError::Corruption { .. })
+        ));
+        assert!(matches!(
+            corrupt.btrfs_verify_file_data_csums(&cx, ino),
+            Err(FfsError::Corruption { .. })
+        ));
     }
 
     #[test]
