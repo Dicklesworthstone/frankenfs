@@ -245,6 +245,284 @@ fn rename_rejects_native_subtree_cycles_through_case_alias_and_dot_paths() {
     }
 }
 
+/// Build the deep native namespace directly so test setup does not itself
+/// depend on hundreds of successful mutations. Every cluster has its own FAT
+/// chain and dot records; the ordinary checker validates the finished fixture.
+/// Both directory and file leaves matter: the checker can consider a file at
+/// depth 257 allocated correctly even though the public resolver cannot reach it.
+fn deep_rename_image(kind: FatKind, directory_leaf: bool) -> Image {
+    let image = Image::new(kind, 512, kind == FatKind::Fat32);
+    for cluster in [8, 9].into_iter().chain(20..275).chain([300, 301]) {
+        mark_chain_end(&image, kind, cluster);
+    }
+    let directory_record = |name: &[u8; 11], cluster| {
+        let mut record = short_entry(name, cluster, 0);
+        record[11] = 0x10;
+        record
+    };
+    {
+        let mut state = image.device.state.lock().unwrap();
+        state.put(image.root + 32, &directory_record(b"SOURCE     ", 8));
+        state.put(image.root + 64, &directory_record(b"P          ", 20));
+        state.put(image.root + 96, &[0; 32]);
+        let mut initialize = |cluster, parent, children: &[[u8; 32]]| {
+            let start = image.base + image.geometry.cluster_offset(cluster).unwrap();
+            state.put(start, &directory_record(b".          ", cluster));
+            state.put(start + 32, &directory_record(b"..         ", parent));
+            for (index, child) in children.iter().enumerate() {
+                state.put(start + 64 + index as u64 * 32, child);
+            }
+            state.put(start + 64 + children.len() as u64 * 32, &[0; 32]);
+        };
+        let leaf = if directory_leaf {
+            directory_record(b"LEAF       ", 9)
+        } else {
+            short_entry(b"LEAF       ", 9, 4)
+        };
+        initialize(8, 0, &[leaf]);
+        if directory_leaf {
+            initialize(9, 8, &[]);
+        }
+        for index in 0..255_u32 {
+            let cluster = 20 + index;
+            let mut children = Vec::with_capacity(2);
+            if index < 254 {
+                children.push(directory_record(b"P          ", cluster + 1));
+            }
+            if index >= 253 {
+                children.push(directory_record(b"TARGET     ", 300 + index - 253));
+            }
+            initialize(cluster, if index == 0 { 0 } else { cluster - 1 }, &children);
+        }
+        initialize(300, 273, &[]);
+        initialize(301, 274, &[]);
+        if !directory_leaf {
+            state.put(
+                image.base + image.geometry.cluster_offset(9).unwrap(),
+                b"TAIL",
+            );
+        }
+        state.persist();
+    }
+    let report = image.volume().check(&Cx::for_testing()).unwrap();
+    assert!(
+        report.clean && report.complete && report.namespace_complete,
+        "{report:?}"
+    );
+    image
+}
+
+fn assert_rename_image_unchanged(image: &Image, before: &State) {
+    let after = image.device.state.lock().unwrap();
+    assert_eq!(
+        after.operations, before.operations,
+        "no backing write or sync"
+    );
+    assert_eq!(after.durable, before.durable);
+    assert_eq!(after.pending, before.pending);
+}
+
+fn assert_moved_leaf(image: &Image, path: &str, directory_leaf: bool) {
+    let reopened = image.volume();
+    let leaf = reopened.resolve(&Cx::for_testing(), path).unwrap().unwrap();
+    assert_eq!(leaf.native.first_cluster, 9);
+    assert_eq!(leaf.native.is_directory(), directory_leaf);
+    if directory_leaf {
+        assert!(
+            reopened
+                .list(&Cx::for_testing(), leaf.directory().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    } else {
+        assert_eq!(contents(&reopened, path), b"TAIL");
+    }
+    let after = reopened.check(&Cx::for_testing()).unwrap();
+    assert!(
+        after.clean && after.complete && after.namespace_complete,
+        "{after:?}"
+    );
+    image.guards();
+}
+
+#[test]
+fn rename_subtree_depth_refusal_preserves_native_state_and_mount() {
+    use crate::filesystem::FatFs;
+    use ffs_core::{FsOps, RequestScope};
+    use ffs_types::InodeNumber;
+    use std::ffi::OsStr;
+
+    let cx = Cx::for_testing();
+    for kind in [FatKind::Fat16, FatKind::Fat32] {
+        for directory_leaf in [false, true] {
+            let image = deep_rename_image(kind, directory_leaf);
+            let volume = image.volume();
+            let deep = format!("{}/MOVED", "/P".repeat(255));
+            let before = image.device.state.lock().unwrap().clone();
+            for dry_run in [true, false] {
+                let error =
+                    mkdir::rename_in_volume(&cx, &volume, "/SOURCE", &deep, dry_run).unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<FfsError>(),
+                    Some(FfsError::NameTooLong)
+                ));
+                assert_rename_image_unchanged(&image, &before);
+            }
+
+            // Exercise the public writable adapter, including its mutation
+            // observer. A deterministic refusal must not latch mount failure.
+            let fs = FatFs::new_with_mode(&cx, image.volume(), 1000, 1000, true).unwrap();
+            let mut scope = RequestScope::empty();
+            let root = InodeNumber(1);
+            let source = fs
+                .lookup(&cx, &mut scope, root, OsStr::new("SOURCE"))
+                .unwrap();
+            let mut parent = root;
+            let mut boundary_parent = root;
+            for depth in 1..=255 {
+                parent = fs
+                    .lookup(&cx, &mut scope, parent, OsStr::new("P"))
+                    .unwrap()
+                    .ino;
+                if depth == 254 {
+                    boundary_parent = parent;
+                }
+            }
+            for flags in [0, libc::RENAME_NOREPLACE] {
+                let error = fs
+                    .rename2(
+                        &cx,
+                        &mut scope,
+                        root,
+                        OsStr::new("SOURCE"),
+                        parent,
+                        OsStr::new("MOVED"),
+                        flags,
+                    )
+                    .unwrap_err();
+                assert_eq!(error.to_errno(), libc::ENAMETOOLONG);
+                assert_rename_image_unchanged(&image, &before);
+            }
+            fs.rename(
+                &cx,
+                &mut scope,
+                root,
+                OsStr::new("SOURCE"),
+                boundary_parent,
+                OsStr::new("MOVED"),
+            )
+            .unwrap();
+            assert_eq!(
+                fs.lookup(&cx, &mut scope, boundary_parent, OsStr::new("MOVED"))
+                    .unwrap()
+                    .ino,
+                source.ino,
+            );
+            // Exactly 256 components remains supported, including real bytes
+            // from a newly reopened reader and the directory's new '..' link.
+            let leaf = format!("{}/MOVED/LEAF", "/P".repeat(254));
+            assert_moved_leaf(&image, &leaf, directory_leaf);
+            let dotdot = image.bytes(
+                image.base + image.geometry.cluster_offset(8).unwrap() + 32,
+                32,
+            );
+            assert_eq!(raw_cluster(kind, &dotdot), 273);
+            assert!(matches!(
+                image.volume().resolve(&cx, "/SOURCE"),
+                Err(FfsError::NotFound(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn rename_subtree_depth_exchange_checks_both_directions_and_exact_boundary() {
+    let cx = Cx::for_testing();
+    for kind in [FatKind::Fat16, FatKind::Fat32] {
+        for directory_leaf in [false, true] {
+            let image = deep_rename_image(kind, directory_leaf);
+            let volume = image.volume();
+            let target = format!("{}/TARGET", "/P".repeat(255));
+            let before = image.device.state.lock().unwrap().clone();
+            for (from, to) in [("/SOURCE", target.as_str()), (target.as_str(), "/SOURCE")] {
+                for dry_run in [true, false] {
+                    let error = volume.rename_exchange(&cx, from, to, dry_run).unwrap_err();
+                    assert!(matches!(
+                        error.downcast_ref::<FfsError>(),
+                        Some(FfsError::NameTooLong)
+                    ));
+                    assert_rename_image_unchanged(&image, &before);
+                }
+            }
+            // Redundant separators, dot components and folded spellings do
+            // not consume native depth; the operation still resolves at 256.
+            let boundary = format!("//./{}/./target", "p/".repeat(253) + "p");
+            volume
+                .rename_exchange(&cx, "/SOURCE", &boundary, false)
+                .unwrap();
+            let leaf = format!("{}/TARGET/LEAF", "/P".repeat(254));
+            assert_moved_leaf(&image, &leaf, directory_leaf);
+            assert_eq!(
+                volume
+                    .resolve(&cx, "/SOURCE")
+                    .unwrap()
+                    .unwrap()
+                    .native
+                    .first_cluster,
+                300
+            );
+            volume
+                .rename_exchange(&cx, &boundary, "/SOURCE", false)
+                .unwrap();
+            let after = image.device.state.lock().unwrap();
+            assert_eq!(
+                after.durable, before.durable,
+                "inverse exchange restores native bytes"
+            );
+            assert_eq!(after.pending, before.pending);
+        }
+    }
+}
+
+#[test]
+fn rename_subtree_depth_malformed_cycles_and_aliases_refuse_without_writes() {
+    let cx = Cx::for_testing();
+    for kind in [FatKind::Fat16, FatKind::Fat32] {
+        for fault in ["cycle", "alias", "invalid-cluster"] {
+            let image = deep_rename_image(kind, true);
+            let first = image.base + image.geometry.cluster_offset(8).unwrap();
+            {
+                let mut state = image.device.state.lock().unwrap();
+                let cluster = match fault {
+                    "cycle" => 8,
+                    "alias" => 9,
+                    _ => 1,
+                };
+                let mut broken = short_entry(b"BROKEN     ", cluster, 0);
+                broken[11] = 0x10;
+                // Leave one valid child first, then fail on the later record.
+                state.put(first + 96, &broken);
+                state.put(first + 128, &[0; 32]);
+                state.persist();
+            }
+            let before = image.device.state.lock().unwrap().clone();
+            let volume = image.volume();
+            let target = format!("{}/TARGET", "/P".repeat(254));
+            for dry_run in [true, false] {
+                assert!(
+                    mkdir::rename_in_volume(&cx, &volume, "/SOURCE", "/P/MOVED", dry_run).is_err()
+                );
+                assert_rename_image_unchanged(&image, &before);
+                for (from, to) in [("/SOURCE", target.as_str()), (target.as_str(), "/SOURCE")] {
+                    assert!(volume.rename_exchange(&cx, from, to, dry_run).is_err());
+                    assert_rename_image_unchanged(&image, &before);
+                }
+            }
+            image.guards();
+        }
+    }
+}
+
 #[test]
 fn rename_replacement_keeps_destination_lfn_and_matches_dry_run() {
     let cx = Cx::for_testing();

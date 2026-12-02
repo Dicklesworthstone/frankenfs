@@ -6,14 +6,15 @@
 
 use super::{
     Cx, Directory, Entry, FatDirectoryDecoder, FatEntry, FatKind, FatTable, FatVolume, FfsError,
-    MAX_CHAIN_CLUSTERS, MAX_DIRECTORY_SLOTS, Result, allocate, checkpoint, corrupt,
+    MAX_CHAIN_CLUSTERS, MAX_DIRECTORY_SLOTS, MAX_PATH_COMPONENTS, Result, allocate, checkpoint,
+    corrupt,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 
 const UNKNOWN_ENTRY: u32 = u32::MAX;
-const MAX_OBJECTS: usize = 131_072;
-const MAX_TOTAL_DIRECTORY_SLOTS: u64 = 4_194_304;
+pub(super) const MAX_OBJECTS: usize = 131_072;
+pub(super) const MAX_TOTAL_DIRECTORY_SLOTS: u64 = 4_194_304;
 const MAX_FINDINGS: usize = 1024;
 
 #[derive(Debug, Serialize)]
@@ -447,7 +448,7 @@ impl Checker<'_> {
                 "native FAT directory size field must be zero",
             );
         }
-        if parent.depth >= 256 {
+        if usize::from(parent.depth) >= MAX_PATH_COMPONENTS {
             self.report.complete = false;
             self.report.finding(
                 "directory_depth_limit",
