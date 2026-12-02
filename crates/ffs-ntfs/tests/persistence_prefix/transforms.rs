@@ -3757,6 +3757,383 @@ fn ntfs_efs_encrypt_raw_keyed_rw_decrypt_negative_controls_and_redaction() {
     engine.check_clean_consistency(&cx).unwrap();
 }
 
+struct EfsInitializedFixture {
+    image: Vec<u8>,
+    volume_bytes: u64,
+    file: NtfsReference,
+    key_scope: StaticEfsKeyScope,
+    expected: Vec<u8>,
+    data_spans: Vec<(u64, u64)>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn efs_initialized_fixture(initialized: usize) -> EfsInitializedFixture {
+    let cx = Cx::for_testing();
+    let (device, volume_bytes) = format_to_fault_device(
+        &cx,
+        16,
+        4096,
+        NtfsFormatVersion::V3_1,
+        0xBD84_0060_0000_0001,
+    );
+    let mut engine = open_clean_engine(&cx, &device, volume_bytes);
+    let original = b"PRIVATE-OLD-PLAINTEXT-"
+        .iter()
+        .copied()
+        .cycle()
+        .take(4609)
+        .collect::<Vec<_>>();
+    let (file, _) = engine
+        .create_file(&cx, "/", "initialized-efs.bin", &original)
+        .into_result()
+        .unwrap();
+    let key = NtfsEfsKey::from_raw_bytes([0x73; 32]);
+    engine
+        .encrypt_file_at(&cx, file, &key, DEFAULT_NTFS_FILETIME)
+        .into_result()
+        .unwrap();
+    let mut key_scope = StaticEfsKeyScope::new();
+    key_scope.insert(key);
+
+    let volume = engine.volume_view(&cx).unwrap();
+    let record = volume
+        .record(&cx, file.record, Some(file.sequence))
+        .unwrap();
+    assert_eq!(
+        volume
+            .read_efs_plaintext(&cx, &record, &key_scope, 0, 8192)
+            .unwrap(),
+        original,
+        "poison must be real encrypted plaintext before lowering ValidDataLength"
+    );
+    let record_bytes = volume.geometry.record_bytes() as usize;
+    let mut restored = record.used_bytes().to_vec();
+    restored.resize(record_bytes, 0);
+    let mut position = usize::from(u16::from_le_bytes(restored[20..22].try_into().unwrap()));
+    let mut patched = false;
+    loop {
+        let kind = u32::from_le_bytes(restored[position..position + 4].try_into().unwrap());
+        if kind == u32::MAX {
+            break;
+        }
+        let length =
+            u32::from_le_bytes(restored[position + 4..position + 8].try_into().unwrap()) as usize;
+        if kind == ffs_ondisk::ntfs::DATA && restored[position + 9] == 0 {
+            assert_eq!(restored[position + 8], 1);
+            restored[position + 56..position + 64]
+                .copy_from_slice(&(initialized as u64).to_le_bytes());
+            patched = true;
+        }
+        position += length;
+    }
+    assert!(patched);
+    let protected = ffs_ondisk::ntfs::protect_record(&restored).unwrap();
+    let cb = u64::from(volume.geometry.cluster_bytes());
+    let data_spans = volume
+        .attributes(&cx, &record)
+        .unwrap()
+        .all()
+        .unwrap()
+        .into_iter()
+        .filter(|attr| attr.kind == ffs_ondisk::ntfs::DATA && attr.name.is_empty())
+        .flat_map(|attr| {
+            let ffs_ondisk::ntfs::NtfsValue::NonResident(nr) = attr.value else {
+                panic!("EFS DATA must be nonresident");
+            };
+            ffs_ondisk::ntfs::decode_mapping_pairs(
+                nr.mapping_pairs,
+                nr.first_vcn,
+                nr.last_vcn,
+                volume.geometry.cluster_count(),
+            )
+            .unwrap()
+        })
+        .map(|run| {
+            (
+                volume.geometry.cluster_offset(run.lcn.unwrap()).unwrap(),
+                run.clusters * cb,
+            )
+        })
+        .collect();
+    let mut image = device.snapshot_durable_only();
+    let logical_start = file.record * record_bytes as u64;
+    let logical_end = logical_start + record_bytes as u64;
+    let mft = volume.record(&cx, 0, None).unwrap();
+    let mft_attributes = volume.attributes(&cx, &mft).unwrap();
+    let mut replaced = 0;
+    for attr in mft_attributes.all().unwrap() {
+        if attr.kind != ffs_ondisk::ntfs::DATA || !attr.name.is_empty() {
+            continue;
+        }
+        let ffs_ondisk::ntfs::NtfsValue::NonResident(nr) = attr.value else {
+            panic!("$MFT must be nonresident");
+        };
+        for run in ffs_ondisk::ntfs::decode_mapping_pairs(
+            nr.mapping_pairs,
+            nr.first_vcn,
+            nr.last_vcn,
+            volume.geometry.cluster_count(),
+        )
+        .unwrap()
+        {
+            let start = logical_start.max(run.vcn * cb);
+            let end = logical_end.min((run.vcn + run.clusters) * cb);
+            if start < end {
+                let physical = volume.geometry.cluster_offset(run.lcn.unwrap()).unwrap() + start
+                    - run.vcn * cb;
+                let at = usize::try_from(physical).unwrap();
+                let from = usize::try_from(start - logical_start).unwrap();
+                let len = usize::try_from(end - start).unwrap();
+                image[at..at + len].copy_from_slice(&protected[from..from + len]);
+                replaced += len;
+            }
+        }
+    }
+    assert_eq!(replaced, record_bytes);
+    let mut expected = original;
+    expected[initialized..].fill(0);
+    EfsInitializedFixture {
+        image,
+        volume_bytes,
+        file,
+        key_scope,
+        expected,
+        data_spans,
+    }
+}
+
+struct EfsDataReadGuard {
+    device: Arc<FaultInjectingNtfsDevice>,
+    denied_spans: Vec<(u64, u64)>,
+}
+
+impl ByteDevice for EfsDataReadGuard {
+    fn len_bytes(&self) -> u64 {
+        self.device.len_bytes()
+    }
+
+    fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, buf: &mut [u8]) -> Result<()> {
+        if self
+            .denied_spans
+            .iter()
+            .any(|&(start, len)| offset.0 < start + len && start < offset.0 + buf.len() as u64)
+        {
+            return Err(FfsError::Io(std::io::Error::other(
+                "uninitialized EFS data must not be read",
+            )));
+        }
+        self.device.read_exact_at(cx, offset, buf)
+    }
+
+    fn write_all_at(&self, _cx: &Cx, _offset: ByteOffset, _buf: &[u8]) -> Result<()> {
+        Err(FfsError::ReadOnly)
+    }
+
+    fn sync(&self, _cx: &Cx) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn ntfs_efs_initialized_reads_zero_private_tail_without_cipher_io() {
+    let cx = Cx::for_testing();
+    for initialized in [0, 513, 4097] {
+        let fixture = efs_initialized_fixture(initialized);
+        let device = FaultInjectingNtfsDevice::new(fixture.image.clone());
+        let engine = open_clean_engine(&cx, &device, fixture.volume_bytes);
+        let volume = engine.volume_view(&cx).unwrap();
+        let record = volume
+            .record(&cx, fixture.file.record, Some(fixture.file.sequence))
+            .unwrap();
+        for (offset, length) in [
+            (0, 8192),
+            (500, 80),
+            (512, 1024),
+            (4090, 100),
+            (4609, 9),
+            (u64::MAX, 0),
+        ] {
+            let expected_start =
+                usize::try_from(offset.min(fixture.expected.len() as u64)).unwrap();
+            let expected_end = (expected_start + length).min(fixture.expected.len());
+            assert_eq!(
+                volume
+                    .read_efs_plaintext(&cx, &record, &fixture.key_scope, offset, length)
+                    .unwrap(),
+                fixture.expected[expected_start..expected_end]
+            );
+        }
+        let guarded = NtfsVolume::from_device(
+            &cx,
+            Box::new(EfsDataReadGuard {
+                device: Arc::clone(&device),
+                denied_spans: fixture.data_spans,
+            }),
+            0,
+            fixture.volume_bytes,
+        )
+        .unwrap();
+        let tail = guarded
+            .read_efs_plaintext(&cx, &record, &fixture.key_scope, initialized as u64, 8192)
+            .unwrap();
+        assert_eq!(tail, vec![0; fixture.expected.len() - initialized]);
+        if initialized != 0 {
+            assert!(matches!(
+                guarded.read_efs_plaintext(&cx, &record, &fixture.key_scope, 0, 1),
+                Err(FfsError::Io(_))
+            ));
+        }
+        assert!(matches!(
+            guarded.read_efs_plaintext(
+                &cx,
+                &record,
+                &StaticEfsKeyScope::new(),
+                initialized as u64,
+                8192
+            ),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            guarded.read_efs_plaintext(
+                &cx,
+                &record,
+                &fixture.key_scope,
+                initialized as u64,
+                16 * 1024 * 1024 + 1
+            ),
+            Err(FfsError::UnsupportedFeature(_))
+        ));
+        assert_eq!(device.write_bytes_total(), 0);
+        assert_eq!(device.snapshot_durable_only(), fixture.image);
+    }
+}
+
+#[test]
+fn ntfs_efs_initialized_writes_and_decryption_preserve_only_visible_plaintext() {
+    let cx = Cx::for_testing();
+    for initialized in [0, 513, 4097] {
+        let fixture = efs_initialized_fixture(initialized);
+        for write_offset in [None, Some(10_usize), Some(700), Some(5000)] {
+            let device = FaultInjectingNtfsDevice::new(fixture.image.clone());
+            let mut engine = open_clean_engine(&cx, &device, fixture.volume_bytes);
+            let mut expected = fixture.expected.clone();
+            if let Some(offset) = write_offset {
+                let patch = b"new-authorized-content";
+                expected.resize(expected.len().max(offset + patch.len()), 0);
+                expected[offset..offset + patch.len()].copy_from_slice(patch);
+                engine
+                    .write_efs_stream_at(
+                        &cx,
+                        fixture.file,
+                        &fixture.key_scope,
+                        offset as u64,
+                        patch,
+                        DEFAULT_NTFS_FILETIME + 1,
+                    )
+                    .into_result()
+                    .unwrap();
+                drop(engine);
+                engine = open_clean_engine(&cx, &device, fixture.volume_bytes);
+                let volume = engine.volume_view(&cx).unwrap();
+                let record = volume
+                    .record(&cx, fixture.file.record, Some(fixture.file.sequence))
+                    .unwrap();
+                assert_eq!(
+                    volume
+                        .read_efs_plaintext(&cx, &record, &fixture.key_scope, 0, 8192)
+                        .unwrap(),
+                    expected
+                );
+            }
+            engine
+                .decrypt_file_at(
+                    &cx,
+                    fixture.file,
+                    &fixture.key_scope,
+                    DEFAULT_NTFS_FILETIME + 2,
+                )
+                .into_result()
+                .unwrap();
+            drop(engine);
+            let engine = open_clean_engine(&cx, &device, fixture.volume_bytes);
+            assert_eq!(
+                read_file_by_path(&cx, &engine, "/initialized-efs.bin"),
+                expected,
+                "initialized={initialized}, write_offset={write_offset:?}"
+            );
+            engine.check_clean_consistency(&cx).unwrap();
+        }
+    }
+}
+
+#[test]
+fn ntfs_efs_initialized_empty_write_preserves_native_stream_and_metadata() {
+    let cx = Cx::for_testing();
+    let fixture = efs_initialized_fixture(513);
+    let device = FaultInjectingNtfsDevice::new(fixture.image.clone());
+    let mut engine = open_clean_engine(&cx, &device, fixture.volume_bytes);
+    let before = engine
+        .volume_view(&cx)
+        .unwrap()
+        .record(&cx, fixture.file.record, Some(fixture.file.sequence))
+        .unwrap()
+        .used_bytes()
+        .to_vec();
+    engine.take_persistence_trace();
+    for offset in [0, 9000, u64::MAX] {
+        let (size, _) = engine
+            .write_efs_stream_at(
+                &cx,
+                fixture.file,
+                &fixture.key_scope,
+                offset,
+                &[],
+                DEFAULT_NTFS_FILETIME + 99,
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(size, fixture.expected.len() as u64);
+        let volume = engine.volume_view(&cx).unwrap();
+        let record = volume
+            .record(&cx, fixture.file.record, Some(fixture.file.sequence))
+            .unwrap();
+        assert_eq!(record.used_bytes(), before);
+        assert_eq!(
+            volume
+                .read_efs_plaintext(&cx, &record, &fixture.key_scope, 0, 8192)
+                .unwrap(),
+            fixture.expected
+        );
+    }
+    assert!(
+        !engine
+            .persistence_trace()
+            .iter()
+            .any(|event| event.stage == NtfsPersistenceStage::PayloadDataWrite)
+    );
+    for &(start, length) in &fixture.data_spans {
+        let start = start as usize;
+        let end = start + length as usize;
+        assert_eq!(
+            device.snapshot_durable_only()[start..end],
+            fixture.image[start..end]
+        );
+    }
+    let image = device.snapshot_durable_only();
+    assert!(matches!(
+        engine.write_efs_stream_at(
+            &cx,
+            fixture.file,
+            &StaticEfsKeyScope::new(),
+            u64::MAX,
+            &[],
+            DEFAULT_NTFS_FILETIME
+        ),
+        NtfsTxOutcome::NotCommitted(FfsError::PermissionDenied)
+    ));
+    assert_eq!(device.snapshot_durable_only(), image);
+}
+
 #[test]
 fn ntfs_transforms_persistence_prefix_fault_cuts_and_cx_cancel() {
     let cx = Cx::for_testing();

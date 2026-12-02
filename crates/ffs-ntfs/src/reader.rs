@@ -26,7 +26,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-const MAX_READ: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_READ: usize = 16 * 1024 * 1024;
 
 pub(crate) fn checkpoint(cx: &Cx) -> Result<()> {
     cx.checkpoint().map_err(|_| FfsError::Cancelled)
@@ -43,7 +43,7 @@ fn parse(error: &ParseError) -> FfsError {
 fn unsupported(detail: impl Into<String>) -> FfsError {
     FfsError::UnsupportedFeature(detail.into())
 }
-fn buffer(size: usize) -> Result<Vec<u8>> {
+pub(crate) fn buffer(size: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     data.try_reserve_exact(size)
         .map_err(|error| FfsError::Io(std::io::Error::other(error)))?;

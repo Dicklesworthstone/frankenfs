@@ -1437,6 +1437,7 @@ impl NtfsTransactionEngine {
             return NtfsTxOutcome::NotCommitted(err);
         }
         let end_offset = match offset.checked_add(plaintext_write.len() as u64) {
+            _ if plaintext_write.is_empty() => 0,
             Some(e) if e <= MAX_FILE_EDIT_BYTES => e,
             _ => return NtfsTxOutcome::NotCommitted(too_large_edit()),
         };
@@ -1464,42 +1465,44 @@ impl NtfsTransactionEngine {
                 .iter()
                 .position(|s| s.name.is_empty())
                 .ok_or_else(|| FfsError::NotFound("unnamed NTFS $DATA stream missing".into()))?;
-            let (old_runs, old_size) = match &cat_ro.data_streams[stream_idx].storage {
-                EditableStreamStorage::NonResident {
-                    runs,
-                    encrypted: true,
-                    data_bytes,
-                    ..
-                } => (runs.clone(), *data_bytes),
-                _ => {
-                    return Err(unsupported(
-                        "EFS keyed write requires an encrypted unnamed $DATA stream",
-                    ));
-                }
-            };
-            if old_size > MAX_FILE_EDIT_BYTES {
-                return Err(too_large_edit());
+            let (old_runs, old_size, old_initialized) =
+                match &cat_ro.data_streams[stream_idx].storage {
+                    EditableStreamStorage::NonResident {
+                        runs,
+                        encrypted: true,
+                        data_bytes,
+                        initialized_bytes,
+                        ..
+                    } => (runs.clone(), *data_bytes, *initialized_bytes),
+                    _ => {
+                        return Err(unsupported(
+                            "EFS keyed write requires an encrypted unnamed $DATA stream",
+                        ));
+                    }
+                };
+            if plaintext_write.is_empty() {
+                ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
+                // Match ordinary stream writes: validate the target/key and
+                // acknowledge a native WAL token without changing its length,
+                // initialized boundary, metadata, USN, or allocation.
+                return Ok(PreparedTxPlan {
+                    operation: "write_efs_stream_at",
+                    operation_digest: digest,
+                    result_value: old_size,
+                    pre_payload_writes: Vec::new(),
+                    mft_zero_writes: Vec::new(),
+                    open_attr_registrations: Vec::new(),
+                    mutation_specs: Vec::new(),
+                    target_writes: Vec::new(),
+                });
             }
-            let old_aligned = (old_size as usize).next_multiple_of(EFS_SECTOR_BYTES);
-            let mut plain = if old_aligned == 0 {
-                Vec::new()
-            } else {
-                let mut raw =
-                    read_mapped_runs(&self.device, cx, &self.geometry, &old_runs, 0, old_aligned)?;
-                for (idx, sector) in raw
-                    .as_chunks_mut::<EFS_SECTOR_BYTES>()
-                    .0
-                    .iter_mut()
-                    .enumerate()
-                {
-                    checkpoint(cx)?;
-                    let sec_off = (idx as u64) * (EFS_SECTOR_BYTES as u64);
-                    efs_decrypt_sector(key.raw_fek(), sec_off, sector)
-                        .map_err(|err| parse_err(&err))?;
-                }
-                raw.truncate(old_size as usize);
-                raw
-            };
+            let mut plain = self.read_initialized_efs_plaintext(
+                cx,
+                &old_runs,
+                old_size,
+                old_initialized,
+                &key,
+            )?;
             let new_size = old_size.max(end_offset);
             if plain.len() < new_size as usize {
                 plain.resize(new_size as usize, 0);
@@ -1622,42 +1625,28 @@ impl NtfsTransactionEngine {
                 .iter()
                 .position(|s| s.name.is_empty())
                 .ok_or_else(|| FfsError::NotFound("unnamed NTFS $DATA stream missing".into()))?;
-            let (old_runs, old_size) = match &cat_ro.data_streams[stream_idx].storage {
-                EditableStreamStorage::NonResident {
-                    runs,
-                    encrypted: true,
-                    data_bytes,
-                    ..
-                } => (runs.clone(), *data_bytes),
-                _ => {
-                    return Err(unsupported(
-                        "EFS decrypt requires an encrypted unnamed $DATA stream",
-                    ));
-                }
-            };
-            if old_size > MAX_FILE_EDIT_BYTES {
-                return Err(too_large_edit());
-            }
-            let old_aligned = (old_size as usize).next_multiple_of(EFS_SECTOR_BYTES);
-            let mut plain = if old_aligned == 0 {
-                Vec::new()
-            } else {
-                let mut raw =
-                    read_mapped_runs(&self.device, cx, &self.geometry, &old_runs, 0, old_aligned)?;
-                for (idx, sector) in raw
-                    .as_chunks_mut::<EFS_SECTOR_BYTES>()
-                    .0
-                    .iter_mut()
-                    .enumerate()
-                {
-                    checkpoint(cx)?;
-                    let sec_off = (idx as u64) * (EFS_SECTOR_BYTES as u64);
-                    efs_decrypt_sector(key.raw_fek(), sec_off, sector)
-                        .map_err(|err| parse_err(&err))?;
-                }
-                raw.truncate(old_size as usize);
-                raw
-            };
+            let (old_runs, old_size, old_initialized) =
+                match &cat_ro.data_streams[stream_idx].storage {
+                    EditableStreamStorage::NonResident {
+                        runs,
+                        encrypted: true,
+                        data_bytes,
+                        initialized_bytes,
+                        ..
+                    } => (runs.clone(), *data_bytes, *initialized_bytes),
+                    _ => {
+                        return Err(unsupported(
+                            "EFS decrypt requires an encrypted unnamed $DATA stream",
+                        ));
+                    }
+                };
+            let mut plain = self.read_initialized_efs_plaintext(
+                cx,
+                &old_runs,
+                old_size,
+                old_initialized,
+                &key,
+            )?;
             ws.free_clusters_deferred(&physical_spans_of_runs(&old_runs));
             let mut pre = Vec::new();
             let plain_storage = compression::rebuild_stream_for_compression_toggle(
@@ -1695,6 +1684,46 @@ impl NtfsTransactionEngine {
             Ok(plan) => self.execute_logged_tx(cx, plan),
             Err(err) => NtfsTxOutcome::NotCommitted(err),
         }
+    }
+
+    /// Materialize only initialized plaintext before a keyed rewrite or
+    /// encryption removal publishes the complete logical stream. The last
+    /// cipher sector may straddle ValidDataLength; discard its private tail
+    /// before extending with zeros, including when initialized length is zero.
+    fn read_initialized_efs_plaintext(
+        &self,
+        cx: &Cx,
+        runs: &[NtfsRun],
+        size: u64,
+        initialized: u64,
+        key: &NtfsEfsKey,
+    ) -> Result<Vec<u8>> {
+        checkpoint(cx)?;
+        if size > MAX_FILE_EDIT_BYTES {
+            return Err(too_large_edit());
+        }
+        if initialized > size {
+            return Err(corrupt(0, "EFS initialized length exceeds logical size"));
+        }
+        let aligned = (initialized as usize).next_multiple_of(EFS_SECTOR_BYTES);
+        let mut plain = if aligned == 0 {
+            Vec::new()
+        } else {
+            read_mapped_runs(&self.device, cx, &self.geometry, runs, 0, aligned)?
+        };
+        for (idx, sector) in plain
+            .as_chunks_mut::<EFS_SECTOR_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            checkpoint(cx)?;
+            let sec_off = (idx as u64) * (EFS_SECTOR_BYTES as u64);
+            efs_decrypt_sector(key.raw_fek(), sec_off, sector).map_err(|err| parse_err(&err))?;
+        }
+        plain.truncate(initialized as usize);
+        plain.resize(size as usize, 0);
+        Ok(plain)
     }
 
     fn verify_efs_catalog_key(

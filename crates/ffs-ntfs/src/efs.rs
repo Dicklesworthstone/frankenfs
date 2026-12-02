@@ -23,7 +23,7 @@ use ffs_ondisk::ntfs::{DATA, ENCRYPTED, LOGGED_UTILITY_STREAM, NtfsFileRecord};
 use serde::Serialize;
 
 use crate::NtfsVolume;
-use crate::reader::checkpoint;
+use crate::reader::{MAX_READ, buffer, checkpoint};
 
 /// Scoped 256-bit File Encryption Key (FEK).
 ///
@@ -288,16 +288,37 @@ impl NtfsVolume {
 
         let catalog = self.attributes(cx, record)?;
         let stream = catalog.select_raw_encrypted(&self.geometry, DATA, &[])?;
+        if bytes > MAX_READ {
+            return Err(FfsError::UnsupportedFeature(
+                "NTFS encrypted read exceeds 16 MiB".into(),
+            ));
+        }
         if offset >= stream.size || bytes == 0 {
             return Ok(Vec::new());
         }
         let readable = usize::try_from((stream.size - offset).min(bytes as u64))
             .map_err(|_| FfsError::Format("EFS read length overflow".into()))?;
+        let mut plaintext = buffer(readable)?;
+        // ValidDataLength is a plaintext visibility boundary. Decrypting the
+        // allocated tail would expose stale contents even though its ciphertext
+        // and mapping are structurally valid. Authenticate first, then serve an
+        // entirely uninitialized range without reading any data sectors.
+        let initialized = stream
+            .initialized
+            .saturating_sub(offset)
+            .min(readable as u64) as usize;
+        if initialized == 0 {
+            checkpoint(cx)?;
+            return Ok(plaintext);
+        }
         let aligned_start = (offset / EFS_SECTOR_BYTES as u64) * EFS_SECTOR_BYTES as u64;
-        let aligned_end = (offset + readable as u64).next_multiple_of(EFS_SECTOR_BYTES as u64);
+        let aligned_end = (offset + initialized as u64)
+            .checked_next_multiple_of(EFS_SECTOR_BYTES as u64)
+            .ok_or_else(|| FfsError::Format("EFS aligned end overflow".into()))?;
         let read_span = usize::try_from(aligned_end - aligned_start)
             .map_err(|_| FfsError::Format("EFS aligned span overflow".into()))?;
-        // Read full 512-byte encrypted sectors covering [offset .. offset + readable).
+        // CBC needs the full final sector, but bytes after initialized length
+        // are never copied into the caller's zero-filled plaintext buffer.
         let mut cipher = self.read_raw_aligned_encrypted(cx, &stream, aligned_start, read_span)?;
         for (idx, sector) in cipher
             .as_chunks_mut::<EFS_SECTOR_BYTES>()
@@ -315,7 +336,9 @@ impl NtfsVolume {
             })?;
         }
         let rel = (offset - aligned_start) as usize;
-        Ok(cipher[rel..rel + readable].to_vec())
+        plaintext[..initialized].copy_from_slice(&cipher[rel..rel + initialized]);
+        checkpoint(cx)?;
+        Ok(plaintext)
     }
 }
 
