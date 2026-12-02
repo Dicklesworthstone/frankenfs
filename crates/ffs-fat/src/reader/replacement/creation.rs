@@ -326,6 +326,15 @@ impl Namespace {
 }
 
 fn parent(cx: &Cx, volume: &FatVolume, path: &str) -> Result<(Directory, String)> {
+    resolve_parent(cx, volume, path, false)
+}
+
+fn resolve_parent(
+    cx: &Cx,
+    volume: &FatVolume,
+    path: &str,
+    allow_read_only: bool,
+) -> Result<(Directory, String)> {
     if path.len() > 65_536
         || path.ends_with('/')
         || path.is_empty()
@@ -343,7 +352,8 @@ fn parent(cx: &Cx, volume: &FatVolume, path: &str) -> Result<(Directory, String)
         None => Directory::Root,
         Some(entry) => {
             let directory = entry.directory()?;
-            if entry.native.attributes & 0xC9 != 0 {
+            let forbidden = if allow_read_only { 0xC8 } else { 0xC9 };
+            if entry.native.attributes & forbidden != 0 {
                 bail!("creation parent has read-only or unsupported native attributes");
             }
             directory

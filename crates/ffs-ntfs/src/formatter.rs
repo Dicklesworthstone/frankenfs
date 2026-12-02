@@ -124,6 +124,8 @@ pub struct NtfsFormatLayout {
     pub mft_cluster: u64,
     pub mft_clusters: u64,
     pub mft_records: u64,
+    /// First cluster of the nonresident record-allocation bitmap in $MFT.
+    pub mft_bitmap_cluster: u64,
     pub mirror_cluster: u64,
     pub mirror_clusters: u64,
     pub mirror_records: u64,
@@ -274,7 +276,8 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
     let index_bytes = DEFAULT_INDEX_BYTES.max(opts.sector_bytes);
 
     let boot_clusters = BOOT_STREAM_BYTES.div_ceil(cb);
-    let mirror_records = 4_u64;
+    // NTFS mirrors at least four records, or a full cluster when it holds more.
+    let mirror_records = (cb / u64::from(record_bytes)).max(4);
     let mirror_bytes = mirror_records * u64::from(record_bytes);
     let mirror_clusters = mirror_bytes.div_ceil(cb);
 
@@ -322,7 +325,8 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
     let mut cursor = mft_cluster + mft_clusters;
 
     let mut mirror_cluster = (cluster_count / 2).max(cursor + 1);
-    let early_needed = attrdef_clusters
+    let early_needed = 1 // $MFT::$BITMAP
+        + attrdef_clusters
         + bitmap_clusters
         + sds_clusters
         + upcase_clusters
@@ -355,6 +359,7 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
             .ok_or(FfsError::NoSpace)?;
     }
 
+    let mft_bitmap_cluster = alloc_run(&mut cursor, 1, mirror_cluster, mirror_clusters)?;
     let attrdef_cluster = alloc_run(
         &mut cursor,
         attrdef_clusters,
@@ -389,6 +394,7 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
 
     let allocated_clusters = boot_clusters
         + mft_clusters
+        + 1 // $MFT::$BITMAP
         + mirror_clusters
         + attrdef_clusters
         + bitmap_clusters
@@ -431,6 +437,7 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
         mft_cluster,
         mft_clusters,
         mft_records,
+        mft_bitmap_cluster,
         mirror_cluster,
         mirror_clusters,
         mirror_records,
@@ -580,6 +587,7 @@ fn format_device_inner(
         )?;
     }
     write_at_cluster(layout.attrdef_cluster, &built.attrdef_bytes)?;
+    write_at_cluster(layout.mft_bitmap_cluster, &built.mft_bitmap_bytes)?;
     write_at_cluster(layout.bitmap_cluster, &built.bitmap_bytes)?;
     write_at_cluster(layout.upcase_cluster, &built.upcase_bytes)?;
     write_at_cluster(layout.sds_cluster, &built.sds_bytes)?;
@@ -711,4 +719,37 @@ pub fn format_image_file(
     )?);
     let device: Arc<dyn ByteDevice> = output.clone();
     format_device_inner(cx, &device, opts, hook, Some(&output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_mirrors_the_native_bootstrap_record_count() {
+        let cx = Cx::for_testing();
+        for version in [NtfsFormatVersion::V3_0, NtfsFormatVersion::V3_1] {
+            for (sector, cluster, expected_records) in [
+                (512, 512, 4),
+                (512, 4096, 4),
+                (4096, 4096, 4),
+                (512, 65_536, 64),
+                (4096, 65_536, 16),
+            ] {
+                let mut opts = NtfsFormatOptions::new_image(PathBuf::new(), 16);
+                opts.version = version;
+                opts.sector_bytes = sector;
+                opts.cluster_bytes = Some(cluster);
+                let layout = plan_format(&opts).unwrap();
+                let built = system_files::build_bootstrap_volume(&cx, &layout, "", 0).unwrap();
+                let record_size = usize::try_from(layout.record_bytes).unwrap();
+                let expected_len = expected_records * record_size;
+                assert_eq!(built.mirror_bytes.len(), expected_len);
+                assert_eq!(built.mirror_bytes, built.mft_bytes[..expected_len]);
+                for record in built.mirror_bytes.chunks_exact(record_size) {
+                    assert_eq!(&record[..4], b"FILE");
+                }
+            }
+        }
+    }
 }

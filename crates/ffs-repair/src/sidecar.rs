@@ -424,6 +424,7 @@ pub(crate) fn load_source(
 }
 
 pub(crate) struct GroupRecord {
+    table_digest: [u8; 32],
     pub(crate) hashes: Vec<[u8; 32]>,
     pub(crate) symbols: Vec<(u32, Vec<u8>)>,
     pub(crate) invalid_symbols: u64,
@@ -501,6 +502,7 @@ impl Archive {
         }
         checkpoint(cx)?;
         Ok(GroupRecord {
+            table_digest: group_digest,
             hashes,
             symbols,
             invalid_symbols,
@@ -603,6 +605,17 @@ pub fn protect(
 pub fn verify(cx: &Cx, image_path: &Path, sidecar_path: &Path) -> Result<SidecarReport> {
     let archive = Archive::open(cx, sidecar_path)?;
     let image = open_image(cx, image_path)?;
+    verify_open_image(cx, &image, &archive, |_| {})
+}
+
+// Report on the same locked descriptors used to establish the set binding.
+// The callback receives each checked table digest in archive order.
+fn verify_open_image(
+    cx: &Cx,
+    image: &File,
+    archive: &Archive,
+    mut observe_table: impl FnMut(&[u8; 32]),
+) -> Result<SidecarReport> {
     let header = &archive.header;
     let mut report = SidecarReport {
         protection: header.info()?,
@@ -617,7 +630,8 @@ pub fn verify(cx: &Cx, image_path: &Path, sidecar_path: &Path) -> Result<Sidecar
     let mut snapshot = blake3::Hasher::new();
     for index in 0..header.groups {
         let record = archive.read_group(cx, index)?;
-        let (source, unreadable) = load_source(cx, &image, header, index, true)?;
+        observe_table(&record.table_digest);
+        let (source, unreadable) = load_source(cx, image, header, index, true)?;
         report.valid_repair_symbols += record.symbols.len() as u64;
         report.invalid_repair_symbols += record.invalid_symbols;
         report.unreadable_blocks += unreadable.len() as u64;
@@ -939,13 +953,18 @@ pub fn por_key_id(key: &PorKey) -> [u8; 16] {
 /// Compute the Merkle-flat BLAKE3 root over all per-group `table_digest`s in a member archive.
 #[must_use]
 pub fn tables_root_digest(tables: &[[u8; 32]]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ffs-sidecar-tables-root-v3");
-    hasher.update(&(tables.len() as u64).to_le_bytes());
+    let mut hasher = tables_root_hasher(tables.len() as u64);
     for table in tables {
         hasher.update(table);
     }
     *hasher.finalize().as_bytes()
+}
+
+fn tables_root_hasher(group_count: u64) -> blake3::Hasher {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ffs-sidecar-tables-root-v3");
+    hasher.update(&group_count.to_le_bytes());
+    hasher
 }
 
 /// Whole-storage-set manifest (`FFSRQSM3`) binding every required `Data`/`Log`/`Special`

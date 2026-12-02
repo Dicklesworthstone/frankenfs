@@ -8,7 +8,7 @@ mod exchange;
 mod rename_in_place;
 mod spelling;
 
-use super::super::super::ImageArgs;
+use super::super::super::{Directory, Entry, FatVolume, ImageArgs};
 use super::super::publication::EntryPublication;
 use super::super::{
     ImageFile, NativeMutation, change_fat, checkpoint, open_regular, reserve_clusters, set_dirty,
@@ -567,6 +567,38 @@ fn release_map(clusters: &[u32]) -> Vec<(u32, u32)> {
     release
 }
 
+impl FatVolume {
+    /// Finish a previously admitted unlink after the last lifetime pin drops.
+    /// Native read-only bits may have changed in the meantime. Match the live
+    /// record against the mount's retained identity before retiring its slots.
+    pub(crate) fn reclaim_retained_entry(
+        &self,
+        cx: &Cx,
+        path: &str,
+        expected: &Entry,
+    ) -> Result<()> {
+        checkpoint(cx)?;
+        let (directory, _) = super::resolve_parent(cx, self, path, true)?;
+        validate_boot_state(cx, self)?;
+        let entry = self
+            .resolve(cx, path)?
+            .context("missing retained FAT record")?;
+        if entry.offset != expected.offset || entry.native != expected.native {
+            return Err(FfsError::Corruption {
+                block: expected.offset / 512,
+                detail: "retained FAT record changed before native removal".into(),
+            }
+            .into());
+        }
+        if entry.native.is_directory() {
+            remove_directory_entry(cx, self, path, directory, &entry, false)?;
+        } else {
+            remove_file_entry(cx, self, path, directory, &entry, false)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn unlink_in_volume(
     cx: &Cx,
     volume: &super::super::super::FatVolume,
@@ -583,6 +615,17 @@ pub fn unlink_in_volume(
     if entry.native.attributes & 0x01 != 0 {
         return Err(FfsError::PermissionDenied.into());
     }
+    remove_file_entry(cx, volume, path, directory, &entry, dry_run)
+}
+
+fn remove_file_entry(
+    cx: &Cx,
+    volume: &FatVolume,
+    path: &str,
+    directory: Directory,
+    entry: &Entry,
+    dry_run: bool,
+) -> Result<serde_json::Value> {
     if entry.native.attributes & 0xC8 != 0 {
         bail!("unsupported native attributes on unlink target");
     }
@@ -593,7 +636,7 @@ pub fn unlink_in_volume(
             serde_json::to_string(&before)?
         );
     }
-    let chain = volume.file_chain(cx, &entry)?;
+    let chain = volume.file_chain(cx, entry)?;
     let release = release_map(&chain.clusters);
     let (short_slot, lfn_slots) = find_entry_slots(cx, volume, directory, entry.offset)?;
     let free_after = before.free_clusters + release.len() as u64;
@@ -667,6 +710,17 @@ pub fn rmdir_in_volume(
     if entry.native.attributes & 0x01 != 0 {
         return Err(FfsError::PermissionDenied.into());
     }
+    remove_directory_entry(cx, volume, path, directory, &entry, dry_run)
+}
+
+fn remove_directory_entry(
+    cx: &Cx,
+    volume: &FatVolume,
+    path: &str,
+    directory: Directory,
+    entry: &Entry,
+    dry_run: bool,
+) -> Result<serde_json::Value> {
     let children = volume.list(
         cx,
         super::super::super::Directory::Cluster(entry.native.first_cluster),

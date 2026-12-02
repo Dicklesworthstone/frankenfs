@@ -1586,6 +1586,56 @@ fn read_archive_binding_digests(cx: &Cx, sidecar_path: &Path) -> Result<(Header,
     ))
 }
 
+/// Keep the verified image and archive locked until the complete set has been
+/// checked. A path can be renamed while its inode is locked.
+struct OfflineMember<'a> {
+    image_path: &'a Path,
+    sidecar_path: &'a Path,
+    image: File,
+    archive: Archive,
+}
+
+impl OfflineMember<'_> {
+    fn verify(&self, cx: &Cx) -> Result<(SidecarReport, ArchiveDigests)> {
+        let header = &self.archive.header;
+        let mut tables = super::tables_root_hasher(u64::from(header.groups));
+        let report = super::verify_open_image(cx, &self.image, &self.archive, |digest| {
+            tables.update(digest);
+        })?;
+        let digests = ArchiveDigests {
+            header_blake3: *blake3::hash(&header.encode()).as_bytes(),
+            snapshot_digest: header.snapshot_digest,
+            tables_root: *tables.finalize().as_bytes(),
+        };
+        Ok((report, digests))
+    }
+
+    fn check_names(&self) -> Result<()> {
+        require_named_inode(
+            &self.image,
+            self.image_path,
+            "storage-set image path changed",
+        )?;
+        require_named_inode(
+            &self.archive.file,
+            self.sidecar_path,
+            "storage-set sidecar path changed",
+        )
+    }
+
+    fn register_inodes(&self, seen: &mut BTreeSet<(u64, u64)>) -> Result<()> {
+        for file in [&self.image, &self.archive.file] {
+            let meta = file.metadata()?;
+            if !seen.insert((meta.dev(), meta.ino())) {
+                return Err(corrupt(
+                    "duplicate image, sidecar, or manifest inode across storage set",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn resolve_slice_length(backing_bytes: u64, offset: u64, length: Option<u64>) -> Result<u64> {
     if offset >= backing_bytes {
         return Err(corrupt(
@@ -1729,13 +1779,21 @@ pub fn verify_storage_set(
     trust_policy: TrustPolicy,
 ) -> Result<StorageSetVerifyReport> {
     checkpoint(cx)?;
-    let raw = std::fs::read(manifest_path)?;
+    let file = File::open(manifest_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(corrupt("storage-set manifest must be a regular file"));
+    }
+    file.try_lock_shared().map_err(io::Error::from)?;
+    let raw = read_owned_manifest(cx, &file, manifest_path)?;
     let manifest = StorageSetManifest::decode(&raw, trust_policy)?;
     if members.len() != manifest.members.len() {
         return Err(corrupt(
             "supplied member count disagrees with storage-set manifest",
         ));
     }
+    let mut seen = BTreeSet::from([(metadata.dev(), metadata.ino())]);
+    let mut locked = Vec::with_capacity(members.len());
     let mut reports = Vec::with_capacity(members.len());
     let mut matches_all = true;
     for ((image_path, sidecar_path), expected) in members.iter().zip(&manifest.members) {
@@ -1746,9 +1804,23 @@ pub fn verify_storage_set(
                 "member sidecar filename disagrees with storage-set manifest binding",
             ));
         }
-        let report = verify(cx, image_path, sidecar_path)?;
-        let (_, digests) = read_archive_binding_digests(cx, sidecar_path)?;
+        let member = OfflineMember {
+            image_path,
+            sidecar_path,
+            image: super::open_image(cx, image_path)?,
+            archive: Archive::open(cx, sidecar_path)?,
+        };
+        member.register_inodes(&mut seen)?;
+        let (report, digests) = member.verify(cx)?;
+        if report.invalid_repair_symbols != 0 {
+            return Err(corrupt("member sidecar has invalid repair symbols; cannot bind storage set"));
+        }
         if report.current_image_bytes != expected.geometry.backing_bytes
+            || report.protection.image_bytes != expected.geometry.backing_bytes
+            || report.protection.block_size != expected.geometry.block_size
+            || report.protection.group_blocks != expected.geometry.group_blocks
+            || report.protection.repair_symbols_per_group != expected.geometry.repair_symbols
+            || report.protection.groups != expected.geometry.groups
             || digests.header_blake3 != expected.header_blake3
             || digests.snapshot_digest != expected.snapshot_digest
             || digests.tables_root != expected.tables_root
@@ -1759,7 +1831,13 @@ pub fn verify_storage_set(
         }
         matches_all &= report.is_healthy();
         reports.push(report);
+        locked.push(member);
     }
+    for member in &locked {
+        checkpoint(cx)?;
+        member.check_names()?;
+    }
+    require_named_inode(&file, manifest_path, "storage-set manifest path changed")?;
     Ok(StorageSetVerifyReport {
         manifest,
         member_reports: reports,
@@ -4594,6 +4672,56 @@ mod tests {
         )
         .unwrap();
         (dir, manifest_path, members, set)
+    }
+
+    #[test]
+    fn offline_storage_set_verification_requires_distinct_locked_members() {
+        let _flocks = crate::sidecar::test_flock_holder();
+        let cx = Cx::for_testing();
+        let (dir, path, mut members, set) = manifest_lock_fixture();
+        let mut manifest = set.manifest().unwrap();
+        drop(set);
+
+        // Give two distinct mirror members exactly the same bytes and parity.
+        // Their different native identities and archive names remain bound.
+        std::fs::copy(&members[0].0, &members[1].0).unwrap();
+        std::fs::copy(&members[0].1, &members[1].1).unwrap();
+        let first = manifest.members[0].clone();
+        let second = &mut manifest.members[1];
+        second.header_blake3 = first.header_blake3;
+        second.tables_root = first.tables_root;
+        second.snapshot_digest = first.snapshot_digest;
+        std::fs::write(&path, manifest.encode(None).unwrap()).unwrap();
+        let verify = |paths: &[(PathBuf, PathBuf)]| {
+            verify_storage_set(&cx, &path, paths, TrustPolicy::AllowUnauthenticated)
+        };
+        assert!(verify(&members).unwrap().is_healthy());
+
+        let owner = File::open(&path).unwrap();
+        owner.try_lock().unwrap();
+        assert!(verify(&members).is_err(), "manifest is exclusively owned");
+        drop(owner);
+        let independent_image = members[1].0.clone();
+        let alias = dir.path().join("image-alias");
+        std::fs::hard_link(&members[0].0, &alias).unwrap();
+        members[1].0 = alias;
+        assert!(verify(&members).is_err(), "one image cannot count twice");
+        members[1].0 = independent_image;
+
+        let archive = &members[1].1;
+        let independent_archive = archive.with_extension("retained");
+        std::fs::rename(archive, &independent_archive).unwrap();
+        std::fs::hard_link(&members[0].1, archive).unwrap();
+        assert!(verify(&members).is_err(), "one archive cannot count twice");
+        std::fs::rename(independent_archive, archive).unwrap();
+        assert!(verify(&members).unwrap().is_healthy());
+
+        manifest.members[1].geometry.block_size *= 2;
+        std::fs::write(&path, manifest.encode(None).unwrap()).unwrap();
+        assert!(
+            verify(&members).is_err(),
+            "member geometry must match its archive"
+        );
     }
 
     #[test]
