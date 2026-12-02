@@ -341,9 +341,9 @@ fn resolve_parent(
         || path
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
-            .take(257)
+            .take(super::super::MAX_PATH_COMPONENTS + 1)
             .count()
-            > 256
+            > super::super::MAX_PATH_COMPONENTS
     {
         bail!("creation requires a bounded non-root native file path");
     }

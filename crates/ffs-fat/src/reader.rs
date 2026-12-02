@@ -60,6 +60,7 @@ impl ImageArgs {
 
 const MAX_DIRECTORY_SLOTS: usize = 65_536;
 pub const MAX_CHAIN_CLUSTERS: usize = 8_388_608;
+pub(crate) const MAX_PATH_COMPONENTS: usize = 256;
 const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 // Bound each physical transfer independently of the caller's logical request.
 // Small-cluster volumes must not require one device call per contiguous cluster.
@@ -416,9 +417,9 @@ impl FatVolume {
         let components: Vec<_> = path
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
-            .take(257)
+            .take(MAX_PATH_COMPONENTS + 1)
             .collect();
-        if path.len() > 65_536 || components.len() > 256 {
+        if path.len() > 65_536 || components.len() > MAX_PATH_COMPONENTS {
             return Err(FfsError::NameTooLong);
         }
         let mut ancestors = BTreeSet::new();

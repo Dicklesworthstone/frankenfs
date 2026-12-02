@@ -8,7 +8,8 @@ mod exchange;
 mod rename_in_place;
 mod spelling;
 
-use super::super::super::{Directory, Entry, FatVolume, ImageArgs};
+use super::super::super::check::{MAX_OBJECTS, MAX_TOTAL_DIRECTORY_SLOTS};
+use super::super::super::{Directory, Entry, FatVolume, ImageArgs, MAX_PATH_COMPONENTS};
 use super::super::publication::EntryPublication;
 use super::super::{
     ImageFile, NativeMutation, change_fat, checkpoint, open_regular, reserve_clusters, set_dirty,
@@ -24,6 +25,7 @@ use clap::Args;
 use ffs_error::FfsError;
 use ffs_ondisk::fat::FatKind;
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -899,6 +901,77 @@ fn validate_rename_ancestry(
     Ok(())
 }
 
+/// A legal destination for one directory may put its descendants beyond the
+/// native resolver/checker's bound. Refuse that deterministic failure before
+/// publishing any namespace, parent-link or dirty-state changes. Both exchange
+/// directions use the same check; regular-file descendants count too, since a
+/// clean allocation check alone does not prove their paths remain resolvable.
+///
+/// Walk only the moving subtree, without payload reads or recursive calls.
+/// Directory aliases/cycles and the checker's object/slot limits bound work
+/// independently of the advertised destination depth.
+fn validate_rename_subtree(
+    cx: &Cx,
+    volume: &super::super::super::FatVolume,
+    entry: &super::super::super::Entry,
+    destination: &str,
+) -> Result<()> {
+    if !entry.native.is_directory() {
+        return Ok(());
+    }
+    let depth = destination
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .take(MAX_PATH_COMPONENTS + 1)
+        .count();
+    if depth == 0 || depth > MAX_PATH_COMPONENTS {
+        return Err(FfsError::NameTooLong.into());
+    }
+    let mut pending = vec![(entry.directory()?, depth)];
+    let mut visited = BTreeSet::from([entry.native.first_cluster]);
+    let mut objects = 1_usize;
+    let mut slots = 0_u64;
+    while let Some((directory, depth)) = pending.pop() {
+        checkpoint(cx)?;
+        let directory_slots = volume.directory_size(cx, directory)? / 32;
+        slots = slots
+            .checked_add(directory_slots)
+            .filter(|slots| *slots <= MAX_TOTAL_DIRECTORY_SLOTS)
+            .ok_or_else(|| {
+                FfsError::UnsupportedFeature(
+                    "FAT rename subtree exceeds the directory-work budget".into(),
+                )
+            })?;
+        let mut reader = volume.open_directory_reader(cx, directory)?;
+        while let Some(child) = reader.next_entry(cx)? {
+            checkpoint(cx)?;
+            child.name()?;
+            if depth == MAX_PATH_COMPONENTS {
+                return Err(FfsError::NameTooLong.into());
+            }
+            if objects == MAX_OBJECTS {
+                return Err(FfsError::UnsupportedFeature(
+                    "FAT rename subtree exceeds the object budget".into(),
+                )
+                .into());
+            }
+            objects += 1;
+            if child.native.is_directory() {
+                if !visited.insert(child.native.first_cluster) {
+                    return Err(FfsError::Corruption {
+                        block: child.offset / 512,
+                        detail: "FAT rename subtree contains a directory cycle or alias".into(),
+                    }
+                    .into());
+                }
+                pending.push((child.directory()?, depth + 1));
+            }
+        }
+    }
+    checkpoint(cx)?;
+    Ok(())
+}
+
 pub fn rename_in_volume(
     cx: &Cx,
     volume: &super::super::super::FatVolume,
@@ -991,6 +1064,10 @@ fn rename_with_mode(
         if entry.native.is_directory() && !volume.list(cx, entry.directory()?)?.is_empty() {
             return Err(FfsError::NotEmpty).context("FAT target directory is not empty");
         }
+    }
+
+    if src_dir != dst_dir {
+        validate_rename_subtree(cx, volume, &src_entry, to)?;
     }
 
     // This complete preflight is identical for dry-run and execution. No

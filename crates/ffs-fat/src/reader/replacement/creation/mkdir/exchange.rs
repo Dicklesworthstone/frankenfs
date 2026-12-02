@@ -7,7 +7,8 @@
 
 use super::super::super::super::{Directory, Entry, FatVolume};
 use super::{
-    NativeMutation, parent, raw_cluster, read_slot, rename_chain, set_dirty, write_volume,
+    NativeMutation, parent, raw_cluster, read_slot, rename_chain, set_dirty,
+    validate_rename_subtree, write_volume,
 };
 use anyhow::{Context, Result, bail};
 use asupersync::Cx;
@@ -282,6 +283,10 @@ impl FatVolume {
         }
         check_ancestry(cx, self, &from_entry, to)?;
         check_ancestry(cx, self, &to_entry, from)?;
+        if from_dir != to_dir {
+            validate_rename_subtree(cx, self, &from_entry, to)?;
+            validate_rename_subtree(cx, self, &to_entry, from)?;
+        }
         let before = self.check(cx)?;
         if !before.clean || !before.complete || !before.namespace_complete {
             bail!("exchange requires complete clean allocation and namespace evidence");
