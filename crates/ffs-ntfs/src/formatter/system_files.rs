@@ -50,6 +50,7 @@ pub struct BuiltBootstrapVolume {
     pub vbr_sector: Vec<u8>,
     pub boot_stream: Vec<u8>,
     pub attrdef_bytes: Vec<u8>,
+    pub mft_bitmap_bytes: Vec<u8>,
     pub bitmap_bytes: Vec<u8>,
     pub upcase_bytes: Vec<u8>,
     pub sds_bytes: Vec<u8>,
@@ -551,6 +552,7 @@ pub fn build_bootstrap_volume(
     let mut bitmap_bytes = empty_volume_bitmap(layout.cluster_count)?;
     mark_bitmap_span(&mut bitmap_bytes, 0, layout.boot_clusters);
     mark_bitmap_span(&mut bitmap_bytes, layout.mft_cluster, layout.mft_clusters);
+    mark_bitmap_span(&mut bitmap_bytes, layout.mft_bitmap_cluster, 1);
     mark_bitmap_span(
         &mut bitmap_bytes,
         layout.mirror_cluster,
@@ -627,6 +629,13 @@ pub fn build_bootstrap_volume(
     };
 
     // Record 0: $MFT
+    // Native writers grow the record bitmap through its cluster runlist.
+    // Initialize the system records 0..15 and the three $Extend files 24..26.
+    let mft_bitmap_size = layout.mft_records.div_ceil(8).next_multiple_of(8);
+    let mut mft_bitmap_bytes =
+        vec![0_u8; usize::try_from(mft_bitmap_size).map_err(|_| format_err("MFT bitmap size"))?];
+    mft_bitmap_bytes[..2].fill(0xFF);
+    mft_bitmap_bytes[3] = 0x07;
     {
         let mft_alloc = layout.mft_clusters * cb;
         let mft_size = layout.mft_records * u64::from(layout.record_bytes);
@@ -645,14 +654,6 @@ pub fn build_bootstrap_volume(
             },
             fn_raw.clone(),
         ));
-        // Bits 0..15 (system) and 24..26 ($ObjId, $Quota, $Reparse) set.
-        let mft_bm_len = usize::try_from(layout.mft_records.div_ceil(8).next_multiple_of(8))
-            .map_err(|_| format_err("mft_bm_len overflow"))?
-            .max(8);
-        let mut mft_bm = vec![0_u8; mft_bm_len];
-        mft_bm[0] = 0xFF;
-        mft_bm[1] = 0xFF;
-        mft_bm[3] = 0x07;
         let attrs = vec![
             encode_resident_attr(
                 ATTR_STANDARD_INFORMATION,
@@ -677,7 +678,21 @@ pub fn build_bootstrap_volume(
                 mft_size,
                 vol_clusters,
             )?,
-            encode_resident_attr(ATTR_BITMAP, 3, &[], false, &mft_bm)?,
+            encode_nonresident_attr(
+                ATTR_BITMAP,
+                3,
+                &[],
+                0,
+                &[NtfsRun {
+                    vcn: 0,
+                    clusters: 1,
+                    lcn: Some(layout.mft_bitmap_cluster),
+                }],
+                cb,
+                mft_bitmap_size,
+                mft_bitmap_size,
+                vol_clusters,
+            )?,
         ];
         let raw = encode_file_record(
             layout.version,
@@ -1470,6 +1485,7 @@ pub fn build_bootstrap_volume(
         vbr_sector,
         boot_stream,
         attrdef_bytes,
+        mft_bitmap_bytes,
         bitmap_bytes,
         upcase_bytes,
         sds_bytes,

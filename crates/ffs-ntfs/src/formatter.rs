@@ -124,6 +124,8 @@ pub struct NtfsFormatLayout {
     pub mft_cluster: u64,
     pub mft_clusters: u64,
     pub mft_records: u64,
+    /// First cluster of the nonresident record-allocation bitmap in $MFT.
+    pub mft_bitmap_cluster: u64,
     pub mirror_cluster: u64,
     pub mirror_clusters: u64,
     pub mirror_records: u64,
@@ -322,7 +324,8 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
     let mut cursor = mft_cluster + mft_clusters;
 
     let mut mirror_cluster = (cluster_count / 2).max(cursor + 1);
-    let early_needed = attrdef_clusters
+    let early_needed = 1 // $MFT::$BITMAP
+        + attrdef_clusters
         + bitmap_clusters
         + sds_clusters
         + upcase_clusters
@@ -355,6 +358,7 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
             .ok_or(FfsError::NoSpace)?;
     }
 
+    let mft_bitmap_cluster = alloc_run(&mut cursor, 1, mirror_cluster, mirror_clusters)?;
     let attrdef_cluster = alloc_run(
         &mut cursor,
         attrdef_clusters,
@@ -389,6 +393,7 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
 
     let allocated_clusters = boot_clusters
         + mft_clusters
+        + 1 // $MFT::$BITMAP
         + mirror_clusters
         + attrdef_clusters
         + bitmap_clusters
@@ -431,6 +436,7 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
         mft_cluster,
         mft_clusters,
         mft_records,
+        mft_bitmap_cluster,
         mirror_cluster,
         mirror_clusters,
         mirror_records,
@@ -580,6 +586,7 @@ fn format_device_inner(
         )?;
     }
     write_at_cluster(layout.attrdef_cluster, &built.attrdef_bytes)?;
+    write_at_cluster(layout.mft_bitmap_cluster, &built.mft_bitmap_bytes)?;
     write_at_cluster(layout.bitmap_cluster, &built.bitmap_bytes)?;
     write_at_cluster(layout.upcase_cluster, &built.upcase_bytes)?;
     write_at_cluster(layout.sds_cluster, &built.sds_bytes)?;
