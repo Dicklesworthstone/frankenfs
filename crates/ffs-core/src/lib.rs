@@ -680,7 +680,6 @@ struct Ext4OrphanRecoveryStats {
     scanned: u32,
     deleted: u32,
     truncated: u32,
-    skipped: u32,
 }
 
 impl Ext4OrphanRecoveryStats {
@@ -9124,7 +9123,6 @@ impl OpenFs {
                                 processed = stats.processed(),
                                 deleted = stats.deleted,
                                 truncated = stats.truncated,
-                                skipped = stats.skipped,
                                 "ext4 orphan recovery completed"
                             );
                         }
@@ -10038,8 +10036,8 @@ impl OpenFs {
 
     #[allow(clippy::too_many_lines)]
     fn maybe_recover_ext4_orphans(&mut self, cx: &Cx) -> Result<Ext4OrphanRecoveryStats, FfsError> {
-        let (head, fs_state, inodes_count, csum_seed) = match self.ext4_superblock() {
-            Some(sb) => (sb.last_orphan, sb.state, sb.inodes_count, sb.csum_seed()),
+        let (head, fs_state, csum_seed) = match self.ext4_superblock() {
+            Some(sb) => (sb.last_orphan, sb.state, sb.csum_seed()),
             None => return Ok(Ext4OrphanRecoveryStats::default()),
         };
         let has_orphan_flag = (fs_state & EXT4_ORPHAN_FS) != 0;
@@ -10054,8 +10052,10 @@ impl OpenFs {
             "ext4 orphan recovery start"
         );
 
+        // Clearing s_last_orphan acknowledges the whole chain. A valid prefix
+        // cannot authorize cleanup when a later link is missing or cyclic.
+        let orphans = self.read_ext4_orphan_list(cx)?.inodes;
         let mut alloc = self.load_ext4_alloc_state(cx)?;
-        let orphans = self.collect_ext4_orphan_list_lenient(cx, head, inodes_count)?;
         let (tstamp_secs, tstamp_nanos) = Self::now_timestamp();
         let mut stats = Ext4OrphanRecoveryStats::default();
 
@@ -10072,21 +10072,11 @@ impl OpenFs {
                 self.block_size(),
                 BTreeMap::new(),
             );
+            let mut bitmap = None;
             for ino in orphans {
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
                 stats.scanned = stats.scanned.saturating_add(1);
-
-                let mut inode = match self.read_inode(cx, ino) {
-                    Ok(inode) => inode,
-                    Err(err) => {
-                        stats.skipped = stats.skipped.saturating_add(1);
-                        warn!(
-                            orphan_inode = ino.0,
-                            error = %err,
-                            "ext4 orphan recovery skipped unreadable inode"
-                        );
-                        continue;
-                    }
-                };
+                let mut inode = self.read_ext4_recovery_orphan(cx, ino, &mut bitmap)?;
 
                 if inode.links_count == 0 {
                     ffs_inode::delete_inode(
@@ -10274,68 +10264,77 @@ impl OpenFs {
             processed = stats.processed(),
             deleted = stats.deleted,
             truncated = stats.truncated,
-            skipped = stats.skipped,
             "ext4 orphan list cleared"
         );
 
         Ok(stats)
     }
 
-    fn collect_ext4_orphan_list_lenient(
+    /// Only allocated user inodes may authorize freeing or truncating storage.
+    /// Keep one bitmap during the mount-time walk, even for a long chain.
+    fn read_ext4_recovery_orphan(
         &self,
         cx: &Cx,
-        head: u32,
-        inodes_count: u32,
-    ) -> Result<Vec<InodeNumber>, FfsError> {
-        let mut next = head;
-        let mut seen = BTreeSet::new();
-        let mut inodes = Vec::new();
-        let max_inodes = usize::try_from(inodes_count)
-            .map_err(|_| FfsError::InvalidGeometry("inodes_count does not fit usize".to_owned()))?;
-
-        while next != 0 {
-            if next > inodes_count {
-                warn!(
-                    orphan_inode = next,
-                    inodes_count,
-                    "ext4 orphan recovery detected out-of-range inode; stopping traversal"
-                );
-                break;
-            }
-            if !seen.insert(next) {
-                warn!(
-                    orphan_inode = next,
-                    "ext4 orphan recovery detected cycle; stopping traversal"
-                );
-                break;
-            }
-            if inodes.len() >= max_inodes {
-                warn!(
-                    max_inodes,
-                    "ext4 orphan recovery reached inode traversal bound; stopping traversal"
-                );
-                break;
-            }
-
-            let ino = InodeNumber(u64::from(next));
-            inodes.push(ino);
-
-            match self.read_inode_raw(cx, ino) {
-                Ok(inode) => {
-                    next = inode.dtime;
-                }
-                Err(err) => {
-                    warn!(
-                        orphan_inode = ino.0,
-                        error = %err,
-                        "ext4 orphan recovery failed to read inode link; stopping traversal"
-                    );
-                    break;
-                }
-            }
+        ino: InodeNumber,
+        bitmap: &mut Option<(GroupNumber, Vec<u8>)>,
+    ) -> Result<Ext4Inode, FfsError> {
+        let sb = self
+            .ext4_superblock()
+            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
+        let number = u32::try_from(ino.0)
+            .map_err(|_| FfsError::InvalidGeometry("ext4 orphan inode exceeds u32".into()))?;
+        if ffs_ondisk::ext4::is_reserved_inode(
+            sb.first_ino.max(ffs_ondisk::EXT4_GOOD_OLD_FIRST_INO),
+            number,
+        ) {
+            return Err(FfsError::Corruption {
+                block: 0,
+                detail: format!("ext4 orphan list names reserved inode {number}"),
+            });
         }
-
-        Ok(inodes)
+        let loc = sb.locate_inode(ino).map_err(|e| parse_to_ffs_error(&e))?;
+        if bitmap.as_ref().is_none_or(|(group, _)| *group != loc.group) {
+            let bytes = self.with_ext4_bitmap_view(cx, loc.group, |geo, flags| {
+                if flags & ffs_ondisk::ext4::EXT4_BG_INODE_UNINIT != 0
+                    || u64::from(geo.inodes_per_group) > u64::from(geo.block_size) * 8
+                {
+                    return Err(FfsError::Corruption {
+                        block: 0,
+                        detail: format!("ext4 orphan {number} has no valid inode bitmap"),
+                    });
+                }
+                self.read_inode_bitmap(cx, loc.group)
+            })?;
+            *bitmap = Some((loc.group, bytes));
+        }
+        if !bitmap.as_ref().is_some_and(|(_, bytes)| {
+            u64::from(loc.index) < bytes.len() as u64 * 8 && bitmap_get(bytes, loc.index)
+        }) {
+            return Err(FfsError::Corruption {
+                block: 0,
+                detail: format!("ext4 orphan inode {number} is unallocated"),
+            });
+        }
+        let inode = self.with_latest_scope(|scope| {
+            self.read_inode_raw_with_scope_using(cx, scope, ino, |bytes| {
+                if sb.has_metadata_csum() {
+                    ffs_ondisk::verify_inode_checksum(
+                        bytes,
+                        sb.csum_seed(),
+                        number,
+                        sb.inode_size,
+                    )?;
+                }
+                Ext4Inode::parse_from_bytes(bytes)
+            })
+        })?;
+        if inode.mode == 0 {
+            return Err(FfsError::Corruption {
+                block: 0,
+                detail: format!("ext4 orphan inode {number} has no mode"),
+            });
+        }
+        Ok(inode)
     }
 
     /// The runtime orphan-list head (`s_last_orphan`, bd-90aey): the in-memory
@@ -23303,6 +23302,7 @@ impl OpenFs {
             .map_err(|_| FfsError::InvalidGeometry("inodes_count does not fit usize".to_owned()))?;
 
         while next != 0 {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
             if next > sb.inodes_count {
                 return Err(FfsError::InvalidGeometry(format!(
                     "ext4 orphan inode {next} out of range (inodes_count={})",
@@ -64605,25 +64605,37 @@ mod tests {
     }
 
     #[test]
-    fn open_fs_recovers_orphan_list_with_invalid_head() {
-        let mut image = build_ext4_image_with_extents();
-        let sb_off = EXT4_SUPERBLOCK_OFFSET;
-        image[sb_off + 0xE8..sb_off + 0xEC].copy_from_slice(&129_u32.to_le_bytes());
-        set_test_ext4_state(&mut image, EXT4_VALID_FS | EXT4_ORPHAN_FS);
-
-        let dev = TestDevice::from_vec(image);
+    fn open_fs_refuses_damaged_ext4_orphan_chains_without_applying_the_prefix() {
         let cx = Cx::for_testing();
-        let fs = OpenFs::from_device(&cx, Box::new(dev), &OpenOptions::default()).unwrap();
-
-        let recovery = fs.crash_recovery().expect("ext4 crash recovery outcome");
-        assert!(recovery.had_orphans);
-
-        let orphan_list = fs.read_ext4_orphan_list(&cx).unwrap();
-        assert!(orphan_list.inodes.is_empty());
-
-        let sb = fs.ext4_superblock().expect("ext4 superblock");
-        assert_eq!(sb.last_orphan, 0);
-        assert_eq!(sb.state & EXT4_ORPHAN_FS, 0);
+        for damage in ["head", "tail", "cycle", "reserved", "unallocated", "empty"] {
+            let mut image = build_ext4_image_with_orphan_chain(&[11, 12]);
+            set_test_inode_links_count(&mut image, 11, 0);
+            set_test_ext4_state(&mut image, EXT4_VALID_FS | EXT4_ORPHAN_FS);
+            match damage {
+                "head" => image[EXT4_SUPERBLOCK_OFFSET + 0xE8..EXT4_SUPERBLOCK_OFFSET + 0xEC]
+                    .copy_from_slice(&129_u32.to_le_bytes()),
+                "tail" => set_test_inode_dtime(&mut image, 12, 129),
+                "cycle" => set_test_inode_dtime(&mut image, 12, 11),
+                "reserved" => set_test_inode_dtime(&mut image, 12, 2),
+                "unallocated" => image[3 * 4096 + 1] &= !(1 << 3), // inode 12
+                "empty" => image[test_inode_offset(12)..test_inode_offset(12) + 2].fill(0),
+                _ => unreachable!(),
+            }
+            let dev = TestDevice::from_vec(image.clone());
+            let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &OpenOptions::default())
+                .expect("keep the damaged image readable for inspection");
+            assert!(fs.crash_recovery().unwrap().had_orphans);
+            let err = fs.enable_writes(&cx).expect_err(damage);
+            assert!(
+                matches!(&err, FfsError::Format(detail) if detail.contains("orphan recovery failed")),
+                "{damage}: {err}"
+            );
+            assert_eq!(fs.read_inode(&cx, InodeNumber(11)).unwrap().links_count, 0);
+            let sb = fs.ext4_superblock().unwrap();
+            assert_eq!(sb.last_orphan, if damage == "head" { 129 } else { 11 });
+            assert_ne!(sb.state & EXT4_ORPHAN_FS, 0);
+            assert!(dev.snapshot_bytes() == image, "{damage}: image changed");
+        }
     }
 
     #[test]

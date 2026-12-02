@@ -1100,7 +1100,7 @@ const PARITY_CONTRACTS: &[(&str, &str, &str, &[&str])] = &[
         &[
             "tests::open_fs_recovers_deleted_ext4_orphan_inode",
             "tests::open_fs_recovers_truncated_ext4_orphan_inode",
-            "tests::open_fs_recovers_orphan_list_with_invalid_head",
+            "tests::open_fs_refuses_damaged_ext4_orphan_chains_without_applying_the_prefix",
         ],
     ),
     (
@@ -1705,7 +1705,7 @@ const PARITY_SUITES: &[ParitySuite] = &[
             "tests::bd_bhh0i_sharded_alloc_inode_allocates_valid_distinct_inodes",
             "tests::open_fs_recovers_deleted_ext4_orphan_inode",
             "tests::open_fs_recovers_truncated_ext4_orphan_inode",
-            "tests::open_fs_recovers_orphan_list_with_invalid_head",
+            "tests::open_fs_refuses_damaged_ext4_orphan_chains_without_applying_the_prefix",
             "tests::open_fs_btrfs_fsops_getattr_lookup_readdir_read",
             "tests::btrfs_singleton_metadata_rejects_foreign_root_during_open",
             "tests::get_encryption_policy_v1_reads_hidden_ext4_fscrypt_context",
