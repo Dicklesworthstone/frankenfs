@@ -1397,6 +1397,30 @@ pub trait FsOps: Send + Sync {
         Err(FfsError::UnsupportedFeature("O_TMPFILE".into()))
     }
 
+    /// Create and open an unnamed file for a transport TMPFILE request.
+    ///
+    /// Stateful backends reserve the handle before committing the birth and
+    /// publish it together with the zero-link inode. This keeps reclamation
+    /// from winning before the transport publishes its lookup reference. The
+    /// request flags also carry `O_EXCL`, which forbids subsequently naming
+    /// the temporary file. Returns attributes, a backend handle and FUSE open
+    /// flags, as for [`Self::create_open`]. The default retains the existing
+    /// stateless behavior without a separate call to [`Self::open`].
+    #[allow(clippy::too_many_arguments)]
+    fn tmpfile_with_flags(
+        &self,
+        cx: &Cx,
+        scope: &mut RequestScope,
+        parent: InodeNumber,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        _flags: i32,
+    ) -> ffs_error::Result<(InodeAttr, u64, u32)> {
+        self.tmpfile(cx, scope, parent, mode, uid, gid)
+            .map(|attr| (attr, 0, 0))
+    }
+
     /// Create a directory in `parent` with name `name`.
     #[allow(clippy::too_many_arguments)]
     fn mkdir(
@@ -3544,6 +3568,20 @@ impl<T: FsOps + ?Sized> FsOps for Arc<T> {
         self.as_ref().tmpfile(cx, scope, parent, mode, uid, gid)
     }
 
+    fn tmpfile_with_flags(
+        &self,
+        cx: &Cx,
+        scope: &mut RequestScope,
+        parent: InodeNumber,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        flags: i32,
+    ) -> ffs_error::Result<(InodeAttr, u64, u32)> {
+        self.as_ref()
+            .tmpfile_with_flags(cx, scope, parent, mode, uid, gid, flags)
+    }
+
     fn touch_atime(
         &self,
         cx: &Cx,
@@ -4820,6 +4858,23 @@ macro_rules! delegate_fs_ops {
             gid: u32,
         ) -> $crate::vfs::__delegate_support::Result<$crate::vfs::__delegate_support::InodeAttr> {
             ($target).tmpfile(cx, scope, parent, mode, uid, gid)
+        }
+
+        fn tmpfile_with_flags(
+            &$self,
+            cx: &$crate::vfs::__delegate_support::Cx,
+            scope: &mut $crate::vfs::__delegate_support::RequestScope,
+            parent: $crate::vfs::__delegate_support::InodeNumber,
+            mode: u16,
+            uid: u32,
+            gid: u32,
+            flags: i32,
+        ) -> $crate::vfs::__delegate_support::Result<(
+            $crate::vfs::__delegate_support::InodeAttr,
+            u64,
+            u32,
+        )> {
+            ($target).tmpfile_with_flags(cx, scope, parent, mode, uid, gid, flags)
         }
 
         fn touch_atime(
@@ -6850,6 +6905,20 @@ mod fs_ops_wrapper_completeness_pins {
             self.record("tmpfile");
             Ok(Self::dummy_attr(parent))
         }
+        fn tmpfile_with_flags(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            parent: InodeNumber,
+            _mode: u16,
+            _uid: u32,
+            _gid: u32,
+            flags: i32,
+        ) -> ffs_error::Result<(InodeAttr, u64, u32)> {
+            self.record("tmpfile_with_flags");
+            assert_eq!(flags, libc::O_RDWR | libc::O_EXCL);
+            Ok((Self::dummy_attr(parent), 13, 4))
+        }
         fn touch_atime(
             &self,
             _cx: &Cx,
@@ -7966,6 +8035,10 @@ mod fs_ops_wrapper_completeness_pins {
             .expect("forward create-open");
         assert_eq!((fh, flags), (9, 5));
         let _ = ops.tmpfile(&cx, &mut s, ino, 0o600, 0, 0);
+        let (_, fh, flags) = ops
+            .tmpfile_with_flags(&cx, &mut s, ino, 0o600, 0, 0, libc::O_RDWR | libc::O_EXCL)
+            .expect("forward temporary-file creation and open flags");
+        assert_eq!((fh, flags), (13, 4));
         let _ = ops.touch_atime(&cx, &mut s, ino, SystemTime::UNIX_EPOCH, false);
         let _ = ops.mkdir(&cx, &mut s, ino, name, 0o755, 0, 0);
         let _ = ops.unlink(&cx, &mut s, ino, name);

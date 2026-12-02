@@ -59,6 +59,11 @@ struct RetainedObject {
     // Retain the original mount identity for a removed directory's `..`.
     // The native znode parent is unchanged, including if that parent moves.
     directory_parent: Option<InodeNumber>,
+    linkable_tmpfile: bool,
+    // The attribute-only FsOps API transfers an inode reference without a
+    // backend handle. Its caller releases it through finalize_unlinked_inode;
+    // periodic cleanup must not race that reference's initial publication.
+    awaiting_tmpfile_finalizer: bool,
 }
 
 pub(super) struct WriterState {
@@ -401,6 +406,71 @@ impl ZfsFs {
         Ok((attr, handle.unwrap_or(0), 0))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tmpfile_with_handle(
+        &self,
+        cx: &Cx,
+        parent: InodeNumber,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        flags: Option<i32>,
+    ) -> Result<(InodeAttr, u64, u32)> {
+        let mut state = self.state(cx)?;
+        let parent_object = state.writable_directory(cx, parent)?;
+        let (mode, gid) = state.creation_mode_gid(cx, parent, mode & 0o7777, gid, false)?;
+        state.reserve_identity()?;
+        let handle = if let Some(flags) = flags {
+            if !matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
+                || flags & libc::O_PATH != 0
+            {
+                return Err(errno(libc::EINVAL));
+            }
+            // O_TMPFILE itself includes O_DIRECTORY. Reserve the real open
+            // lifetime before birth; publish it before releasing this mutex.
+            Some(state.next_open_handle()?)
+        } else {
+            None
+        };
+        let timestamp = native_timestamp(SystemTime::now())?;
+        let object = state.mutate(cx, |engine, dataset| {
+            engine.create_tmpfile(
+                cx,
+                dataset,
+                parent_object,
+                mode,
+                u64::from(uid),
+                u64::from(gid),
+                timestamp,
+                crate::ZfsDataChecksum::Inherit,
+            )
+        })?;
+        state.publish_committed(cx, |state| {
+            state.refresh_head(cx)?;
+            let ino = state.head.remember_object(cx, object)?;
+            let attr = self.attributes(cx, state, ino)?;
+            let identity = ZfsUnlinkedObject {
+                object,
+                generation: attr.generation,
+            };
+            if let Some(writer) = &mut state.writer {
+                writer.orphans.insert(
+                    ino,
+                    RetainedObject {
+                        identity,
+                        directory_parent: None,
+                        linkable_tmpfile: flags.is_none_or(|flags| flags & libc::O_EXCL == 0),
+                        awaiting_tmpfile_finalizer: handle.is_none(),
+                    },
+                );
+            }
+            if let Some(handle) = handle {
+                state.publish_open_handle(ino, handle);
+            }
+            Ok((attr, handle.unwrap_or(0), 0))
+        })
+    }
+
     pub(super) fn remove_entry(
         &self,
         cx: &Cx,
@@ -625,12 +695,7 @@ impl State {
         self.head.metadata(cx, ino).map(|(metadata, _)| metadata)
     }
 
-    pub(super) fn writable_parent(
-        &mut self,
-        cx: &Cx,
-        parent: InodeNumber,
-        name: &[u8],
-    ) -> Result<u64> {
+    pub(super) fn writable_directory(&mut self, cx: &Cx, parent: InodeNumber) -> Result<u64> {
         let metadata = self.writable_metadata(cx, parent)?;
         if metadata.kind != Kind::Directory {
             return Err(FfsError::NotDirectory);
@@ -638,6 +703,16 @@ impl State {
         if metadata.links == 0 {
             return Err(FfsError::NotFound("unlinked ZPL parent directory".into()));
         }
+        Ok(self.head.nodes[&parent].object)
+    }
+
+    pub(super) fn writable_parent(
+        &mut self,
+        cx: &Cx,
+        parent: InodeNumber,
+        name: &[u8],
+    ) -> Result<u64> {
+        let object = self.writable_directory(cx, parent)?;
         if name.len() > 255 {
             return Err(FfsError::NameTooLong);
         }
@@ -652,7 +727,7 @@ impl State {
         if parent == ROOT && name == b".zfs" {
             return Err(FfsError::PermissionDenied);
         }
-        Ok(self.head.nodes[&parent].object)
+        Ok(object)
     }
 
     pub(super) fn creation_mode_gid(
@@ -819,8 +894,35 @@ impl State {
                 RetainedObject {
                     identity,
                     directory_parent,
+                    linkable_tmpfile: false,
+                    awaiting_tmpfile_finalizer: false,
                 },
             );
+        }
+    }
+
+    pub(super) fn linkable_tmpfile(
+        &self,
+        ino: InodeNumber,
+        generation: u64,
+    ) -> Result<ZfsUnlinkedObject> {
+        let retained = self
+            .writer
+            .as_ref()
+            .and_then(|writer| writer.orphans.get(&ino))
+            .filter(|retained| retained.linkable_tmpfile)
+            .ok_or_else(|| FfsError::NotFound("linkable ZPL temporary file".into()))?;
+        if retained.identity.generation != generation
+            || self.head.nodes.get(&ino).map(|node| node.object) != Some(retained.identity.object)
+        {
+            return Err(errno(libc::ESTALE));
+        }
+        Ok(retained.identity)
+    }
+
+    pub(super) fn forget_linked_tmpfile(&mut self, ino: InodeNumber) {
+        if let Some(writer) = &mut self.writer {
+            writer.orphans.remove(&ino);
         }
     }
 
@@ -841,6 +943,17 @@ impl State {
             else {
                 break;
             };
+            // The last live reference has gone, even if native reclamation
+            // needs a later retry. Consume temporary-file linkability now and
+            // let periodic cleanup retry an attribute-only finalization.
+            if let Some(retained) = self
+                .writer
+                .as_mut()
+                .and_then(|writer| writer.orphans.get_mut(&current))
+            {
+                retained.linkable_tmpfile = false;
+                retained.awaiting_tmpfile_finalizer = false;
+            }
             self.mutate(cx, |engine, dataset| {
                 engine.reap_unlinked_file(cx, dataset, orphan.identity)
             })?;
@@ -854,10 +967,14 @@ impl State {
     }
 
     pub(super) fn reap_closed_orphans(&mut self, cx: &Cx) -> Result<()> {
-        let pending: Vec<_> = self
-            .writer
-            .as_ref()
-            .map_or_else(Vec::new, |writer| writer.orphans.keys().copied().collect());
+        let pending: Vec<_> = self.writer.as_ref().map_or_else(Vec::new, |writer| {
+            writer
+                .orphans
+                .iter()
+                .filter(|(_, orphan)| !orphan.awaiting_tmpfile_finalizer)
+                .map(|(&ino, _)| ino)
+                .collect()
+        });
         for ino in pending {
             self.reap_closed_orphan(cx, ino)?;
         }

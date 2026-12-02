@@ -7,6 +7,9 @@ mod directory_lifetime;
 #[path = "setid.rs"]
 mod setid;
 
+#[path = "tmpfile.rs"]
+mod tmpfile;
+
 use super::*;
 use ffs_core::vfs::{FileType, ReleaseRequest, RequestOp};
 use ffs_core::{FsOps, InodeAttr, RequestScope, SetAttrRequest};

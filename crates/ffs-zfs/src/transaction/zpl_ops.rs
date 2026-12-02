@@ -327,7 +327,7 @@ impl ZfsPosixSetAttr {
 pub(super) enum ZplMutation {
     CreateFile {
         parent_dir: u64,
-        name: Vec<u8>,
+        name: Option<Vec<u8>>,
         kind: Kind,
         rdev: u64,
         mode: u16,
@@ -384,6 +384,7 @@ pub(super) enum ZplMutation {
     },
     LinkEntry {
         source_object: u64,
+        tmpfile_generation: Option<u64>,
         parent_dir: u64,
         name: Vec<u8>,
         timestamp: Timestamp,
@@ -423,6 +424,7 @@ pub(super) enum ZplMutation {
 impl ZplMutation {
     pub fn op_name(&self) -> &'static str {
         match self {
+            Self::CreateFile { name: None, .. } => "create_tmpfile",
             Self::CreateFile {
                 symlink_target: Some(_),
                 ..
@@ -450,6 +452,10 @@ impl ZplMutation {
             Self::SetAttributes { .. } => "set_attributes",
             Self::SetXattr { .. } => "set_xattr",
             Self::RemoveXattr { .. } => "remove_xattr",
+            Self::LinkEntry {
+                tmpfile_generation: Some(_),
+                ..
+            } => "link_tmpfile",
             Self::LinkEntry { .. } => "link_entry",
             Self::RenameEntry {
                 whiteout_owner: Some(_),
@@ -1803,14 +1809,7 @@ fn stage_new_zpl_node(
     retired: &mut Vec<BlockPointer>,
     quota_deltas: &mut Vec<QuotaDelta>,
 ) -> Result<u64> {
-    let new_obj = allocate_object_id(
-        cx,
-        os_view,
-        zpl_meta_base,
-        zpl_ceiling,
-        zpl_dirty_dnodes,
-        1,
-    )?;
+    let new_obj = allocate_object_id(cx, os_view, zpl_meta_base, zpl_ceiling, zpl_dirty_dnodes, 1)?;
     let NewZplBonus {
         bonus_type,
         nblkptr,
@@ -2087,9 +2086,7 @@ fn reject_unlinked_directory_children(
             context.os.meta.order(),
         )?;
         if child.metadata.kind == Kind::Directory && child.metadata.parent == target {
-            return Err(FfsError::Io(std::io::Error::from_raw_os_error(
-                libc::EBUSY,
-            )));
+            return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EBUSY)));
         }
     }
     Ok(())
@@ -2338,7 +2335,10 @@ fn order_pending_unlinks(
     parents: &BTreeMap<u64, u64>,
 ) -> Result<Vec<ZfsUnlinkedObject>> {
     let mut children = BTreeMap::<u64, usize>::new();
-    for parent in parents.values().filter(|parent| pending.contains_key(*parent)) {
+    for parent in parents
+        .values()
+        .filter(|parent| pending.contains_key(*parent))
+    {
         if !parents.contains_key(parent) {
             return Err(corrupt("unlinked directory parent is not a directory"));
         }
@@ -2366,7 +2366,9 @@ fn order_pending_unlinks(
         }
     }
     if !pending.is_empty() {
-        return Err(corrupt("native unlinked directories contain a parent cycle"));
+        return Err(corrupt(
+            "native unlinked directories contain a parent cycle",
+        ));
     }
     Ok(ordered)
 }
@@ -2516,7 +2518,9 @@ pub(super) fn stage_zpl_mutation(
             timestamp,
             checksum,
         } => {
-            validate_component(name, ds_ctx.utf8_only)?;
+            if let Some(name) = name {
+                validate_component(name, ds_ctx.utf8_only)?;
+            }
             let parent_loaded = load_zpl_node(
                 cx,
                 &mut os_view,
@@ -2531,10 +2535,15 @@ pub(super) fn stage_zpl_mutation(
                 return Err(FfsError::NotDirectory);
             }
             admit_directory_add(&parent_loaded, &ds_ctx, &features.write_features)?;
-            let mut entries = read_dir_entries(cx, &mut os_view, *parent_dir, &staged_dirs)?;
-            if entries.iter().any(|e| e.name == *name) {
-                return Err(FfsError::Exists);
-            }
+            let mut entries = if let Some(name) = name {
+                let entries = read_dir_entries(cx, &mut os_view, *parent_dir, &staged_dirs)?;
+                if entries.iter().any(|entry| entry.name == *name) {
+                    return Err(FfsError::Exists);
+                }
+                entries
+            } else {
+                Vec::new()
+            };
             let mut clean_meta = Metadata {
                 mode: (kind.to_tag() << 12) | u64::from((*mode) & 0o7777),
                 kind: *kind,
@@ -2544,7 +2553,7 @@ pub(super) fn stage_zpl_mutation(
                 size: symlink_target
                     .as_ref()
                     .map_or(0, |target| target.len() as u64),
-                links: 1,
+                links: u64::from(name.is_some()),
                 parent: *parent_dir,
                 flags: if *kind == Kind::Symlink {
                     ZFS_ACL_TRIVIAL | ZFS_NO_EXECS_DENIED
@@ -2582,49 +2591,69 @@ pub(super) fn stage_zpl_mutation(
                 &mut quota_deltas,
             )?;
 
-            let ref_val = encode_directory_reference(new_obj, *kind).map_err(|e| parse_err(&e))?;
-            entries.push(RawZapEntry {
-                name: name.clone(),
-                integer_bytes: 8,
-                values: vec![ref_val],
-                collision: 0,
-            });
-            let mut new_parent_meta = parent_loaded.metadata.clone();
-            new_parent_meta.size = new_parent_meta
-                .size
-                .checked_add(1)
-                .ok_or_else(|| corrupt("ZPL directory entry count overflow"))?;
-            new_parent_meta.times[1] = *timestamp;
-            new_parent_meta.times[2] = *timestamp;
-            let parent_dn = flush_dir_node(
-                cx,
-                &mut os_view,
-                alloc,
-                *parent_dir,
-                &parent_loaded,
-                &new_parent_meta,
-                &entries,
-                ds_ctx.sa_registry.as_ref(),
-                acct_flags,
-                order,
-                new_txg,
-                ds_ctx.compression,
-                ds_ctx.write_crypto.as_mut(),
-                staged_writes,
-                &mut zpl_born,
-                &mut zpl_retired,
-                &mut quota_deltas,
-            )?;
-            staged_dirs.insert(*parent_dir, entries);
-            put_dnode_in_table(
-                cx,
-                &mut os_view,
-                &zpl_meta_base,
-                zpl_ceiling,
-                &mut zpl_dirty_dnodes,
-                *parent_dir,
-                &parent_dn,
-            )?;
+            if let Some(name) = name {
+                let ref_val =
+                    encode_directory_reference(new_obj, *kind).map_err(|e| parse_err(&e))?;
+                entries.push(RawZapEntry {
+                    name: name.clone(),
+                    integer_bytes: 8,
+                    values: vec![ref_val],
+                    collision: 0,
+                });
+                let mut new_parent_meta = parent_loaded.metadata.clone();
+                new_parent_meta.size = new_parent_meta
+                    .size
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("ZPL directory entry count overflow"))?;
+                new_parent_meta.times[1] = *timestamp;
+                new_parent_meta.times[2] = *timestamp;
+                let parent_dn = flush_dir_node(
+                    cx,
+                    &mut os_view,
+                    alloc,
+                    *parent_dir,
+                    &parent_loaded,
+                    &new_parent_meta,
+                    &entries,
+                    ds_ctx.sa_registry.as_ref(),
+                    acct_flags,
+                    order,
+                    new_txg,
+                    ds_ctx.compression,
+                    ds_ctx.write_crypto.as_mut(),
+                    staged_writes,
+                    &mut zpl_born,
+                    &mut zpl_retired,
+                    &mut quota_deltas,
+                )?;
+                staged_dirs.insert(*parent_dir, entries);
+                put_dnode_in_table(
+                    cx,
+                    &mut os_view,
+                    &zpl_meta_base,
+                    zpl_ceiling,
+                    &mut zpl_dirty_dnodes,
+                    *parent_dir,
+                    &parent_dn,
+                )?;
+            } else {
+                // OpenZFS zfs-2.3.0 zfs_tmpfile creates the zero-link znode and
+                // inserts it into DELETE_QUEUE without changing its parent.
+                stage_unlinked_set_change(
+                    cx,
+                    &mut os_view,
+                    &mut ds_ctx,
+                    &mut zpl_dirty_dnodes,
+                    new_obj,
+                    true,
+                    alloc,
+                    order,
+                    new_txg,
+                    staged_writes,
+                    &mut zpl_born,
+                    &mut zpl_retired,
+                )?;
+            }
             new_obj
         }
 
@@ -2795,6 +2824,7 @@ pub(super) fn stage_zpl_mutation(
 
         ZplMutation::LinkEntry {
             source_object,
+            tmpfile_generation,
             parent_dir,
             name,
             timestamp,
@@ -2810,13 +2840,25 @@ pub(super) fn stage_zpl_mutation(
                 *source_object,
                 order,
             )?;
+            if let Some(generation) = tmpfile_generation
+                && source.metadata.generation != *generation
+            {
+                return Err(FfsError::RequestRejected {
+                    errno: libc::ESTALE,
+                    detail: "ZPL temporary-file generation changed".into(),
+                });
+            }
             if source.metadata.kind == Kind::Directory {
                 return Err(FfsError::RequestRejected {
                     errno: libc::EPERM,
                     detail: "ZPL directories cannot have user-created hard links".into(),
                 });
             }
-            if source.metadata.links == 0 {
+            if tmpfile_generation.is_some() {
+                if source.metadata.kind != Kind::Regular || source.metadata.links != 0 {
+                    return Err(FfsError::NotFound("unnamed ZPL temporary file".into()));
+                }
+            } else if source.metadata.links == 0 {
                 return Err(FfsError::NotFound("unlinked ZPL source object".into()));
             }
             let new_links =
@@ -2854,6 +2896,25 @@ pub(super) fn stage_zpl_mutation(
             )?;
             if entries.iter().any(|entry| entry.name == *name) {
                 return Err(FfsError::Exists);
+            }
+            if tmpfile_generation.is_some() {
+                // Queue removal and the first live directory reference share
+                // the same COW publication boundary. Missing membership must
+                // refuse instead of publishing an untracked zero-link inode.
+                stage_unlinked_set_change(
+                    cx,
+                    &mut os_view,
+                    &mut ds_ctx,
+                    &mut zpl_dirty_dnodes,
+                    *source_object,
+                    false,
+                    alloc,
+                    order,
+                    new_txg,
+                    staged_writes,
+                    &mut zpl_born,
+                    &mut zpl_retired,
+                )?;
             }
             let mut parent_meta = parent.metadata.clone();
             parent_meta.size = parent_meta
@@ -4021,7 +4082,8 @@ pub(super) fn stage_zpl_mutation(
                     &mut quota_deltas,
                 )?;
                 Some(
-                    encode_directory_reference(object, Kind::CharDevice).map_err(|e| parse_err(&e))?
+                    encode_directory_reference(object, Kind::CharDevice)
+                        .map_err(|e| parse_err(&e))?,
                 )
             } else {
                 None
@@ -4990,9 +5052,7 @@ fn sa_xattr_fits(inline: &BTreeMap<String, Vec<u8>>, name: &str, value: &[u8]) -
         .map(|(name, value)| (name.as_str(), value.as_slice()))
         .chain(std::iter::once((name, value)))
         .try_fold(20_usize, |bytes, (name, value)| {
-            bytes.checked_add(
-                20 + name.len().next_multiple_of(4) + value.len().next_multiple_of(4),
-            )
+            bytes.checked_add(20 + name.len().next_multiple_of(4) + value.len().next_multiple_of(4))
         })
         .is_some_and(|bytes| u16::try_from(bytes).is_ok())
 }
