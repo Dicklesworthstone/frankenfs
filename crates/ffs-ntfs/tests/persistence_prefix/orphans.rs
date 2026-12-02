@@ -1,6 +1,9 @@
 //! Durable final-unlink ownership, native journal crash recovery, and refusal
 //! controls for names or streams that do not authorize automatic deletion.
 
+#[path = "orphans/streams.rs"]
+mod streams;
+
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
@@ -1963,11 +1966,8 @@ fn ntfs_ads_lookup_references_retain_files_until_final_forget_or_release() {
                     .all(|entry| !entry.name.starts_with(PREFIX.as_bytes()))
             );
 
-            let handle = release_last.then(|| {
-                fs.open(&cx, &mut scope, first.ino, libc::O_RDWR)
-                    .unwrap()
-                    .0
-            });
+            let handle =
+                release_last.then(|| fs.open(&cx, &mut scope, first.ino, libc::O_RDWR).unwrap().0);
             let before = device.snapshot_durable_only();
             let writes = device.write_bytes_total();
             pins.lock().unwrap().remove(&first.ino);
@@ -2048,7 +2048,10 @@ fn ntfs_ads_lookup_references_retain_files_until_final_forget_or_release() {
                 source
             );
             assert_eq!(native_stream(&cx, &volume, source, ""), b"source bytes");
-            assert_eq!(native_stream(&cx, &volume, source, "first"), b"source stream");
+            assert_eq!(
+                native_stream(&cx, &volume, source, "first"),
+                b"source stream"
+            );
             assert_eq!(
                 volume
                     .check_allocations(&cx, AllocationLimits::default())
@@ -2111,7 +2114,10 @@ fn ntfs_ads_lookup_retention_is_durable_and_reaped_after_cold_reopen() {
             assert_eq!(retained[0].0, victim);
             let volume = engine.volume_view(&cx).unwrap();
             assert_eq!(native_stream(&cx, &volume, victim, ""), vec![0x61; 9000]);
-            assert_eq!(native_stream(&cx, &volume, victim, "first"), b"first stream");
+            assert_eq!(
+                native_stream(&cx, &volume, victim, "first"),
+                b"first stream"
+            );
             assert_eq!(
                 native_stream(&cx, &volume, victim, "second"),
                 vec![0x42; 6000]
@@ -2153,7 +2159,10 @@ fn ntfs_ads_lookup_retention_is_durable_and_reaped_after_cold_reopen() {
                 source
             );
             assert_eq!(native_stream(&cx, &volume, source, ""), b"source bytes");
-            assert_eq!(native_stream(&cx, &volume, source, "first"), b"source stream");
+            assert_eq!(
+                native_stream(&cx, &volume, source, "first"),
+                b"source stream"
+            );
             assert_eq!(
                 volume
                     .check_allocations(&cx, AllocationLimits::default())

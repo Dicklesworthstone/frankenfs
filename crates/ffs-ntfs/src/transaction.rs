@@ -16,7 +16,9 @@ mod secure;
 mod transforms;
 mod view_index;
 
-pub(crate) use mutations::ORPHAN_STREAM_NAME;
+pub(crate) use mutations::{
+    MAX_RETAINED_STREAMS, ORPHAN_STREAM_NAME, RetainedStream, validated_retained_streams,
+};
 pub use mutations::{
     NtfsEaSetMode, NtfsExtendedRenameOutcome, NtfsRenameOutcome, NtfsSetAttributes,
     validate_ntfs_component_utf16, validate_ntfs_stream_name_utf16,

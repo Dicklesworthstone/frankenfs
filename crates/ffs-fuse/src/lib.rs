@@ -8584,65 +8584,18 @@ impl Filesystem for FrankenFuse {
         );
     }
 
-    /// `open(dir, O_TMPFILE)`. The reply's entry reference is the only thing
-    /// keeping the nameless inode alive: its FORGET finalizes it unless a
-    /// `linkat` named it in between.
-    #[allow(clippy::cast_possible_truncation)] // FUSE mode u32 → ext4 u16
+    /// `open(dir, O_TMPFILE)`: publish the unnamed inode and its backend handle
+    /// together, retaining both until the kernel releases its references.
     fn tmpfile(
         &mut self,
         req: &Request<'_>,
         parent: u64,
         mode: u32,
         umask: u32,
-        _flags: i32,
+        flags: i32,
         reply: ReplyCreate,
     ) {
-        if self.inner.read_only {
-            reply.error(libc::EROFS);
-            return;
-        }
-        let cx = self.cx_for_request();
-        let mode = self.create_mode(&cx, parent, mode, umask);
-        if let Some(errno) = self.backpressure_errno(&cx, RequestOp::Create) {
-            warn!(parent, "backpressure: shedding tmpfile");
-            reply.error(errno);
-            return;
-        }
-        let _publication = match self.begin_entry_publication(&cx) {
-            Ok(permit) => permit,
-            Err(error) => {
-                reply.error(error.to_errno());
-                return;
-            }
-        };
-        match self.with_request_scope(&cx, RequestOp::Create, |cx, scope| {
-            let attr = self.inner.ops.tmpfile(
-                cx,
-                scope,
-                InodeNumber(parent),
-                (mode & 0o7777) as u16,
-                req.uid(),
-                req.gid(),
-            )?;
-            self.inner.ops.commit_request_scope(cx, scope)?;
-            Ok(attr)
-        }) {
-            Ok(attr) => {
-                self.inner.lookup_refcounts.retain(attr.ino.0);
-                reply.created(&ATTR_TTL, &to_file_attr(&attr), attr.generation, 0, 0);
-            }
-            Err(e) => {
-                Self::reply_error_create(
-                    &FuseErrorContext {
-                        error: &e,
-                        operation: "tmpfile",
-                        ino: parent,
-                        offset: None,
-                    },
-                    reply,
-                );
-            }
-        }
+        self.tmpfile_impl(parent, mode, umask, flags, req.uid(), req.gid(), reply);
     }
 }
 
@@ -12902,6 +12855,7 @@ mod tests {
         paused: Mutex<Option<std::sync::mpsc::Sender<()>>>,
         resume: Mutex<std::sync::mpsc::Receiver<()>>,
         fail_scope: bool,
+        stateful_handles: bool,
     }
 
     impl FsOps for EntryPublicationFs {
@@ -12971,7 +12925,7 @@ mod tests {
         }
 
         fn requires_stateful_open(&self) -> bool {
-            true
+            self.stateful_handles
         }
 
         fn create_open(
@@ -12988,6 +12942,29 @@ mod tests {
             let attr = self.getattr(cx, scope, InodeNumber(7))?;
             self.state.handles.fetch_add(1, Ordering::SeqCst);
             Ok((attr, 11, 0))
+        }
+
+        fn tmpfile_with_flags(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _mode: u16,
+            _uid: u32,
+            _gid: u32,
+            flags: i32,
+        ) -> ffs_error::Result<(InodeAttr, u64, u32)> {
+            assert_eq!(flags, libc::O_RDWR | libc::O_EXCL);
+            let mut attr = self.getattr(cx, scope, InodeNumber(7))?;
+            attr.nlink = 0;
+            let fh = if self.stateful_handles {
+                self.state.handles.fetch_add(1, Ordering::SeqCst);
+                11
+            } else {
+                0
+            };
+            self.state.linked.store(false, Ordering::SeqCst);
+            Ok((attr, fh, fuse_consts::FOPEN_DIRECT_IO))
         }
 
         fn unlink(
@@ -13082,6 +13059,14 @@ mod tests {
     }
 
     fn entry_publication_fixture(pause_op: RequestOp, fail_scope: bool) -> EntryPublicationFixture {
+        entry_publication_fixture_with_handles(pause_op, fail_scope, true)
+    }
+
+    fn entry_publication_fixture_with_handles(
+        pause_op: RequestOp,
+        fail_scope: bool,
+        stateful_handles: bool,
+    ) -> EntryPublicationFixture {
         let state = Arc::new(EntryPublicationState {
             oracle: Mutex::new(None),
             live: AtomicBool::new(true),
@@ -13100,6 +13085,7 @@ mod tests {
                 paused: Mutex::new(Some(pause_sender)),
                 resume: Mutex::new(resume_receiver),
                 fail_scope,
+                stateful_handles,
             }),
             &MountOptions {
                 read_only: false,
@@ -13120,6 +13106,7 @@ mod tests {
         ExportLookup,
         Readdirplus,
         Create,
+        Tmpfile,
     }
 
     impl EntryPublicationSource {
@@ -13127,7 +13114,7 @@ mod tests {
             match self {
                 Self::Lookup | Self::ExportLookup => RequestOp::Lookup,
                 Self::Readdirplus => RequestOp::Getattr,
-                Self::Create => RequestOp::Create,
+                Self::Create | Self::Tmpfile => RequestOp::Create,
             }
         }
 
@@ -13160,6 +13147,17 @@ mod tests {
                         0,
                         0,
                         <ReplyCreate as fuser::Reply>::new(3, sender),
+                    );
+                }
+                Self::Tmpfile => {
+                    fuse.tmpfile_impl(
+                        1,
+                        0o644,
+                        0,
+                        libc::O_RDWR | libc::O_EXCL,
+                        0,
+                        0,
+                        <ReplyCreate as fuser::Reply>::new(4, sender),
                     );
                 }
             }
@@ -13334,6 +13332,80 @@ mod tests {
         assert_eq!(next.errno(), None);
         assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
         fuse.forget_and_finalize(7, 1);
+    }
+
+    #[test]
+    fn tmpfile_reply_publishes_backend_handle_and_retains_the_unnamed_inode() {
+        let fixture = entry_publication_fixture(RequestOp::Create, false);
+        let fuse = &fixture.fuse;
+        let sender = RecordingSender::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| EntryPublicationSource::Tmpfile.reply(fuse, sender.clone()));
+            fixture
+                .paused
+                .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                .expect("TMPFILE reaches scope cleanup");
+            assert!(!fixture.state.linked.load(Ordering::SeqCst));
+            assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 1);
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+            assert!(!fixture.state.reclaim());
+            fixture.resume.send(()).expect("publish TMPFILE reply");
+        });
+        assert_eq!(sender.errno(), None);
+        let bytes = sender.bytes();
+        // CREATE and TMPFILE end in fuse_open_out: fh, open_flags, padding.
+        let open = bytes
+            .get(bytes.len().checked_sub(16).expect("CREATE reply length")..)
+            .expect("CREATE open result");
+        let fh = u64::from_ne_bytes(open[..8].try_into().expect("file handle bytes"));
+        let open_flags = u32::from_ne_bytes(open[8..12].try_into().expect("open flags bytes"));
+        assert_eq!(fh, 11);
+        assert_eq!(open_flags, fuse_consts::FOPEN_DIRECT_IO);
+        assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
+        fuse.release_for_fuzzing(7, fh, libc::O_RDWR | libc::O_EXCL, None, false)
+            .expect("release the handle actually delivered to the kernel");
+        assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 0);
+        assert!(fixture.state.live.load(Ordering::SeqCst));
+        assert_eq!(
+            fuse.read_for_fuzzing(7, 0, 64)
+                .expect("lookup ownership retains the anonymous inode"),
+            b"preserved bytes"
+        );
+        fuse.forget_and_finalize(7, 1);
+        assert_eq!(fixture.state.reclaimed.load(Ordering::SeqCst), 1);
+        assert!(!fixture.state.live.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn tmpfile_failed_reply_closes_handles_and_finalizes_stateless_births() {
+        for stateful_handles in [true, false] {
+            let fixture =
+                entry_publication_fixture_with_handles(RequestOp::Create, true, stateful_handles);
+            let fuse = &fixture.fuse;
+            let sender = RecordingSender::default();
+            std::thread::scope(|scope| {
+                scope.spawn(|| EntryPublicationSource::Tmpfile.reply(fuse, sender.clone()));
+                fixture
+                    .paused
+                    .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
+                    .expect("TMPFILE reaches failing scope cleanup");
+                assert!(!fixture.state.linked.load(Ordering::SeqCst));
+                assert_eq!(
+                    fixture.state.handles.load(Ordering::SeqCst),
+                    usize::from(stateful_handles)
+                );
+                fixture.resume.send(()).expect("fail TMPFILE scope");
+            });
+            assert_eq!(sender.errno(), Some(libc::EIO));
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+            assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                fixture.state.released.load(Ordering::SeqCst),
+                usize::from(stateful_handles)
+            );
+            assert_eq!(fixture.state.reclaimed.load(Ordering::SeqCst), 1);
+            assert!(!fixture.state.live.load(Ordering::SeqCst));
+        }
     }
 
     #[test]

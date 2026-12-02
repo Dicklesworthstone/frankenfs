@@ -5,6 +5,7 @@ use super::{
     Cx, DATA, DirEntry, FfsError, FileType, InodeAttr, InodeNumber, NtfsFs, NtfsReference,
     OpenHandleOracle, OsStr, ROOT, Result, Stream, checkpoint, corrupt, reference, unsupported,
 };
+use crate::transaction::{MAX_RETAINED_STREAMS, RetainedStream};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
@@ -45,6 +46,7 @@ pub(super) struct NtfsLifetime {
     ads_keys: BTreeMap<(InodeNumber, Vec<u16>), InodeNumber>,
     next_ads: u64,
     retained: BTreeMap<InodeNumber, RetainedEntry>,
+    retained_streams: BTreeMap<InodeNumber, RetainedStream>,
     directories: BTreeMap<InodeNumber, DirectoryCookies>,
 }
 
@@ -170,6 +172,7 @@ impl NtfsLifetime {
             .remove(&ino)
             .ok_or_else(|| FfsError::NotFound(format!("NTFS stream inode {}", ino.0)))?;
         self.ads_keys.retain(|_, candidate| *candidate != ino);
+        self.retained_streams.remove(&ino);
         // Never decrement next_ads: recreating the same stream gets a fresh
         // identity even when its native attribute number is reused.
         Ok(())
@@ -275,25 +278,6 @@ impl NtfsFs {
         locked(&self.lifetime)?.release_open(ino, handle)
     }
 
-    pub(super) fn has_open_handle(&self, ino: InodeNumber) -> Result<bool> {
-        let state = locked(&self.lifetime)?;
-        Ok(state.counts.get(&ino).copied().unwrap_or(0) != 0)
-    }
-
-    /// Wait briefly for an asynchronous kernel `FUSE_RELEASE` to land if a just-closed
-    /// ADS descriptor still appears in `state.counts` before acquiring the exclusive
-    /// mutation gate, returning immediately when `has_open_handle` is already false.
-    pub(super) fn wait_for_inflight_ads_release(&self, cx: &Cx, ino: InodeNumber) -> Result<()> {
-        for _ in 0..50 {
-            checkpoint(cx)?;
-            if !self.has_open_handle(ino)? {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_micros(100));
-        }
-        Ok(())
-    }
-
     pub(super) fn pinned(&self, ino: InodeNumber) -> Result<bool> {
         let (own, oracle, candidates) = {
             let state = locked(&self.lifetime)?;
@@ -308,6 +292,17 @@ impl NtfsFs {
             let mut own = candidates
                 .iter()
                 .any(|cand| state.counts.get(cand).copied().unwrap_or(0) != 0);
+            if !is_ads_ino(ino) {
+                for owned in state.retained_streams.values() {
+                    if self.inode(owned.target)? == ino {
+                        // Root owns the cleanup marker separately from this
+                        // FILE. Reap its streams before retiring the base even
+                        // after the last handle/lookup count reaches zero.
+                        own = true;
+                        break;
+                    }
+                }
+            }
             for parent in state
                 .retained
                 .values()
@@ -323,11 +318,13 @@ impl NtfsFs {
         // The callback may reenter transport state; invoke outside our mutex.
         // An ADS lookup publishes its own inode to the kernel without a lookup
         // reference on the base FILE. Both identities therefore retain the
-        // FILE and its streams until their last FORGET. Stream removal still
-        // uses its separate open-handle admission rather than this FILE check.
+        // FILE and its streams until their last FORGET. A removed ADS likewise
+        // retains its own identity for both open handles and lookup references.
         Ok(own
             || oracle.is_some_and(|oracle| {
-                candidates.into_iter().any(|candidate| oracle(candidate) != 0)
+                candidates
+                    .into_iter()
+                    .any(|candidate| oracle(candidate) != 0)
             }))
     }
 
@@ -353,6 +350,84 @@ impl NtfsFs {
         cache.attributes.remove(&ino);
         cache.streams.remove(&ino);
         Ok(())
+    }
+
+    /// Preflight the registry before its matching native transaction commits.
+    /// The operation gate excludes another namespace mutation until publication.
+    pub(super) fn check_retained_stream(
+        &self,
+        ino: InodeNumber,
+        owned: &RetainedStream,
+    ) -> Result<()> {
+        if !is_ads_ino(ino) || owned.root != self.root {
+            return Err(corrupt(0, "invalid mounted NTFS retained-stream identity"));
+        }
+        let state = locked(&self.lifetime)?;
+        let identity = state
+            .ads
+            .get(&ino)
+            .ok_or_else(|| FfsError::NotFound(format!("NTFS stream inode {}", ino.0)))?;
+        if identity.reference != owned.target {
+            return Err(corrupt(0, "NTFS retained stream changed its base FILE"));
+        }
+        if state.retained_streams.len() >= MAX_RETAINED_STREAMS {
+            return Err(errno(libc::ENOSPC));
+        }
+        let name = owned.name();
+        if state.retained_streams.contains_key(&ino)
+            || state
+                .ads_keys
+                .contains_key(&(self.inode(owned.target)?, name))
+        {
+            return Err(FfsError::Exists);
+        }
+        Ok(())
+    }
+
+    pub(super) fn register_retained_stream(
+        &self,
+        ino: InodeNumber,
+        owned: RetainedStream,
+    ) -> Result<()> {
+        self.check_retained_stream(ino, &owned)?;
+        // Retarget the existing inode and remove its old public-name key before
+        // a replacement source or a recreated stream acquires that name.
+        self.rename_ads_identity(ino, &owned.name())?;
+        locked(&self.lifetime)?.retained_streams.insert(ino, owned);
+        Ok(())
+    }
+
+    pub(super) fn retained_stream(&self, ino: InodeNumber) -> Result<Option<RetainedStream>> {
+        Ok(locked(&self.lifetime)?.retained_streams.get(&ino).cloned())
+    }
+
+    pub(super) fn retained_streams(&self) -> Result<Vec<(InodeNumber, RetainedStream)>> {
+        Ok(locked(&self.lifetime)?
+            .retained_streams
+            .iter()
+            .map(|(ino, owned)| (*ino, owned.clone()))
+            .collect())
+    }
+
+    pub(super) fn has_retained_streams_for_base(&self, ino: InodeNumber) -> Result<bool> {
+        for owned in locked(&self.lifetime)?.retained_streams.values() {
+            if self.inode(owned.target)? == ino {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn is_hidden_stream_name(
+        &self,
+        target: NtfsReference,
+        name: &[u16],
+    ) -> Result<bool> {
+        let folded = self.fold_units(name);
+        Ok(locked(&self.lifetime)?
+            .retained_streams
+            .values()
+            .any(|owned| owned.target == target && self.fold_units(&owned.name()) == folded))
     }
 
     /// The caller holds the exclusive operation gate, so a successful check
@@ -546,6 +621,11 @@ impl NtfsFs {
         }
         let base_attr = self.lookup_indexed(cx, parent, OsStr::new(&base_name))?;
         let record = self.record(cx, base_attr.ino)?;
+        if self.is_hidden_stream_name(reference(&record), name)? {
+            return Err(FfsError::NotFound(
+                "removed NTFS alternate data stream".into(),
+            ));
+        }
         let volume = self.active_volume()?;
         let catalog = volume.attributes(cx, &record)?;
         let names: BTreeSet<_> = catalog
@@ -599,6 +679,9 @@ impl NtfsFs {
             stream.allocated.div_ceil(512)
         };
         attr.perm &= 0o666;
+        if self.retained_stream(ino)?.is_some() {
+            attr.nlink = 0;
+        }
         checkpoint(cx)?;
         Ok(attr)
     }

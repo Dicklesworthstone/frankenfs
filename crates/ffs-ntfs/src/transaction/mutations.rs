@@ -8,6 +8,7 @@ mod sparse;
 
 pub use ea::NtfsEaSetMode;
 pub use orphans::ORPHAN_STREAM_NAME;
+pub(crate) use orphans::{MAX_RETAINED_STREAMS, RetainedStream, validated_retained_streams};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2012,6 +2013,11 @@ impl NtfsTransactionEngine {
         offset: u64,
         data: &[u8],
     ) -> NtfsTxOutcome<NtfsReference> {
+        // Root-owned retention markers cannot be forged through a public
+        // stream fast path, including before its extended-catalog fallback.
+        if reference.record < MIN_USER_MFT_SLOT {
+            return NtfsTxOutcome::NotCommitted(FfsError::PermissionDenied);
+        }
         if let Err(err) = validate_ntfs_stream_name_utf16(stream) {
             return NtfsTxOutcome::NotCommitted(err);
         }
@@ -2064,6 +2070,11 @@ impl NtfsTransactionEngine {
         stream: &[u16],
         size: u64,
     ) -> NtfsTxOutcome<NtfsReference> {
+        // Root-owned retention markers cannot be forged through a public
+        // stream fast path, including before its extended-catalog fallback.
+        if reference.record < MIN_USER_MFT_SLOT {
+            return NtfsTxOutcome::NotCommitted(FfsError::PermissionDenied);
+        }
         if let Err(err) = validate_ntfs_stream_name_utf16(stream) {
             return NtfsTxOutcome::NotCommitted(err);
         }
@@ -2108,6 +2119,11 @@ impl NtfsTransactionEngine {
         stream: &[u16],
         data: &[u8],
     ) -> NtfsTxOutcome<NtfsReference> {
+        // Root-owned retention markers cannot be forged through a public
+        // stream fast path, including before its extended-catalog fallback.
+        if reference.record < MIN_USER_MFT_SLOT {
+            return NtfsTxOutcome::NotCommitted(FfsError::PermissionDenied);
+        }
         if let Err(err) = validate_ntfs_stream_name_utf16(stream) {
             return NtfsTxOutcome::NotCommitted(err);
         }
@@ -2145,6 +2161,11 @@ impl NtfsTransactionEngine {
         reference: NtfsReference,
         stream: &[u16],
     ) -> NtfsTxOutcome<NtfsReference> {
+        // Root-owned retention markers cannot be forged through a public
+        // stream fast path, including before its extended-catalog fallback.
+        if reference.record < MIN_USER_MFT_SLOT {
+            return NtfsTxOutcome::NotCommitted(FfsError::PermissionDenied);
+        }
         if let Err(err) = validate_ntfs_stream_name_utf16(stream) {
             return NtfsTxOutcome::NotCommitted(err);
         }

@@ -853,6 +853,33 @@ impl FsOps for ZfsFs {
         self.create_with_handle(cx, parent, name, mode, uid, gid, Some(flags))
     }
 
+    fn tmpfile(
+        &self,
+        cx: &Cx,
+        _scope: &mut RequestScope,
+        parent: InodeNumber,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+    ) -> Result<InodeAttr> {
+        self.tmpfile_with_handle(cx, parent, mode, uid, gid, None)
+            .map(|(attr, _, _)| attr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tmpfile_with_flags(
+        &self,
+        cx: &Cx,
+        _scope: &mut RequestScope,
+        parent: InodeNumber,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        flags: i32,
+    ) -> Result<(InodeAttr, u64, u32)> {
+        self.tmpfile_with_handle(cx, parent, mode, uid, gid, Some(flags))
+    }
+
     fn mkdir(
         &self,
         cx: &Cx,
@@ -1194,13 +1221,34 @@ impl FsOps for ZfsFs {
         new_name: &OsStr,
     ) -> Result<InodeAttr> {
         let mut state = self.state(cx)?;
-        state.writable_metadata(cx, ino)?;
+        let metadata = state.writable_metadata(cx, ino)?;
+        let tmpfile = if metadata.links == 0 {
+            Some(state.linkable_tmpfile(ino, metadata.generation)?)
+        } else {
+            None
+        };
         let object = state.head.nodes[&ino].object;
         let parent = state.writable_parent(cx, new_parent, new_name.as_bytes())?;
         let timestamp = native_timestamp(SystemTime::now())?;
         state.mutate(cx, |engine, dataset| {
-            engine.link_entry(cx, dataset, object, parent, new_name.as_bytes(), timestamp)
+            if let Some(identity) = tmpfile {
+                engine.link_tmpfile(
+                    cx,
+                    dataset,
+                    identity,
+                    parent,
+                    new_name.as_bytes(),
+                    timestamp,
+                )
+            } else {
+                engine.link_entry(cx, dataset, object, parent, new_name.as_bytes(), timestamp)
+            }
         })?;
+        if tmpfile.is_some() {
+            // Remove the in-memory reaper obligation immediately after durable
+            // publication, even if forming the reply later needs recovery.
+            state.forget_linked_tmpfile(ino);
+        }
         state.publish_committed(cx, |state| {
             state.refresh_head(cx)?;
             self.attributes(cx, state, ino)

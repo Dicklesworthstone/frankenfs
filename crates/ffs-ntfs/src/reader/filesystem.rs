@@ -17,7 +17,7 @@ use super::{
     checkpoint, corrupt, parse, relative_link_target, unsupported,
 };
 use crate::security_policy::NtfsSidPolicy;
-use crate::transaction::NtfsTransactionEngine;
+use crate::transaction::{NtfsTransactionEngine, validated_retained_streams};
 use ffs_core::vfs::{OpenHandleOracle, ReleaseRequest, XattrSetMode};
 use ffs_core::{
     DirEntry, FileType, FsOps, FsStat, InodeAttr, ReaddirPage, RequestScope, SeekWhence,
@@ -229,6 +229,18 @@ impl NtfsFs {
                 return Err(corrupt(0, "invalid NTFS UpCase ASCII mapping"));
             }
         }
+        // Validate cleanup ownership even on immutable mounts. This is only
+        // inspection: retained native streams remain available in the read-only
+        // view and no recovery write or allocation change occurs here.
+        let mut boot = [0_u8; 512];
+        volume.source.read(cx, 0, &mut boot)?;
+        validated_retained_streams(
+            cx,
+            &volume,
+            volume.geometry.serial(),
+            blake3::hash(&boot).as_bytes(),
+            &upcase,
+        )?;
         let fs = Self {
             root: reference(&record),
             volume,
@@ -1155,10 +1167,6 @@ impl FsOps for NtfsFs {
         parent: InodeNumber,
         name: &OsStr,
     ) -> Result<()> {
-        {
-            let _op = self.operation(cx, false)?;
-            self.settle_ads_target_before_mutation(cx, parent, name)?;
-        }
         let op = self.operation(cx, true)?;
         self.unlink_locked(cx, parent, name)?;
         op.complete(())
@@ -1213,10 +1221,6 @@ impl FsOps for NtfsFs {
         new_parent: InodeNumber,
         new_name: &OsStr,
     ) -> Result<()> {
-        {
-            let _op = self.operation(cx, false)?;
-            self.settle_ads_target_before_mutation(cx, new_parent, new_name)?;
-        }
         let op = self.operation(cx, true)?;
         self.rename_locked(cx, parent, name, new_parent, new_name, false)?;
         op.complete(())
@@ -1241,10 +1245,6 @@ impl FsOps for NtfsFs {
             return Err(FfsError::Io(std::io::Error::from_raw_os_error(
                 libc::EINVAL,
             )));
-        }
-        {
-            let _op = self.operation(cx, false)?;
-            self.settle_ads_target_before_mutation(cx, new_parent, new_name)?;
         }
         let op = self.operation(cx, true)?;
         self.rename_locked(

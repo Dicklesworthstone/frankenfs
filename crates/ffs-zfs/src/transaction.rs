@@ -1343,7 +1343,47 @@ impl ZfsTransactionEngine {
             dataset_components,
             &ZplMutation::CreateFile {
                 parent_dir,
-                name: name.to_vec(),
+                name: Some(name.to_vec()),
+                kind: Kind::Regular,
+                rdev: 0,
+                mode,
+                uid,
+                gid,
+                symlink_target: None,
+                timestamp,
+                checksum,
+            },
+        )
+    }
+
+    /// Create an unnamed regular file retained in the native ZPL unlinked set.
+    ///
+    /// The zero-link inode, inherited ACL/project ID and owner quota charges
+    /// publish in one TXG. The parent directory gains no entry and its metadata
+    /// stays unchanged. Callers retain its generation-bound identity until
+    /// [`Self::link_tmpfile`] publishes a name or [`Self::reap_unlinked_file`]
+    /// releases the last live reference. A fresh mount reaps abandoned objects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_tmpfile(
+        &mut self,
+        cx: &Cx,
+        dataset_components: &[Vec<u8>],
+        parent_dir: u64,
+        mode: u16,
+        uid: u64,
+        gid: u64,
+        timestamp: Timestamp,
+        checksum: ZfsDataChecksum,
+    ) -> ZfsTxOutcome<u64> {
+        if timestamp.nanos >= 1_000_000_000 {
+            return ZfsTxOutcome::NotCommitted(FfsError::Format("invalid ZPL nanoseconds".into()));
+        }
+        self.execute_zpl_txg(
+            cx,
+            dataset_components,
+            &ZplMutation::CreateFile {
+                parent_dir,
+                name: None,
                 kind: Kind::Regular,
                 rdev: 0,
                 mode,
@@ -1407,7 +1447,7 @@ impl ZfsTransactionEngine {
             dataset_components,
             &ZplMutation::CreateFile {
                 parent_dir,
-                name: name.to_vec(),
+                name: Some(name.to_vec()),
                 kind,
                 rdev,
                 mode,
@@ -1463,7 +1503,7 @@ impl ZfsTransactionEngine {
             dataset_components,
             &ZplMutation::CreateFile {
                 parent_dir,
-                name: name.to_vec(),
+                name: Some(name.to_vec()),
                 kind: Kind::Symlink,
                 rdev: 0,
                 mode: 0o777,
@@ -1899,6 +1939,36 @@ impl ZfsTransactionEngine {
             dataset_components,
             &ZplMutation::LinkEntry {
                 source_object,
+                tmpfile_generation: None,
+                parent_dir,
+                name: name.to_vec(),
+                timestamp,
+            },
+        )
+    }
+
+    /// Publish the first name of a live, linkable temporary file in one TXG.
+    ///
+    /// The caller must hold the temporary-file reference and enforce `O_EXCL`.
+    /// The native generation, regular-file type, zero link count and unlinked
+    /// set membership are checked before removing the orphan record and adding
+    /// the directory entry. Ordinary [`Self::link_entry`] continues to reject
+    /// every zero-link object. Success includes a full TXG durability barrier.
+    pub fn link_tmpfile(
+        &mut self,
+        cx: &Cx,
+        dataset_components: &[Vec<u8>],
+        identity: ZfsUnlinkedObject,
+        parent_dir: u64,
+        name: &[u8],
+        timestamp: Timestamp,
+    ) -> ZfsTxOutcome<u64> {
+        self.execute_zpl_txg(
+            cx,
+            dataset_components,
+            &ZplMutation::LinkEntry {
+                source_object: identity.object,
+                tmpfile_generation: Some(identity.generation),
                 parent_dir,
                 name: name.to_vec(),
                 timestamp,

@@ -476,6 +476,33 @@ impl FrankenFuse {
         }
     }
 
+    fn finalize_failed_tmpfile(&self, ino: InodeNumber, fh: u64, flags: i32) {
+        self.release_failed_open(ino, fh, flags);
+        // Stateless backends also create durable zero-link inodes. No FORGET
+        // will arrive for an entry the kernel never received, so explicitly
+        // consume that finalization obligation after closing any real handle.
+        let cx = self.cx_for_request();
+        let _reclamation = match self.begin_entry_reclamation(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                warn!(ino = ino.0, %error, "undelivered temporary-file cleanup admission failed");
+                return;
+            }
+        };
+        // A producer admitted before reclamation may have published a lookup
+        // reference. Native finalizers can trust this zero-count precondition.
+        if self.inner.lookup_refcounts.count(ino.0) != 0 {
+            return;
+        }
+        if let Err(error) =
+            self.inner
+                .ops
+                .finalize_unlinked_inode(&cx, &mut RequestScope::empty(), ino)
+        {
+            warn!(ino = ino.0, %error, "failed to reclaim undelivered temporary file");
+        }
+    }
+
     /// Execute read without a live kernel mount.
     #[doc(hidden)]
     pub fn read_for_fuzzing(
@@ -810,6 +837,85 @@ impl FrankenFuse {
                     &FuseErrorContext {
                         error: &error,
                         operation: "create",
+                        ino: parent,
+                        offset: None,
+                    },
+                    reply,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    fn tmpfile_impl(
+        &self,
+        parent: u64,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        uid: u32,
+        gid: u32,
+        reply: ReplyCreate,
+    ) {
+        if self.inner.read_only {
+            reply.error(libc::EROFS);
+            return;
+        }
+        let cx = self.cx_for_request();
+        let publication = match self.begin_entry_publication(&cx) {
+            Ok(permit) => permit,
+            Err(error) => {
+                reply.error(error.to_errno());
+                return;
+            }
+        };
+        let mode = self.create_mode(&cx, parent, mode, umask);
+        if let Some(errno) = self.backpressure_errno(&cx, RequestOp::Create) {
+            warn!(parent, "backpressure: shedding tmpfile");
+            reply.error(errno);
+            return;
+        }
+        let inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(parent)]);
+        let mut opened = None;
+        let result = self.with_request_scope(&cx, RequestOp::Create, |cx, scope| {
+            let result = self.inner.ops.tmpfile_with_flags(
+                cx,
+                scope,
+                InodeNumber(parent),
+                (mode & 0o7777) as u16,
+                uid,
+                gid,
+                flags,
+            )?;
+            opened = Some((result.0.ino, result.1));
+            self.inner.ops.commit_request_scope(cx, scope)?;
+            Ok(result)
+        });
+        match result {
+            Ok((attr, fh, open_flags)) => {
+                self.inner.lookup_refcounts.retain(attr.ino.0);
+                reply.created(
+                    &ATTR_TTL,
+                    &to_file_attr(&attr),
+                    attr.generation,
+                    fh,
+                    open_flags,
+                );
+            }
+            Err(error) => {
+                // A committed, unnamed inode has no namespace reference to
+                // keep it alive after a failed reply. Release its reserved
+                // handle outside publication/parent locks so final reclamation
+                // can enter its own lifetime phase.
+                drop(inode_guards);
+                drop(publication);
+                if let Some((ino, fh)) = opened {
+                    self.finalize_failed_tmpfile(ino, fh, flags);
+                }
+                Self::reply_error_create(
+                    &FuseErrorContext {
+                        error: &error,
+                        operation: "tmpfile",
                         ino: parent,
                         offset: None,
                     },

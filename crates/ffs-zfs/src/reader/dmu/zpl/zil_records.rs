@@ -585,7 +585,10 @@ mod tests {
                 assert_eq!((decoded_mode, decoded_rdev), (mode, rdev));
                 assert_eq!((uid, gid), (1000, 1001));
                 assert_eq!(crtime, [1_700_000_000, 123_456_789]);
-                assert_eq!(name, names[..names.iter().position(|byte| *byte == 0).unwrap()]);
+                assert_eq!(
+                    name,
+                    names[..names.iter().position(|byte| *byte == 0).unwrap()]
+                );
                 assert_eq!(is_dir, txtype == 2);
                 assert_eq!(
                     symlink_target.as_deref(),
