@@ -14,13 +14,13 @@
 //! advisory locks cannot exclude kernel mounts or non-cooperating writers.
 
 use super::{
-    Archive, DIGEST_BYTES, GROUP_PREFIX_BYTES, HEADER_BYTES, Header, MAX_SET_MANIFEST_PAYLOAD_BYTES,
-    MemberProtectionBinding, MemberRole, MemberSliceGeometry, MemoryGroup, NativeCommitBinding,
-    ProtectedViewIdentity, ProtectionInfo, ProvenanceAuth, SET_MANIFEST_PREFIX_BYTES,
-    SET_MANIFEST_TRAILER_BYTES, SET_PENDING_MAGIC, SidecarOptions, SidecarReport, StorageSetManifest,
-    StorageSetTopology, TrustPolicy, checkpoint, corrupt, digest_parts, hash_image, load_source,
-    parent_path, por_key_id, protect, publish_new, source_digest, symbol_digest, tables_root_digest,
-    verify,
+    Archive, DIGEST_BYTES, GROUP_PREFIX_BYTES, HEADER_BYTES, Header,
+    MAX_SET_MANIFEST_PAYLOAD_BYTES, MemberProtectionBinding, MemberRole, MemberSliceGeometry,
+    MemoryGroup, NativeCommitBinding, ProtectedViewIdentity, ProtectionInfo, ProvenanceAuth,
+    SET_MANIFEST_PREFIX_BYTES, SET_MANIFEST_TRAILER_BYTES, SET_PENDING_MAGIC, SidecarOptions,
+    SidecarReport, StorageSetManifest, StorageSetTopology, TrustPolicy, checkpoint, corrupt,
+    digest_parts, hash_image, load_source, parent_path, por_key_id, protect, publish_new,
+    source_digest, symbol_digest, tables_root_digest, verify,
 };
 use crate::codec::{decode_group_with_owned_repair_symbols, encode_group};
 use crate::decision::{
@@ -79,7 +79,9 @@ fn read_owned_manifest(cx: &Cx, file: &File, path: &Path) -> Result<Vec<u8>> {
     file.read_exact_at(&mut raw, 0)?;
     checkpoint(cx)?;
     if file.metadata()?.len() != length {
-        return Err(corrupt("storage-set manifest length changed during admission"));
+        return Err(corrupt(
+            "storage-set manifest length changed during admission",
+        ));
     }
     require_named_inode(
         file,
@@ -1813,7 +1815,9 @@ pub fn verify_storage_set(
         member.register_inodes(&mut seen)?;
         let (report, digests) = member.verify(cx)?;
         if report.invalid_repair_symbols != 0 {
-            return Err(corrupt("member sidecar has invalid repair symbols; cannot bind storage set"));
+            return Err(corrupt(
+                "member sidecar has invalid repair symbols; cannot bind storage set",
+            ));
         }
         if report.current_image_bytes != expected.geometry.backing_bytes
             || report.protection.image_bytes != expected.geometry.backing_bytes
@@ -2212,7 +2216,8 @@ impl ProtectedStorageSet {
                 Some(Arc::new(move |hook_cx: &Cx| {
                     loop {
                         checkpoint(hook_cx)?;
-                        if let Some(mut slot) = identity_slot.try_lock_for(Duration::from_millis(10))
+                        if let Some(mut slot) =
+                            identity_slot.try_lock_for(Duration::from_millis(10))
                         {
                             checkpoint(hook_cx)?;
                             return slot.check_published_identity();
@@ -2394,7 +2399,9 @@ impl ProtectedStorageSet {
                 .iter()
                 .any(|state| matches!(state.phase, Phase::Poisoned))
             {
-                return Err(corrupt("storage-set member is poisoned after an I/O failure"));
+                return Err(corrupt(
+                    "storage-set member is poisoned after an I/O failure",
+                ));
             }
             if !slot.fenced
                 || member_states
@@ -2467,7 +2474,9 @@ impl ProtectedStorageSet {
             .iter()
             .any(|state| matches!(state.phase, Phase::Poisoned))
         {
-            return Err(corrupt("storage-set member is poisoned after an I/O failure"));
+            return Err(corrupt(
+                "storage-set member is poisoned after an I/O failure",
+            ));
         }
         if expected_epochs.is_some_and(|epochs| {
             epochs.len() != member_states.len()
@@ -4741,7 +4750,10 @@ mod tests {
                 let before_members: Vec<_> = members
                     .iter()
                     .map(|(image, archive)| {
-                        (std::fs::read(image).unwrap(), std::fs::read(archive).unwrap())
+                        (
+                            std::fs::read(image).unwrap(),
+                            std::fs::read(archive).unwrap(),
+                        )
                     })
                     .collect();
                 let retained = manifest_path.with_extension("retained");
@@ -4769,11 +4781,8 @@ mod tests {
                 }
                 if replacement {
                     assert_eq!(std::fs::read(&manifest_path).unwrap(), before_manifest);
-                    std::fs::rename(
-                        &manifest_path,
-                        manifest_path.with_extension("replacement"),
-                    )
-                    .unwrap();
+                    std::fs::rename(&manifest_path, manifest_path.with_extension("replacement"))
+                        .unwrap();
                 }
                 std::fs::rename(&retained, &manifest_path).unwrap();
                 assert!(set.fence_before_mutation(&cx).is_err());
@@ -4808,7 +4817,10 @@ mod tests {
             let before_members: Vec<_> = members
                 .iter()
                 .map(|(image, archive)| {
-                    (std::fs::read(image).unwrap(), std::fs::read(archive).unwrap())
+                    (
+                        std::fs::read(image).unwrap(),
+                        std::fs::read(archive).unwrap(),
+                    )
                 })
                 .collect();
             let before_manifest = std::fs::read(&manifest_path).unwrap();
@@ -4857,7 +4869,11 @@ mod tests {
         for (index, member) in set.members.iter().enumerate() {
             member
                 .device
-                .write_all_at(&cx, ByteOffset(0), &[0x70 + u8::try_from(index).unwrap(); 512])
+                .write_all_at(
+                    &cx,
+                    ByteOffset(0),
+                    &[0x70 + u8::try_from(index).unwrap(); 512],
+                )
                 .unwrap();
         }
         let binding = zfs_mirror_binding(21, 1, 0x42);
@@ -4865,9 +4881,13 @@ mod tests {
         assert!(set.ack_status().protected_durable);
         assert_eq!(set.manifest().unwrap().native_binding, binding);
         drop(set);
-        let verified =
-            verify_storage_set(&cx, &manifest_path, &members, TrustPolicy::AllowUnauthenticated)
-                .unwrap();
+        let verified = verify_storage_set(
+            &cx,
+            &manifest_path,
+            &members,
+            TrustPolicy::AllowUnauthenticated,
+        )
+        .unwrap();
         assert!(verified.is_healthy());
         assert_eq!(verified.manifest.native_binding, binding);
         let reopened = ProtectedStorageSet::open_manifest(
@@ -4974,7 +4994,8 @@ mod tests {
         let writer_device = Arc::clone(&set.members[1].device);
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
-            let result = writer_device.write_all_at(&Cx::for_testing(), ByteOffset(0), &[0x79; 512]);
+            let result =
+                writer_device.write_all_at(&Cx::for_testing(), ByteOffset(0), &[0x79; 512]);
             finished_tx.send(()).unwrap();
             result
         });
@@ -5056,7 +5077,10 @@ mod tests {
         let before_members: Vec<_> = members
             .iter()
             .map(|(image, archive)| {
-                (std::fs::read(image).unwrap(), std::fs::read(archive).unwrap())
+                (
+                    std::fs::read(image).unwrap(),
+                    std::fs::read(archive).unwrap(),
+                )
             })
             .collect();
         let set = Arc::new(set);
@@ -5085,7 +5109,8 @@ mod tests {
         assert!(set.members[0].device.state.try_lock().is_some());
         assert!(set.manifest_slot.as_ref().unwrap().try_lock().is_some());
         assert_eq!(std::fs::read(&manifest_path).unwrap(), before_manifest);
-        for ((image, archive), (before_image, before_archive)) in members.iter().zip(before_members) {
+        for ((image, archive), (before_image, before_archive)) in members.iter().zip(before_members)
+        {
             assert_eq!(std::fs::read(image).unwrap(), before_image);
             assert_eq!(std::fs::read(archive).unwrap(), before_archive);
         }
@@ -5189,7 +5214,10 @@ mod tests {
                     .clean_binding_digests(&cx)
                     .unwrap();
                 if same_bytes {
-                    assert_eq!(current_digests.header_blake3, previous_digests.header_blake3);
+                    assert_eq!(
+                        current_digests.header_blake3,
+                        previous_digests.header_blake3
+                    );
                     assert_eq!(
                         current_digests.snapshot_digest,
                         previous_digests.snapshot_digest

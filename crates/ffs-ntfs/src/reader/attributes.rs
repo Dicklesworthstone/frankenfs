@@ -29,7 +29,7 @@ pub struct AttributeSet<'a> {
 }
 
 impl AttributeSet<'_> {
-    pub(super) fn extension_numbers(&self) -> impl Iterator<Item = u64> + '_ {
+    pub(crate) fn extension_numbers(&self) -> impl Iterator<Item = u64> + '_ {
         self.extensions.keys().copied()
     }
 

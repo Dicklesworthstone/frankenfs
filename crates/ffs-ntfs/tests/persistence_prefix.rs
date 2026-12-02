@@ -5743,28 +5743,12 @@ fn empty_stream_writes_preserve_native_state_across_planners() {
             let cancelled = Cx::for_testing();
             cancelled.set_cancel_requested(true);
             assert!(matches!(
-                engine.write_stream_at(
-                    &cancelled,
-                    file,
-                    &name,
-                    0,
-                    b"",
-                    false,
-                    DEFAULT_FILETIME,
-                ),
+                engine.write_stream_at(&cancelled, file, &name, 0, b"", false, DEFAULT_FILETIME,),
                 NtfsTxOutcome::NotCommitted(FfsError::Cancelled)
             ));
             let missing: Vec<u16> = "missing".encode_utf16().collect();
             assert!(matches!(
-                engine.write_stream_at(
-                    &cx,
-                    file,
-                    &missing,
-                    0,
-                    b"",
-                    false,
-                    DEFAULT_FILETIME,
-                ),
+                engine.write_stream_at(&cx, file, &missing, 0, b"", false, DEFAULT_FILETIME,),
                 NtfsTxOutcome::NotCommitted(FfsError::NotFound(_))
             ));
             assert_eq!(device.write_bytes_total(), writes);
@@ -8083,7 +8067,7 @@ fn named_stream_catalog_failed_barriers_and_committed_cancellation_preserve_outc
 }
 
 #[test]
-fn named_stream_catalog_mount_create_remove_rejects_open_streams_and_retires_identity() {
+fn named_stream_catalog_mount_unlink_retains_open_streams_and_retires_identity() {
     use ffs_core::vfs::ReleaseRequest;
     use ffs_core::{FsOps, RequestScope};
     use ffs_types::InodeNumber;
@@ -8113,24 +8097,25 @@ fn named_stream_catalog_mount_create_remove_rejects_open_streams_and_retires_ide
     assert_ne!(new.ino, base.ino);
     fs.write(&cx, &mut scope, new.ino, 9000, b"payload")
         .unwrap();
-    let writes = device.write_bytes_total();
     let (handle, _) = fs.open(&cx, &mut scope, new.ino, libc::O_RDWR).unwrap();
-    assert_eq!(
-        fs.unlink(
-            &cx,
-            &mut scope,
-            root,
-            OsStr::new("Streams.bin:created:$DATA")
-        )
-        .unwrap_err()
-        .to_errno(),
-        libc::EBUSY
+    fs.unlink(
+        &cx,
+        &mut scope,
+        root,
+        OsStr::new("Streams.bin:created:$DATA"),
+    )
+    .unwrap();
+    assert_eq!(fs.getattr(&cx, &mut scope, new.ino).unwrap().nlink, 0);
+    assert!(
+        fs.lookup(&cx, &mut scope, root, OsStr::new("Streams.bin:created"))
+            .is_err()
     );
-    assert_eq!(device.write_bytes_total(), writes);
     assert_eq!(
         fs.read(&cx, &mut scope, new.ino, 9000, 64).unwrap(),
         b"payload"
     );
+    // A handle on unnamed DATA does not retain a removed ADS after its close.
+    let (base_handle, _) = fs.open(&cx, &mut scope, base.ino, libc::O_RDONLY).unwrap();
     fs.release(
         &cx,
         &mut scope,
@@ -8143,10 +8128,6 @@ fn named_stream_catalog_mount_create_remove_rejects_open_streams_and_retires_ide
         },
     )
     .unwrap();
-    // A handle on unnamed DATA does not pin an independently closed ADS.
-    let (base_handle, _) = fs.open(&cx, &mut scope, base.ino, libc::O_RDONLY).unwrap();
-    fs.unlink(&cx, &mut scope, root, OsStr::new("Streams.bin:created"))
-        .unwrap();
     assert!(fs.getattr(&cx, &mut scope, new.ino).is_err());
     assert!(fs.read(&cx, &mut scope, new.ino, 0, 1).is_err());
     assert!(
@@ -11559,7 +11540,7 @@ fn writable_fs_accepts_fuse_wire_file_type_modes_and_create_open_handles() {
 }
 
 #[test]
-fn writable_fs_preserves_root_is4_flag_and_ignores_dentry_lookup_oracle_for_ads_and_dirs() {
+fn writable_fs_preserves_root_is4_flag_with_retained_ads_and_directories() {
     use ffs_core::{FsOps, ReleaseRequest, RequestScope};
     use ffs_types::InodeNumber;
     use std::collections::BTreeSet;
@@ -11733,19 +11714,32 @@ fn writable_fs_preserves_root_is4_flag_and_ignores_dentry_lookup_oracle_for_ads_
     fs.unlink(&cx, &mut scope, root, OsStr::new("doc.txt:ads-00"))
         .unwrap();
 
-    // Negative control: genuinely open ADS handle MUST still reject unlink with EBUSY.
+    // Removing an open ADS hides its name while its handle retains readable
+    // native DATA. Release reclaims it once the transport also drops its lookup.
     let ads_open_target = fs
         .lookup(&cx, &mut scope, root, OsStr::new("doc.txt:ads-01"))
         .unwrap();
     let (open_ads_fh, _) = fs
         .open(&cx, &mut scope, ads_open_target.ino, libc::O_RDONLY)
         .unwrap();
+    fs.unlink(&cx, &mut scope, root, OsStr::new("doc.txt:ads-01"))
+        .unwrap();
     assert_eq!(
-        fs.unlink(&cx, &mut scope, root, OsStr::new("doc.txt:ads-01"))
-            .unwrap_err()
-            .to_errno(),
-        libc::EBUSY
+        fs.getattr(&cx, &mut scope, ads_open_target.ino)
+            .unwrap()
+            .nlink,
+        0
     );
+    assert_eq!(
+        fs.read(&cx, &mut scope, ads_open_target.ino, 0, 256)
+            .unwrap(),
+        vec![0x22; 180]
+    );
+    assert!(
+        fs.lookup(&cx, &mut scope, root, OsStr::new("doc.txt:ads-01"))
+            .is_err()
+    );
+    cached_dentries.lock().unwrap().remove(&ads_open_target.ino);
     fs.release(
         &cx,
         &mut scope,
@@ -11758,6 +11752,8 @@ fn writable_fs_preserves_root_is4_flag_and_ignores_dentry_lookup_oracle_for_ads_
         },
     )
     .unwrap();
+
+    assert!(fs.getattr(&cx, &mut scope, ads_open_target.ino).is_err());
 
     // 3. Directory rename-overwrite over an empty directory whose dentry is cached in dcache.
     let src_dir = fs

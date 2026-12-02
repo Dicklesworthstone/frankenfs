@@ -12,7 +12,7 @@ use super::{
 };
 use crate::security_policy::{NtfsSecurityPatch, NtfsSidPolicy};
 use crate::transaction::{
-    DEFAULT_NTFS_FILETIME, NtfsEaSetMode, NtfsTxOutcome, ORPHAN_STREAM_NAME,
+    DEFAULT_NTFS_FILETIME, NtfsEaSetMode, NtfsTxOutcome, ORPHAN_STREAM_NAME, RetainedStream,
     validate_ntfs_component_utf16,
 };
 use ffs_ondisk::ntfs::ea::{MAX_EA_NAME_BYTES, NtfsEa};
@@ -249,8 +249,23 @@ impl NtfsFs {
             ));
         }
         let component = parse_ads_component(text)?;
-        if let Some((_, stream)) = &component {
+        if let Some((base, stream)) = &component {
             self.enforce_user_stream_mutation(stream)?;
+            let base_name = String::from_utf16(base)
+                .map_err(|_| unsupported("NTFS stream base name is not lossless UTF-8"))?;
+            match self.lookup_indexed(cx, parent, OsStr::new(&base_name)) {
+                Ok(attr) => {
+                    let target = reference(&self.record(cx, attr.ino)?);
+                    if self.is_hidden_stream_name(target, stream)? {
+                        // Namespace requests cannot discover, rename over, or
+                        // delete a live retained DATA by guessing its name.
+                        // Existing inode handles still use data_target directly.
+                        return Err(FfsError::PermissionDenied);
+                    }
+                }
+                Err(FfsError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(component)
     }
@@ -1009,35 +1024,14 @@ impl NtfsFs {
         Ok(false)
     }
 
-    pub(super) fn settle_ads_target_before_mutation(
-        &self,
-        cx: &Cx,
-        parent: InodeNumber,
-        name: &OsStr,
-    ) -> Result<()> {
-        if !self.is_writable() {
-            return Ok(());
-        }
-        let Ok(Some((base, stream))) = self.ads_mutation_component(cx, parent, name) else {
-            return Ok(());
-        };
-        let Ok(attr) = self.lookup_ads_component(cx, parent, &base, &stream) else {
-            return Ok(());
-        };
-        self.wait_for_inflight_ads_release(cx, attr.ino)
-    }
-
     pub(super) fn unlink_locked(&self, cx: &Cx, parent: InodeNumber, name: &OsStr) -> Result<()> {
         self.ensure_writable()?;
         if let Some((base, stream)) = self.ads_mutation_component(cx, parent, name)? {
             let attr = self.lookup_ads_component(cx, parent, &base, &stream)?;
             let (target, exact_name) = self.data_target(cx, attr.ino)?;
             self.enforce_namespace_delete(cx, self.directory_reference(cx, parent)?, target)?;
-            if self.has_open_handle(attr.ino)? {
-                return Err(FfsError::RequestRejected {
-                    errno: libc::EBUSY,
-                    detail: "removing an open NTFS stream requires native stream retention".into(),
-                });
+            if self.pinned(attr.ino)? {
+                return self.retain_ads(cx, attr.ino, &exact_name, None);
             }
             self.transact(cx, |engine| engine.remove_stream(cx, target, &exact_name))?;
             self.retire_ads(attr.ino)?;
@@ -1061,6 +1055,51 @@ impl NtfsFs {
             }
         }
         Ok(())
+    }
+
+    fn retain_ads(
+        &self,
+        cx: &Cx,
+        ino: InodeNumber,
+        exact_name: &[u16],
+        replacement: Option<(&[u16], &[u16])>,
+    ) -> Result<()> {
+        let (target, current_name) = self.ads_target(ino)?;
+        if current_name != exact_name {
+            return Err(super::corrupt(
+                0,
+                "NTFS stream changed before native retention",
+            ));
+        }
+        for _ in 0..16 {
+            let sequence = RETAINED_SEQUENCE
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| FfsError::NoSpace)?;
+            let owned = RetainedStream::new(self.root, target, sequence)?;
+            match self.check_retained_stream(ino, &owned) {
+                Ok(()) => {}
+                Err(FfsError::Exists) => continue,
+                Err(error) => return Err(error),
+            }
+            let outcome = self.transact(cx, |engine| {
+                engine.retain_stream_at(cx, &owned, exact_name, replacement, DEFAULT_NTFS_FILETIME)
+            });
+            match outcome {
+                Ok(()) => {
+                    return cx.masked(|| {
+                        if let Err(error) = self.register_retained_stream(ino, owned) {
+                            self.health.fail();
+                            return Err(error);
+                        }
+                        *self.cache()? = Cache::default();
+                        Ok(())
+                    });
+                }
+                Err(FfsError::Exists) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(FfsError::NoSpace)
     }
 
     fn retain_unlinked(
@@ -1246,36 +1285,59 @@ impl NtfsFs {
                             if no_replace {
                                 return Err(FfsError::Exists);
                             }
-                            if self.has_open_handle(dst_ads_attr.ino)? {
-                                return Err(FfsError::RequestRejected {
-                                errno: libc::EBUSY,
-                                detail:
-                                    "replacing an open NTFS stream requires native stream retention"
-                                        .into(),
-                            });
-                            }
                             Some(dst_ads_attr.ino)
                         }
                     }
                     Err(FfsError::NotFound(_)) => None,
                     Err(error) => return Err(error),
                 };
-            self.transact(cx, |engine| {
-                engine.rename_stream_at(
-                    cx,
-                    base_ref,
-                    &exact_old_stream,
-                    &dst_stream,
-                    no_replace,
-                    DEFAULT_NTFS_FILETIME,
-                )
-            })?;
-            return cx.masked(|| {
-                if let Some(victim_ads) = replaced_ads {
-                    self.retire_ads(victim_ads)?;
+            let retained_victim = if let Some(victim) = replaced_ads {
+                if self.pinned(victim)? {
+                    let (victim_base, exact_victim) = self.ads_target(victim)?;
+                    if victim_base != base_ref {
+                        return Err(super::corrupt(
+                            0,
+                            "NTFS stream replacement changed its base",
+                        ));
+                    }
+                    self.retain_ads(
+                        cx,
+                        victim,
+                        &exact_victim,
+                        Some((&exact_old_stream, &dst_stream)),
+                    )?;
+                    true
+                } else {
+                    false
                 }
-                self.rename_ads_identity(src_ads_attr.ino, &dst_stream)?;
-                Ok(())
+            } else {
+                false
+            };
+            if !retained_victim {
+                self.transact(cx, |engine| {
+                    engine.rename_stream_at(
+                        cx,
+                        base_ref,
+                        &exact_old_stream,
+                        &dst_stream,
+                        no_replace,
+                        DEFAULT_NTFS_FILETIME,
+                    )
+                })?;
+            }
+            return cx.masked(|| {
+                let publish = (|| {
+                    if let Some(victim_ads) = replaced_ads
+                        && !retained_victim
+                    {
+                        self.retire_ads(victim_ads)?;
+                    }
+                    self.rename_ads_identity(src_ads_attr.ino, &dst_stream)
+                })();
+                if publish.is_err() {
+                    self.health.fail();
+                }
+                publish
             });
         }
 
@@ -1380,28 +1442,49 @@ impl NtfsFs {
         ino: InodeNumber,
         force: bool,
     ) -> Result<bool> {
-        let mut ino = if is_ads_ino(ino) {
-            self.inode(self.ads_target(ino)?.0)?
+        let mut base = if is_ads_ino(ino) {
+            match self.ads_target(ino) {
+                Ok((target, _)) => self.inode(target)?,
+                // RELEASE may already have reclaimed this synthetic identity
+                // before a final transport FORGET arrives.
+                Err(FfsError::NotFound(_)) => return Ok(false),
+                Err(error) => return Err(error),
+            }
         } else {
             ino
         };
         checkpoint(cx)?;
-        // A removed child's original parent may already have received its last
-        // FORGET. Finish the bounded dependency chain after native reclamation,
-        // even if cancellation arrives at a committed cleanup barrier.
+        // Finish registry publication and the dependency chain even if
+        // cancellation arrives at a committed native cleanup barrier.
         cx.masked(|| {
             let mut reclaimed = false;
-            loop {
-                let Some(name) = self.retained_file_name(ino)? else {
-                    return Ok(reclaimed);
-                };
+            if let Some(owned) = self.retained_stream(ino)? {
                 if !force && self.pinned(ino)? {
+                    return Ok(false);
+                }
+                self.transact(cx, |engine| engine.reclaim_retained_stream_at(cx, &owned))?;
+                if let Err(error) = self.retire_ads(ino) {
+                    self.health.fail();
+                    return Err(error);
+                }
+                reclaimed = true;
+            }
+            loop {
+                // Even forced mount teardown must not remove a base FILE while
+                // root still owns another retained DATA in that FILE.
+                if self.has_retained_streams_for_base(base)? {
                     return Ok(reclaimed);
                 }
-                let parent = self.retained_directory_parent(ino)?;
-                let target = reference(&self.record(cx, ino)?);
+                let Some(name) = self.retained_file_name(base)? else {
+                    return Ok(reclaimed);
+                };
+                if !force && self.pinned(base)? {
+                    return Ok(reclaimed);
+                }
+                let parent = self.retained_directory_parent(base)?;
+                let target = reference(&self.record(cx, base)?);
                 self.transact(cx, |engine| engine.unlink_at(cx, self.root, &name, target))?;
-                if let Err(error) = self.forget_retained_file(ino) {
+                if let Err(error) = self.forget_retained_file(base) {
                     self.health.fail();
                     return Err(error);
                 }
@@ -1409,12 +1492,15 @@ impl NtfsFs {
                 let Some(parent) = parent else {
                     return Ok(true);
                 };
-                ino = self.inode(parent)?;
+                base = self.inode(parent)?;
             }
         })
     }
 
     pub(super) fn reap_all_retained_locked(&self, cx: &Cx) -> Result<()> {
+        for (ino, _) in self.retained_streams()? {
+            self.reap_retained_inode_locked(cx, ino, true)?;
+        }
         for (ino, _) in self.retained_files()? {
             self.reap_retained_inode_locked(cx, ino, true)?;
         }

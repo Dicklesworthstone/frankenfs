@@ -1666,7 +1666,15 @@ fn native_special_node_replay_preserves_namespace_attributes_and_host_device_enc
             FileType::BlockDevice,
             0xfff1_23ff,
         ),
-        ("socket", 11, 0o140_700, 0, Kind::Socket, FileType::Socket, 0),
+        (
+            "socket",
+            11,
+            0o140_700,
+            0,
+            Kind::Socket,
+            FileType::Socket,
+            0,
+        ),
         (
             "zero_device",
             12,
@@ -1715,7 +1723,12 @@ fn native_special_node_replay_preserves_namespace_attributes_and_host_device_enc
                     assert_eq!(metadata.mode, mode & 0o7777);
                     assert_eq!((metadata.size, metadata.links, used), (0, 1, 0));
                     assert_eq!(
-                        (metadata.parent, metadata.generation, metadata.uid, metadata.gid),
+                        (
+                            metadata.parent,
+                            metadata.generation,
+                            metadata.uid,
+                            metadata.gid
+                        ),
                         (2, 43, 1000, 1000)
                     );
                     assert_eq!(metadata.times[3].seconds, 1_700_000_000);
@@ -1836,8 +1849,7 @@ fn native_special_node_replay_rejects_file_data_edits_without_publishing_a_prefi
                     special_create_record(1, 8, b"special", mode, rdev, order),
                     edit,
                 ];
-                let (mut objects, _, _) =
-                    recovery_graph_log(order, 9, &records, true, None, &[]);
+                let (mut objects, _, _) = recovery_graph_log(order, 9, &records, true, None, &[]);
                 let mut view = objects.zpl(&cx, &[]).unwrap();
                 assert!(view.replay_zil(&cx).is_err());
                 assert!(view.zil_replay_stats().is_none());
@@ -1858,8 +1870,7 @@ fn native_special_node_replay_retains_foreign_rdev_without_host_truncation() {
         for mode in [0o020_660, 0o060_600] {
             for rdev in [u64::from(u32::MAX) + 1, u64::MAX] {
                 let records = [special_create_record(1, 8, b"device", mode, rdev, order)];
-                let (mut objects, _, _) =
-                    recovery_graph_log(order, 9, &records, true, None, &[]);
+                let (mut objects, _, _) = recovery_graph_log(order, 9, &records, true, None, &[]);
                 let mut view = objects.zpl(&cx, &[]).unwrap();
                 view.replay_zil(&cx).unwrap();
                 assert_eq!(view.stat(&cx, 8).unwrap().0.rdev, rdev);
