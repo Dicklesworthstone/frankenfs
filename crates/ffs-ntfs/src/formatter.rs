@@ -276,7 +276,8 @@ pub fn plan_format(opts: &NtfsFormatOptions) -> Result<NtfsFormatLayout> {
     let index_bytes = DEFAULT_INDEX_BYTES.max(opts.sector_bytes);
 
     let boot_clusters = BOOT_STREAM_BYTES.div_ceil(cb);
-    let mirror_records = 4_u64;
+    // NTFS mirrors at least four records, or a full cluster when it holds more.
+    let mirror_records = (cb / u64::from(record_bytes)).max(4);
     let mirror_bytes = mirror_records * u64::from(record_bytes);
     let mirror_clusters = mirror_bytes.div_ceil(cb);
 
@@ -718,4 +719,37 @@ pub fn format_image_file(
     )?);
     let device: Arc<dyn ByteDevice> = output.clone();
     format_device_inner(cx, &device, opts, hook, Some(&output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_mirrors_the_native_bootstrap_record_count() {
+        let cx = Cx::for_testing();
+        for version in [NtfsFormatVersion::V3_0, NtfsFormatVersion::V3_1] {
+            for (sector, cluster, expected_records) in [
+                (512, 512, 4),
+                (512, 4096, 4),
+                (4096, 4096, 4),
+                (512, 65_536, 64),
+                (4096, 65_536, 16),
+            ] {
+                let mut opts = NtfsFormatOptions::new_image(PathBuf::new(), 16);
+                opts.version = version;
+                opts.sector_bytes = sector;
+                opts.cluster_bytes = Some(cluster);
+                let layout = plan_format(&opts).unwrap();
+                let built = system_files::build_bootstrap_volume(&cx, &layout, "", 0).unwrap();
+                let record_size = usize::try_from(layout.record_bytes).unwrap();
+                let expected_len = expected_records * record_size;
+                assert_eq!(built.mirror_bytes.len(), expected_len);
+                assert_eq!(built.mirror_bytes, built.mft_bytes[..expected_len]);
+                for record in built.mirror_bytes.chunks_exact(record_size) {
+                    assert_eq!(&record[..4], b"FILE");
+                }
+            }
+        }
+    }
 }
