@@ -2627,8 +2627,9 @@ struct BtrfsAllocState {
     /// Exact FS-tree keys changed by non-deleting directory mutations since the
     /// last full commit. Tree-log collection reads only these point keys.
     btrfs_logged_dir_keys: std::collections::BTreeSet<(u64, u8, u64)>,
-    /// A tree-log leaf cannot express a deleted key. Reject before allocating a
-    /// log so `btrfs_sync` takes its established full-commit fallback.
+    /// Namespace changes that require a full commit: deleted keys or names,
+    /// and extended references whose replay is not supported by the log path.
+    /// Reject before log allocation so `btrfs_sync` uses the full commit.
     btrfs_tree_log_has_deletions: bool,
     /// bd-42gtq: in-memory block id -> on-disk bytenr, for every tree block this
     /// mount has ALREADY written, keyed by tree objectid.
@@ -15717,28 +15718,35 @@ impl OpenFs {
         Ok(())
     }
 
-    /// Names in the INODE_REF linking `child` to `parent` (empty if none).
+    /// Names linking `child` to `parent`, in either native reference format.
     fn btrfs_inode_ref_names(
         alloc: &BtrfsAllocState,
         child: u64,
         parent: u64,
     ) -> Result<Vec<Vec<u8>>, FfsError> {
-        let key = BtrfsKey {
+        let lo = BtrfsKey {
             objectid: child,
             item_type: BTRFS_ITEM_INODE_REF,
-            offset: parent,
+            offset: 0,
         };
-        let found = alloc
+        let hi = BtrfsKey {
+            objectid: child,
+            item_type: BTRFS_ITEM_INODE_EXTREF,
+            offset: u64::MAX,
+        };
+        let mut names = Vec::new();
+        for (key, payload) in alloc
             .fs_tree
-            .range(&key, &key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        let Some((_, payload)) = found.first() else {
-            return Ok(Vec::new());
-        };
-        Ok(Self::btrfs_parse_inode_ref_payload(payload)?
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect())
+            .range(&lo, &hi)
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?
+        {
+            for entry in Self::btrfs_parse_inode_backrefs(&key, &payload)? {
+                if entry.parent_oid == parent {
+                    names.push(entry.name);
+                }
+            }
+        }
+        Ok(names)
     }
 
     /// How many names link to `child`, over its INODE_REF and INODE_EXTREF
@@ -15760,11 +15768,7 @@ impl OpenFs {
             .range(&lo, &hi)
             .map_err(|e| btrfs_mutation_to_ffs(&e))?
         {
-            let names = match key.item_type {
-                BTRFS_ITEM_INODE_REF => Self::btrfs_parse_inode_ref_payload(&payload)?.len(),
-                BTRFS_ITEM_INODE_EXTREF => Self::btrfs_parse_inode_extref_payload(&payload)?.len(),
-                _ => 0,
-            };
+            let names = Self::btrfs_parse_inode_backrefs(&key, &payload)?.len();
             links = links.saturating_add(u32::try_from(names).unwrap_or(u32::MAX));
         }
         Ok(links)
@@ -30200,9 +30204,18 @@ const BTRFS_DATA_CONTAINER_HEADER_SIZE: usize = 16;
 const BTRFS_INO_PATHS_MAX_BYTES_U64: u64 = 4096;
 /// Encoded size of `struct btrfs_ioctl_get_subvol_rootref_args` on x86_64.
 pub const BTRFS_SUBVOL_ROOTREF_ARGS_SIZE: usize = 4096;
-/// btrfs INODE_EXTREF item key type. `ffs-btrfs` does not expose this V1
-/// constant yet, but the UAPI value is stable.
+/// Native extended inode back-reference item type.
 const BTRFS_ITEM_INODE_EXTREF: u8 = 13;
+
+/// One name linking an inode to a parent, in either on-disk reference format.
+/// Extended references retain the directory index as well as the full parent
+/// objectid; the hash alone identifies neither a parent nor a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BtrfsInodeBackref {
+    parent_oid: u64,
+    index: u64,
+    name: Vec<u8>,
+}
 const BTRFS_VOL_NAME_MAX: usize = 255;
 const BTRFS_INO_LOOKUP_USER_NAME_OFFSET: usize = 16;
 const BTRFS_INO_LOOKUP_USER_NAME_SIZE: usize = BTRFS_VOL_NAME_MAX + 1;
@@ -45180,6 +45193,15 @@ impl OpenFs {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        if items
+            .iter()
+            .any(|item| item.key.item_type == BTRFS_ITEM_INODE_EXTREF)
+        {
+            return Err(FfsError::UnsupportedFeature(
+                "btrfs extended inode references require a full commit".into(),
+            ));
+        }
+
         items.sort_by(|lhs, rhs| Self::btrfs_key_order(&lhs.key, &rhs.key));
         if items.is_empty() {
             return Err(FfsError::NotFound(format!("btrfs inode {canonical}")));
@@ -45392,7 +45414,7 @@ impl OpenFs {
         // log holding only the current inode makes every earlier fsync in this
         if alloc.btrfs_tree_log_has_deletions {
             return Err(FfsError::UnsupportedFeature(
-                "btrfs tree log cannot encode deleted directory entries; use full commit".into(),
+                "btrfs tree log cannot encode pending namespace changes; use full commit".into(),
             ));
         }
         // transaction unreachable — `fsync(A)` then `fsync(B)` lost A on a crash even
@@ -49872,7 +49894,7 @@ impl OpenFs {
                 .insert(inode_key, &inode.to_bytes())
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             let dir_index_seq = self.btrfs_insert_dir_entry(&mut alloc, parent_oid, &dir_item)?;
-            Self::btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
+            self.btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
             // Parent timestamp touch (i_size already adjusted inside the helper).
             self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
         } else {
@@ -50080,7 +50102,7 @@ impl OpenFs {
                 .insert(inode_key, &inode.to_bytes())
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             let dir_index_seq = self.btrfs_insert_dir_entry(&mut alloc, parent_oid, &dir_item)?;
-            Self::btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
+            self.btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
             self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
         } else {
             let dir_index_seq = Self::btrfs_consume_dir_index_seq(&mut alloc, parent_oid)?;
@@ -50685,7 +50707,7 @@ impl OpenFs {
         };
         let dir_index_seq = self.btrfs_insert_dir_entry(&mut alloc, parent_oid, &dir_item)?;
 
-        Self::btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
+        self.btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
 
         self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
         alloc.commit();
@@ -50993,14 +51015,16 @@ impl OpenFs {
             .unwrap_or_default();
         let old_refs = alloc.fs_tree.range(&ref_key, &ref_key).unwrap_or_default();
         let single_item_len = old_entry.try_to_bytes().map(|b| b.len());
-        let single_ref_len =
-            Self::btrfs_serialize_inode_ref_payload(&[(old_dir_index, old_name.to_vec())])
-                .map(|b| b.len());
+        let single_ref =
+            Self::btrfs_serialize_inode_ref_payload(&[(old_dir_index, old_name.to_vec())]);
         (new_dir_items.is_empty()
             && old_dir_items.len() == 1
             && matches!(single_item_len, Ok(len) if old_dir_items[0].1.len() == len)
             && old_refs.len() == 1
-            && matches!(single_ref_len, Ok(len) if old_refs[0].1.len() == len))
+            // An extref-backed source may coexist with an unrelated classic
+            // name of the same length. Only the exact old reference may be
+            // removed by this batch.
+            && matches!(single_ref, Ok(payload) if old_refs[0].1 == payload))
         .then_some((old_dir_item_key, new_dir_item_key, ref_key))
     }
 
@@ -51134,7 +51158,7 @@ impl OpenFs {
             name: ctx.new_name.to_vec(),
         };
         let dir_index_seq = self.btrfs_insert_dir_entry(alloc, ctx.new_parent_oid, &dir_item)?;
-        Self::btrfs_insert_inode_ref(
+        self.btrfs_insert_inode_ref(
             alloc,
             ctx.child.child_objectid,
             ctx.new_parent_oid,
@@ -51213,7 +51237,12 @@ impl OpenFs {
             new_name,
             child.child_objectid,
         )?;
-        Self::btrfs_preflight_inode_ref_insert(&alloc, child.child_objectid, new_parent_oid)?;
+        Self::btrfs_preflight_inode_ref_insert(
+            &alloc,
+            child.child_objectid,
+            new_parent_oid,
+            new_name,
+        )?;
         // Moving a directory across parents does NOT change either parent's
         // nlink in btrfs (directories stay at nlink == 1) — bd-egyf6.
         let target_will_be_purged =
@@ -51386,14 +51415,19 @@ impl OpenFs {
             }
         }
         Self::btrfs_preflight_dir_entry_insert(&alloc, parent_oid, name, dst.child_objectid)?;
-        Self::btrfs_preflight_inode_ref_insert(&alloc, dst.child_objectid, parent_oid)?;
+        Self::btrfs_preflight_inode_ref_insert(&alloc, dst.child_objectid, parent_oid, name)?;
         Self::btrfs_preflight_dir_entry_insert(
             &alloc,
             new_parent_oid,
             new_name,
             src.child_objectid,
         )?;
-        Self::btrfs_preflight_inode_ref_insert(&alloc, src.child_objectid, new_parent_oid)?;
+        Self::btrfs_preflight_inode_ref_insert(
+            &alloc,
+            src.child_objectid,
+            new_parent_oid,
+            new_name,
+        )?;
 
         let mut alloc =
             BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, new_parent_oid], None);
@@ -51413,7 +51447,7 @@ impl OpenFs {
             name: name.to_vec(),
         };
         let seq_into_parent = self.btrfs_insert_dir_entry(&mut alloc, parent_oid, &into_parent)?;
-        Self::btrfs_insert_inode_ref(
+        self.btrfs_insert_inode_ref(
             &mut alloc,
             dst.child_objectid,
             parent_oid,
@@ -51430,7 +51464,7 @@ impl OpenFs {
         };
         let seq_into_new_parent =
             self.btrfs_insert_dir_entry(&mut alloc, new_parent_oid, &into_new_parent)?;
-        Self::btrfs_insert_inode_ref(
+        self.btrfs_insert_inode_ref(
             &mut alloc,
             src.child_objectid,
             new_parent_oid,
@@ -51537,7 +51571,12 @@ impl OpenFs {
             new_name,
             child.child_objectid,
         )?;
-        Self::btrfs_preflight_inode_ref_insert(&alloc, child.child_objectid, new_parent_oid)?;
+        Self::btrfs_preflight_inode_ref_insert(
+            &alloc,
+            child.child_objectid,
+            new_parent_oid,
+            new_name,
+        )?;
         let target_will_be_purged =
             self.btrfs_preflight_rename_target(&alloc, new_parent_oid, new_name, child_is_dir)?;
 
@@ -51598,7 +51637,7 @@ impl OpenFs {
         };
         let whiteout_dir_index =
             self.btrfs_insert_dir_entry(&mut alloc, parent_oid, &whiteout_dir_item)?;
-        Self::btrfs_insert_inode_ref(
+        self.btrfs_insert_inode_ref(
             &mut alloc,
             whiteout_oid,
             parent_oid,
@@ -51632,7 +51671,7 @@ impl OpenFs {
         let mut alloc = alloc_mutex.write();
         self.btrfs_require_directory_inode(&alloc, parent_oid)?;
         Self::btrfs_preflight_dir_entry_insert(&alloc, parent_oid, new_name, target_oid)?;
-        Self::btrfs_preflight_inode_ref_insert(&alloc, target_oid, parent_oid)?;
+        Self::btrfs_preflight_inode_ref_insert(&alloc, target_oid, parent_oid, new_name)?;
         self.btrfs_validate_nlink_adjustment(&alloc, target_oid, 1)?;
         // EMLINK: btrfs caps an inode's hard links at BTRFS_LINK_MAX (65535),
         // matching the kernel's btrfs_link. Without this, the count could climb
@@ -51685,7 +51724,7 @@ impl OpenFs {
             name: new_name.to_vec(),
         };
         let dir_index_seq = self.btrfs_insert_dir_entry(&mut alloc, parent_oid, &dir_item)?;
-        Self::btrfs_insert_inode_ref(&mut alloc, target_oid, parent_oid, new_name, dir_index_seq)?;
+        self.btrfs_insert_inode_ref(&mut alloc, target_oid, parent_oid, new_name, dir_index_seq)?;
         self.btrfs_adjust_nlink(&mut alloc, target_oid, 1, secs, nanos)?;
         self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
         // A zero-link source is an O_TMPFILE inode (the VFS refuses to link
@@ -51853,7 +51892,7 @@ impl OpenFs {
             name: name.to_vec(),
         };
         let dir_index_seq = self.btrfs_insert_dir_entry(&mut alloc, parent_oid, &dir_item)?;
-        Self::btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
+        self.btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
         self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
         alloc.commit();
 
@@ -53150,21 +53189,9 @@ impl OpenFs {
         alloc: &BtrfsAllocState,
         child_oid: u64,
         parent_oid: u64,
+        name: &[u8],
     ) -> ffs_error::Result<()> {
-        let ref_key = BtrfsKey {
-            objectid: child_oid,
-            item_type: BTRFS_ITEM_INODE_REF,
-            offset: parent_oid,
-        };
-        if let Some((_, payload)) = alloc
-            .fs_tree
-            .range(&ref_key, &ref_key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .first()
-        {
-            let _ = Self::btrfs_parse_inode_ref_payload(payload)?;
-        }
-        Ok(())
+        Self::btrfs_find_inode_ref(alloc, child_oid, parent_oid, name).map(|_| ())
     }
 
     /// Compute the next DIR_INDEX sequence number for a directory.
@@ -53966,7 +53993,9 @@ impl OpenFs {
         Ok(refs)
     }
 
-    fn btrfs_parse_inode_extref_payload(payload: &[u8]) -> ffs_error::Result<Vec<(u64, Vec<u8>)>> {
+    fn btrfs_parse_inode_extref_payload(
+        payload: &[u8],
+    ) -> ffs_error::Result<Vec<BtrfsInodeBackref>> {
         let mut refs = Vec::new();
         let mut cursor = 0_usize;
         while cursor < payload.len() {
@@ -53983,7 +54012,7 @@ impl OpenFs {
                         detail: "invalid inode_extref parent".into(),
                     }
                 })?);
-            let _index =
+            let index =
                 u64::from_le_bytes(payload[cursor + 8..cursor + 16].try_into().map_err(|_| {
                     FfsError::Corruption {
                         block: 0,
@@ -54017,7 +54046,11 @@ impl OpenFs {
                     detail: "inode_extref name extends past payload".into(),
                 });
             }
-            refs.push((parent_oid, payload[name_start..name_end].to_vec()));
+            refs.push(BtrfsInodeBackref {
+                parent_oid,
+                index,
+                name: payload[name_start..name_end].to_vec(),
+            });
             cursor = name_end;
         }
         Ok(refs)
@@ -54038,116 +54071,260 @@ impl OpenFs {
         Ok(payload)
     }
 
+    fn btrfs_inode_extref_key(child_oid: u64, parent_oid: u64, name: &[u8]) -> BtrfsKey {
+        BtrfsKey {
+            objectid: child_oid,
+            item_type: BTRFS_ITEM_INODE_EXTREF,
+            offset: ffs_btrfs::btrfs_extref_hash(parent_oid, name),
+        }
+    }
+
+    /// Decode and validate every record in a reference bucket before changing
+    /// any of it. An extref hash collision may span different parents, so only
+    /// the complete (parent, name) pair identifies a reference.
+    fn btrfs_parse_inode_backrefs(
+        key: &BtrfsKey,
+        payload: &[u8],
+    ) -> ffs_error::Result<Vec<BtrfsInodeBackref>> {
+        let refs = match key.item_type {
+            BTRFS_ITEM_INODE_REF => Self::btrfs_parse_inode_ref_payload(payload)?
+                .into_iter()
+                .map(|(index, name)| BtrfsInodeBackref {
+                    parent_oid: key.offset,
+                    index,
+                    name,
+                })
+                .collect(),
+            BTRFS_ITEM_INODE_EXTREF => Self::btrfs_parse_inode_extref_payload(payload)?,
+            _ => {
+                return Err(FfsError::Corruption {
+                    block: 0,
+                    detail: "unexpected inode back-reference item type".into(),
+                });
+            }
+        };
+        if refs.is_empty() {
+            return Err(FfsError::Corruption {
+                block: 0,
+                detail: format!("empty inode back-reference item for child {}", key.objectid),
+            });
+        }
+        let mut names = BTreeSet::new();
+        for entry in &refs {
+            if entry.name.len() > 255
+                || entry.name.contains(&0)
+                || entry.name.contains(&b'/')
+                || (key.item_type == BTRFS_ITEM_INODE_EXTREF
+                    && ffs_btrfs::btrfs_extref_hash(entry.parent_oid, &entry.name) != key.offset)
+                || !names.insert((entry.parent_oid, entry.name.as_slice()))
+            {
+                return Err(FfsError::Corruption {
+                    block: 0,
+                    detail: format!(
+                        "invalid or duplicate inode back-reference for child {} parent {}",
+                        key.objectid, entry.parent_oid
+                    ),
+                });
+            }
+        }
+        drop(names);
+        Ok(refs)
+    }
+
+    fn btrfs_read_inode_backrefs(
+        alloc: &BtrfsAllocState,
+        key: &BtrfsKey,
+    ) -> ffs_error::Result<Vec<BtrfsInodeBackref>> {
+        let items = alloc
+            .fs_tree
+            .range(key, key)
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        items.first().map_or_else(
+            || Ok(Vec::new()),
+            |(_, payload)| Self::btrfs_parse_inode_backrefs(key, payload),
+        )
+    }
+
+    fn btrfs_find_inode_ref(
+        alloc: &BtrfsAllocState,
+        child_oid: u64,
+        parent_oid: u64,
+        name: &[u8],
+    ) -> ffs_error::Result<Option<(BtrfsKey, u64)>> {
+        let classic_key = BtrfsKey {
+            objectid: child_oid,
+            item_type: BTRFS_ITEM_INODE_REF,
+            offset: parent_oid,
+        };
+        let mut found = None;
+        for key in [
+            classic_key,
+            Self::btrfs_inode_extref_key(child_oid, parent_oid, name),
+        ] {
+            for entry in Self::btrfs_read_inode_backrefs(alloc, &key)? {
+                if entry.parent_oid == parent_oid
+                    && entry.name == name
+                    && found.replace((key, entry.index)).is_some()
+                {
+                    return Err(FfsError::Corruption {
+                        block: 0,
+                        detail: format!(
+                            "duplicate classic and extended inode reference for child {child_oid}"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn btrfs_encode_inode_backrefs(
+        key: &BtrfsKey,
+        entries: &[BtrfsInodeBackref],
+    ) -> ffs_error::Result<Vec<u8>> {
+        let mut payload = Vec::new();
+        for entry in entries {
+            if entry.name.is_empty() {
+                return Err(FfsError::Format("inode ref name must be non-empty".into()));
+            }
+            let name_len = u16::try_from(entry.name.len())
+                .map_err(|_| FfsError::Format("inode ref name too long".into()))?;
+            if key.item_type == BTRFS_ITEM_INODE_EXTREF {
+                payload.extend_from_slice(&entry.parent_oid.to_le_bytes());
+            }
+            payload.extend_from_slice(&entry.index.to_le_bytes());
+            payload.extend_from_slice(&name_len.to_le_bytes());
+            payload.extend_from_slice(&entry.name);
+        }
+        Ok(payload)
+    }
+
+    fn btrfs_inode_ref_payload_capacity(alloc: &BtrfsAllocState) -> usize {
+        (alloc.nodesize as usize)
+            .saturating_sub(ffs_btrfs::BTRFS_HEADER_SIZE + ffs_btrfs::BTRFS_ITEM_SIZE)
+    }
+
+    fn btrfs_store_inode_backrefs(
+        alloc: &mut BtrfsAllocState,
+        key: BtrfsKey,
+        payload: &[u8],
+    ) -> ffs_error::Result<()> {
+        // This is the kernel's per-item EMLINK boundary. A COW allocator's
+        // ENOSPC is unrelated and must propagate, never trigger spillover.
+        if payload.len() > Self::btrfs_inode_ref_payload_capacity(alloc) {
+            return Err(FfsError::Io(std::io::Error::from_raw_os_error(
+                libc::EMLINK,
+            )));
+        }
+        alloc
+            .fs_tree
+            .update(&key, payload)
+            .or_else(|err| match err {
+                BtrfsMutationError::KeyNotFound => alloc.fs_tree.insert(key, payload),
+                other => Err(other),
+            })
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        if key.item_type == BTRFS_ITEM_INODE_EXTREF {
+            // The current log replay cannot reconcile extended references
+            // against a previously logged namespace. Publish the whole
+            // transaction even when a different inode is fsync'd next.
+            alloc.btrfs_tree_log_has_deletions = true;
+        }
+        Ok(())
+    }
+
     fn btrfs_insert_inode_ref(
+        &self,
         alloc: &mut BtrfsAllocState,
         child_oid: u64,
         parent_oid: u64,
         name: &[u8],
         index: u64,
     ) -> ffs_error::Result<()> {
-        let ref_key = BtrfsKey {
-            objectid: child_oid,
-            item_type: BTRFS_ITEM_INODE_REF,
-            offset: parent_oid,
-        };
-        let existing_payload = alloc
-            .fs_tree
-            .range(&ref_key, &ref_key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .first()
-            .map(|(_, payload)| payload.clone());
-        let entries = existing_payload
-            .as_deref()
-            .map(Self::btrfs_parse_inode_ref_payload)
-            .transpose()?
-            .unwrap_or_default();
-        let mut replaced = false;
-        let mut merged = Vec::with_capacity(entries.len().saturating_add(1));
-        for (existing_index, existing_name) in entries {
-            if existing_name == name {
-                if !replaced {
-                    merged.push((index, name.to_vec()));
-                    replaced = true;
-                }
-            } else {
-                merged.push((existing_index, existing_name));
+        let existing = Self::btrfs_find_inode_ref(alloc, child_oid, parent_oid, name)?;
+        let mut key = existing.map_or(
+            BtrfsKey {
+                objectid: child_oid,
+                item_type: BTRFS_ITEM_INODE_REF,
+                offset: parent_oid,
+            },
+            |(key, _)| key,
+        );
+        let mut entries = Self::btrfs_read_inode_backrefs(alloc, &key)?;
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.parent_oid == parent_oid && entry.name == name)
+        {
+            entry.index = index;
+        } else {
+            entries.push(BtrfsInodeBackref {
+                parent_oid,
+                index,
+                name: name.to_vec(),
+            });
+        }
+        let mut payload = Self::btrfs_encode_inode_backrefs(&key, &entries)?;
+        if existing.is_none()
+            && key.item_type == BTRFS_ITEM_INODE_REF
+            && payload.len() > Self::btrfs_inode_ref_payload_capacity(alloc)
+        {
+            let extended = self.btrfs_superblock().is_some_and(|sb| {
+                sb.incompat_features()
+                    .contains(ffs_ondisk::BtrfsIncompatFeatures::EXTENDED_IREF)
+            });
+            if !extended {
+                return Err(FfsError::Io(std::io::Error::from_raw_os_error(
+                    libc::EMLINK,
+                )));
             }
+            // Leave the full classic bucket intact. Only the new reference
+            // belongs in the name-hashed extended bucket.
+            key = Self::btrfs_inode_extref_key(child_oid, parent_oid, name);
+            entries = Self::btrfs_read_inode_backrefs(alloc, &key)?;
+            entries.push(BtrfsInodeBackref {
+                parent_oid,
+                index,
+                name: name.to_vec(),
+            });
+            payload = Self::btrfs_encode_inode_backrefs(&key, &entries)?;
         }
-        if !replaced {
-            merged.push((index, name.to_vec()));
-        }
-        let payload = Self::btrfs_serialize_inode_ref_payload(&merged)?;
-
-        alloc
-            .fs_tree
-            .update(&ref_key, &payload)
-            .or_else(|err| match err {
-                BtrfsMutationError::KeyNotFound => alloc.fs_tree.insert(ref_key, &payload),
-                other => Err(other),
-            })
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        Ok(())
+        Self::btrfs_store_inode_backrefs(alloc, key, &payload)
     }
 
-    /// Remove the INODE_REF item linking `child_oid` back to `parent_oid`.
-    #[allow(clippy::unused_self)]
+    /// Remove exactly one (parent, name) reference in either native format,
+    /// preserving every other record in a shared hash bucket.
     fn btrfs_remove_inode_ref(
         alloc: &mut BtrfsAllocState,
         child_oid: u64,
         parent_oid: u64,
         name: &[u8],
     ) -> ffs_error::Result<()> {
-        // Removing either the last entry (and key) or one name from this
-        // payload needs a tree-log tombstone, which the current leaf lacks.
-        alloc.btrfs_tree_log_has_deletions = true;
-        let ref_key = BtrfsKey {
-            objectid: child_oid,
-            item_type: BTRFS_ITEM_INODE_REF,
-            offset: parent_oid,
-        };
-        let existing_payload = alloc
-            .fs_tree
-            .range(&ref_key, &ref_key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .first()
-            .map(|(_, payload)| payload.clone());
-        let Some(existing_payload) = existing_payload else {
-            return Err(FfsError::Corruption {
-                block: 0,
-                detail: format!(
-                    "inode_ref missing key for child {child_oid} parent {parent_oid} name {}",
-                    String::from_utf8_lossy(name)
-                ),
-            });
-        };
-        let entries = Self::btrfs_parse_inode_ref_payload(&existing_payload)?;
-        let original_len = entries.len();
-        let remaining: Vec<_> = entries
-            .into_iter()
-            .filter(|(_, existing_name)| existing_name.as_slice() != name)
-            .collect();
-        if remaining.len() == original_len {
-            return Err(FfsError::Corruption {
-                block: 0,
-                detail: format!(
-                    "inode_ref missing expected name {} for child {child_oid} parent {parent_oid}",
-                    String::from_utf8_lossy(name)
-                ),
-            });
-        }
-        if remaining.is_empty() {
+        let (key, _) = Self::btrfs_find_inode_ref(alloc, child_oid, parent_oid, name)?
+            .ok_or_else(|| Self::btrfs_missing_inode_ref(child_oid, parent_oid, name))?;
+        let mut entries = Self::btrfs_read_inode_backrefs(alloc, &key)?;
+        entries.retain(|entry| entry.parent_oid != parent_oid || entry.name != name);
+        if entries.is_empty() {
             alloc
                 .fs_tree
-                .delete(&ref_key)
+                .delete(&key)
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-            return Ok(());
+        } else {
+            let payload = Self::btrfs_encode_inode_backrefs(&key, &entries)?;
+            Self::btrfs_store_inode_backrefs(alloc, key, &payload)?;
         }
-        let payload = Self::btrfs_serialize_inode_ref_payload(&remaining)?;
-        alloc
-            .fs_tree
-            .update(&ref_key, &payload)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        // Removing a key or a single packed name needs a log tombstone.
+        alloc.btrfs_tree_log_has_deletions = true;
         Ok(())
+    }
+
+    fn btrfs_missing_inode_ref(child_oid: u64, parent_oid: u64, name: &[u8]) -> FfsError {
+        FfsError::Corruption {
+            block: 0,
+            detail: format!(
+                "inode_ref missing expected name {} for child {child_oid} parent {parent_oid}",
+                String::from_utf8_lossy(name)
+            ),
+        }
     }
 
     fn btrfs_require_inode_ref_index(
@@ -54156,37 +54333,9 @@ impl OpenFs {
         parent_oid: u64,
         name: &[u8],
     ) -> ffs_error::Result<u64> {
-        let ref_key = BtrfsKey {
-            objectid: child_oid,
-            item_type: BTRFS_ITEM_INODE_REF,
-            offset: parent_oid,
-        };
-        let existing_payload = alloc
-            .fs_tree
-            .range(&ref_key, &ref_key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .first()
-            .map(|(_, payload)| payload.clone())
-            .ok_or_else(|| FfsError::Corruption {
-                block: 0,
-                detail: format!(
-                    "inode_ref missing key for child {child_oid} parent {parent_oid} name {}",
-                    String::from_utf8_lossy(name)
-                ),
-            })?;
-        let entries = Self::btrfs_parse_inode_ref_payload(&existing_payload)?;
-        for (index, existing_name) in entries {
-            if existing_name.as_slice() == name {
-                return Ok(index);
-            }
-        }
-        Err(FfsError::Corruption {
-            block: 0,
-            detail: format!(
-                "inode_ref missing expected name {} for child {child_oid} parent {parent_oid}",
-                String::from_utf8_lossy(name)
-            ),
-        })
+        Self::btrfs_find_inode_ref(alloc, child_oid, parent_oid, name)?
+            .map(|(_, index)| index)
+            .ok_or_else(|| Self::btrfs_missing_inode_ref(child_oid, parent_oid, name))
     }
 
     fn btrfs_require_inode_ref_name(
@@ -54198,9 +54347,9 @@ impl OpenFs {
         Self::btrfs_require_inode_ref_index(alloc, child_oid, parent_oid, name).map(|_| ())
     }
 
-    /// Look up the parent objectid for a btrfs inode via its INODE_REF.
+    /// Look up a parent objectid via a classic or extended back-reference.
     ///
-    /// Returns `None` if no INODE_REF is found (e.g. root directory).
+    /// Returns `None` if no reference is found (e.g. root directory).
     #[allow(clippy::unused_self)]
     fn btrfs_lookup_parent(&self, alloc: &BtrfsAllocState, objectid: u64) -> Option<u64> {
         Self::btrfs_lookup_parent_checked(alloc, objectid)
@@ -54208,10 +54357,10 @@ impl OpenFs {
             .flatten()
     }
 
-    fn btrfs_lookup_parent_checked(
+    fn btrfs_first_inode_backref(
         alloc: &BtrfsAllocState,
         objectid: u64,
-    ) -> ffs_error::Result<Option<u64>> {
+    ) -> ffs_error::Result<Option<BtrfsInodeBackref>> {
         let start = BtrfsKey {
             objectid,
             item_type: BTRFS_ITEM_INODE_REF,
@@ -54219,7 +54368,7 @@ impl OpenFs {
         };
         let end = BtrfsKey {
             objectid,
-            item_type: BTRFS_ITEM_INODE_REF,
+            item_type: BTRFS_ITEM_INODE_EXTREF,
             offset: u64::MAX,
         };
         let items = alloc
@@ -54229,13 +54378,16 @@ impl OpenFs {
         let Some((key, payload)) = items.first() else {
             return Ok(None);
         };
-        if Self::btrfs_parse_inode_ref_payload(payload)?.is_empty() {
-            return Err(FfsError::Corruption {
-                block: 0,
-                detail: format!("empty INODE_REF payload for objectid {objectid}"),
-            });
-        }
-        Ok(Some(key.offset))
+        Ok(Self::btrfs_parse_inode_backrefs(key, payload)?
+            .into_iter()
+            .next())
+    }
+
+    fn btrfs_lookup_parent_checked(
+        alloc: &BtrfsAllocState,
+        objectid: u64,
+    ) -> ffs_error::Result<Option<u64>> {
+        Ok(Self::btrfs_first_inode_backref(alloc, objectid)?.map(|entry| entry.parent_oid))
     }
 
     fn btrfs_directory_is_descendant_of(
@@ -55986,34 +56138,13 @@ impl OpenFs {
                     detail: format!("cycle in INODE_REF chain at objectid {current}"),
                 });
             }
-            let start = BtrfsKey {
-                objectid: current,
-                item_type: BTRFS_ITEM_INODE_REF,
-                offset: 0,
-            };
-            let end = BtrfsKey {
-                objectid: current,
-                item_type: BTRFS_ITEM_INODE_REF,
-                offset: u64::MAX,
-            };
-            let items = alloc
-                .fs_tree
-                .range(&start, &end)
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-            let Some((key, payload)) = items.first() else {
-                return Err(FfsError::NotFound(format!(
-                    "inode {objectid} has no INODE_REF back to subvolume root (stuck at {current})"
-                )));
-            };
-            let refs = Self::btrfs_parse_inode_ref_payload(payload)?;
-            let Some((_index, name)) = refs.into_iter().next() else {
-                return Err(FfsError::Corruption {
-                    block: 0,
-                    detail: format!("INODE_REF at objectid {current} has empty payload"),
-                });
-            };
-            components.push(name);
-            current = key.offset;
+            let entry = Self::btrfs_first_inode_backref(alloc, current)?.ok_or_else(|| {
+                FfsError::NotFound(format!(
+                    "inode {objectid} has no back-reference to subvolume root (stuck at {current})"
+                ))
+            })?;
+            components.push(entry.name);
+            current = entry.parent_oid;
         }
         Err(FfsError::Corruption {
             block: 0,
@@ -56080,62 +56211,48 @@ impl OpenFs {
         Self::btrfs_walk_all_inode_ref_paths(&refs_by_child, objectid)
     }
 
-    /// Build the child → (parent, first-back-ref-name) index from a list of
-    /// fs-tree leaf entries. Only INODE_REF items contribute; hard links with
-    /// multiple refs resolve to the first one seen, matching Linux's
-    /// `btrfs_search_path_in_tree` behavior.
+    /// Build the child → (parent, first-back-ref-name) index from fs-tree
+    /// entries. Prefer the first classic reference in key order, then an
+    /// extended reference when no classic name remains.
     fn btrfs_build_inode_ref_index(
         entries: &[BtrfsLeafEntry],
     ) -> ffs_error::Result<BTreeMap<u64, (u64, Vec<u8>)>> {
         let mut parent_by_child: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
         for entry in entries {
-            if entry.key.item_type != BTRFS_ITEM_INODE_REF {
+            if !matches!(
+                entry.key.item_type,
+                BTRFS_ITEM_INODE_REF | BTRFS_ITEM_INODE_EXTREF
+            ) {
                 continue;
             }
-            let parent_oid = entry.key.offset;
-            let child_oid = entry.key.objectid;
-            let refs = Self::btrfs_parse_inode_ref_payload(&entry.data)?;
-            if let Some((_index, name)) = refs.into_iter().next() {
+            let refs = Self::btrfs_parse_inode_backrefs(&entry.key, &entry.data)?;
+            if let Some(reference) = refs.into_iter().next() {
                 parent_by_child
-                    .entry(child_oid)
-                    .or_insert((parent_oid, name));
+                    .entry(entry.key.objectid)
+                    .or_insert((reference.parent_oid, reference.name));
             }
         }
         Ok(parent_by_child)
     }
 
     /// Build the child → all(parent, name) index used by `BTRFS_IOC_INO_PATHS`.
-    ///
-    /// Unlike `BTRFS_IOC_INO_LOOKUP`, the INO_PATHS ioctl returns every path
-    /// that references the target inode, so hard links must not collapse to the
-    /// first back-reference. Both classic INODE_REF and extended INODE_EXTREF
-    /// records contribute.
+    /// Both classic and extended records contribute, retaining every hard link.
     fn btrfs_build_inode_ref_multimap(
         entries: &[BtrfsLeafEntry],
     ) -> ffs_error::Result<BtrfsInodeRefsByChild> {
         let mut refs_by_child = BtrfsInodeRefsByChild::new();
         for entry in entries {
-            match entry.key.item_type {
-                BTRFS_ITEM_INODE_REF => {
-                    let parent_oid = entry.key.offset;
-                    let child_oid = entry.key.objectid;
-                    for (_index, name) in Self::btrfs_parse_inode_ref_payload(&entry.data)? {
-                        refs_by_child
-                            .entry(child_oid)
-                            .or_default()
-                            .push((parent_oid, name));
-                    }
-                }
-                BTRFS_ITEM_INODE_EXTREF => {
-                    let child_oid = entry.key.objectid;
-                    for (parent_oid, name) in Self::btrfs_parse_inode_extref_payload(&entry.data)? {
-                        refs_by_child
-                            .entry(child_oid)
-                            .or_default()
-                            .push((parent_oid, name));
-                    }
-                }
-                _ => {}
+            if !matches!(
+                entry.key.item_type,
+                BTRFS_ITEM_INODE_REF | BTRFS_ITEM_INODE_EXTREF
+            ) {
+                continue;
+            }
+            for reference in Self::btrfs_parse_inode_backrefs(&entry.key, &entry.data)? {
+                refs_by_child
+                    .entry(entry.key.objectid)
+                    .or_default()
+                    .push((reference.parent_oid, reference.name));
             }
         }
         Ok(refs_by_child)
@@ -79464,7 +79581,7 @@ mod tests {
             key: BtrfsKey {
                 objectid: child_oid,
                 item_type: BTRFS_ITEM_INODE_EXTREF,
-                offset: 0,
+                offset: ffs_btrfs::btrfs_extref_hash(parent_oid, name),
             },
             data: payload,
         }
@@ -149627,6 +149744,872 @@ pub(crate) mod scrub;\n";
             })
             .collect(),
         }
+    }
+
+    // Fixture encoding intentionally does not call the production extref hash
+    // or serializer: native btrfs check must validate an independent producer.
+    fn btrfs_extref_test_key(child: u64, parent: u64, name: &[u8]) -> BtrfsKey {
+        let bytes = parent.to_le_bytes();
+        let mut crc = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        for &byte in name {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0x82f6_3b78 };
+            }
+        }
+        BtrfsKey {
+            objectid: child,
+            item_type: BTRFS_ITEM_INODE_EXTREF,
+            offset: u64::from(crc),
+        }
+    }
+
+    fn btrfs_extref_test_enable(fs: &mut OpenFs, enabled: bool) {
+        let FsFlavor::Btrfs(sb) = &mut fs.flavor else {
+            panic!("btrfs fixture");
+        };
+        let bit = ffs_ondisk::BtrfsIncompatFeatures::EXTENDED_IREF.0;
+        if enabled {
+            sb.incompat_flags |= bit;
+        } else {
+            sb.incompat_flags &= !bit;
+        }
+    }
+
+    /// Convert one existing name into a valid foreign extended reference,
+    /// without changing its directory records, link count or data.
+    fn btrfs_extref_test_import(
+        fs: &OpenFs,
+        child: InodeNumber,
+        parent: InodeNumber,
+        name: &[u8],
+    ) -> BtrfsKey {
+        let child_oid = fs.btrfs_canonical_inode(child).unwrap();
+        let parent_oid = fs.btrfs_canonical_inode(parent).unwrap();
+        let key = btrfs_extref_test_key(child_oid, parent_oid, name);
+        let classic = BtrfsKey {
+            objectid: child_oid,
+            item_type: BTRFS_ITEM_INODE_REF,
+            offset: parent_oid,
+        };
+        let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+        let payload = alloc.fs_tree.range(&classic, &classic).unwrap()[0]
+            .1
+            .clone();
+        let mut refs = OpenFs::btrfs_parse_inode_ref_payload(&payload).unwrap();
+        let index = refs.iter().find(|(_, stored)| stored == name).unwrap().0;
+        refs.retain(|(_, stored)| stored != name);
+        if refs.is_empty() {
+            alloc.fs_tree.delete(&classic).unwrap();
+        } else {
+            alloc
+                .fs_tree
+                .update(
+                    &classic,
+                    &OpenFs::btrfs_serialize_inode_ref_payload(&refs).unwrap(),
+                )
+                .unwrap();
+        }
+        let mut extended = alloc
+            .fs_tree
+            .range(&key, &key)
+            .unwrap()
+            .first()
+            .map_or_else(Vec::new, |(_, data)| data.clone());
+        extended.extend_from_slice(&parent_oid.to_le_bytes());
+        extended.extend_from_slice(&index.to_le_bytes());
+        extended.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        extended.extend_from_slice(name);
+        alloc.fs_tree.upsert(key, &extended).unwrap();
+        key
+    }
+
+    /// Fill the classic parent bucket and return the first name that must spill.
+    fn btrfs_extref_test_fill_classic(
+        fs: &OpenFs,
+        cx: &Cx,
+        child: InodeNumber,
+        parent: InodeNumber,
+    ) -> String {
+        let key = BtrfsKey {
+            objectid: fs.btrfs_canonical_inode(child).unwrap(),
+            item_type: BTRFS_ITEM_INODE_REF,
+            offset: fs.btrfs_canonical_inode(parent).unwrap(),
+        };
+        for index in 0..128 {
+            let name = format!("extref-{index:03}-{}", "n".repeat(240));
+            let fits = {
+                let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                let items = alloc.fs_tree.range(&key, &key).unwrap();
+                let bytes = items.first().map_or(0, |(_, data)| data.len());
+                bytes + 10 + name.len()
+                    <= alloc.nodesize as usize
+                        - ffs_btrfs::BTRFS_HEADER_SIZE
+                        - ffs_btrfs::BTRFS_ITEM_SIZE
+            };
+            if !fits {
+                return name;
+            }
+            fs.link(cx, child, parent, OsStr::new(&name)).unwrap();
+        }
+        panic!("fixture did not fill a native reference item");
+    }
+
+    fn btrfs_extref_test_check_native(image: &Path, device: &TestDevice, phase: &str) {
+        std::fs::write(image, device.snapshot_bytes()).unwrap();
+        let (clean, output) = run_btrfs_check(image).expect("btrfs check oracle");
+        assert!(clean, "{phase}: {output}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_extref_classic_capacity_feature_gate_and_spill() {
+        for enabled in [false, true] {
+            let mut model = BtrfsReflinkModel::new();
+            btrfs_extref_test_enable(&mut model.fs, enabled);
+            model.fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let source = model.inos[0];
+            let next = btrfs_extref_test_fill_classic(&model.fs, &model.cx, source, root);
+            let parent = model.fs.btrfs_canonical_inode(root).unwrap();
+            let classic = BtrfsKey {
+                objectid: source.0,
+                item_type: BTRFS_ITEM_INODE_REF,
+                offset: parent,
+            };
+            let old_classic = {
+                let alloc = model.fs.require_btrfs_alloc_state().unwrap().read();
+                alloc.fs_tree.range(&classic, &classic).unwrap()
+            };
+            let old_links = model.fs.getattr(&model.cx, source).unwrap().nlink;
+            if !enabled {
+                let before = btrfs_rename_observed(&model);
+                let error = model
+                    .fs
+                    .link(&model.cx, source, root, OsStr::new(&next))
+                    .expect_err("classic item overflow without EXTENDED_IREF");
+                assert_eq!(error.to_errno(), libc::EMLINK);
+                assert_eq!(btrfs_rename_observed(&model), before);
+                let longer = format!("renamed-{}", "q".repeat(247));
+                let error = model
+                    .fs
+                    .rename(
+                        &model.cx,
+                        root,
+                        OsStr::new("rl0.bin"),
+                        root,
+                        OsStr::new(&longer),
+                    )
+                    .expect_err("longer rename also needs extended references");
+                assert_eq!(error.to_errno(), libc::EMLINK);
+                assert_eq!(btrfs_rename_observed(&model), before);
+                btrfs_extref_test_enable(&mut model.fs, true);
+            }
+            let linked = model
+                .fs
+                .link(&model.cx, source, root, OsStr::new(&next))
+                .expect("native extended-reference spill");
+            assert_eq!(linked.nlink, old_links + 1);
+            let key = btrfs_extref_test_key(source.0, parent, next.as_bytes());
+            let alloc = model.fs.require_btrfs_alloc_state().unwrap().read();
+            assert_eq!(
+                alloc.fs_tree.range(&classic, &classic).unwrap(),
+                old_classic
+            );
+            let items = alloc.fs_tree.range(&key, &key).unwrap();
+            let payload = &items[0].1;
+            assert_eq!(&payload[..8], &parent.to_le_bytes());
+            assert_eq!(&payload[18..], next.as_bytes());
+            let index = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+            let dir_key = BtrfsKey {
+                objectid: parent,
+                item_type: BTRFS_ITEM_DIR_INDEX,
+                offset: index,
+            };
+            let directory = alloc.fs_tree.range(&dir_key, &dir_key).unwrap();
+            let entry = parse_dir_items(&directory[0].1).unwrap();
+            assert_eq!(entry[0].child_objectid, source.0);
+            assert_eq!(entry[0].name, next.as_bytes());
+            assert!(alloc.btrfs_tree_log_has_deletions);
+            alloc.fs_tree.validate_invariants().unwrap();
+            drop(alloc);
+
+            // Removing a short source name still leaves insufficient room for
+            // a longer destination in its full classic parent bucket.
+            let longer = format!("renamed-{}", "q".repeat(247));
+            model
+                .fs
+                .rename(
+                    &model.cx,
+                    root,
+                    OsStr::new("rl0.bin"),
+                    root,
+                    OsStr::new(&longer),
+                )
+                .unwrap();
+            assert_eq!(
+                model.fs.getattr(&model.cx, source).unwrap().nlink,
+                old_links + 1
+            );
+            assert_eq!(
+                model
+                    .fs
+                    .lookup(&model.cx, root, OsStr::new(&longer))
+                    .unwrap()
+                    .ino,
+                source
+            );
+            let key = btrfs_extref_test_key(source.0, parent, longer.as_bytes());
+            assert!(
+                model
+                    .fs
+                    .require_btrfs_alloc_state()
+                    .unwrap()
+                    .read()
+                    .fs_tree
+                    .get(&key)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_extref_imported_collision_namespace_lifecycle() {
+        let mut model = BtrfsReflinkModel::new();
+        btrfs_extref_test_enable(&mut model.fs, true);
+        model.fs.set_btrfs_dirty_bytes_threshold(0);
+        let root = InodeNumber(1);
+        let source = model.inos[0];
+        model
+            .fs
+            .write(&model.cx, source, 0, b"extended reference payload")
+            .unwrap();
+
+        // The old batch probe confused a same-length unrelated classic name
+        // with the source reference, silently dropping the retained hard link.
+        model
+            .fs
+            .link(&model.cx, source, root, OsStr::new("retain0"))
+            .unwrap();
+        btrfs_extref_test_import(&model.fs, source, root, b"rl0.bin");
+        model
+            .fs
+            .rename(
+                &model.cx,
+                root,
+                OsStr::new("rl0.bin"),
+                root,
+                OsStr::new("renamed"),
+            )
+            .unwrap();
+        assert_eq!(
+            model
+                .fs
+                .lookup(&model.cx, root, OsStr::new("retain0"))
+                .unwrap()
+                .ino,
+            source
+        );
+        assert_eq!(model.fs.getattr(&model.cx, source).unwrap().nlink, 2);
+
+        // Equal low parent bits produce a real native hash collision even
+        // with identical names. Matching only name would remove both links.
+        model
+            .fs
+            .require_btrfs_alloc_state()
+            .unwrap()
+            .write()
+            .next_objectid = 0x1_0000_0100;
+        let high = model
+            .fs
+            .mkdir(&model.cx, root, OsStr::new("high-parent"), 0o755, 0, 0)
+            .unwrap()
+            .ino;
+        assert_eq!(high.0, 0x1_0000_0100);
+        for parent in [root, high] {
+            model
+                .fs
+                .link(&model.cx, source, parent, OsStr::new("same"))
+                .unwrap();
+        }
+        let key = btrfs_extref_test_import(&model.fs, source, root, b"same");
+        assert_eq!(
+            key,
+            btrfs_extref_test_import(&model.fs, source, high, b"same")
+        );
+        model
+            .fs
+            .unlink(&model.cx, root, OsStr::new("renamed"))
+            .unwrap();
+        model
+            .fs
+            .unlink(&model.cx, root, OsStr::new("retain0"))
+            .unwrap();
+        let retained = {
+            let alloc = model.fs.require_btrfs_alloc_state().unwrap().read();
+            let payload = alloc.fs_tree.range(&key, &key).unwrap()[0].1.clone();
+            assert_eq!(payload.len(), 44);
+            assert_eq!(
+                OpenFs::btrfs_lookup_parent_checked(&alloc, source.0).unwrap(),
+                Some(256)
+            );
+            assert_eq!(
+                OpenFs::btrfs_resolve_inode_path_via_cow(&alloc, source.0).unwrap(),
+                b"same/\0"
+            );
+            assert_eq!(OpenFs::btrfs_count_inode_refs(&alloc, source.0).unwrap(), 2);
+            assert!(matches!(
+                OpenFs::btrfs_collect_tree_log_items(&alloc, source.0),
+                Err(FfsError::UnsupportedFeature(_))
+            ));
+            payload[22..].to_vec()
+        };
+        model
+            .fs
+            .unlink(&model.cx, root, OsStr::new("same"))
+            .unwrap();
+        {
+            let alloc = model.fs.require_btrfs_alloc_state().unwrap().read();
+            assert_eq!(alloc.fs_tree.range(&key, &key).unwrap()[0].1, retained);
+            assert_eq!(
+                OpenFs::btrfs_resolve_inode_path_via_cow(&alloc, source.0).unwrap(),
+                b"high-parent/same/\0"
+            );
+            let entries = BtrfsReflinkModel::tree_items(&alloc.fs_tree)
+                .into_iter()
+                .map(|(key, data)| BtrfsLeafEntry { key, data })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                OpenFs::btrfs_build_path_from_inode_refs(&entries, source.0).unwrap(),
+                b"high-parent/same/\0"
+            );
+        }
+        model
+            .fs
+            .rename(
+                &model.cx,
+                high,
+                OsStr::new("same"),
+                root,
+                OsStr::new("moved"),
+            )
+            .unwrap();
+        assert_eq!(
+            model
+                .fs
+                .lookup(&model.cx, root, OsStr::new("moved"))
+                .unwrap()
+                .ino,
+            source
+        );
+        assert!(
+            model
+                .fs
+                .require_btrfs_alloc_state()
+                .unwrap()
+                .read()
+                .fs_tree
+                .get(&key)
+                .is_none()
+        );
+        model
+            .fs
+            .install_open_handle_oracle(Arc::new(move |ino| u64::from(ino == source)));
+        model
+            .fs
+            .unlink(&model.cx, root, OsStr::new("moved"))
+            .unwrap();
+        assert_eq!(model.fs.getattr(&model.cx, source).unwrap().nlink, 0);
+        assert_eq!(
+            model.fs.read(&model.cx, source, 0, 128).unwrap(),
+            b"extended reference payload"
+        );
+        assert!(model.fs.btrfs_pending_orphans.lock().contains(&source.0));
+        model.fs.install_open_handle_oracle(Arc::new(|_| 0));
+        assert!(model.fs.btrfs_finalize_unlinked_inode(source).unwrap());
+        assert!(matches!(
+            model.fs.getattr(&model.cx, source),
+            Err(FfsError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn btrfs_extref_malformed_buckets_refuse_without_mutation() {
+        for defect in ["truncated", "wrong-hash", "duplicate", "wrong-index"] {
+            let mut model = BtrfsReflinkModel::new();
+            btrfs_extref_test_enable(&mut model.fs, true);
+            model.fs.set_btrfs_dirty_bytes_threshold(0);
+            let source = model.inos[0];
+            let root = InodeNumber(1);
+            model
+                .fs
+                .write(&model.cx, source, 0, b"unmodified payload")
+                .unwrap();
+            let key = btrfs_extref_test_import(&model.fs, source, root, b"rl0.bin");
+            {
+                let mut alloc = model.fs.require_btrfs_alloc_state().unwrap().write();
+                let mut payload = alloc.fs_tree.range(&key, &key).unwrap()[0].1.clone();
+                match defect {
+                    "truncated" => {
+                        payload.pop();
+                    }
+                    "wrong-hash" => {
+                        payload[..8].copy_from_slice(&257_u64.to_le_bytes());
+                    }
+                    "duplicate" => {
+                        payload.extend_from_within(..);
+                    }
+                    "wrong-index" => {
+                        payload[8..16].copy_from_slice(&9999_u64.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+                alloc.fs_tree.update(&key, &payload).unwrap();
+            }
+            let before = btrfs_rename_observed(&model);
+            let error = model
+                .fs
+                .unlink(&model.cx, root, OsStr::new("rl0.bin"))
+                .unwrap_err();
+            assert!(
+                matches!(error, FfsError::Corruption { .. }),
+                "{defect}: {error}"
+            );
+            assert_eq!(btrfs_rename_observed(&model), before, "{defect}");
+            assert_eq!(
+                model.fs.read(&model.cx, source, 0, 128).unwrap(),
+                b"unmodified payload"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BtrfsExtrefMutation {
+        SpillLink,
+        Unlink,
+        Rename,
+        Replace,
+        Exchange,
+        Whiteout,
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_extref_failure_sweep(case: BtrfsExtrefMutation) {
+        let mut failures = 0;
+        for allowed in 0..128 {
+            let mut model = BtrfsReflinkModel::new();
+            btrfs_extref_test_enable(&mut model.fs, true);
+            model.fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let source = model.inos[0];
+            let victim = model.inos[1];
+            let source_data = vec![0x43; 8192];
+            let victim_data = vec![0xBA; 4096];
+            model.fs.write(&model.cx, source, 0, &source_data).unwrap();
+            model.fs.write(&model.cx, victim, 0, &victim_data).unwrap();
+            model.fs.install_open_handle_oracle(Arc::new(move |ino| {
+                u64::from(ino == source || ino == victim)
+            }));
+            let destination = if matches!(case, BtrfsExtrefMutation::SpillLink) {
+                btrfs_extref_test_fill_classic(&model.fs, &model.cx, source, root)
+            } else {
+                btrfs_extref_test_import(&model.fs, source, root, b"rl0.bin");
+                btrfs_extref_test_import(&model.fs, victim, root, b"rl1.bin");
+                if matches!(case, BtrfsExtrefMutation::Rename) {
+                    model
+                        .fs
+                        .link(&model.cx, source, root, OsStr::new("retain0"))
+                        .unwrap();
+                    "renamed".to_owned()
+                } else {
+                    "rl1.bin".to_owned()
+                }
+            };
+            let remaining = btrfs_rename_inject_allocator(&model.fs);
+            let operation = || match case {
+                BtrfsExtrefMutation::SpillLink => model
+                    .fs
+                    .link(&model.cx, source, root, OsStr::new(&destination))
+                    .map(|_| ()),
+                BtrfsExtrefMutation::Unlink => {
+                    model.fs.unlink(&model.cx, root, OsStr::new("rl0.bin"))
+                }
+                _ => {
+                    let flags = match case {
+                        BtrfsExtrefMutation::Exchange => libc::RENAME_EXCHANGE,
+                        BtrfsExtrefMutation::Whiteout => libc::RENAME_WHITEOUT,
+                        _ => 0,
+                    };
+                    model.fs.rename2_with_owner(
+                        &model.cx,
+                        &mut RequestScope::empty(),
+                        root,
+                        OsStr::new("rl0.bin"),
+                        root,
+                        OsStr::new(&destination),
+                        flags,
+                        (123, 456),
+                    )
+                }
+            };
+            let before = btrfs_rename_observed(&model);
+            remaining.store(allowed, Ordering::Relaxed);
+            let result = operation();
+            remaining.store(usize::MAX, Ordering::Relaxed);
+            let failed = result.is_err();
+            if let Err(error) = result {
+                assert_eq!(
+                    error.to_errno(),
+                    libc::ENOSPC,
+                    "{case:?} at {allowed}: {error}"
+                );
+                assert_eq!(
+                    btrfs_rename_observed(&model),
+                    before,
+                    "{case:?} changed state after {allowed} allocations"
+                );
+                assert_eq!(
+                    model.fs.read(&model.cx, source, 0, 8192).unwrap(),
+                    source_data
+                );
+                assert_eq!(
+                    model.fs.read(&model.cx, victim, 0, 4096).unwrap(),
+                    victim_data
+                );
+                failures += 1;
+                operation().expect("failed extended-reference mutation remains retryable");
+            }
+            assert_eq!(
+                model.fs.read(&model.cx, source, 0, 8192).unwrap(),
+                source_data
+            );
+            assert_eq!(
+                model.fs.read(&model.cx, victim, 0, 4096).unwrap(),
+                victim_data
+            );
+            match case {
+                BtrfsExtrefMutation::Unlink => {
+                    assert_eq!(model.fs.getattr(&model.cx, source).unwrap().nlink, 0);
+                    assert!(model.fs.btrfs_pending_orphans.lock().contains(&source.0));
+                }
+                _ => {
+                    assert_eq!(
+                        model
+                            .fs
+                            .lookup(&model.cx, root, OsStr::new(&destination))
+                            .unwrap()
+                            .ino,
+                        source
+                    );
+                }
+            }
+            if matches!(case, BtrfsExtrefMutation::Rename) {
+                assert_eq!(
+                    model
+                        .fs
+                        .lookup(&model.cx, root, OsStr::new("retain0"))
+                        .unwrap()
+                        .ino,
+                    source
+                );
+            }
+            if matches!(case, BtrfsExtrefMutation::Exchange) {
+                assert_eq!(
+                    model
+                        .fs
+                        .lookup(&model.cx, root, OsStr::new("rl0.bin"))
+                        .unwrap()
+                        .ino,
+                    victim
+                );
+            }
+            if matches!(
+                case,
+                BtrfsExtrefMutation::Replace | BtrfsExtrefMutation::Whiteout
+            ) {
+                assert_eq!(model.fs.getattr(&model.cx, victim).unwrap().nlink, 0);
+                assert!(model.fs.btrfs_pending_orphans.lock().contains(&victim.0));
+            }
+            if matches!(case, BtrfsExtrefMutation::Whiteout) {
+                let whiteout = model
+                    .fs
+                    .lookup(&model.cx, root, OsStr::new("rl0.bin"))
+                    .unwrap();
+                assert_eq!(whiteout.kind, FileType::CharDevice);
+                assert_eq!((whiteout.uid, whiteout.gid, whiteout.rdev), (123, 456, 0));
+            }
+            model
+                .fs
+                .require_btrfs_alloc_state()
+                .unwrap()
+                .read()
+                .fs_tree
+                .validate_invariants()
+                .unwrap();
+            if !failed {
+                assert!(failures > 1, "{case:?} must cover partial COW mutations");
+                return;
+            }
+        }
+        panic!("{case:?} did not reach a successful allocation prefix");
+    }
+
+    #[test]
+    fn btrfs_extref_atomic_namespace_failures_retry() {
+        for case in [
+            BtrfsExtrefMutation::SpillLink,
+            BtrfsExtrefMutation::Unlink,
+            BtrfsExtrefMutation::Rename,
+            BtrfsExtrefMutation::Replace,
+            BtrfsExtrefMutation::Exchange,
+            BtrfsExtrefMutation::Whiteout,
+        ] {
+            btrfs_extref_failure_sweep(case);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_extref_native_spill_fsync_and_reopen() {
+        let Some((fs, device, _tmp, image)) = open_writable_btrfs_mkfs_args(128, &["-n", "4096"])
+        else {
+            oracle_unavailable("btrfs-progs for extended inode reference spill");
+            return;
+        };
+        let cx = Cx::for_testing();
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        assert!(
+            fs.btrfs_superblock()
+                .unwrap()
+                .incompat_features()
+                .contains(ffs_ondisk::BtrfsIncompatFeatures::EXTENDED_IREF)
+        );
+        let root = InodeNumber(1);
+        let source = fs
+            .create(&cx, root, OsStr::new("payload"), 0o640, 123, 456)
+            .unwrap()
+            .ino;
+        let peer = fs
+            .create(&cx, root, OsStr::new("peer"), 0o600, 0, 0)
+            .unwrap()
+            .ino;
+        let data = vec![0x73; 12_288];
+        fs.write(&cx, source, 0, &data).unwrap();
+        let next = btrfs_extref_test_fill_classic(&fs, &cx, source, root);
+        let remaining = btrfs_rename_inject_allocator(&fs);
+        fs.btrfs_full_transaction_commit(&cx, "extref-classic-baseline")
+            .unwrap();
+        btrfs_extref_test_check_native(&image, &device, "classic baseline");
+
+        let before = {
+            let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+            (
+                BtrfsReflinkModel::tree_items(&alloc.fs_tree),
+                alloc.dir_index_counters.clone(),
+                alloc.btrfs_logged_dir_keys.clone(),
+                alloc.btrfs_tree_log_has_deletions,
+            )
+        };
+        let old_attr = fs.getattr(&cx, source).unwrap();
+        let old_parent = fs.getattr(&cx, root).unwrap();
+        remaining.store(1, Ordering::Relaxed);
+        let error = fs.link(&cx, source, root, OsStr::new(&next)).unwrap_err();
+        remaining.store(usize::MAX, Ordering::Relaxed);
+        assert_eq!(error.to_errno(), libc::ENOSPC);
+        {
+            let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+            assert_eq!(
+                (
+                    BtrfsReflinkModel::tree_items(&alloc.fs_tree),
+                    alloc.dir_index_counters.clone(),
+                    alloc.btrfs_logged_dir_keys.clone(),
+                    alloc.btrfs_tree_log_has_deletions,
+                ),
+                before
+            );
+        }
+        assert_eq!(fs.getattr(&cx, source).unwrap(), old_attr);
+        assert_eq!(fs.getattr(&cx, root).unwrap(), old_parent);
+        assert_eq!(fs.read(&cx, source, 0, 12_288).unwrap(), data);
+        fs.link(&cx, source, root, OsStr::new(&next)).unwrap();
+
+        // Only this link is dirty after the baseline. Logging the small peer
+        // would otherwise fit in one leaf and omit the new extended reference.
+        FsOps::fsync(&fs, &cx, &mut RequestScope::empty(), peer, 0, false).unwrap();
+        drop(fs);
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut reopened = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        assert_eq!(reopened.btrfs_superblock().unwrap().log_root, 0);
+        assert_eq!(
+            reopened.lookup(&cx, root, OsStr::new(&next)).unwrap().ino,
+            source
+        );
+        assert_eq!(
+            reopened.getattr(&cx, source).unwrap().nlink,
+            old_attr.nlink + 1
+        );
+        assert_eq!(reopened.read(&cx, source, 0, 12_288).unwrap(), data);
+        btrfs_extref_test_check_native(&image, &device, "spill fsync");
+        reopened.enable_writes(&cx).unwrap();
+        reopened.set_btrfs_dirty_bytes_threshold(0);
+
+        // Remove every classic name, leaving an inode reachable solely through
+        // its imported extended reference. Then rename that name and reopen.
+        let classic = BtrfsKey {
+            objectid: source.0,
+            item_type: BTRFS_ITEM_INODE_REF,
+            offset: 256,
+        };
+        let names = {
+            let alloc = reopened.require_btrfs_alloc_state().unwrap().read();
+            let payload = alloc.fs_tree.range(&classic, &classic).unwrap()[0]
+                .1
+                .clone();
+            OpenFs::btrfs_parse_inode_ref_payload(&payload).unwrap()
+        };
+        for (_, name) in names {
+            let name = std::str::from_utf8(&name).unwrap();
+            reopened.unlink(&cx, root, OsStr::new(name)).unwrap();
+        }
+        assert_eq!(reopened.getattr(&cx, source).unwrap().nlink, 1);
+        reopened
+            .rename(&cx, root, OsStr::new(&next), root, OsStr::new("survivor"))
+            .unwrap();
+        FsOps::fsync(&reopened, &cx, &mut RequestScope::empty(), source, 0, false).unwrap();
+        drop(reopened);
+        let final_view = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        assert_eq!(final_view.btrfs_superblock().unwrap().log_root, 0);
+        assert_eq!(
+            final_view
+                .lookup(&cx, root, OsStr::new("survivor"))
+                .unwrap()
+                .ino,
+            source
+        );
+        assert!(matches!(
+            final_view.lookup(&cx, root, OsStr::new(&next)),
+            Err(FfsError::NotFound(_))
+        ));
+        assert_eq!(final_view.getattr(&cx, source).unwrap().nlink, 1);
+        assert_eq!(final_view.read(&cx, source, 0, 12_288).unwrap(), data);
+        btrfs_extref_test_check_native(&image, &device, "extref-only rename");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_extref_native_imported_collision_and_orphan_recovery() {
+        let Some((fs, device, _tmp, image)) = open_writable_btrfs_mkfs_args(128, &["-n", "4096"])
+        else {
+            oracle_unavailable("btrfs-progs for imported extended reference lifecycle");
+            return;
+        };
+        let cx = Cx::for_testing();
+        fs.set_btrfs_dirty_bytes_threshold(0);
+        let root = InodeNumber(1);
+        let source = fs
+            .create(&cx, root, OsStr::new("same"), 0o640, 123, 456)
+            .unwrap()
+            .ino;
+        let mut data = vec![0x91; 12_288];
+        fs.write(&cx, source, 0, &data).unwrap();
+        fs.require_btrfs_alloc_state()
+            .unwrap()
+            .write()
+            .next_objectid = 0x1_0000_0100;
+        let high = fs
+            .mkdir(&cx, root, OsStr::new("high-parent"), 0o755, 0, 0)
+            .unwrap()
+            .ino;
+        assert_eq!(high.0, 0x1_0000_0100);
+        fs.link(&cx, source, high, OsStr::new("same")).unwrap();
+        let key = btrfs_extref_test_import(&fs, source, root, b"same");
+        assert_eq!(key, btrfs_extref_test_import(&fs, source, high, b"same"));
+        fs.btrfs_full_transaction_commit(&cx, "extref-imported-native-fixture")
+            .unwrap();
+        btrfs_extref_test_check_native(&image, &device, "independently encoded collision fixture");
+        drop(fs);
+
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut reopened = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        assert_eq!(
+            reopened.lookup(&cx, root, OsStr::new("same")).unwrap().ino,
+            source
+        );
+        assert_eq!(
+            reopened.lookup(&cx, high, OsStr::new("same")).unwrap().ino,
+            source
+        );
+        assert_eq!(
+            reopened
+                .btrfs_resolve_inode_path_in_tree(&cx, BTRFS_FS_TREE_OBJECTID, source.0)
+                .unwrap(),
+            b"same/\0"
+        );
+        reopened.enable_writes(&cx).unwrap();
+        reopened.set_btrfs_dirty_bytes_threshold(0);
+        assert!(
+            !reopened
+                .require_btrfs_alloc_state()
+                .unwrap()
+                .read()
+                .btrfs_tree_log_has_deletions
+        );
+        reopened.write(&cx, source, 17, b"changed").unwrap();
+        data[17..24].copy_from_slice(b"changed");
+        FsOps::fsync(&reopened, &cx, &mut RequestScope::empty(), source, 0, false).unwrap();
+        let after_fsync = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        assert_eq!(after_fsync.btrfs_superblock().unwrap().log_root, 0);
+        assert_eq!(after_fsync.read(&cx, source, 0, 12_288).unwrap(), data);
+        assert_eq!(after_fsync.getattr(&cx, source).unwrap().nlink, 2);
+        drop(after_fsync);
+
+        let retained = {
+            let alloc = reopened.require_btrfs_alloc_state().unwrap().read();
+            alloc.fs_tree.range(&key, &key).unwrap()[0].1[22..].to_vec()
+        };
+        reopened.unlink(&cx, root, OsStr::new("same")).unwrap();
+        {
+            let alloc = reopened.require_btrfs_alloc_state().unwrap().read();
+            assert_eq!(alloc.fs_tree.range(&key, &key).unwrap()[0].1, retained);
+        }
+        reopened
+            .rename(&cx, high, OsStr::new("same"), root, OsStr::new("moved"))
+            .unwrap();
+        assert_eq!(
+            reopened.lookup(&cx, root, OsStr::new("moved")).unwrap().ino,
+            source
+        );
+        assert_eq!(reopened.getattr(&cx, source).unwrap().nlink, 1);
+        FsOps::fsync(&reopened, &cx, &mut RequestScope::empty(), source, 0, false).unwrap();
+        btrfs_extref_test_check_native(&image, &device, "collision unlink and cross-parent rename");
+
+        // Persist the last extended link's removal while an open handle still
+        // retains its payload, then recover it exactly once on a cold writer.
+        btrfs_extref_test_import(&reopened, source, root, b"moved");
+        reopened.install_open_handle_oracle(Arc::new(move |ino| u64::from(ino == source)));
+        reopened.unlink(&cx, root, OsStr::new("moved")).unwrap();
+        assert_eq!(reopened.getattr(&cx, source).unwrap().nlink, 0);
+        assert_eq!(reopened.read(&cx, source, 0, 12_288).unwrap(), data);
+        FsOps::fsync(&reopened, &cx, &mut RequestScope::empty(), source, 0, false).unwrap();
+        drop(reopened);
+        let mut recovery = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        assert_eq!(recovery.getattr(&cx, source).unwrap().nlink, 0);
+        assert_eq!(recovery.read(&cx, source, 0, 12_288).unwrap(), data);
+        recovery.enable_writes(&cx).unwrap();
+        assert!(matches!(
+            recovery.getattr(&cx, source),
+            Err(FfsError::NotFound(_))
+        ));
+        assert!(recovery.periodic_commit(&cx).unwrap());
+        assert!(!recovery.periodic_commit(&cx).unwrap());
+        btrfs_extref_test_check_native(&image, &device, "cold orphan reclamation");
     }
 
     #[derive(Clone, Copy, Debug)]

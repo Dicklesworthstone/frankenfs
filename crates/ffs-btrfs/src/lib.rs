@@ -300,6 +300,20 @@ pub fn btrfs_name_hash(name: &[u8]) -> u32 {
     !ffs_types::crc32c_append(1, name)
 }
 
+/// Compute the native INODE_EXTREF key offset.
+///
+/// Linux's `btrfs_extref_hash` is the raw CRC32C of the name seeded by the
+/// low 32 bits of the parent objectid. The high parent bits are deliberately
+/// absent from the hash; collision buckets must still compare the complete
+/// parent objectid and name. As with [`btrfs_name_hash`], complement both
+/// sides of the streaming CRC interface to obtain the raw continuation.
+#[must_use]
+pub fn btrfs_extref_hash(parent_objectid: u64, name: &[u8]) -> u64 {
+    let parent = parent_objectid.to_le_bytes();
+    let seed = u32::from_le_bytes([parent[0], parent[1], parent[2], parent[3]]);
+    u64::from(!ffs_types::crc32c_append(!seed, name))
+}
+
 /// Compute the btrfs `hash_extent_data_ref` — the `offset` (third) component of
 /// a keyed `EXTENT_DATA_REF` item's key for a shared data extent.
 ///
@@ -13546,6 +13560,27 @@ mod tests {
         // back to it.
         assert_eq!(ffs_types::crc32c_append(0, b"x3fcu_check.txt"), 0x7f4a_4789);
         assert_ne!(btrfs_name_hash(b"x3fcu_check.txt"), 0x7f4a_4789);
+    }
+
+    #[test]
+    fn btrfs_extref_hash_matches_native_parent_seed() {
+        // Golden raw CRC32C values, independently evaluated using polynomial
+        // 0x82f63b78 without the streaming interface's final complement.
+        assert_eq!(btrfs_extref_hash(256, b"extref"), 0xe562_fcd0);
+        assert_eq!(btrfs_extref_hash(257, b"extref"), 0x0a52_97c9);
+        assert_eq!(
+            btrfs_extref_hash(u64::from(u32::MAX), b"hello"),
+            0x658e_44b3
+        );
+        assert_eq!(btrfs_extref_hash(256, b""), 256);
+        assert_eq!(
+            btrfs_extref_hash(0x1_0000_0100, b"same"),
+            btrfs_extref_hash(256, b"same")
+        );
+        assert_ne!(
+            btrfs_extref_hash(256, b"same"),
+            u64::from(btrfs_name_hash(b"same"))
+        );
     }
 
     #[test]

@@ -697,7 +697,9 @@ impl BtrfsIncompatFeatures {
     ///   correctly (`ffs-btrfs` bd-s0ogm coverage).
     /// * `COMPRESS_LZO` / `COMPRESS_ZSTD` — both decompressors are on the read
     ///   path in `ffs-core` beside zlib.
-    /// * `EXTENDED_IREF` — `INODE_EXTREF` (type 13) is parsed for parent lookup.
+    /// * `EXTENDED_IREF` — classic inode refs spill into native hash-keyed
+    ///   `INODE_EXTREF` records; lookup, link, unlink and rename preserve their
+    ///   parent, directory index and collision neighbors.
     /// * `SKINNY_METADATA` — `METADATA_ITEM` (type 169) is parsed in the extent
     ///   tree.
     /// * `NO_HOLES` — implicit holes are handled, and so is the older explicit
