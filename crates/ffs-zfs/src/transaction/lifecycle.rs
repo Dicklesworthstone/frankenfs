@@ -938,6 +938,11 @@ pub fn create_pool_on_leaves(
         (b"com.delphix:hole_birth", 1),
         (b"com.delphix:extensible_dataset", 0),
         (b"org.illumos:lz4_compress", 0),
+        // Enable encryption and its bookmark dependency without activating
+        // them. New datasets remain unencrypted unless explicitly requested;
+        // the DSL transaction activates the features with the first key root.
+        (b"com.datto:encryption", 0),
+        (b"com.datto:bookmark_v2", 0),
     ];
     let mut label_rf = vec![("com.delphix:hole_birth", Value::Boolean(true))];
     if uses_draid {
@@ -961,6 +966,7 @@ pub fn create_pool_on_leaves(
 
     let mut wf_list: Vec<(&[u8], u64)> = vec![
         (b"com.delphix:async_destroy", 0),
+        (b"com.delphix:bookmarks", 0),
         (b"com.delphix:empty_bpobj", 1),
         (b"com.delphix:enabled_txg", 1),
         (b"com.delphix:spacemap_histogram", 1),

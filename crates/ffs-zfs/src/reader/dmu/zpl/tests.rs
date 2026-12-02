@@ -631,6 +631,175 @@ fn sparse_eof_beyond_maxblkid_and_empty_reads_do_not_touch_file_blocks() {
     assert!(view.read(&cx, 3, 0, MAX_READ_BYTES + 1).is_err());
 }
 #[test]
+#[allow(clippy::too_many_lines)]
+fn key_unload_revokes_recovered_zpl_content_and_metadata_without_io() {
+    use crate::crypto::{ZfsDatasetCryptoInfo, ZfsKeyMaterial};
+    use crate::reader::dmu::DatasetCryptoContext;
+    use ffs_core::SeekWhence;
+    use ffs_ondisk::zfs::crypto::{
+        DSL_CRYPTO_KEY_VERSION_V1, DslCryptoKeyRecord, ZfsKeyFormat, ZioEncrypt,
+    };
+
+    let cx = Cx::for_testing();
+    let reads: Reads = Arc::default();
+    let (leaf, meta) = graph(Endian::Little, 1, 0, Arc::clone(&reads), None);
+    let mut view = mos(&leaf, meta).zpl(&cx, &[]).unwrap();
+    let mut overlay = ZilOverlay::default();
+    for (object, parent, name, mode, target, is_dir) in [
+        (50, 2, b"recovered".as_slice(), 0o040_755, None, true),
+        (51, 50, b"secret".as_slice(), 0o100_600, None, false),
+        (
+            52,
+            50,
+            b"link".as_slice(),
+            0o120_777,
+            Some(b"secret".to_vec()),
+            false,
+        ),
+    ] {
+        view.apply_zil_record(
+            &cx,
+            &mut overlay,
+            &ZilRecordPayload::Create {
+                dir_obj: parent,
+                file_obj: object,
+                mode,
+                uid: 1000,
+                gid: 1000,
+                generation: 62,
+                crtime: [1_700_000_100, 0],
+                rdev: 0,
+                name: name.to_vec(),
+                symlink_target: target,
+                is_dir,
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let payload = b"recovered confidential bytes";
+    view.apply_file_edit(
+        &cx,
+        &mut overlay,
+        51,
+        OwnedEdit::Write {
+            object: 51,
+            offset: 0,
+            data: payload.to_vec(),
+        },
+    )
+    .unwrap();
+    view.replay_sa_xattr(&cx, &mut overlay, 51, b"user.secret", Some(b"private"))
+        .unwrap();
+    view.zil_overlay = Some(overlay);
+
+    // Constructed view-state regression: these plaintext records exercise the
+    // logical authorization boundary, not native encrypted-log interchange.
+    // The unencrypted control and the loaded-key view must both expose the
+    // same recovered namespace without inventing a committed data block.
+    assert_eq!(view.read(&cx, 51, 0, 128).unwrap(), payload);
+    assert_eq!(view.list(&cx, 50).unwrap().len(), 2);
+    assert_eq!(view.readlink(&cx, 52).unwrap(), b"secret");
+    assert_eq!(
+        view.getxattr(&cx, 51, "user.secret").unwrap(),
+        Some(b"private".to_vec())
+    );
+    let material = ZfsKeyMaterial::Raw([0x42; 32]);
+    let info = ZfsDatasetCryptoInfo {
+        encryption_root_ddobj: 55,
+        encryption_root_components: vec![b"vault".to_vec()],
+        crypto_key_obj: 77,
+        record: DslCryptoKeyRecord::wrap(
+            ZioEncrypt::Aes256Gcm,
+            123,
+            DSL_CRYPTO_KEY_VERSION_V1,
+            55,
+            1,
+            ZfsKeyFormat::Raw,
+            0,
+            0,
+            [0x17; 12],
+            &[0x42; 32],
+            &[0x51; 32],
+            &[0x63; 64],
+        )
+        .unwrap(),
+        keylocation: b"prompt".to_vec(),
+    };
+    let keyring = view.objects.keyring.clone();
+    keyring.load_key(&info, &material).unwrap();
+    view.objects.crypto = Some(Arc::new(DatasetCryptoContext {
+        info: info.clone(),
+        raw_scrub_only: false,
+    }));
+    assert_eq!(view.read(&cx, 51, 0, 128).unwrap(), payload);
+
+    for shared_unload in [false, true] {
+        if shared_unload {
+            assert!(keyring.unload_key(info.encryption_root_ddobj).unwrap());
+        } else {
+            assert!(view.unload_key(&cx).unwrap());
+        }
+        reads.lock().unwrap().clear();
+        for (start, size) in [(0, 128), (0, 0), (u64::MAX, 16)] {
+            assert!(matches!(
+                view.read(&cx, 51, start, size),
+                Err(FfsError::PermissionDenied)
+            ));
+        }
+        assert!(matches!(
+            view.stat(&cx, 51),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            view.list(&cx, 50),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            view.readlink(&cx, 52),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            view.getxattr(&cx, 51, "user.secret"),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            view.listxattr(&cx, 51),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            view.seek(&cx, 51, 0, SeekWhence::Data),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            view.resolve(&cx, b"/"),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            view.replay_zil(&cx),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            view.objects.object(&cx, 0),
+            Err(FfsError::PermissionDenied)
+        ));
+        assert!(reads.lock().unwrap().is_empty());
+
+        // A valid reload restores the pinned read view; denied accesses must
+        // not discard recovered contents or replace them by the older root.
+        // This is separate from writeback-handle revocation policy.
+        keyring.load_key(&info, &material).unwrap();
+        assert_eq!(view.read(&cx, 51, 0, 128).unwrap(), payload);
+        assert_eq!(view.list(&cx, 50).unwrap().len(), 2);
+        assert_eq!(view.readlink(&cx, 52).unwrap(), b"secret");
+        assert_eq!(
+            view.getxattr(&cx, 51, "user.secret").unwrap(),
+            Some(b"private".to_vec())
+        );
+    }
+}
+
+#[test]
 fn symlinks_are_inspected_not_followed_and_path_errors_remain_errors() {
     let cx = Cx::for_testing();
     let (leaf, meta) = graph(Endian::Little, 1, 0, Arc::default(), None);
@@ -922,4 +1091,5 @@ mod mirror;
 mod raidz;
 
 mod gang;
+mod seek;
 mod xattrs;

@@ -536,7 +536,7 @@ const fn journal_seq_is_newer_or_equal(candidate: u32, current: u32) -> bool {
 /// Options controlling JBD2 replay behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayOptions {
-    /// Whether to verify descriptor/commit/revoke checksums during replay.
+    /// Whether to verify descriptor, commit, revoke, and data-tag checksums.
     pub verify_checksums: bool,
 }
 
@@ -555,6 +555,12 @@ impl Default for ReplayOptions {
 /// - Revoke blocks mark target blocks as non-replayable for the same sequence.
 /// - Commit blocks apply staged writes (except revoked entries).
 /// - Uncommitted staged transactions are ignored.
+/// - All effective committed payloads are read and validated before home writes.
+///   A corrupt payload fails recovery instead of reporting a partial success.
+///
+/// I/O or cancellation during home writes can still leave an applied prefix.
+/// Callers must retain the journal until replay and their durability barrier
+/// both succeed, so a failed application can be retried.
 pub fn replay_jbd2(
     cx: &Cx,
     dev: &dyn BlockDevice,
@@ -890,21 +896,27 @@ fn replay_jbd2_inner(
         .as_ref()
         .map_or(Jbd2TagFormat::Legacy, Jbd2Superblock::tag_format);
 
-    // Apply the committed writes. The staged-block READS are independent, but
-    // `resolve_block` is an FnMut caller closure and the verify/escape/write/count
-    // is order-sensitive, so split into three phases:
-    //   1. serial PLAN — resolve every absolute block number (keeps the FnMut
-    //      serial and preserves the first resolve error in target order);
-    //   2. parallel READ — read each staged journal block across the rayon pool,
-    //      so a blocking read parks its worker and the access latencies overlap up
-    //      to the pool size (I/O-overlap, bd-g5v1s/bd-w52e5 family);
-    //   3. serial CONSUME — verify + restore-escaped + write + count in target
-    //      order, byte-identical to the old single loop (checksum skip, write
-    //      order, replayed_blocks count, first-error-in-order all preserved).
+    // Resolve and read the effective committed payloads before applying them.
+    // Parallel reads retain target order in their result vector. Validate the
+    // entire vector before the first home write: skipping a bad checksummed
+    // payload would expose a partial transaction as successfully recovered,
+    // while discovering a later read failure after earlier writes would mutate
+    // the image even though the source journal cannot be fully recovered.
+    // Revoked and superseded payloads are not part of the effective replay plan.
     let planned: Vec<(BlockNumber, StagedWrite, BlockNumber)> = {
         let mut planned = Vec::with_capacity(final_writes.len());
+        let block_count = dev.block_count();
         for (target, staged) in final_writes {
             let absolute = resolve_block(staged.journal_idx)?;
+            if target.0 >= block_count {
+                return Err(FfsError::Corruption {
+                    block: absolute.0,
+                    detail: format!(
+                        "JBD2 replay target {} is out of range for device with {block_count} blocks",
+                        target.0
+                    ),
+                });
+            }
             planned.push((target, staged, absolute));
         }
         planned
@@ -917,9 +929,21 @@ fn replay_jbd2_inner(
             .collect()
     };
 
-    let mut replayed_blocks = 0_u64;
-    for ((target, staged, _absolute), read) in planned.into_iter().zip(staged_reads) {
+    let mut prepared_writes = Vec::with_capacity(planned.len());
+    for ((target, staged, absolute), read) in planned.into_iter().zip(staged_reads) {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         let mut data = read?;
+        if data.len() != dev.block_size() as usize {
+            return Err(FfsError::Corruption {
+                block: absolute.0,
+                detail: format!(
+                    "JBD2 replay payload for target {} has {} bytes, expected {}",
+                    target.0,
+                    data.len(),
+                    dev.block_size()
+                ),
+            });
+        }
         if options.verify_checksums
             && let Some(seed) = checksum_seed
             && let Some(expected) = staged.data_checksum
@@ -939,7 +963,13 @@ fn replay_jbd2_inner(
                     computed = computed,
                     "jbd2_data_block_checksum_mismatch"
                 );
-                continue;
+                return Err(FfsError::Corruption {
+                    block: absolute.0,
+                    detail: format!(
+                        "JBD2 data checksum mismatch for target {} in transaction {}: expected {expected:#010x}, computed {computed:#010x}",
+                        target.0, staged.sequence
+                    ),
+                });
             }
         }
         if staged.escaped {
@@ -951,6 +981,12 @@ fn replay_jbd2_inner(
                 ));
             }
         }
+        prepared_writes.push((target, data));
+    }
+
+    cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+    let mut replayed_blocks = 0_u64;
+    for (target, data) in prepared_writes {
         dev.write_block(cx, target, &data)?;
         replayed_blocks = replayed_blocks.saturating_add(1);
     }
@@ -5815,7 +5851,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_jbd2_csum_v3_data_checksum_mismatch_skips_write() {
+    fn replay_jbd2_csum_v3_data_checksum_mismatch_fails_recovery() {
         let cx = test_cx();
         let dev = MemBlockDevice::new(512, 256);
         let region = JournalRegion {
@@ -5859,13 +5895,283 @@ mod tests {
                 verify_checksums: true,
             },
         )
-        .expect("replay should tolerate and skip bad data block");
-        assert_eq!(outcome.committed_sequences, vec![1]);
-        assert_eq!(outcome.stats.replayed_blocks, 0);
+        .expect_err("a corrupt committed payload must not report successful recovery");
+        assert!(matches!(outcome, FfsError::Corruption { block: 102, .. }));
         assert_eq!(
             dev.read_block(&cx, BlockNumber(5)).unwrap().as_slice(),
             &[0_u8; 512]
         );
+    }
+
+    #[test]
+    fn replay_jbd2_preflights_all_committed_checksums_before_any_home_write() {
+        for checksum_feature in [JBD2_FEATURE_INCOMPAT_CSUM_V2, JBD2_FEATURE_INCOMPAT_CSUM_V3] {
+            for corrupt_index in [0, 1] {
+                for segmented in [false, true] {
+                    let cx = test_cx();
+                    let dev = MemBlockDevice::new(512, 256);
+                    let region = JournalRegion {
+                        start: BlockNumber(100),
+                        blocks: 32,
+                    };
+                    dev.raw_write(
+                        region.start,
+                        jbd2_superblock_block(512, 1, 1, 0, checksum_feature, *b"ffs-jbd2-writer!"),
+                    );
+                    let mut writer = Jbd2Writer::open(&cx, &dev, region, 1).unwrap();
+                    // A bad later transaction must not permit an earlier one
+                    // to be applied before the complete plan is validated.
+                    let mut payload = vec![0xA5; 512];
+                    payload[..4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+                    for target in [BlockNumber(5), BlockNumber(7)] {
+                        dev.raw_write(target, vec![0x31; 512]);
+                        let mut txn = writer.begin_transaction();
+                        txn.add_write(target, payload.clone());
+                        writer.commit_transaction(&cx, &dev, &txn).unwrap();
+                    }
+                    let corrupt_block = BlockNumber(102 + corrupt_index * 3);
+                    let original = dev.read_block(&cx, corrupt_block).unwrap();
+                    let mut corrupt = original.as_slice().to_vec();
+                    corrupt[17] ^= 0x80;
+                    dev.raw_write(corrupt_block, corrupt);
+
+                    // Relocate across a descriptor/data boundary to exercise
+                    // journal-relative versus absolute corruption witnesses.
+                    let segments = [
+                        JournalSegment {
+                            start: region.start,
+                            blocks: 2,
+                        },
+                        JournalSegment {
+                            start: BlockNumber(150),
+                            blocks: 30,
+                        },
+                    ];
+                    if segmented {
+                        for offset in 0..30 {
+                            let bytes = dev.read_block(&cx, BlockNumber(102 + offset)).unwrap();
+                            dev.raw_write(BlockNumber(150 + offset), bytes.as_slice().to_vec());
+                        }
+                    }
+                    let before = dev.blocks.read().clone();
+                    let replay = || {
+                        if segmented {
+                            replay_jbd2_segments(&cx, &dev, &segments)
+                        } else {
+                            replay_jbd2(&cx, &dev, region)
+                        }
+                    };
+                    let error = replay().expect_err("corrupt committed data must fail replay");
+                    let expected_block = if segmented {
+                        corrupt_block.0 + 48
+                    } else {
+                        corrupt_block.0
+                    };
+                    assert!(
+                        matches!(error, FfsError::Corruption { block, .. } if block == expected_block),
+                        "wrong corruption witness: {error:?}"
+                    );
+                    assert_eq!(
+                        *dev.blocks.read(),
+                        before,
+                        "no home or journal byte may change on preflight failure"
+                    );
+
+                    // Checksums cover escaped journal bytes before the
+                    // original magic is restored in the destination.
+                    dev.raw_write(BlockNumber(expected_block), original.as_slice().to_vec());
+                    let outcome = replay().unwrap();
+                    assert_eq!(outcome.committed_sequences, vec![1, 2]);
+                    assert_eq!(outcome.stats.replayed_blocks, 2);
+                    for target in [BlockNumber(5), BlockNumber(7)] {
+                        assert_eq!(dev.read_block(&cx, target).unwrap().as_slice(), payload);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_jbd2_preflights_payload_reads_and_lengths_before_home_writes() {
+        struct ReadFault<'a> {
+            inner: &'a MemBlockDevice,
+            fail_block: Option<BlockNumber>,
+        }
+
+        impl BlockDevice for ReadFault<'_> {
+            fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<ffs_block::BlockBuf> {
+                if self.fail_block == Some(block) {
+                    return Err(FfsError::Io(std::io::Error::other("replay read fault")));
+                }
+                self.inner.read_block(cx, block)
+            }
+
+            fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<()> {
+                self.inner.write_block(cx, block, data)
+            }
+
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+
+            fn sync(&self, cx: &Cx) -> Result<()> {
+                self.inner.sync(cx)
+            }
+        }
+
+        for payload_len in [None, Some(0), Some(511), Some(513)] {
+            let cx = test_cx();
+            let dev = MemBlockDevice::new(512, 256);
+            let region = JournalRegion {
+                start: BlockNumber(100),
+                blocks: 32,
+            };
+            let mut writer = Jbd2Writer::new(region, 1);
+            let mut txn = writer.begin_transaction();
+            txn.add_write(BlockNumber(5), vec![0xAA; 512]);
+            txn.add_write(BlockNumber(7), vec![0xBB; 512]);
+            writer.commit_transaction(&cx, &dev, &txn).unwrap();
+            if let Some(len) = payload_len {
+                dev.raw_write(BlockNumber(102), vec![0xBB; len]);
+            }
+            let before = dev.blocks.read().clone();
+            let fault = ReadFault {
+                inner: &dev,
+                fail_block: payload_len.is_none().then_some(BlockNumber(102)),
+            };
+            let error = replay_jbd2_with_options(
+                &cx,
+                &fault,
+                region,
+                ReplayOptions {
+                    verify_checksums: false,
+                },
+            )
+            .expect_err("unreadable or malformed committed data must fail replay");
+            if payload_len.is_none() {
+                assert!(matches!(error, FfsError::Io(_)));
+            } else {
+                assert!(matches!(error, FfsError::Corruption { block: 102, .. }));
+            }
+            assert_eq!(
+                *dev.blocks.read(),
+                before,
+                "preflight must not apply a prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_jbd2_preflights_target_bounds_before_home_writes() {
+        for verify_checksums in [false, true] {
+            for invalid_target in [256, u64::MAX] {
+                let cx = test_cx();
+                let dev = MemBlockDevice::new(512, 256);
+                let region = JournalRegion {
+                    start: BlockNumber(100),
+                    blocks: 32,
+                };
+                dev.raw_write(
+                    region.start,
+                    jbd2_superblock_block(
+                        512,
+                        1,
+                        1,
+                        0,
+                        JBD2_FEATURE_INCOMPAT_CSUM_V3 | JBD2_FEATURE_INCOMPAT_64BIT,
+                        *b"ffs-jbd2-writer!",
+                    ),
+                );
+                dev.raw_write(BlockNumber(5), vec![0x31; 512]);
+                let mut writer = Jbd2Writer::open(&cx, &dev, region, 1).unwrap();
+                let mut txn = writer.begin_transaction();
+                txn.add_write(BlockNumber(5), vec![0xAA; 512]);
+                txn.add_write(BlockNumber(invalid_target), vec![0xBB; 512]);
+                writer.commit_transaction(&cx, &dev, &txn).unwrap();
+                let before = dev.blocks.read().clone();
+                let options = ReplayOptions { verify_checksums };
+                let error = replay_jbd2_with_options(&cx, &dev, region, options)
+                    .expect_err("an invalid effective target must fail before any home write");
+                assert!(
+                    matches!(error, FfsError::Corruption { block: 103, .. }),
+                    "wrong source corruption witness: {error:?}"
+                );
+                assert_eq!(
+                    *dev.blocks.read(),
+                    before,
+                    "a later invalid target must not permit a valid write prefix"
+                );
+
+                // A later committed revoke removes the invalid address from
+                // the effective plan, so the remaining valid write can replay.
+                let mut txn = writer.begin_transaction();
+                txn.add_revoke(BlockNumber(invalid_target));
+                writer.commit_transaction(&cx, &dev, &txn).unwrap();
+                let outcome = replay_jbd2_with_options(&cx, &dev, region, options).unwrap();
+                assert_eq!(outcome.committed_sequences, vec![1, 2]);
+                assert_eq!(outcome.stats.replayed_blocks, 1);
+                assert_eq!(
+                    dev.read_block(&cx, BlockNumber(5)).unwrap().as_slice(),
+                    &[0xAA; 512]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replay_jbd2_validates_only_effective_writes_and_honors_checksum_override() {
+        for revoked in [false, true] {
+            let cx = test_cx();
+            let dev = MemBlockDevice::new(512, 256);
+            let region = JournalRegion {
+                start: BlockNumber(100),
+                blocks: 32,
+            };
+            dev.raw_write(
+                region.start,
+                jbd2_superblock_block(
+                    512,
+                    1,
+                    1,
+                    0,
+                    JBD2_FEATURE_INCOMPAT_CSUM_V3,
+                    *b"ffs-jbd2-writer!",
+                ),
+            );
+            let mut writer = Jbd2Writer::open(&cx, &dev, region, 1).unwrap();
+            let mut txn = writer.begin_transaction();
+            txn.add_write(BlockNumber(5), vec![0xAA; 512]);
+            txn.add_write(BlockNumber(7), vec![0xBB; 512]);
+            writer.commit_transaction(&cx, &dev, &txn).unwrap();
+            dev.raw_write(BlockNumber(103), vec![0xCC; 512]);
+            if revoked {
+                let mut txn = writer.begin_transaction();
+                txn.add_revoke(BlockNumber(7));
+                writer.commit_transaction(&cx, &dev, &txn).unwrap();
+            }
+            let outcome = replay_jbd2_with_options(
+                &cx,
+                &dev,
+                region,
+                ReplayOptions {
+                    verify_checksums: revoked,
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome.stats.replayed_blocks, if revoked { 1 } else { 2 });
+            assert_eq!(
+                dev.read_block(&cx, BlockNumber(5)).unwrap().as_slice(),
+                &[0xAA; 512]
+            );
+            assert_eq!(
+                dev.read_block(&cx, BlockNumber(7)).unwrap().as_slice(),
+                &vec![if revoked { 0 } else { 0xCC }; 512]
+            );
+        }
     }
 
     /// bd-bryy3: recovering a real kernel csum-v2 journal whose descriptor holds

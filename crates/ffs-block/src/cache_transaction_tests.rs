@@ -79,6 +79,133 @@ fn assert_staging_empty(cache: &ArcCache<DiskDevice>) {
     assert!(state.staged_previous_dirty.is_empty());
 }
 
+fn file_cache_fixture(
+    policy: ArcWritePolicy,
+) -> (
+    tempfile::NamedTempFile,
+    ArcCache<ByteBlockDevice<FileByteDevice>>,
+) {
+    let image = tempfile::NamedTempFile::new().unwrap();
+    image
+        .as_file()
+        .set_len(32 * u64::try_from(BLOCK_BYTES).unwrap())
+        .unwrap();
+    let device = ByteBlockDevice::new(
+        FileByteDevice::open_read_write(image.path()).unwrap(),
+        u32::try_from(BLOCK_BYTES).unwrap(),
+    )
+    .unwrap();
+    let cache = ArcCache::new_with_policy(device, 16, policy).unwrap();
+    (image, cache)
+}
+
+#[test]
+fn invalid_cached_write_direct_preserves_pending_data_and_can_still_sync() {
+    for policy in [ArcWritePolicy::WriteBack, ArcWritePolicy::WriteThrough] {
+        for (block, len) in [
+            (BlockNumber(2), 0),
+            (BlockNumber(2), BLOCK_BYTES - 1),
+            (BlockNumber(2), BLOCK_BYTES + 1),
+            (BlockNumber(32), BLOCK_BYTES),
+            (BlockNumber(u64::MAX), BLOCK_BYTES),
+        ] {
+            let cx = Cx::for_testing();
+            let (image, cache) = file_cache_fixture(policy);
+            cache
+                .write_block(&cx, BlockNumber(2), &[0xA1; BLOCK_BYTES])
+                .unwrap();
+            cache
+                .stage_txn_write(&cx, TxnId(9), BlockNumber(3), &[0xB2; BLOCK_BYTES])
+                .unwrap();
+            let metrics = cache.metrics();
+            let disk_before = std::fs::read(image.path()).unwrap();
+
+            let error = cache
+                .write_block(&cx, block, &vec![0xCC; len])
+                .expect_err("invalid write must fail before cache publication");
+            assert!(matches!(error, FfsError::Format(_)), "{error:?}");
+            assert_eq!(cache.metrics(), metrics, "rejection changed cache state");
+            assert_eq!(std::fs::read(image.path()).unwrap(), disk_before);
+            assert_eq!(
+                cache.read_block(&cx, BlockNumber(2)).unwrap().as_slice(),
+                &[0xA1; BLOCK_BYTES],
+                "rejection replaced an acknowledged resident"
+            );
+            assert_eq!(
+                cache
+                    .commit_staged_txn(&cx, TxnId(9), CommitSeq(1))
+                    .unwrap(),
+                1,
+                "rejection changed another transaction's staging"
+            );
+            cache
+                .sync(&cx)
+                .expect("valid dirty data must remain flushable");
+            assert_eq!(cache.dirty_count(), 0);
+            drop(cache);
+
+            let mut expected = vec![0; 32 * BLOCK_BYTES];
+            expected[2 * BLOCK_BYTES..3 * BLOCK_BYTES].fill(0xA1);
+            expected[3 * BLOCK_BYTES..4 * BLOCK_BYTES].fill(0xB2);
+            assert_eq!(std::fs::read(image.path()).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn invalid_cached_write_staged_preserves_transaction_and_can_still_sync() {
+    for policy in [ArcWritePolicy::WriteBack, ArcWritePolicy::WriteThrough] {
+        for (block, len) in [
+            (BlockNumber(3), 0),
+            (BlockNumber(3), BLOCK_BYTES - 1),
+            (BlockNumber(3), BLOCK_BYTES + 1),
+            (BlockNumber(32), BLOCK_BYTES),
+            (BlockNumber(u64::MAX), BLOCK_BYTES),
+        ] {
+            let cx = Cx::for_testing();
+            let (image, cache) = file_cache_fixture(policy);
+            cache
+                .write_block(&cx, BlockNumber(2), &[0xA1; BLOCK_BYTES])
+                .unwrap();
+            cache
+                .stage_txn_write(&cx, TxnId(9), BlockNumber(3), &[0xB2; BLOCK_BYTES])
+                .unwrap();
+            let metrics = cache.metrics();
+            let disk_before = std::fs::read(image.path()).unwrap();
+
+            let error = cache
+                .stage_txn_write(&cx, TxnId(9), block, &vec![0xCC; len])
+                .expect_err("invalid staging must fail without acquiring block ownership");
+            assert!(matches!(error, FfsError::Format(_)), "{error:?}");
+            assert_eq!(cache.metrics(), metrics, "rejection changed dirty tracking");
+            assert_eq!(std::fs::read(image.path()).unwrap(), disk_before);
+            {
+                let state = cache.state.lock();
+                let staged = &state.staged_txn_writes[&TxnId(9)];
+                assert_eq!(staged.len(), 1);
+                assert_eq!(staged[&BlockNumber(3)], vec![0xB2; BLOCK_BYTES]);
+                assert_eq!(state.staged_block_owner.len(), 1);
+            }
+            assert_eq!(
+                cache
+                    .commit_staged_txn(&cx, TxnId(9), CommitSeq(1))
+                    .unwrap(),
+                1
+            );
+            cache
+                .sync(&cx)
+                .expect("invalid staging must not poison sync");
+            assert_eq!(cache.dirty_count(), 0);
+            drop(cache);
+
+            let mut expected = vec![0; 32 * BLOCK_BYTES];
+            expected[2 * BLOCK_BYTES..3 * BLOCK_BYTES].fill(0xA1);
+            expected[3 * BLOCK_BYTES..4 * BLOCK_BYTES].fill(0xB2);
+            assert_eq!(std::fs::read(image.path()).unwrap(), expected);
+        }
+    }
+}
+
 #[test]
 fn abort_preserves_acknowledged_unflushed_resident_data() {
     let cx = Cx::for_testing();
@@ -624,6 +751,107 @@ fn slow_miss_error_and_cancellation_release_tracking_and_page_permit() {
                 .as_slice(),
             &[0; BLOCK_BYTES]
         );
+        assert_eq!(cache.page_locks.in_flight_len(), 0);
+        assert!(cache.state.lock().in_flight_reads.is_empty());
+    }
+}
+
+#[test]
+fn cancelled_cache_miss_waiter_returns_before_the_leader_io_completes() {
+    for policy in [ArcWritePolicy::WriteBack, ArcWritePolicy::WriteThrough] {
+        let (cache, control) = paused_read_fixture(policy);
+        let block = BlockNumber(2);
+        let waiter_cx = Cx::for_testing();
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| cache.read_block(&Cx::for_testing(), block));
+            control
+                .captured
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let waiter = scope.spawn(|| {
+                done_tx.send(cache.read_block(&waiter_cx, block)).unwrap();
+            });
+            let shard = &cache.page_locks.shards[cache.page_locks.shard_index(block)];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while shard.waiters.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let parked = shard.waiters.load(Ordering::Acquire) == 1;
+            waiter_cx.set_cancel_requested(true);
+            // Capture completion while the unrelated leader remains paused.
+            // Release it before assertions so even a regression cannot strand
+            // either scoped thread during test failure.
+            let result = done_rx.recv_timeout(Duration::from_secs(2));
+            let remaining_owners = cache.page_locks.in_flight_len();
+            let remaining_waiters = shard.waiters.load(Ordering::Acquire);
+            let leader_witness = cache.state.lock().in_flight_reads.get(&block).copied();
+            control.resume.send(()).unwrap();
+            let leader_result = leader.join().unwrap();
+            waiter.join().unwrap();
+
+            assert!(parked, "the follower must have waited for the leader");
+            assert!(matches!(
+                result.expect("cancelled follower must finish before leader device release"),
+                Err(FfsError::Cancelled)
+            ));
+            assert_eq!(
+                remaining_waiters, 0,
+                "cancelled follower leaked its waiter count"
+            );
+            assert_eq!(
+                remaining_owners, 1,
+                "cancellation released the leader's permit"
+            );
+            assert_eq!(
+                leader_witness,
+                Some(false),
+                "cancellation erased the leader's cache-fill witness"
+            );
+            assert_eq!(leader_result.unwrap().as_slice(), &[0; BLOCK_BYTES]);
+        });
+        assert_eq!(cache.inner().read_count.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.page_locks.in_flight_len(), 0);
+        assert!(cache.state.lock().in_flight_reads.is_empty());
+        assert_eq!(
+            cache
+                .read_block(&Cx::for_testing(), block)
+                .unwrap()
+                .as_slice(),
+            &[0; BLOCK_BYTES]
+        );
+        assert_eq!(cache.inner().read_count.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn cancelled_cache_miss_first_loader_leaves_no_tracking() {
+    for policy in [ArcWritePolicy::WriteBack, ArcWritePolicy::WriteThrough] {
+        let (cache, _control) = paused_read_fixture(policy);
+        let block = BlockNumber(2);
+        let cancelled_cx = Cx::for_testing();
+        cancelled_cx.set_cancel_requested(true);
+        assert!(matches!(
+            cache.read_block(&cancelled_cx, block),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(cache.inner().read_count.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.page_locks.in_flight_len(), 0);
+        {
+            let state = cache.state.lock();
+            assert!(state.in_flight_reads.is_empty());
+            assert!(state.resident.is_empty());
+        }
+
+        cache.inner().pause_once.store(false, Ordering::Release);
+        assert_eq!(
+            cache
+                .read_block(&Cx::for_testing(), block)
+                .unwrap()
+                .as_slice(),
+            &[0; BLOCK_BYTES]
+        );
+        assert_eq!(cache.inner().read_count.load(Ordering::Relaxed), 1);
         assert_eq!(cache.page_locks.in_flight_len(), 0);
         assert!(cache.state.lock().in_flight_reads.is_empty());
     }

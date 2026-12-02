@@ -137,11 +137,7 @@ impl Drop for ZfsKeyMaterial {
     fn drop(&mut self) {
         match self {
             Self::Raw(bytes) => scrub_bytes(bytes),
-            Self::Hex(s) => {
-                // Replace with empty string; Vec/String bytes cannot be safely mutated in-place
-                // without unsafe, so clear to drop capacity cleanly.
-                s.clear();
-            }
+            Self::Hex(s) => s.zeroize(),
             Self::Passphrase(bytes) => scrub_bytes(bytes),
         }
     }

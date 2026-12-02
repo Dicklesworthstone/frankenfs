@@ -497,6 +497,13 @@ pub struct ZfsReadOptions {
     pub snapshot: Option<Vec<u8>>,
     pub replay_zil: bool,
     pub missing: ZfsMissingMembers,
+    /// Caller-owned keys for this pool. Clones share key loading and revocation;
+    /// do not reuse a ring across pools because its keys are indexed by DSL object ID.
+    pub keyring: ffs_zfs::ZfsKeyRing,
+    /// Unlock the selected dataset's encryption root before opening its head,
+    /// snapshot, or volatile replay view. On-disk `keylocation` is never followed.
+    /// Omit this when the key is already present in `keyring`.
+    pub key_material: Option<ffs_zfs::ZfsKeyMaterial>,
 }
 
 /// Options for one immutable image view. There is deliberately no writable
@@ -1538,7 +1545,7 @@ fn open_admitted_volume(
                     ffs_zfs::reader::Pool::from_raidz_survivors(cx, leaves, guids.clone())?
                 }
             };
-            let mut objects = match selection.root {
+            let objects = match selection.root {
                 ZfsRootSelection::Auto => pool.import_objects(cx, None)?,
                 ZfsRootSelection::Pool(guid) => pool.import_objects(cx, Some(guid))?,
                 ZfsRootSelection::Candidate {
@@ -1547,6 +1554,10 @@ fn open_admitted_volume(
                     slot,
                 } => pool.objects(cx, label, slot, pool_guid)?,
             };
+            let mut objects = objects.with_keyring(selection.keyring.clone());
+            if let Some(material) = &selection.key_material {
+                objects.load_key(cx, &selection.dataset, material)?;
+            }
             let mut view = match &selection.snapshot {
                 Some(snapshot) => objects.zpl_snapshot(cx, &selection.dataset, snapshot)?,
                 None => objects.zpl(cx, &selection.dataset)?,

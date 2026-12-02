@@ -1625,7 +1625,7 @@ mod tests {
                 if inline {
                     item.inline.push(InlineRef::Data(target));
                 } else {
-                    let mut bytes = target.to_bytes().to_vec();
+                    let mut bytes = target.to_bytes();
                     if fault == "truncated_target" {
                         bytes.pop();
                     }
@@ -1653,7 +1653,13 @@ mod tests {
                 if fault == "ambiguous_extent" {
                     alloc
                         .extent_tree
-                        .insert(BtrfsKey { offset: 8192, ..key }, &bytes)
+                        .insert(
+                            BtrfsKey {
+                                offset: 8192,
+                                ..key
+                            },
+                            &bytes,
+                        )
                         .unwrap();
                 }
                 let before = tree_state(&alloc.extent_tree);

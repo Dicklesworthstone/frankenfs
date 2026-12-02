@@ -8,7 +8,9 @@ use anyhow::{Context, Result, bail};
 use asupersync::Cx;
 use clap::{Args, ValueEnum};
 use ffs_ntfs::formatter::{NtfsFormatOptions, NtfsFormatVersion, format_image_file, plan_format};
-use ffs_ntfs::reader::check::repair::{apply_bounded_repair, plan_bounded_repair};
+use ffs_ntfs::reader::check::repair::{
+    apply_bounded_repair, apply_primary_boot_repair, plan_bounded_repair, plan_primary_boot_repair,
+};
 use ffs_ntfs::reader::check::{NtfsCheckLimits, check_image_file};
 use ffs_ntfs::resize::{NtfsResizeOptions, run_resize};
 
@@ -46,6 +48,7 @@ fn parse_serial(raw: &str) -> std::result::Result<u64, String> {
 
 /// Arguments for `ffs-ntfs check`.
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("repair_mode").args(["repair_plan", "apply_repair"]).multiple(true)))]
 pub struct CheckArgs {
     /// Offline NTFS image file.
     pub image: PathBuf,
@@ -67,6 +70,11 @@ pub struct CheckArgs {
     /// Explicitly authorize bounded repair writes when combined with `--apply-repair`.
     #[arg(long)]
     pub allow_write: bool,
+    /// Recover an invalid primary VBR from this backup byte offset relative to the
+    /// selected volume. Requires --repair-plan or --apply-repair; never searches
+    /// for a backup or chooses between differing valid boot sectors.
+    #[arg(long, requires = "repair_mode")]
+    pub backup_boot_offset: Option<u64>,
     /// Maximum logical MFT record slots checked.
     #[arg(long, default_value_t = 1_048_576)]
     pub max_records: u64,
@@ -177,6 +185,53 @@ pub fn run_check(cx: &Cx, args: &CheckArgs) -> Result<()> {
         security_entries: defaults.security_entries,
     };
 
+    if let Some(backup_boot_offset) = args.backup_boot_offset {
+        if !args.repair_plan && !args.apply_repair {
+            bail!("--backup-boot-offset requires --repair-plan or --apply-repair");
+        }
+        let plan = plan_primary_boot_repair(
+            cx,
+            &args.image,
+            args.offset,
+            args.length,
+            backup_boot_offset,
+            limits,
+        )
+        .with_context(|| {
+            format!(
+                "planning primary NTFS boot recovery on {}",
+                args.image.display()
+            )
+        })?;
+        if args.apply_repair {
+            let after = apply_primary_boot_repair(
+                cx,
+                &args.image,
+                &plan,
+                args.offline_image,
+                args.allow_write,
+            )
+            .with_context(|| {
+                format!(
+                    "recovering primary NTFS boot sector on {}",
+                    args.image.display()
+                )
+            })?;
+            write_json(&serde_json::json!({
+                "operation": "primary_boot_repair",
+                "plan": plan,
+                "post_repair_check": after,
+            }))?;
+        } else {
+            write_json(&serde_json::json!({
+                "operation": "primary_boot_repair_plan",
+                "read_only": true,
+                "plan": plan,
+            }))?;
+        }
+        return Ok(());
+    }
+
     if args.apply_repair {
         let (plan, after) = apply_bounded_repair(
             cx,
@@ -271,4 +326,95 @@ pub fn run_resize_cmd(cx: &Cx, args: &ResizeArgs) -> Result<()> {
         )
     })?;
     write_json(&report)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use std::os::unix::fs::FileExt;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct CheckCli {
+        #[command(flatten)]
+        check: CheckArgs,
+    }
+
+    #[test]
+    fn primary_boot_repair_cli_requires_explicit_mode_and_write_authority() {
+        let base = [
+            "ffs-ntfs-check",
+            "disk.img",
+            "--offline-image",
+            "--backup-boot-offset",
+            "8388096",
+        ];
+        assert!(CheckCli::try_parse_from(base).is_err());
+        assert!(CheckCli::try_parse_from(base.into_iter().chain(["--allow-write"])).is_err());
+        assert!(CheckCli::try_parse_from(base.into_iter().chain(["--apply-repair"])).is_err());
+        assert!(
+            CheckCli::try_parse_from([
+                "ffs-ntfs-check",
+                "disk.img",
+                "--backup-boot-offset",
+                "8388096",
+                "--repair-plan",
+            ])
+            .is_err()
+        );
+        let planned = CheckCli::try_parse_from(base.into_iter().chain([
+            "--repair-plan",
+            "--offset",
+            "4096",
+            "--length",
+            "8388608",
+        ]))
+        .unwrap()
+        .check;
+        assert_eq!(planned.backup_boot_offset, Some(8_388_096));
+        assert_eq!((planned.offset, planned.length), (4096, Some(8_388_608)));
+        assert!(planned.repair_plan && !planned.apply_repair && !planned.allow_write);
+        assert!(
+            CheckCli::try_parse_from(base.into_iter().chain(["--apply-repair", "--allow-write",]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn primary_boot_repair_cli_plans_without_writes_and_recovers_an_offline_image() {
+        let cx = Cx::for_testing();
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("cli-primary-boot.img");
+        format_image_file(&cx, &NtfsFormatOptions::new_image(image.clone(), 8), None).unwrap();
+        let intact = std::fs::read(&image).unwrap();
+        let backup = (intact.len() - 512).to_string();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .unwrap()
+            .write_all_at(&[0; 512], 0)
+            .unwrap();
+        let damaged = std::fs::read(&image).unwrap();
+        let base = [
+            "ffs-ntfs-check",
+            image.to_str().unwrap(),
+            "--offline-image",
+            "--backup-boot-offset",
+            &backup,
+        ];
+        let planned = CheckCli::try_parse_from(base.into_iter().chain(["--repair-plan"])).unwrap();
+        run_check(&cx, &planned.check).unwrap();
+        assert_eq!(std::fs::read(&image).unwrap(), damaged);
+        let apply =
+            CheckCli::try_parse_from(base.into_iter().chain(["--apply-repair", "--allow-write"]))
+                .unwrap();
+        run_check(&cx, &apply.check).unwrap();
+        assert_eq!(std::fs::read(&image).unwrap(), intact);
+        assert!(
+            check_image_file(&cx, &image, 0, None, NtfsCheckLimits::default())
+                .unwrap()
+                .clean
+        );
+    }
 }

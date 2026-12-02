@@ -233,7 +233,7 @@ fn read_range(
     start: u64,
     size: usize,
 ) -> Result<Vec<u8>> {
-    checkpoint(cx)?;
+    objects.check_key_access(cx)?;
     check_range(capacity, start, size)?;
     let mut result = Vec::new();
     result

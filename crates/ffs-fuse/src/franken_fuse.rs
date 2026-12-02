@@ -3185,32 +3185,60 @@ impl FrankenFuse {
                     Err(error) => IoctlResult::Error(error.to_errno()),
                 }
             }
-            BTRFS_IOC_SNAP_DESTROY => {
-                // Input: 4096-byte vol_args with name
-                if in_data.len() < BTRFS_VOL_ARGS_SIZE as usize {
-                    return IoctlResult::Error(libc::EINVAL);
-                }
-                let cx = self.cx_for_request();
-                match self.with_request_scope(&cx, RequestOp::IoctlRead, |cx, scope| {
-                    self.inner.ops.btrfs_snap_destroy(cx, scope, in_data)
-                }) {
-                    Ok(()) => IoctlResult::Data(Vec::new()),
-                    Err(error) => IoctlResult::Error(error.to_errno()),
-                }
-            }
-            BTRFS_IOC_SNAP_DESTROY_V2 => {
-                // Input: 4096-byte vol_args_v2 with subvolid field
+            BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
+                // Legacy selects a name; V2 can also select a subvolume ID.
                 if in_data.len() < BTRFS_VOL_ARGS_SIZE as usize {
                     return IoctlResult::Error(libc::EINVAL);
                 }
                 if self.inner.read_only {
                     return IoctlResult::Error(libc::EROFS);
                 }
+                // No user_subvol_rm_allowed policy is exposed by this mount.
+                if user_id != 0 {
+                    return IoctlResult::Error(libc::EPERM);
+                }
                 let cx = self.cx_for_request();
+                if let Some(errno) = self.backpressure_errno(&cx, RequestOp::IoctlWrite) {
+                    return IoctlResult::Error(errno);
+                }
+                let _reclamation = match self.begin_entry_reclamation(&cx) {
+                    Ok(permit) => permit,
+                    Err(error) => return IoctlResult::Error(error.to_errno()),
+                };
+                let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(ino)]);
                 match self.with_request_scope(&cx, RequestOp::IoctlWrite, |cx, scope| {
-                    self.inner.ops.btrfs_snap_destroy_v2(cx, scope, in_data)
+                    let removed = if cmd == BTRFS_IOC_SNAP_DESTROY {
+                        self.inner.ops.btrfs_snap_destroy(
+                            cx,
+                            scope,
+                            InodeNumber(ino),
+                            user_id,
+                            in_data,
+                        )?
+                    } else {
+                        self.inner.ops.btrfs_snap_destroy_v2(
+                            cx,
+                            scope,
+                            InodeNumber(ino),
+                            user_id,
+                            in_data,
+                        )?
+                    };
+                    self.inner.ops.commit_request_scope(cx, scope)?;
+                    Ok(removed)
                 }) {
-                    Ok(()) => IoctlResult::Data(Vec::new()),
+                    Ok((parent, name)) => {
+                        #[cfg(unix)]
+                        let name = OsStr::from_bytes(&name);
+                        #[cfg(not(unix))]
+                        let owned_name =
+                            OsString::from(String::from_utf8_lossy(&name).into_owned());
+                        #[cfg(not(unix))]
+                        let name = owned_name.as_os_str();
+                        self.notify_entry_invalidation(parent.0, name);
+                        self.notify_parent_invalidation(parent.0);
+                        IoctlResult::Data(Vec::new())
+                    }
                     Err(error) => IoctlResult::Error(error.to_errno()),
                 }
             }
@@ -3952,12 +3980,12 @@ impl FrankenFuse {
     fn dispatch_rmdir(&self, parent: u64, name: &OsStr) -> Result<(), MutationDispatchError> {
         let cx = self.cx_for_request();
         self.enforce_mutation_guards(&cx, RequestOp::Rmdir, parent)?;
-        let _reclamation = self
-            .begin_entry_reclamation(&cx)
-            .map_err(|error| MutationDispatchError::Operation {
+        let _reclamation = self.begin_entry_reclamation(&cx).map_err(|error| {
+            MutationDispatchError::Operation {
                 error,
                 offset: None,
-            })?;
+            }
+        })?;
         let result = {
             let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(parent)]);
             self.with_request_scope(&cx, RequestOp::Rmdir, |cx, scope| {
@@ -3976,12 +4004,12 @@ impl FrankenFuse {
     fn dispatch_unlink(&self, parent: u64, name: &OsStr) -> Result<(), MutationDispatchError> {
         let cx = self.cx_for_request();
         self.enforce_mutation_guards(&cx, RequestOp::Unlink, parent)?;
-        let _reclamation = self
-            .begin_entry_reclamation(&cx)
-            .map_err(|error| MutationDispatchError::Operation {
+        let _reclamation = self.begin_entry_reclamation(&cx).map_err(|error| {
+            MutationDispatchError::Operation {
                 error,
                 offset: None,
-            })?;
+            }
+        })?;
         let result = {
             let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(parent)]);
             self.with_request_scope(&cx, RequestOp::Unlink, |cx, scope| {
@@ -4098,12 +4126,12 @@ impl FrankenFuse {
         if whiteout && flags & libc::RENAME_EXCHANGE != 0 {
             return Err(MutationDispatchError::Errno(libc::EINVAL));
         }
-        let _reclamation = self
-            .begin_entry_reclamation(&cx)
-            .map_err(|error| MutationDispatchError::Operation {
+        let _reclamation = self.begin_entry_reclamation(&cx).map_err(|error| {
+            MutationDispatchError::Operation {
                 error,
                 offset: None,
-            })?;
+            }
+        })?;
         let result = {
             let _inode_guards =
                 self.acquire_mutation_inode_guards(&[InodeNumber(parent), InodeNumber(newparent)]);

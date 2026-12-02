@@ -1,5 +1,115 @@
 # FEATURE_PARITY
 
+> **Validation status for the 2026-12-01 changes:** Focused regression
+> tests are included, but runtime and workspace compiler/Clippy qualification
+> remain pending after repeated executor failures and hosted runner queuing.
+> Source review is complete. The commits record this limitation explicitly;
+> these changes do not close broader native, mounted or crash-recovery acceptance.
+
+> **Btrfs subvolume and snapshot deletion (2026-12-01):** Native
+> `SNAP_DESTROY` and `SNAP_DESTROY_V2` replace the former unsupported stubs.
+> Administrator requests can select a name or a V2 root ID whose parent belongs
+> to the mounted writable tree. Namespace entries, root refs, packed UUID lists,
+> extent references and checksum retirement use the existing COW transaction
+> and durable superblock boundary. Deleted roots with live lookups or in-flight
+> readers retain a zero-reference ROOT_ITEM and native root-tree orphan marker;
+> final FORGET/sync or writable reopen retires them after readers leave.
+> Reclaimed root IDs and synthetic inode identities stay reserved for the mount.
+> Freed predecessor storage remains pinned until the replacement superblock is
+> durable. Current/default/system roots, immutable or append-only root inodes,
+> nested child subvolumes, quota trees, ambiguous references and imported
+> partial-drop cursors are refused; read-only snapshots remain deletable.
+> Authored core and transport regressions cover durable name/ID deletion,
+> shared-snapshot survival, retained-reader/reopen cleanup, recreation without
+> stale-inode aliasing, UUID list preservation, refusal paths and commit ordering.
+> The new snapshot regression uses FrankenFS-created copies of metadata trees;
+> retirement of imported snapshots sharing metadata blocks has source review
+> but no dedicated new end-to-end regression. Targeted formatting and source
+> review do not establish runtime, mounted-kernel or crash-cut qualification;
+> those checks remain pending.
+
+> **NTFS primary boot-sector recovery (2026-12-01):** The public repair
+> API and `ffs-ntfs check --backup-boot-offset` can restore an invalid primary
+> VBR from an explicitly selected native backup. Planning validates the backup's
+> own geometry and the complete volume through a read-only overlay; it refuses
+> competing valid boot copies, dirty/hibernated state, corruption and incomplete
+> checks. Apply binds/revalidates image identity and both boot hashes under an
+> exclusive descriptor, writes only the primary sector, flushes, checks exact
+> readback, preserves the backup and runs a fresh complete structural check.
+> Cancellation after publication starts is deferred through verification.
+> Nine authored regression groups cover NTFS 3.0/3.1, 512/4096-byte sectors,
+> bounded partition sentinels, user data and ADS, rounded backup geometry,
+> stale plans/authority, and publication/readback/post-check failures.
+> Targeted formatting and independent source review passed; runtime/compiler
+> qualification remains pending. This does not establish Windows interoperability
+> or recover volumes with damage beyond the primary boot sector.
+
+> **Encrypted ZFS through the unified facade and CLI (2026-12-01):**
+> Read-only and writable selections accept explicit key material or a shared,
+> pool-scoped keyring. The key is verified before opening an encrypted head,
+> snapshot, volatile replay view or writable filesystem. The six-format CLI
+> accepts bounded regular files for raw/hex/passphrase keys, including positional
+> dataset commands; the native companion uses the same loader. Key bytes stay
+> out of argument/debug/error text, hex material is zeroized on drop, and
+> on-disk key locations are never followed. Native pool creation now enables
+> inactive encryption/bookmark dependencies so explicit encrypted dataset
+> creation can succeed. Authored native-image regressions cover GCM/CCM,
+> all three key formats, head/snapshot/inherited-root reads, clean-log replay
+> admission, shared-ring
+> revocation/reload, bad or missing keys with byte-preserving refusal, and
+> durable facade writes with snapshot preservation. CLI regressions cover
+> target routing, conflicts, bounded file input and admission before key I/O.
+> These tests remain unexecuted while local compiler resources and hosted
+> runners are unavailable; this increment does not close native-oracle or
+> mounted encryption qualification.
+
+> **Recovered ZFS sparse seeks (2026-12-01):** Files with admitted ZIL
+> data edits now report data through the recovered EOF, so sparse-copy callers
+> cannot skip log writes in old holes or consult a newly created file's unrelated
+> placeholder dnode. Untouched files and metadata-only overlays retain exact
+> native hole reporting. Constructed recovered-view regressions copy the visible
+> bytes and cover writes, truncate/regrowth, freed ranges, empty files, EOF and
+> both byte orders. This conservative interpretation can copy additional zeros;
+> it does not claim reconstructed physical allocation or native-log admission.
+
+> **Cancellation while waiting for a cache miss (2026-12-01):** A reader
+> waiting behind another reader's device I/O now observes its own cancellation
+> without waiting for that I/O to finish. Cancellation leaves the leader's page
+> permit and cache-fill witness intact. Real-file regressions pause the leader,
+> cancel its follower, then verify one successful physical read and later cache
+> reuse under both cache policies; an already-cancelled first reader performs
+> no I/O and leaves no tracking state. This changes follower waiting only.
+
+> **ZFS logical-view key revocation (2026-12-01):** Encrypted logical
+> readers now check the loaded key before returning recovered ZIL plaintext,
+> cached metadata, sparse/empty reads, root-path resolution or seek results.
+> The existing physical-block guard remains in force, and explicit keyless raw
+> scrub retains its separate contract. Regressions cover recovered file/directory/
+> symlink views and xattrs, plus encrypted ZVOL head/snapshot handles, output
+> buffer preservation and key reload. Constructed logical-view controls are
+> separate from the encrypted native-image regressions; neither establishes
+> mounted OpenZFS interoperability or complete encryption-lifecycle acceptance.
+
+> **JBD2 committed-payload recovery (2026-12-01):** Recovery now validates
+> every effective committed payload before applying any home block. A bad data
+> checksum returns a corruption error with the absolute journal-block witness;
+> it cannot silently skip one part of a committed transaction and report success.
+> Read errors, invalid payload lengths and out-of-device targets also leave home
+> blocks unchanged.
+> Regressions cover checksum v2/v3, escaped payloads, contiguous/segmented logs,
+> early/later corruption, repair-and-retry, revocation and explicit checksum
+> opt-out. Write-phase I/O or cancellation may still apply a prefix, so callers
+> must retain the journal until replay and their durability barrier succeed.
+
+> **Cache write admission (2026-12-01):** Direct and staged cache writes
+> now validate both exact block length and backing-device bounds before changing
+> residents, dirty queues or transaction ownership. Invalid writes cannot replace
+> acknowledged bytes or poison later flushes. File-backed regressions cover both
+> cache policies, empty/short/oversized payloads, the end-of-device boundary and
+> maximal block numbers, then verify retained transactions and complete disk
+> contents after sync. These are bounded cache tests; native crash and mounted
+> qualification remain separate.
+
 > **ZFS referenced symlink and special-file retention (2026-11-30):**
 > Final unlink and rename replacement now retain referenced symlinks, FIFOs,
 > sockets and device nodes until their last transport reference is released.

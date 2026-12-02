@@ -1682,6 +1682,14 @@ impl FsOps for OpenFs {
         Self::install_open_handle_oracle(self, oracle);
     }
 
+    fn pin_lookup_inode(
+        &self,
+        cx: &Cx,
+        attr: &InodeAttr,
+    ) -> ffs_error::Result<crate::vfs::LookupPin> {
+        self.btrfs_pin_lookup_inode(cx, attr.ino)
+    }
+
     fn finalize_unlinked_inode(
         &self,
         cx: &Cx,
@@ -1692,7 +1700,11 @@ impl FsOps for OpenFs {
         let _view = self.btrfs_semantic_view_guard()?;
         match &self.flavor {
             FsFlavor::Ext4(_) => self.ext4_finalize_unlinked_inode_impl(cx, ino),
-            FsFlavor::Btrfs(_) => self.btrfs_finalize_unlinked_inode(ino),
+            FsFlavor::Btrfs(_) => {
+                let roots = self.btrfs_reap_root_orphans(cx)?;
+                let inode = self.btrfs_finalize_unlinked_inode(ino)?;
+                Ok(roots != 0 || inode)
+            }
         }
     }
 
@@ -3359,50 +3371,24 @@ impl FsOps for OpenFs {
 
     fn btrfs_snap_destroy(
         &self,
-        _cx: &Cx,
+        cx: &Cx,
         _scope: &mut RequestScope,
-        _vol_args: &[u8],
-    ) -> ffs_error::Result<()> {
-        match &self.flavor {
-            FsFlavor::Ext4(_) => Err(FfsError::UnsupportedFeature(
-                "BTRFS_IOC_SNAP_DESTROY is not supported on ext4 filesystems".to_owned(),
-            )),
-            FsFlavor::Btrfs(_) => {
-                // bd-tmwe8: EROFS only when the mount is read-only.
-                if self.is_writable() {
-                    Err(FfsError::UnsupportedFeature(
-                        "BTRFS_IOC_SNAP_DESTROY is not implemented on FrankenFS btrfs mounts"
-                            .to_owned(),
-                    ))
-                } else {
-                    Err(FfsError::ReadOnly)
-                }
-            }
-        }
+        parent: InodeNumber,
+        uid: u32,
+        vol_args: &[u8],
+    ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
+        self.btrfs_destroy_subvolume_ioctl(cx, parent, uid, vol_args, false)
     }
 
     fn btrfs_snap_destroy_v2(
         &self,
-        _cx: &Cx,
+        cx: &Cx,
         _scope: &mut RequestScope,
-        _vol_args: &[u8],
-    ) -> ffs_error::Result<()> {
-        match &self.flavor {
-            FsFlavor::Ext4(_) => Err(FfsError::UnsupportedFeature(
-                "BTRFS_IOC_SNAP_DESTROY_V2 is not supported on ext4 filesystems".to_owned(),
-            )),
-            FsFlavor::Btrfs(_) => {
-                // bd-tmwe8: EROFS only when the mount is read-only.
-                if self.is_writable() {
-                    Err(FfsError::UnsupportedFeature(
-                        "BTRFS_IOC_SNAP_DESTROY_V2 is not implemented on FrankenFS btrfs mounts"
-                            .to_owned(),
-                    ))
-                } else {
-                    Err(FfsError::ReadOnly)
-                }
-            }
-        }
+        parent: InodeNumber,
+        uid: u32,
+        vol_args: &[u8],
+    ) -> ffs_error::Result<(InodeNumber, Vec<u8>)> {
+        self.btrfs_destroy_subvolume_ioctl(cx, parent, uid, vol_args, true)
     }
 
     #[expect(clippy::too_many_lines)]
@@ -3609,7 +3595,9 @@ impl FsOps for OpenFs {
                         } else {
                             let (data_logical, data_len) =
                                 Self::btrfs_data_extent_csum_range(&extent)?.ok_or_else(|| {
-                                    FfsError::Format("regular btrfs extent has no data range".into())
+                                    FfsError::Format(
+                                        "regular btrfs extent has no data range".into(),
+                                    )
                                 })?;
                             #[expect(clippy::cast_possible_truncation)]
                             let read_len = data_len.min(max_len) as usize;
@@ -3634,10 +3622,7 @@ impl FsOps for OpenFs {
                                 )?;
                                 if self.btrfs_devices.is_none() {
                                     self.btrfs_verify_one_extent_csum(
-                                        cx,
-                                        &checksums,
-                                        sectorsize,
-                                        &extent,
+                                        cx, &checksums, sectorsize, &extent,
                                     )?;
                                 }
                                 self.btrfs_read_checksummed_into(
@@ -5603,7 +5588,7 @@ impl FsOps for OpenFs {
         // flush of everything else.
         let drained = match &self.flavor {
             FsFlavor::Ext4(_) => self.ext4_finalize_orphans_on_destroy(cx),
-            FsFlavor::Btrfs(_) => self.btrfs_finalize_orphans_on_destroy(),
+            FsFlavor::Btrfs(_) => self.btrfs_finalize_orphans_on_destroy(cx),
         };
         match drained {
             Ok(0) => {}

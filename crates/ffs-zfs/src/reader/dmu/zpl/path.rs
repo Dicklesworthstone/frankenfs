@@ -129,7 +129,7 @@ impl Zpl {
     /// `..` follows the encountered directory stack, never a file/link's stored
     /// parent: the same symlink inode may have hard links in different directories.
     pub fn resolve_with(&mut self, cx: &Cx, path: &[u8], policy: PathPolicy) -> Result<u64> {
-        checkpoint(cx)?;
+        self.objects.check_key_access(cx)?;
         let mut walk = Walk::new(path)?;
         let mut directories = vec![self.root];
         let mut current = self.root;
