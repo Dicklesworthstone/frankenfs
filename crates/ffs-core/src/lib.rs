@@ -49693,6 +49693,64 @@ impl OpenFs {
         result
     }
 
+    /// Stage inherited ACLs before publishing a new inode's namespace or orphan
+    /// marker. The caller holds its namespace transaction and allocation lock,
+    /// so any ACL allocation failure rolls back the entire birth.
+    fn btrfs_stage_inherited_acl(
+        alloc: &mut BtrfsAllocState,
+        parent_oid: u64,
+        new_oid: u64,
+        inode: &mut BtrfsInodeItem,
+    ) -> ffs_error::Result<()> {
+        let default_key = BtrfsKey {
+            objectid: parent_oid,
+            item_type: BTRFS_ITEM_XATTR_ITEM,
+            offset: u64::from(ffs_btrfs::btrfs_name_hash(
+                POSIX_ACL_DEFAULT_XATTR.as_bytes(),
+            )),
+        };
+        let items = alloc
+            .fs_tree
+            .range(&default_key, &default_key)
+            .map_err(|error| btrfs_mutation_to_ffs(&error))?;
+        let Some((_, payload)) = items.first() else {
+            return Ok(());
+        };
+        let Some(default) = find_xattr_item_value(payload, POSIX_ACL_DEFAULT_XATTR.as_bytes())
+            .map_err(|error| parse_to_ffs_error(&error))?
+        else {
+            return Ok(());
+        };
+        let mut entries = posix_acl_parse(&default)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut insert_acl = |name: &str, value: &[u8]| {
+            let key = BtrfsKey {
+                objectid: new_oid,
+                item_type: BTRFS_ITEM_XATTR_ITEM,
+                offset: u64::from(ffs_btrfs::btrfs_name_hash(name.as_bytes())),
+            };
+            let payload = Self::btrfs_serialize_xattr_item(name.as_bytes(), value)?;
+            alloc
+                .fs_tree
+                .insert(key, &payload)
+                .map_err(|error| btrfs_mutation_to_ffs(&error))
+        };
+        if Self::btrfs_mode_to_file_type(inode.mode) == FileType::Directory {
+            insert_acl(POSIX_ACL_DEFAULT_XATTR, &default)?;
+        }
+        // The mask bounds the conversion and preserves file type/special bits
+        // when the ACL's restricted permission classes are applied below.
+        #[allow(clippy::cast_possible_truncation)]
+        let bits = posix_acl_create_masq(&mut entries, (inode.mode & 0o7777) as u16);
+        if !posix_acl_equiv_mode(&entries).1 {
+            insert_acl(POSIX_ACL_ACCESS_XATTR, &posix_acl_encode(&entries))?;
+        }
+        inode.mode = (inode.mode & !0o777) | u32::from(bits);
+        Ok(())
+    }
+
     /// Create a regular file in a btrfs directory.
     fn btrfs_create(
         &self,
@@ -49726,10 +49784,12 @@ impl OpenFs {
         let (dir_item_key, dir_item_collision) =
             Self::btrfs_create_dir_entry_check(&alloc, parent_oid, name)?;
 
+        let mut alloc =
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
         let new_oid = self.btrfs_take_next_objectid(&mut alloc);
 
         // Create the INODE_ITEM.
-        let inode = BtrfsInodeItem {
+        let mut inode = BtrfsInodeItem {
             generation: alloc.generation,
             size: 0,
             nbytes: 0,
@@ -49753,6 +49813,7 @@ impl OpenFs {
             otime_sec: secs,
             otime_nsec: nanos,
         };
+        Self::btrfs_stage_inherited_acl(&mut alloc, parent_oid, new_oid, &mut inode)?;
         let inode_key = BtrfsKey {
             objectid: new_oid,
             item_type: BTRFS_ITEM_INODE_ITEM,
@@ -49833,7 +49894,7 @@ impl OpenFs {
             Self::btrfs_log_new_dir_entry_keys(&mut alloc, dir_item_key, dir_index_key, parent_key);
         }
 
-        drop(alloc);
+        alloc.commit();
 
         Ok(self.btrfs_inode_to_attr(new_oid, &inode))
     }
@@ -49938,9 +49999,11 @@ impl OpenFs {
         let (dir_item_key, dir_item_collision) =
             Self::btrfs_create_dir_entry_check(&alloc, parent_oid, name)?;
 
+        let mut alloc =
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
         let new_oid = self.btrfs_take_next_objectid(&mut alloc);
 
-        let inode = BtrfsInodeItem {
+        let mut inode = BtrfsInodeItem {
             generation: alloc.generation,
             size: 0,
             nbytes: 0,
@@ -49962,6 +50025,7 @@ impl OpenFs {
             otime_sec: secs,
             otime_nsec: nanos,
         };
+        Self::btrfs_stage_inherited_acl(&mut alloc, parent_oid, new_oid, &mut inode)?;
         let inode_key = BtrfsKey {
             objectid: new_oid,
             item_type: BTRFS_ITEM_INODE_ITEM,
@@ -50029,7 +50093,7 @@ impl OpenFs {
             // note there and on `btrfs_log_new_dir_entry_keys`.
             Self::btrfs_log_new_dir_entry_keys(&mut alloc, dir_item_key, dir_index_key, parent_key);
         }
-        drop(alloc);
+        alloc.commit();
 
         Ok(self.btrfs_inode_to_attr(new_oid, &inode))
     }
@@ -50550,9 +50614,11 @@ impl OpenFs {
         // per-op insert path, so the collision flag is unused here) (bd-btrcreate-dedup).
         Self::btrfs_create_dir_entry_check(&alloc, parent_oid, name)?;
 
+        let mut alloc =
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
         let new_oid = self.btrfs_take_next_objectid(&mut alloc);
 
-        let inode = BtrfsInodeItem {
+        let mut inode = BtrfsInodeItem {
             generation: alloc.generation,
             size: 0,
             nbytes: 0,
@@ -50571,6 +50637,7 @@ impl OpenFs {
             otime_sec: secs,
             otime_nsec: nanos,
         };
+        Self::btrfs_stage_inherited_acl(&mut alloc, parent_oid, new_oid, &mut inode)?;
         let inode_key = BtrfsKey {
             objectid: new_oid,
             item_type: BTRFS_ITEM_INODE_ITEM,
@@ -50593,7 +50660,7 @@ impl OpenFs {
         Self::btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
 
         self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
-        drop(alloc);
+        alloc.commit();
 
         Ok(self.btrfs_inode_to_attr(new_oid, &inode))
     }
@@ -51568,6 +51635,20 @@ impl OpenFs {
             Self::btrfs_file_type_code_from_mode(inode.mode)
         };
 
+        // O_TMPFILE publication removes the persisted orphan only as part of
+        // the same transaction as the name, back-reference and link count.
+        // The runtime queue may already have been claimed by a finalizer that
+        // is waiting for our allocation lock, so it is not the disk authority.
+        let orphan_key = Self::btrfs_orphan_item_key(target_oid);
+        let was_orphan = inode.nlink == 0;
+        if was_orphan && alloc.fs_tree.get(&orphan_key).is_none() {
+            return Err(FfsError::Corruption {
+                block: 0,
+                detail: format!("btrfs zero-link inode {target_oid} lacks its orphan marker"),
+            });
+        }
+        let mut alloc =
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
         let dir_item = BtrfsDirItem {
             child_objectid: target_oid,
             child_key_type: BTRFS_ITEM_INODE_ITEM,
@@ -51581,15 +51662,21 @@ impl OpenFs {
         self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
         // A zero-link source is an O_TMPFILE inode (the VFS refuses to link
         // any other unlinked one): named now, it leaves the orphan list.
-        if self.btrfs_pending_orphans.lock().remove(&target_oid) {
+        if was_orphan {
             alloc
                 .fs_tree
-                .delete(&Self::btrfs_orphan_item_key(target_oid))
+                .delete(&orphan_key)
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            // An older log can still contain the orphan marker. Its deletion
+            // must reach a full commit before a file fsync may acknowledge it.
+            alloc.btrfs_tree_log_has_deletions = true;
         }
 
         let updated = self.btrfs_read_inode_from_tree(&alloc, target_oid)?;
-        drop(alloc);
+        alloc.commit();
+        if was_orphan {
+            self.btrfs_pending_orphans.lock().remove(&target_oid);
+        }
         Ok(self.btrfs_inode_to_attr(target_oid, &updated))
     }
 
@@ -51609,8 +51696,10 @@ impl OpenFs {
         let (secs, nanos) = Self::btrfs_now_timestamp();
         let mut alloc = alloc_mutex.write();
         self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        let mut alloc =
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
         let new_oid = self.btrfs_take_next_objectid(&mut alloc);
-        let inode = BtrfsInodeItem {
+        let mut inode = BtrfsInodeItem {
             generation: alloc.generation,
             size: 0,
             nbytes: 0,
@@ -51629,6 +51718,7 @@ impl OpenFs {
             otime_sec: secs,
             otime_nsec: nanos,
         };
+        Self::btrfs_stage_inherited_acl(&mut alloc, parent_oid, new_oid, &mut inode)?;
         let inode_key = BtrfsKey {
             objectid: new_oid,
             item_type: BTRFS_ITEM_INODE_ITEM,
@@ -51642,8 +51732,10 @@ impl OpenFs {
             .fs_tree
             .upsert(Self::btrfs_orphan_item_key(new_oid), &[])
             .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.commit();
+        // Nothing fallible follows publication of this retry entry. The
+        // allocation lock still excludes a finalizer until both are visible.
         self.btrfs_pending_orphans.lock().insert(new_oid);
-        drop(alloc);
         Ok(self.btrfs_inode_to_attr(new_oid, &inode))
     }
 
@@ -51671,6 +51763,8 @@ impl OpenFs {
         // per-op insert path, so the collision flag is unused here) (bd-btrcreate-dedup).
         Self::btrfs_create_dir_entry_check(&alloc, parent_oid, name)?;
 
+        let mut alloc =
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
         let new_oid = self.btrfs_take_next_objectid(&mut alloc);
 
         let target_len = u64::try_from(target_bytes.len()).map_err(|_| {
@@ -51733,7 +51827,7 @@ impl OpenFs {
         let dir_index_seq = self.btrfs_insert_dir_entry(&mut alloc, parent_oid, &dir_item)?;
         Self::btrfs_insert_inode_ref(&mut alloc, new_oid, parent_oid, name, dir_index_seq)?;
         self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
-        drop(alloc);
+        alloc.commit();
 
         Ok(self.btrfs_inode_to_attr(new_oid, &inode))
     }
@@ -149454,6 +149548,734 @@ pub(crate) mod scrub;\n";
                 )
             })
             .collect(),
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BtrfsBirthCase {
+        Create,
+        Directory,
+        Device,
+        Symlink,
+        Tmpfile,
+        Link,
+        LinkTmpfile,
+    }
+
+    fn btrfs_birth_assert_acl(
+        fs: &OpenFs,
+        cx: &Cx,
+        case: BtrfsBirthCase,
+        attr: &InodeAttr,
+        inherited_acl: bool,
+    ) {
+        let expected_access = if inherited_acl {
+            match case {
+                BtrfsBirthCase::Create | BtrfsBirthCase::Directory | BtrfsBirthCase::Tmpfile => {
+                    assert_eq!(attr.perm, 0o440);
+                    Some(ext4_setattr_test_acl(4, 4, 0))
+                }
+                BtrfsBirthCase::Device => {
+                    assert_eq!(attr.perm, 0o400);
+                    Some(ext4_setattr_test_acl(4, 0, 0))
+                }
+                BtrfsBirthCase::Symlink | BtrfsBirthCase::Link | BtrfsBirthCase::LinkTmpfile => {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        assert_eq!(
+            fs.getxattr(cx, attr.ino, POSIX_ACL_ACCESS_XATTR).unwrap(),
+            expected_access,
+            "{case:?}: inherited access ACL"
+        );
+        assert_eq!(
+            fs.getxattr(cx, attr.ino, POSIX_ACL_DEFAULT_XATTR).unwrap(),
+            (inherited_acl && matches!(case, BtrfsBirthCase::Directory))
+                .then(|| ext4_setattr_test_acl(4, 4, 0)),
+            "{case:?}: only directories inherit the default ACL"
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_birth_atomic_failure_sweep(
+        case: BtrfsBirthCase,
+        collision: bool,
+        inherited_acl: bool,
+    ) {
+        const COLLISION_A: &str = "user.qQHUkgl8f";
+        const COLLISION_B: &str = "user.dua3yAXVkTW";
+        assert_eq!(
+            ffs_btrfs::btrfs_name_hash(COLLISION_A.as_bytes()),
+            ffs_btrfs::btrfs_name_hash(COLLISION_B.as_bytes())
+        );
+        let mut failures = 0;
+        for allowed in 0..128 {
+            let model = BtrfsReflinkModel::new();
+            model.fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let name = OsStr::new(if collision { COLLISION_B } else { "new-child" });
+            let neighbor = collision.then(|| {
+                let neighbor = model
+                    .fs
+                    .create(&model.cx, root, OsStr::new(COLLISION_A), 0o600, 0, 0)
+                    .unwrap()
+                    .ino;
+                model
+                    .fs
+                    .write(&model.cx, neighbor, 0, b"collision neighbor")
+                    .unwrap();
+                neighbor
+            });
+            let source = if matches!(case, BtrfsBirthCase::LinkTmpfile) {
+                FsOps::tmpfile(
+                    &model.fs,
+                    &model.cx,
+                    &mut RequestScope::empty(),
+                    root,
+                    0o640,
+                    123,
+                    456,
+                )
+                .unwrap()
+                .ino
+            } else {
+                model.inos[0]
+            };
+            model
+                .fs
+                .write(&model.cx, source, 0, b"existing payload")
+                .unwrap();
+            let default_acl = inherited_acl.then(|| ext4_setattr_test_acl(4, 4, 0));
+            if let Some(acl) = &default_acl {
+                model
+                    .fs
+                    .setxattr(
+                        &model.cx,
+                        root,
+                        POSIX_ACL_DEFAULT_XATTR,
+                        acl,
+                        XattrSetMode::Set,
+                    )
+                    .unwrap();
+            }
+            let parent_before = model.fs.getattr(&model.cx, root).unwrap();
+            let source_before = model.fs.getattr(&model.cx, source).unwrap();
+            let remaining = btrfs_rename_inject_allocator(&model.fs);
+            let before = btrfs_rename_observed(&model);
+            let operation = || {
+                let ops: &dyn FsOps = &model.fs;
+                let mut scope = RequestScope::empty();
+                match case {
+                    BtrfsBirthCase::Create => {
+                        ops.create(&model.cx, &mut scope, root, name, 0o640, 123, 456)
+                    }
+                    BtrfsBirthCase::Directory => {
+                        ops.mkdir(&model.cx, &mut scope, root, name, 0o750, 123, 456)
+                    }
+                    BtrfsBirthCase::Device => ops.mknod(
+                        &model.cx,
+                        &mut scope,
+                        root,
+                        name,
+                        ffs_types::S_IFCHR | 0o600,
+                        0x1234,
+                        123,
+                        456,
+                    ),
+                    BtrfsBirthCase::Symlink => ops.symlink(
+                        &model.cx,
+                        &mut scope,
+                        root,
+                        name,
+                        Path::new("../retained/target"),
+                        123,
+                        456,
+                    ),
+                    BtrfsBirthCase::Tmpfile => {
+                        ops.tmpfile(&model.cx, &mut scope, root, 0o640, 123, 456)
+                    }
+                    BtrfsBirthCase::Link | BtrfsBirthCase::LinkTmpfile => {
+                        ops.link(&model.cx, &mut scope, source, root, name)
+                    }
+                }
+            };
+            remaining.store(allowed, Ordering::Relaxed);
+            let result = operation();
+            remaining.store(usize::MAX, Ordering::Relaxed);
+            let failed = result.is_err();
+            let created = match result {
+                Ok(attr) => attr,
+                Err(error) => {
+                    assert_eq!(
+                        error.to_errno(),
+                        libc::ENOSPC,
+                        "{case:?}, collision={collision}, acl={inherited_acl}, prefix={allowed}: {error}"
+                    );
+                    assert_eq!(
+                        btrfs_rename_observed(&model),
+                        before,
+                        "{case:?}, collision={collision}, acl={inherited_acl} changed state after {allowed} allocations"
+                    );
+                    assert!(matches!(
+                        model.fs.lookup(&model.cx, root, name),
+                        Err(FfsError::NotFound(_))
+                    ));
+                    assert_eq!(model.fs.getattr(&model.cx, root).unwrap(), parent_before);
+                    assert_eq!(model.fs.getattr(&model.cx, source).unwrap(), source_before);
+                    assert_eq!(
+                        model.fs.read(&model.cx, source, 0, 64).unwrap(),
+                        b"existing payload"
+                    );
+                    failures += 1;
+                    operation().expect("a refused namespace birth must remain retryable")
+                }
+            };
+            if matches!(case, BtrfsBirthCase::Tmpfile) {
+                assert_eq!(created.nlink, 0);
+                assert!(matches!(
+                    model.fs.lookup(&model.cx, root, name),
+                    Err(FfsError::NotFound(_))
+                ));
+                assert!(
+                    model
+                        .fs
+                        .btrfs_pending_orphans
+                        .lock()
+                        .contains(&created.ino.0)
+                );
+                assert!(
+                    model
+                        .fs
+                        .require_btrfs_alloc_state()
+                        .unwrap()
+                        .read()
+                        .fs_tree
+                        .get(&OpenFs::btrfs_orphan_item_key(created.ino.0))
+                        .is_some()
+                );
+            } else {
+                assert_eq!(
+                    model.fs.lookup(&model.cx, root, name).unwrap().ino,
+                    created.ino
+                );
+            }
+            match case {
+                BtrfsBirthCase::Create | BtrfsBirthCase::Tmpfile => {
+                    assert_eq!(created.kind, FileType::RegularFile);
+                    assert_eq!((created.uid, created.gid), (123, 456));
+                    assert_eq!(created.perm, if inherited_acl { 0o440 } else { 0o640 });
+                }
+                BtrfsBirthCase::Directory => assert_eq!(created.kind, FileType::Directory),
+                BtrfsBirthCase::Device => {
+                    assert_eq!(created.kind, FileType::CharDevice);
+                    assert_eq!(created.rdev, 0x1234);
+                }
+                BtrfsBirthCase::Symlink => {
+                    assert_eq!(created.kind, FileType::Symlink);
+                    assert_eq!(
+                        model.fs.readlink(&model.cx, created.ino).unwrap(),
+                        b"../retained/target"
+                    );
+                }
+                BtrfsBirthCase::Link | BtrfsBirthCase::LinkTmpfile => {
+                    assert_eq!(created.ino, source);
+                    assert_eq!(created.nlink, source_before.nlink + 1);
+                    assert_eq!(created.perm, source_before.perm);
+                    assert!(!model.fs.btrfs_pending_orphans.lock().contains(&source.0));
+                    assert!(
+                        model
+                            .fs
+                            .require_btrfs_alloc_state()
+                            .unwrap()
+                            .read()
+                            .fs_tree
+                            .get(&OpenFs::btrfs_orphan_item_key(source.0))
+                            .is_none()
+                    );
+                    assert_eq!(
+                        model.fs.read(&model.cx, source, 0, 64).unwrap(),
+                        b"existing payload"
+                    );
+                }
+            }
+            btrfs_birth_assert_acl(&model.fs, &model.cx, case, &created, inherited_acl);
+            assert_eq!(
+                model
+                    .fs
+                    .getxattr(&model.cx, root, POSIX_ACL_DEFAULT_XATTR)
+                    .unwrap(),
+                default_acl,
+                "{case:?}: parent default ACL must remain unchanged"
+            );
+            if let Some(neighbor) = neighbor {
+                assert_eq!(
+                    model
+                        .fs
+                        .lookup(&model.cx, root, OsStr::new(COLLISION_A))
+                        .unwrap()
+                        .ino,
+                    neighbor
+                );
+                assert_eq!(
+                    model.fs.read(&model.cx, neighbor, 0, 64).unwrap(),
+                    b"collision neighbor"
+                );
+            }
+            model
+                .fs
+                .require_btrfs_alloc_state()
+                .unwrap()
+                .read()
+                .fs_tree
+                .validate_invariants()
+                .unwrap();
+            if !failed {
+                assert!(
+                    failures > 1,
+                    "must exercise errors after partial COW progress"
+                );
+                return;
+            }
+        }
+        panic!(
+            "{case:?}, collision={collision}, acl={inherited_acl} never completed within the allocation sweep"
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_birth_acl_boundary_cases(case: BtrfsBirthCase) {
+        let mode_only = posix_acl_encode(&[
+            PosixAclEntry {
+                tag: POSIX_ACL_TAG_USER_OBJ,
+                perm: 4,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: POSIX_ACL_TAG_GROUP_OBJ,
+                perm: 0,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: POSIX_ACL_TAG_OTHER,
+                perm: 0,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+        ]);
+        let malformed = posix_acl_encode(&[PosixAclEntry {
+            tag: POSIX_ACL_TAG_GROUP_OBJ,
+            perm: 4,
+            id: POSIX_ACL_UNDEFINED_ID,
+        }]);
+        for (label, default_acl, errno) in [
+            ("mode-only", mode_only, None),
+            ("empty", posix_acl_encode(&[]), None),
+            ("malformed", malformed, Some(libc::EINVAL)),
+        ] {
+            let model = BtrfsReflinkModel::new();
+            model.fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let parent_oid = model.fs.btrfs_canonical_inode(root).unwrap();
+            let acl_key = BtrfsKey {
+                objectid: parent_oid,
+                item_type: BTRFS_ITEM_XATTR_ITEM,
+                offset: u64::from(ffs_btrfs::btrfs_name_hash(
+                    POSIX_ACL_DEFAULT_XATTR.as_bytes(),
+                )),
+            };
+            // Plant stored empty/corrupt ACLs without caller-input validation
+            // removing or refusing them before the birth path can inspect them.
+            model
+                .fs
+                .require_btrfs_alloc_state()
+                .unwrap()
+                .write()
+                .fs_tree
+                .upsert(
+                    acl_key,
+                    &OpenFs::btrfs_serialize_xattr_item(
+                        POSIX_ACL_DEFAULT_XATTR.as_bytes(),
+                        &default_acl,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let before = btrfs_rename_observed(&model);
+            let parent_before = model.fs.getattr(&model.cx, root).unwrap();
+            let ops: &dyn FsOps = &model.fs;
+            let mut scope = RequestScope::empty();
+            let name = OsStr::new("acl-boundary");
+            let result = match case {
+                BtrfsBirthCase::Create => {
+                    ops.create(&model.cx, &mut scope, root, name, 0o666, 123, 456)
+                }
+                BtrfsBirthCase::Directory => {
+                    ops.mkdir(&model.cx, &mut scope, root, name, 0o777, 123, 456)
+                }
+                BtrfsBirthCase::Device => ops.mknod(
+                    &model.cx,
+                    &mut scope,
+                    root,
+                    name,
+                    ffs_types::S_IFCHR | 0o666,
+                    0x1234,
+                    123,
+                    456,
+                ),
+                BtrfsBirthCase::Tmpfile => {
+                    ops.tmpfile(&model.cx, &mut scope, root, 0o666, 123, 456)
+                }
+                _ => panic!("only newly allocated non-symlink inodes inherit ACLs"),
+            };
+            if let Some(errno) = errno {
+                let error = result.expect_err("malformed default ACL must refuse the entire birth");
+                assert_eq!(error.to_errno(), errno, "{case:?}, {label}: {error}");
+                assert_eq!(btrfs_rename_observed(&model), before, "{case:?}, {label}");
+                assert_eq!(model.fs.getattr(&model.cx, root).unwrap(), parent_before);
+                assert!(matches!(
+                    model.fs.lookup(&model.cx, root, name),
+                    Err(FfsError::NotFound(_))
+                ));
+            } else {
+                let created = result.expect("valid stored default ACL must allow birth");
+                let empty_acl = default_acl.len() == 4;
+                let expected_mode = if empty_acl {
+                    if matches!(case, BtrfsBirthCase::Directory) {
+                        0o777
+                    } else {
+                        0o666
+                    }
+                } else {
+                    0o400
+                };
+                assert_eq!(created.perm, expected_mode, "{case:?}, {label}");
+                assert_eq!((created.uid, created.gid), (123, 456));
+                assert_eq!(
+                    model
+                        .fs
+                        .getxattr(&model.cx, created.ino, POSIX_ACL_ACCESS_XATTR)
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(
+                    model
+                        .fs
+                        .getxattr(&model.cx, created.ino, POSIX_ACL_DEFAULT_XATTR)
+                        .unwrap(),
+                    (matches!(case, BtrfsBirthCase::Directory) && !empty_acl)
+                        .then(|| default_acl.clone())
+                );
+            }
+            assert_eq!(
+                model
+                    .fs
+                    .getxattr(&model.cx, root, POSIX_ACL_DEFAULT_XATTR)
+                    .unwrap(),
+                Some(default_acl)
+            );
+        }
+    }
+
+    #[test]
+    fn btrfs_birth_atomic_create_and_mkdir_batches_and_collisions() {
+        for case in [BtrfsBirthCase::Create, BtrfsBirthCase::Directory] {
+            btrfs_birth_acl_boundary_cases(case);
+            for collision in [false, true] {
+                for inherited_acl in [false, true] {
+                    btrfs_birth_atomic_failure_sweep(case, collision, inherited_acl);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn btrfs_birth_atomic_mknod_symlink_and_tmpfile() {
+        btrfs_birth_acl_boundary_cases(BtrfsBirthCase::Device);
+        btrfs_birth_acl_boundary_cases(BtrfsBirthCase::Tmpfile);
+        for case in [BtrfsBirthCase::Device, BtrfsBirthCase::Symlink] {
+            for collision in [false, true] {
+                for inherited_acl in [false, true] {
+                    btrfs_birth_atomic_failure_sweep(case, collision, inherited_acl);
+                }
+            }
+        }
+        for inherited_acl in [false, true] {
+            btrfs_birth_atomic_failure_sweep(BtrfsBirthCase::Tmpfile, false, inherited_acl);
+        }
+    }
+
+    #[test]
+    fn btrfs_birth_atomic_hard_links_and_tmpfile_publication() {
+        for case in [BtrfsBirthCase::Link, BtrfsBirthCase::LinkTmpfile] {
+            for collision in [false, true] {
+                for inherited_acl in [false, true] {
+                    btrfs_birth_atomic_failure_sweep(case, collision, inherited_acl);
+                }
+            }
+        }
+
+        let model = BtrfsReflinkModel::new();
+        let root = InodeNumber(1);
+        let source = FsOps::tmpfile(
+            &model.fs,
+            &model.cx,
+            &mut RequestScope::empty(),
+            root,
+            0o600,
+            0,
+            0,
+        )
+        .unwrap()
+        .ino;
+        model
+            .fs
+            .write(&model.cx, source, 0, b"claimed orphan payload")
+            .unwrap();
+        // A finalizer claims the retry entry before acquiring the allocation
+        // lock. Link must still remove the native marker when it wins that lock.
+        assert!(model.fs.btrfs_pending_orphans.lock().remove(&source.0));
+        let linked = model
+            .fs
+            .link(&model.cx, source, root, OsStr::new("claimed-orphan"))
+            .unwrap();
+        assert_eq!(linked.nlink, 1);
+        {
+            let alloc = model.fs.require_btrfs_alloc_state().unwrap().read();
+            assert!(
+                alloc
+                    .fs_tree
+                    .get(&OpenFs::btrfs_orphan_item_key(source.0))
+                    .is_none()
+            );
+            assert!(alloc.btrfs_tree_log_has_deletions);
+        }
+        assert_eq!(
+            model.fs.read(&model.cx, source, 0, 64).unwrap(),
+            b"claimed orphan payload"
+        );
+
+        let malformed = FsOps::tmpfile(
+            &model.fs,
+            &model.cx,
+            &mut RequestScope::empty(),
+            root,
+            0o600,
+            0,
+            0,
+        )
+        .unwrap()
+        .ino;
+        model
+            .fs
+            .require_btrfs_alloc_state()
+            .unwrap()
+            .write()
+            .fs_tree
+            .delete(&OpenFs::btrfs_orphan_item_key(malformed.0))
+            .unwrap();
+        let before = btrfs_rename_observed(&model);
+        let error = model
+            .fs
+            .link(&model.cx, malformed, root, OsStr::new("missing-marker"))
+            .expect_err("zero-link inode without a native marker is corrupt");
+        assert!(matches!(error, FfsError::Corruption { .. }));
+        assert_eq!(btrfs_rename_observed(&model), before);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_birth_atomic_native_refusal_and_retry_survive_commit_reopen() {
+        for case in [
+            BtrfsBirthCase::Create,
+            BtrfsBirthCase::Directory,
+            BtrfsBirthCase::Device,
+            BtrfsBirthCase::Symlink,
+            BtrfsBirthCase::Tmpfile,
+            BtrfsBirthCase::Link,
+            BtrfsBirthCase::LinkTmpfile,
+        ] {
+            let Some((fs, device, _tmp, image)) = open_writable_btrfs_mkfs(128) else {
+                oracle_unavailable("btrfs image formatter for atomic namespace birth durability");
+                return;
+            };
+            let cx = Cx::for_testing();
+            fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let source = if matches!(case, BtrfsBirthCase::LinkTmpfile) {
+                FsOps::tmpfile(&fs, &cx, &mut RequestScope::empty(), root, 0o640, 123, 456)
+                    .unwrap()
+                    .ino
+            } else {
+                fs.create(&cx, root, OsStr::new("source"), 0o640, 123, 456)
+                    .unwrap()
+                    .ino
+            };
+            let payload = vec![0x57; 12_288];
+            fs.write(&cx, source, 0, &payload).unwrap();
+            let neighbor = fs
+                .create(&cx, root, OsStr::new("user.qQHUkgl8f"), 0o600, 0, 0)
+                .unwrap()
+                .ino;
+            fs.write(&cx, neighbor, 0, b"collision neighbor").unwrap();
+            let target = OsStr::new("user.dua3yAXVkTW");
+            let default_acl = ext4_setattr_test_acl(4, 4, 0);
+            fs.setxattr(
+                &cx,
+                root,
+                POSIX_ACL_DEFAULT_XATTR,
+                &default_acl,
+                XattrSetMode::Set,
+            )
+            .unwrap();
+            let parent_before = fs.getattr(&cx, root).unwrap();
+            let remaining = btrfs_rename_inject_allocator(&fs);
+            let operation = || {
+                let ops: &dyn FsOps = &fs;
+                let mut scope = RequestScope::empty();
+                match case {
+                    BtrfsBirthCase::Create => {
+                        ops.create(&cx, &mut scope, root, target, 0o640, 123, 456)
+                    }
+                    BtrfsBirthCase::Directory => {
+                        ops.mkdir(&cx, &mut scope, root, target, 0o750, 123, 456)
+                    }
+                    BtrfsBirthCase::Device => ops.mknod(
+                        &cx,
+                        &mut scope,
+                        root,
+                        target,
+                        ffs_types::S_IFCHR | 0o600,
+                        0x1234,
+                        123,
+                        456,
+                    ),
+                    BtrfsBirthCase::Symlink => ops.symlink(
+                        &cx,
+                        &mut scope,
+                        root,
+                        target,
+                        Path::new("../retained/target"),
+                        123,
+                        456,
+                    ),
+                    BtrfsBirthCase::Tmpfile => ops.tmpfile(&cx, &mut scope, root, 0o640, 123, 456),
+                    BtrfsBirthCase::Link | BtrfsBirthCase::LinkTmpfile => {
+                        ops.link(&cx, &mut scope, source, root, target)
+                    }
+                }
+            };
+            let before = {
+                let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                (
+                    BtrfsReflinkModel::tree_items(&alloc.fs_tree),
+                    alloc.next_objectid,
+                    alloc.dir_index_counters.clone(),
+                    alloc.btrfs_logged_dir_keys.clone(),
+                )
+            };
+            let source_before = fs.getattr(&cx, source).unwrap();
+            remaining.store(1, Ordering::Relaxed);
+            let error = operation().expect_err("refuse after an initial COW allocation");
+            remaining.store(usize::MAX, Ordering::Relaxed);
+            assert_eq!(error.to_errno(), libc::ENOSPC, "{case:?}: {error}");
+            {
+                let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                assert_eq!(
+                    (
+                        BtrfsReflinkModel::tree_items(&alloc.fs_tree),
+                        alloc.next_objectid,
+                        alloc.dir_index_counters.clone(),
+                        alloc.btrfs_logged_dir_keys.clone(),
+                    ),
+                    before,
+                    "{case:?}: refused native namespace birth changed its tree"
+                );
+            }
+            assert_eq!(fs.getattr(&cx, root).unwrap(), parent_before);
+            assert_eq!(fs.getattr(&cx, source).unwrap(), source_before);
+            fs.btrfs_full_transaction_commit(&cx, "birth-refusal-retained-view")
+                .unwrap();
+            let old = OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default())
+                .unwrap();
+            assert!(matches!(
+                old.lookup(&cx, root, target),
+                Err(FfsError::NotFound(_))
+            ));
+            assert_eq!(old.getattr(&cx, root).unwrap(), parent_before);
+            assert_eq!(old.getattr(&cx, source).unwrap(), source_before);
+            assert_eq!(
+                old.getxattr(&cx, root, POSIX_ACL_DEFAULT_XATTR).unwrap(),
+                Some(default_acl.clone())
+            );
+            assert_eq!(
+                old.getxattr(&cx, source, POSIX_ACL_ACCESS_XATTR).unwrap(),
+                None
+            );
+            assert_eq!(old.read(&cx, source, 0, 12_288).unwrap(), payload);
+            assert_eq!(
+                old.read(&cx, neighbor, 0, 64).unwrap(),
+                b"collision neighbor"
+            );
+            drop(old);
+            std::fs::write(&image, device.snapshot_bytes()).unwrap();
+            let (clean, output) = run_btrfs_check(&image).expect("btrfs check refusal oracle");
+            assert!(
+                clean,
+                "{case:?}: refused birth damaged native image: {output}"
+            );
+
+            let created = operation().expect("retry after committing the refused birth");
+            let created = if matches!(case, BtrfsBirthCase::Tmpfile) {
+                fs.link(&cx, created.ino, root, target).unwrap()
+            } else {
+                created
+            };
+            btrfs_birth_assert_acl(&fs, &cx, case, &created, true);
+            if matches!(case, BtrfsBirthCase::Tmpfile | BtrfsBirthCase::LinkTmpfile) {
+                // Marker removal cannot be represented by an incremental log.
+                // File fsync must choose a full commit so cold recovery sees
+                // the durable new link and never treats it as a stale orphan.
+                FsOps::fsync(&fs, &cx, &mut RequestScope::empty(), created.ino, 0, false).unwrap();
+            } else {
+                fs.btrfs_full_transaction_commit(&cx, "birth-retry-published-view")
+                    .unwrap();
+            }
+            let mut reopened =
+                OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default())
+                    .unwrap();
+            let found = reopened.lookup(&cx, root, target).unwrap();
+            assert_eq!(
+                found, created,
+                "{case:?}: committed inode changed on reopen"
+            );
+            btrfs_birth_assert_acl(&reopened, &cx, case, &found, true);
+            assert_eq!(
+                reopened
+                    .getxattr(&cx, root, POSIX_ACL_DEFAULT_XATTR)
+                    .unwrap(),
+                Some(default_acl)
+            );
+            assert_eq!(reopened.read(&cx, source, 0, 12_288).unwrap(), payload);
+            assert_eq!(
+                reopened.read(&cx, neighbor, 0, 64).unwrap(),
+                b"collision neighbor"
+            );
+            if matches!(case, BtrfsBirthCase::Symlink) {
+                assert_eq!(
+                    reopened.readlink(&cx, created.ino).unwrap(),
+                    b"../retained/target"
+                );
+            }
+            reopened.enable_writes(&cx).unwrap();
+            assert_eq!(reopened.lookup(&cx, root, target).unwrap().ino, created.ino);
+            std::fs::write(&image, device.snapshot_bytes()).unwrap();
+            let (clean, output) = run_btrfs_check(&image).expect("btrfs check retry oracle");
+            assert!(
+                clean,
+                "{case:?}: retried birth damaged native image: {output}"
+            );
         }
     }
 
