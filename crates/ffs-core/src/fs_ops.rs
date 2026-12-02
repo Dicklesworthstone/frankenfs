@@ -485,52 +485,6 @@ impl OpenFs {
         }
         Ok(())
     }
-
-    fn inherit_default_acl(
-        &self,
-        cx: &Cx,
-        scope: &mut RequestScope,
-        parent: InodeNumber,
-        attr: InodeAttr,
-    ) -> ffs_error::Result<InodeAttr> {
-        if attr.kind == FileType::Symlink {
-            return Ok(attr);
-        }
-        let Some(default) = self.getxattr(cx, parent, super::POSIX_ACL_DEFAULT_XATTR)? else {
-            return Ok(attr);
-        };
-        let mut entries = super::posix_acl_parse(&default)?;
-        if attr.kind == FileType::Directory {
-            self.setxattr_stored(
-                cx,
-                scope,
-                attr.ino,
-                super::POSIX_ACL_DEFAULT_XATTR,
-                &default,
-                XattrSetMode::Set,
-            )?;
-        }
-        let bits = super::posix_acl_create_masq(&mut entries, attr.perm);
-        if !super::posix_acl_equiv_mode(&entries).1 {
-            self.setxattr_stored(
-                cx,
-                scope,
-                attr.ino,
-                super::POSIX_ACL_ACCESS_XATTR,
-                &super::posix_acl_encode(&entries),
-                XattrSetMode::Set,
-            )?;
-        }
-        if attr.perm & 0o777 == bits {
-            return Ok(attr);
-        }
-        let request = SetAttrRequest {
-            mode: Some((attr.perm & !0o777) | bits),
-            ..SetAttrRequest::default()
-        };
-        // Directly, like the create and xattr writes before it (see setattr).
-        self.setattr_stored(cx, &mut RequestScope::empty(), attr.ino, &request)
-    }
 }
 
 impl OpenFs {
@@ -1494,9 +1448,7 @@ impl FsOps for OpenFs {
             FsFlavor::Btrfs(_) => {
                 let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
                 self.check_btrfs_mutation_allowed("create")?;
-                let attr =
-                    self.btrfs_create(cx, parent, name.as_encoded_bytes(), mode, uid, gid)?;
-                self.inherit_default_acl(cx, scope, parent, attr)
+                self.btrfs_create(cx, parent, name.as_encoded_bytes(), mode, uid, gid)
             }
         }
     }
@@ -1541,10 +1493,7 @@ impl FsOps for OpenFs {
             FsFlavor::Ext4(_) => self
                 .ext4_tmpfile(cx, Self::ext4_canonical_inode(parent), mode, uid, gid)
                 .map(Self::ext4_present_attr),
-            FsFlavor::Btrfs(_) => {
-                let attr = self.btrfs_tmpfile(parent, mode, uid, gid)?;
-                self.inherit_default_acl(cx, scope, parent, attr)
-            }
+            FsFlavor::Btrfs(_) => self.btrfs_tmpfile(parent, mode, uid, gid),
         }
     }
 
@@ -1580,9 +1529,7 @@ impl FsOps for OpenFs {
             FsFlavor::Btrfs(_) => {
                 let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
                 self.check_btrfs_mutation_allowed("mknod")?;
-                let attr =
-                    self.btrfs_mknod(cx, parent, name.as_encoded_bytes(), mode, rdev, uid, gid)?;
-                self.inherit_default_acl(cx, scope, parent, attr)
+                self.btrfs_mknod(cx, parent, name.as_encoded_bytes(), mode, rdev, uid, gid)
             }
         }
     }
@@ -1617,8 +1564,7 @@ impl FsOps for OpenFs {
             FsFlavor::Btrfs(_) => {
                 let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, true)?;
                 self.check_btrfs_mutation_allowed("mkdir")?;
-                let attr = self.btrfs_mkdir(cx, parent, name.as_encoded_bytes(), mode, uid, gid)?;
-                self.inherit_default_acl(cx, scope, parent, attr)
+                self.btrfs_mkdir(cx, parent, name.as_encoded_bytes(), mode, uid, gid)
             }
         }
     }
