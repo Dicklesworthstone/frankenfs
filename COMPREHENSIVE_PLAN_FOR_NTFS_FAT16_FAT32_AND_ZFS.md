@@ -536,6 +536,16 @@ separate metadata/raw preservation from actual authorized decryption and write
 support; unsupported encrypted access must fail rather than return ciphertext
 as if it were plaintext.
 
+The explicit-FEK EFS path enforces initialized length in plaintext reads,
+positioned writes and encryption removal. Decryption may read the complete
+sector spanning the initialized boundary, but exposes only its initialized
+prefix; the remaining logical bytes are zero. Rewrites cannot promote old
+allocated ciphertext into initialized plaintext. Tail-only reads still require
+the correct key and preserve the normal bounded-read contract. Empty keyed
+writes validate credentials without changing stream length, initialized length,
+FILE metadata or payload allocation. These mechanics do not qualify Windows
+DPAPI key wrapping or native EFS interchange.
+
 ### 10.3 Namespace and metadata fidelity
 
 Implement `$I30` index traversal, collation using `$UpCase`, short/long aliases,
