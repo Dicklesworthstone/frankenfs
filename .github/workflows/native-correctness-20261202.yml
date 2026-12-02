@@ -5,10 +5,10 @@ on:
     branches: [validation/native-correctness-20261202-064e95]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: native-correctness-${{ github.sha }}
+  group: native-correctness-20261202-064e95-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -19,153 +19,250 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
   RUSTFLAGS: "-Z threads=1 -Z unstable-options --jobs-backend=1"
+  CFLAGS: "-g0 -O2"
   CARGO_HTTP_USER_AGENT: "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)"
   BASE_COMMIT: 250337c3d3dfb9c1e8b20f09c1f1215a2f71504c
+  FAT_BASE_COMMIT: 81e0625f35ee7d862c10c1ff840581b6925c1373
+  EXPECTED_CODE_COMMIT: 9297ace18493496d9acbfdbbdf00feb724bfbbd7
+  EXPECTED_CODE_TREE: f219dae6a64c3ebdbce3a113d92c8b901e75ff33
 
 jobs:
   validate:
     name: Native correctness / ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        lane: [gates, ntfs]
+        lane: [gates, core, fat, ntfs]
+    env:
+      VALIDATION_LANE: ${{ matrix.lane }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Select candidate code and prepare resources
+
+      - name: Verify exact parent source and prepare pinned resources
+        id: prepare
         run: |
           set -euo pipefail
-          ulimit -c 0
-          mkdir -p "$RUNNER_TEMP/native-correctness-logs"
-          code_commit=$(git rev-parse HEAD^)
-          git checkout --detach "$code_commit"
-          printf 'CODE_COMMIT=%s\nCARGO_TARGET_DIR=%s/target\nCARGO_BUILD_BUILD_DIR=%s/target\n' "$code_commit" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          validation_logs="$RUNNER_TEMP/ffs-native-correctness-logs"
+          mkdir -p "$validation_logs"
+          printf 'FFS_LOG_DIR=%s\n' "$validation_logs" >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$EXPECTED_CODE_COMMIT"
+          test "$(git rev-parse HEAD^1^{tree})" = "$EXPECTED_CODE_TREE"
+          git diff --check
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY' | tee "$validation_logs/source.log"
+          import os
+          import subprocess
+          workflow = os.environ["GITHUB_WORKFLOW_REF"].split("@", 1)[0]
+          workflow = workflow.removeprefix(os.environ["GITHUB_REPOSITORY"] + "/")
+          assert workflow.startswith(".github/workflows/"), workflow
+          changed = set(subprocess.check_output(
+              ["git", "diff", "--name-only", "HEAD^1", "HEAD"], text=True
+          ).splitlines())
+          assert changed == {workflow}, (changed, workflow)
+          print("FFS_ORIGINAL_PRODUCTION_COMMIT|" + os.environ["BASE_COMMIT"])
+          print("FFS_ORIGINAL_FAT_COMMIT|" + os.environ["FAT_BASE_COMMIT"])
+          for label, ref in (("validation", "HEAD"), ("code", "HEAD^1")):
+              for kind, suffix in (("commit", ""), ("tree", "^{tree}")):
+                  value = subprocess.check_output(["git", "rev-parse", ref + suffix], text=True).strip()
+                  print(f"FFS_TESTED_{label.upper()}_{kind.upper()}|{value}")
+          PY
+          git checkout --detach "$EXPECTED_CODE_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_CODE_TREE"
+          printf 'ulimit -c 0\n' > "$RUNNER_TEMP/ffs-validation-shell-env"
+          printf 'BASH_ENV=%s\nCARGO_TARGET_DIR=%s\nCARGO_BUILD_BUILD_DIR=%s\nTMPDIR=%s\n' \
+            "$RUNNER_TEMP/ffs-validation-shell-env" "$RUNNER_TEMP/ffs-native-target" \
+            "$RUNNER_TEMP/ffs-native-target" "$RUNNER_TEMP" >> "$GITHUB_ENV"
           rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfuse3-dev e2fsprogs btrfs-progs ntfs-3g dosfstools mtools
           validation_swap=$(sudo mktemp /mnt/ffs-native-XXXXXX.swap)
           sudo fallocate -l 12G "$validation_swap"
           sudo chmod 0600 "$validation_swap"
           sudo mkswap "$validation_swap"
           sudo swapon "$validation_swap"
+          rustc -Vv | tee -a "$validation_logs/source.log"
+          cargo -V | tee -a "$validation_logs/source.log"
           free -h
-          rustc -Vv
-      - name: Install independent filesystem tools
-        if: matrix.lane != 'gates'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends e2fsprogs btrfs-progs ntfs-3g dosfstools mtools
-          mkfs.btrfs --version
-          btrfs --version
+          df -h .
+          if [ "$VALIDATION_LANE" = core ]; then
+            printf 'FFS_REQUIRE_ORACLES=1\n' >> "$GITHUB_ENV"
+            command -v mkfs.btrfs
+            command -v btrfs
+            mkfs.btrfs --version 2>&1 | tee "$validation_logs/native-tools.log"
+            btrfs --version 2>&1 | tee -a "$validation_logs/native-tools.log"
+          fi
+
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: ffs-native-correctness-v1
-          shared-key: nightly-2026-08-31-${{ matrix.lane == 'gates' && 'gates' || 'tests' }}
+          prefix-key: ffs-native-registry-v1
+          shared-key: nightly-2026-08-31
+          cache-targets: "false"
+          cache-workspace-crates: "false"
           cache-bin: "false"
           cache-on-failure: "true"
-      - name: Format candidate and record the exact tested tree
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CODE_COMMIT"
-          test -z "$(git status --porcelain)"
-          cargo fmt --all
-          cargo fmt --check
-          git diff --check
-          git add -u
-          validated_tree=$(git write-tree)
-          printf 'VALIDATED_TREE=%s\n' "$validated_tree" >> "$GITHUB_ENV"
-          printf 'CODE_COMMIT %s\nVALIDATED_TREE %s\n' "$CODE_COMMIT" "$validated_tree" | tee "$RUNNER_TEMP/native-correctness-logs/source.txt"
-          git diff --cached --stat
-      - name: Preserve formatting corrections as unreferenced GitHub blobs
-        if: matrix.lane == 'gates'
+
+      - name: Workspace formatting without source rewrites
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'gates' }}
+        run: cargo fmt --check 2>&1 | tee "$FFS_LOG_DIR/fmt.log"
+
+      - name: Full workspace compiler check
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'gates' }}
+        run: cargo check --locked --workspace --all-targets 2>&1 | tee "$FFS_LOG_DIR/check.log"
+
+      - name: Full workspace strict Clippy
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'gates' }}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee "$FFS_LOG_DIR/clippy.log"
+
+      - name: Prove regressions fail against original production
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane != 'gates' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 - <<'PY' | tee "$RUNNER_TEMP/native-correctness-logs/formatted-blobs.txt"
-          import base64, hashlib, json, os, subprocess, urllib.request
-          from pathlib import Path
-          paths = subprocess.check_output(["git", "diff", "--cached", "--name-only", "-z"]).decode().split("\0")
-          for path in filter(None, paths):
-              assert path.endswith(".rs"), path
-              data = Path(path).read_bytes()
-              payload = json.dumps({"content": base64.b64encode(data).decode(), "encoding": "base64"}).encode()
-              request = urllib.request.Request(
-                  "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + "/git/blobs",
-                  data=payload,
-                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)"},
-                  method="POST",
-              )
-              with urllib.request.urlopen(request, timeout=120) as response:
-                  result = json.load(response)
-              expected = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-              assert result["sha"] == expected, (path, result)
-              print("FORMATTED_BLOB", expected, path, flush=True)
-          PY
-      - name: Workspace compiler check
-        if: matrix.lane == 'gates'
-        run: cargo check --locked --workspace --all-targets 2>&1 | tee "$RUNNER_TEMP/native-correctness-logs/check.log"
-      - name: Workspace strict Clippy
-        if: ${{ !cancelled() && matrix.lane == 'gates' }}
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/native-correctness-logs/clippy.log"
-      - name: NTFS initialized encrypted data regressions
-        if: matrix.lane == 'ntfs'
-        run: |
-          set -euo pipefail
-          cargo test --locked -p ffs-ntfs --test persistence_prefix ntfs_efs_initialized -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-correctness-logs/ntfs-initialized.log"
-          grep -F 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/native-correctness-logs/ntfs-initialized.log"
-      - name: NTFS transform and unit regression suites
-        if: ${{ !cancelled() && matrix.lane == 'ntfs' }}
-        run: |
-          set -euo pipefail
-          cargo test --locked -p ffs-ntfs --test persistence_prefix transforms:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-correctness-logs/ntfs-transforms.log"
-          cargo test --locked -p ffs-ntfs --lib -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-correctness-logs/ntfs-unit.log"
-      - name: Prove EFS regressions reject the original implementation
-        if: ${{ !cancelled() && matrix.lane == 'ntfs' }}
-        run: |
-          set -euo pipefail
-          sources=(
-            crates/ffs-ntfs/src/efs.rs
-            crates/ffs-ntfs/src/reader.rs
-            crates/ffs-ntfs/src/transaction/transforms.rs
-          )
-          restore_candidate() {
-            for source in "${sources[@]}"; do
-              cp "$RUNNER_TEMP/efs-candidate/$source" "$source"
-            done
+          baseline_commit="$BASE_COMMIT"
+          case "$VALIDATION_LANE" in
+            core)
+              paths=(crates/ffs-core/src/lib.rs crates/ffs-core/src/fs_ops.rs)
+              command=(cargo test --locked -p ffs-core --lib btrfs_birth_atomic -- --nocapture --test-threads=1)
+              passed=0; failed=3
+              ;;
+            fat)
+              baseline_commit="$FAT_BASE_COMMIT"
+              paths=(crates/ffs-fat/src/reader.rs crates/ffs-fat/src/reader/check.rs crates/ffs-fat/src/reader/replacement/creation.rs crates/ffs-fat/src/reader/replacement/creation/mkdir.rs crates/ffs-fat/src/reader/replacement/creation/mkdir/exchange.rs)
+              command=(cargo test --locked -p ffs-fat --lib rename_subtree_depth_ -- --nocapture --test-threads=1)
+              passed=1; failed=2
+              ;;
+            ntfs)
+              paths=(crates/ffs-ntfs/src/efs.rs crates/ffs-ntfs/src/reader.rs crates/ffs-ntfs/src/transaction/transforms.rs)
+              command=(cargo test --locked -p ffs-ntfs --test persistence_prefix ntfs_efs_initialized -- --nocapture --test-threads=1)
+              passed=0; failed=3
+              ;;
+          esac
+          backup=$(mktemp -d "$RUNNER_TEMP/ffs-original-backup-XXXXXX")
+          for path in "${paths[@]}"; do
+            mkdir -p "$backup/$(dirname "$path")"
+            cp -- "$path" "$backup/$path"
+          done
+          restore() {
+            for path in "${paths[@]}"; do cp -- "$backup/$path" "$path"; done
           }
-          for source in "${sources[@]}"; do
-            mkdir -p "$RUNNER_TEMP/efs-candidate/$(dirname "$source")"
-            cp "$source" "$RUNNER_TEMP/efs-candidate/$source"
+          trap restore EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          for path in "${paths[@]}"; do
+            git show "$baseline_commit:$path" > "$path"
           done
-          trap restore_candidate EXIT
-          for source in "${sources[@]}"; do
-            git show "$BASE_COMMIT:$source" > "$source"
-          done
+          if [ "$VALIDATION_LANE" = core ]; then
+            python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import urllib.request
+          sha = "88f484343d329e895cb956700e0f81430619f159"
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/git/blobs/{sha}",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              blob = json.load(response)
+          assert blob["sha"] == sha and blob["encoding"] == "base64"
+          data = base64.b64decode(blob["content"])
+          digest = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+          assert digest == sha, (sha, digest)
+          Path("crates/ffs-core/src/lib.rs").write_bytes(data)
+          print(f"FFS_ORIGINAL_CORE_WITH_REGRESSIONS|{sha}")
+          PY
+          fi
           set +e
-          cargo test --locked -p ffs-ntfs --test persistence_prefix ntfs_efs_initialized -- --nocapture --test-threads=1 > "$RUNNER_TEMP/native-correctness-logs/ntfs-original.log" 2>&1
-          status=$?
+          "${command[@]}" 2>&1 | tee "$FFS_LOG_DIR/$VALIDATION_LANE-original.log"
+          statuses=("${PIPESTATUS[@]}")
           set -e
-          cat "$RUNNER_TEMP/native-correctness-logs/ntfs-original.log"
-          test "$status" -eq 101
-          grep -F 'test result: FAILED. 0 passed; 3 failed;' "$RUNNER_TEMP/native-correctness-logs/ntfs-original.log"
-          restore_candidate
-          trap - EXIT
-      - name: Confirm tested source remained unchanged
-        if: ${{ !cancelled() }}
+          test "${statuses[0]}" -eq 101
+          test "${statuses[1]}" -eq 0
+          grep -F "test result: FAILED. $passed passed; $failed failed; 0 ignored;" "$FFS_LOG_DIR/$VALIDATION_LANE-original.log"
+
+      - name: Btrfs birth rollback and native image regressions
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'core' }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CODE_COMMIT"
-          test "$(git write-tree)" = "$VALIDATED_TREE"
-          git diff --exit-code
-          git diff --cached --check
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+          cargo test --locked -p ffs-core --lib btrfs_birth_atomic -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/core-candidate.log"
+          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored;' "$FFS_LOG_DIR/core-candidate.log"
+
+      - name: Related hard-link, ACL, temporary-file, and orphan controls
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'core' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-core --lib btrfs_write_hard_link -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/core-hard-links.log"
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored;' "$FFS_LOG_DIR/core-hard-links.log"
+          for test_name in \
+            tests::posix_acls_sync_with_the_mode_and_are_inherited_bd_rnwd7 \
+            tests::btrfs_tmpfile_link_names_it_and_unlinked_tmpfile_is_reclaimed \
+            tests::btrfs_rename_atomic_finalizer_requires_marker_for_unlinked_inode; do
+            test_log="$FFS_LOG_DIR/${test_name##*::}.log"
+            cargo test --locked -p ffs-core --lib "$test_name" -- --exact --nocapture --test-threads=1 2>&1 | tee "$test_log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$test_log"
+          done
+
+      - name: FAT subtree-depth regressions
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'fat' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-fat --lib rename_subtree_depth_ -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/fat-candidate.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$FFS_LOG_DIR/fat-candidate.log"
+
+      - name: Complete FAT library suite
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'fat' }}
+        run: cargo test --locked -p ffs-fat --lib -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/fat-library.log"
+
+      - name: NTFS initialized-length regressions
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'ntfs' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-ntfs --test persistence_prefix ntfs_efs_initialized -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/ntfs-candidate.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$FFS_LOG_DIR/ntfs-candidate.log"
+
+      - name: NTFS transform persistence suite
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'ntfs' }}
+        run: |
+          cargo test --locked -p ffs-ntfs --test persistence_prefix transforms:: -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/ntfs-transforms.log"
+
+      - name: Complete NTFS library suite
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'ntfs' }}
+        run: cargo test --locked -p ffs-ntfs --lib -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/ntfs-library.log"
+
+      - name: Verify candidate source stayed unchanged
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          {
+            test "$(git rev-parse HEAD)" = "$EXPECTED_CODE_COMMIT"
+            test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_CODE_TREE"
+            git diff --check
+            git diff --exit-code HEAD
+            test -z "$(git status --porcelain)"
+            printf 'FFS_SOURCE_UNCHANGED|%s\n' "$(git rev-parse HEAD)"
+          } 2>&1 | tee "$FFS_LOG_DIR/source-unchanged.log"
+
+      - name: Retain all validation logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
         with:
-          name: native-correctness-${{ matrix.lane }}-${{ github.sha }}
-          path: ${{ runner.temp }}/native-correctness-logs
+          name: native-correctness-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ffs-native-correctness-logs/
+          if-no-files-found: warn
