@@ -11,9 +11,9 @@
 //! parent stays pinned until the last retained child releases it. Removed
 //! directories cannot gain new children through their surviving inode IDs.
 //!
-//! This is a deliberately bounded retention profile, not full POSIX parity:
-//! each retained object still occupies its native directory slot, and prevents
-//! removing that physical parent while retained. A crash can leave Fxxxxxxx.DEL
+//! Recovery records pin their physical parent until final reclamation. A
+//! directory containing only this mount's recovery records can itself be
+//! retained under a recovery name. A crash can leave Fxxxxxxx.DEL
 //! file or directory records, including an exchanged namespace after interrupted
 //! rename-overwrite; interruption during a name rewrite can also leave lost
 //! allocation requiring the existing native recovery/salvage tools. Pinned
@@ -24,7 +24,7 @@
 
 use super::{
     Directory, Entry, FatFs, FfsError, InodeNumber, OsStr, Result, checkpoint, map_mutation_error,
-    rename_in_volume, rmdir_in_volume, set_attr_in_volume, unlink_in_volume,
+    rename_in_volume, rmdir_in_volume, unlink_in_volume,
 };
 use asupersync::Cx;
 use ffs_core::vfs::OpenHandleOracle;
@@ -38,6 +38,7 @@ const MAX_RETAINED: usize = 4_096;
 struct Retained {
     slot: u64,
     visible_to_handles: bool,
+    physical_parent: InodeNumber,
     // An overwritten directory may physically move into the source's old
     // footprint. Keep its held inode's original '..' identity separately from
     // Node::parent, which follows the recovery record for native I/O.
@@ -65,6 +66,13 @@ fn errno(value: i32) -> FfsError {
 }
 
 impl Lifetime {
+    fn holds_parent(&self, ino: InodeNumber) -> bool {
+        self.retained.values().any(|record| {
+            record.visible_to_handles
+                && (record.physical_parent == ino || record.directory_parent == Some(ino))
+        })
+    }
+
     fn remove_handle(&mut self, handle: u64, ino: InodeNumber) -> Result<()> {
         if self.handles.get(&handle) != Some(&ino) {
             return Err(errno(libc::EBADF));
@@ -201,9 +209,7 @@ impl FatFs {
             let state = locked(&self.lifetime)?;
             (
                 state.counts.get(&ino).copied().unwrap_or(0),
-                state.retained.values().any(|record| {
-                    record.visible_to_handles && record.directory_parent == Some(ino)
-                }),
+                state.holds_parent(ino),
                 state.oracle.clone(),
             )
         };
@@ -279,6 +285,7 @@ impl FatFs {
         cx: &Cx,
         ino: InodeNumber,
         slot: u64,
+        physical_parent: InodeNumber,
     ) -> Result<RetentionReservation<'_>> {
         let node = self.node(cx, ino)?;
         let directory_parent = node
@@ -303,6 +310,7 @@ impl FatFs {
             Retained {
                 slot,
                 visible_to_handles: false,
+                physical_parent,
                 directory_parent,
             },
         );
@@ -354,6 +362,51 @@ impl FatFs {
         Err(errno(libc::ENOSPC))
     }
 
+    // Native rmdir/overwrite rejects every physical child. When retaining the
+    // directory itself the subsequent exchange/rename keeps its chain intact.
+    // Extend only the typed nonempty refusal, and only for validated records
+    // owned by this live mount. Ordinary Fxxxxxxx.DEL files remain visible.
+    fn admit_retained_removal(
+        &self,
+        cx: &Cx,
+        ino: InodeNumber,
+        preflight: anyhow::Result<serde_json::Value>,
+    ) -> Result<()> {
+        let Err(error) = preflight else {
+            return Ok(());
+        };
+        if !matches!(error.downcast_ref::<FfsError>(), Some(FfsError::NotEmpty)) {
+            return Err(map_mutation_error(error));
+        }
+        let children = self.volume.list(cx, self.node(cx, ino)?.directory()?)?;
+        let lifetime = locked(&self.lifetime)?;
+        let owned: BTreeMap<_, _> = lifetime
+            .retained
+            .iter()
+            .filter(|(_, record)| record.visible_to_handles && record.physical_parent == ino)
+            .map(|(&child, record)| (record.slot, child))
+            .collect();
+        drop(lifetime);
+        if children.is_empty() || children.len() != owned.len() {
+            return Err(FfsError::NotEmpty);
+        }
+        let state = self.state()?;
+        for entry in children {
+            checkpoint(cx)?;
+            let child = owned.get(&entry.offset).ok_or(FfsError::NotEmpty)?;
+            let cached = state.nodes.get(child).and_then(|node| node.entry.as_ref());
+            if state.slot_to_ino.get(&entry.offset) != Some(child)
+                || cached.is_none_or(|known| known.native != entry.native)
+            {
+                return Err(FfsError::Corruption {
+                    block: entry.offset / 512,
+                    detail: "FAT retained child changed before parent removal".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// The supplied source is already resolved through the visible namespace.
     /// Ordinary removal policy (including empty-directory and native read-only
     /// checks) applies before reserving or changing the recovery record.
@@ -366,13 +419,13 @@ impl FatFs {
         ino: InodeNumber,
     ) -> Result<()> {
         if entry.native.is_directory() {
-            rmdir_in_volume(cx, &self.volume, path, true).map_err(map_mutation_error)?;
+            self.admit_retained_removal(cx, ino, rmdir_in_volume(cx, &self.volume, path, true))?;
         } else {
             unlink_in_volume(cx, &self.volume, path, true).map_err(map_mutation_error)?;
         }
         let recovery = self.recovery_name(cx, parent)?;
         rename_in_volume(cx, &self.volume, path, &recovery, true).map_err(map_mutation_error)?;
-        let reservation = self.reserve_retention(cx, ino, entry.offset)?;
+        let reservation = self.reserve_retention(cx, ino, entry.offset, parent)?;
         rename_in_volume(cx, &self.volume, path, &recovery, false).map_err(map_mutation_error)?;
         cx.masked(|| {
             let node = self.refresh_node_from_path(cx, ino, &recovery)?;
@@ -396,7 +449,11 @@ impl FatFs {
     ) -> Result<()> {
         let (from, _) = self.child_path(parent, name)?;
         let (to, _) = self.child_path(new_parent, new_name)?;
-        rename_in_volume(cx, &self.volume, &from, &to, true).map_err(map_mutation_error)?;
+        self.admit_retained_removal(
+            cx,
+            target_ino,
+            rename_in_volume(cx, &self.volume, &from, &to, true),
+        )?;
         self.volume
             .rename_exchange(cx, &from, &to, true)
             .map_err(map_mutation_error)?;
@@ -406,7 +463,7 @@ impl FatFs {
             .volume
             .resolve(cx, &from)?
             .ok_or(FfsError::IsDirectory)?;
-        let reservation = self.reserve_retention(cx, target_ino, source.offset)?;
+        let reservation = self.reserve_retention(cx, target_ino, source.offset, parent)?;
         self.exchange_locked(cx, parent, name, new_parent, new_name)?;
         // Do not recurse through public rename/unlink: this operation retains
         // one writer guard and has already reserved the displaced object's ID.
@@ -425,26 +482,24 @@ impl FatFs {
         ino: InodeNumber,
         destroying: bool,
     ) -> Result<bool> {
-        let (reclaimed, mut parent) = self.reap_one_retained_locked(cx, ino, destroying)?;
-        // Last FORGET may have already arrived for an original directory
-        // parent held only by this recovery record. Release those implicit
-        // pins here instead of waiting for a callback that will not recur.
-        // Every nonterminal step removes a record; cap work by the registry's
-        // hard bound, including a final probe of the live original parent.
-        for _ in 0..MAX_RETAINED {
-            let Some(ancestor) = parent else {
-                return Ok(reclaimed);
-            };
-            let (_, next) = self.reap_one_retained_locked(cx, ancestor, destroying)?;
-            parent = next;
+        let Some(record) = self.reap_one_retained_locked(cx, ino, destroying)? else {
+            return Ok(false);
+        };
+        // Each reclaimed record releases up to two distinct parent pins. A
+        // shared ancestor may need another probe after its other child goes.
+        // Only successful removals add work, bounding probes by 2*MAX_RETAINED.
+        let mut removed = vec![record];
+        while let Some(child) = removed.pop() {
+            let other_parent = child
+                .directory_parent
+                .filter(|&ino| ino != child.physical_parent);
+            for parent in std::iter::once(child.physical_parent).chain(other_parent) {
+                if let Some(record) = self.reap_one_retained_locked(cx, parent, destroying)? {
+                    removed.push(record);
+                }
+            }
         }
-        if parent.is_some() {
-            return Err(FfsError::Corruption {
-                block: 0,
-                detail: "FAT retained directory parent chain exceeds its registry bound".into(),
-            });
-        }
-        Ok(reclaimed)
+        Ok(true)
     }
 
     fn reap_one_retained_locked(
@@ -452,12 +507,19 @@ impl FatFs {
         cx: &Cx,
         ino: InodeNumber,
         destroying: bool,
-    ) -> Result<(bool, Option<InodeNumber>)> {
-        // A completed child can leave cancellation pending. A final probe of
-        // its live/pinned parent performs no further native work and must not
-        // turn that completed reclamation into an interrupted mutation.
-        if !self.retained(ino)? || (!destroying && self.pinned(ino)?) {
-            return Ok((false, None));
+    ) -> Result<Option<Retained>> {
+        if !self.retained(ino)? {
+            return Ok(None);
+        }
+        // Destroy may discard transport pins, but it must still remove native
+        // children before parents regardless of inode enumeration order.
+        let pinned = if destroying {
+            locked(&self.lifetime)?.holds_parent(ino)
+        } else {
+            self.pinned(ino)?
+        };
+        if pinned {
+            return Ok(None);
         }
         checkpoint(cx)?;
         self.ensure_writable()?;
@@ -469,32 +531,18 @@ impl FatFs {
             .get(&ino)
             .copied()
             .ok_or_else(|| FfsError::NotFound(format!("FAT retained inode {}", ino.0)))?;
-        let actual = self
-            .volume
-            .resolve(cx, &path)?
-            .ok_or(FfsError::IsDirectory)?;
         if entry.offset != expected.slot
-            || actual.offset != expected.slot
-            || actual.native != entry.native
-            || actual.native.is_directory() != expected.directory_parent.is_some()
+            || node.parent != expected.physical_parent
+            || entry.native.is_directory() != expected.directory_parent.is_some()
         {
             return Err(FfsError::Corruption {
                 block: expected.slot / 512,
                 detail: "retained FAT record changed before final reclamation".into(),
             });
         }
-        // chmod through a held inode can set DOS read-only AFTER removal.
-        // Final reclamation is not a new user unlink/rmdir permission decision.
-        if actual.native.attributes & 1 != 0 {
-            set_attr_in_volume(cx, &self.volume, &path, Some(false), None, None)
-                .map_err(map_mutation_error)?;
-            cx.masked(|| self.refresh_node_from_path(cx, ino, &path))?;
-        }
-        if actual.native.is_directory() {
-            rmdir_in_volume(cx, &self.volume, &path, false).map_err(map_mutation_error)?;
-        } else {
-            unlink_in_volume(cx, &self.volume, &path, false).map_err(map_mutation_error)?;
-        }
+        self.volume
+            .reclaim_retained_entry(cx, &path, entry)
+            .map_err(map_mutation_error)?;
         {
             let mut state = self.state()?;
             if state.slot_to_ino.get(&expected.slot) != Some(&ino) {
@@ -509,7 +557,7 @@ impl FatFs {
             state.free_clusters = None;
         }
         locked(&self.lifetime)?.retained.remove(&ino);
-        Ok((true, expected.directory_parent))
+        Ok(Some(expected))
     }
 
     pub(super) fn reap_all_retained_locked(&self, cx: &Cx) -> Result<()> {

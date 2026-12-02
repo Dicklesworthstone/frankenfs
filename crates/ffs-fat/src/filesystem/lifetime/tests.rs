@@ -689,6 +689,7 @@ fn directory_retention_preflight_refusals_preserve_the_native_namespace() {
                 Retained {
                     slot: u64::MAX - index as u64,
                     visible_to_handles: false,
+                    physical_parent: ROOT,
                     directory_parent: None,
                 },
             );
@@ -1159,11 +1160,6 @@ fn retained_children_follow_parent_rename_and_readonly_metadata_does_not_prevent
     fs.unlink(&cx, &mut scope, parent, OsStr::new("CHILD.BIN"))
         .unwrap();
     assert_eq!(fs.readdir(&cx, &mut scope, parent, 0).unwrap().len(), 2);
-    // Physical-parent lifetime is an explicit limit of this native-record profile.
-    expect_errno(
-        fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("OLD")),
-        libc::ENOTEMPTY,
-    );
     fs.rename(
         &cx,
         &mut scope,
@@ -1185,10 +1181,158 @@ fn retained_children_follow_parent_rename_and_readonly_metadata_does_not_prevent
         },
     )
     .unwrap();
-    release(&fs, child, handle).unwrap();
     fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("MOVED"))
         .unwrap();
-    clean(&fs);
+    assert_held_directory(&fs, parent, ROOT);
+    assert_eq!(read(&fs, child), b"retained after move");
+    let free = clean(&fs);
+    release(&fs, child, handle).unwrap();
+    assert_eq!(clean(&fs), free + 2);
+    expect_errno(fs.getattr(&cx, &mut scope, parent), libc::ENOENT);
+}
+
+#[test]
+fn reclaim_preserves_readonly_live_parent_and_ordinary_child() {
+    let (_directory, _args, fs) = fixture("fat16");
+    let cx = Cx::for_testing();
+    let mut scope = RequestScope::empty();
+    let parent = mkdir(&fs, ROOT, "PARENT");
+    let held = create(&fs, parent, "HELD", b"lifetime");
+    let keep = create(&fs, parent, "KEEP", b"ordinary");
+    let handle = open(&fs, held);
+    fs.unlink(&cx, &mut scope, parent, OsStr::new("HELD"))
+        .unwrap();
+    fs.setattr(
+        &cx,
+        &mut scope,
+        parent,
+        &SetAttrRequest {
+            mode: Some(0o555),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = clean(&fs);
+    expect_errno(
+        fs.unlink(&cx, &mut scope, parent, OsStr::new("KEEP")),
+        libc::EACCES,
+    );
+    release(&fs, held, handle).unwrap();
+    assert_eq!(clean(&fs), before + 1);
+    assert_eq!(fs.getattr(&cx, &mut scope, parent).unwrap().perm, 0o555);
+    assert_eq!(read(&fs, keep), b"ordinary");
+    expect_errno(
+        fs.unlink(&cx, &mut scope, parent, OsStr::new("KEEP")),
+        libc::EACCES,
+    );
+}
+
+#[test]
+fn nested_recovery_records_pin_both_parents_until_last_close_or_destroy() {
+    for kind in ["fat16", "fat32"] {
+        for destroy in [false, true] {
+            let (_directory, args, fs) = fixture(kind);
+            let cx = Cx::for_testing();
+            let mut scope = RequestScope::empty();
+            let from = mkdir(&fs, ROOT, "FROM");
+            let to = mkdir(&fs, ROOT, "TO");
+            let new_dir = mkdir(&fs, from, "SOURCE");
+            let old_dir = mkdir(&fs, to, "DEST");
+            let kept = create(&fs, new_dir, "KEPT", b"source child");
+            let held = create(&fs, old_dir, "OLD", b"destination child");
+            let fh = open(&fs, held);
+            fs.unlink(&cx, &mut scope, old_dir, OsStr::new("OLD"))
+                .unwrap();
+
+            // A recovery-looking name owned by the user still prevents both
+            // directory removal and replacement without changing the image.
+            create(&fs, old_dir, "F1234567.DEL", b"user-owned");
+            let before = std::fs::read(&args.image).unwrap();
+            expect_errno(
+                fs.rmdir(&cx, &mut scope, to, OsStr::new("DEST")),
+                libc::ENOTEMPTY,
+            );
+            expect_errno(
+                fs.rename(
+                    &cx,
+                    &mut scope,
+                    from,
+                    OsStr::new("SOURCE"),
+                    to,
+                    OsStr::new("DEST"),
+                ),
+                libc::ENOTEMPTY,
+            );
+            assert_eq!(std::fs::read(&args.image).unwrap(), before);
+            fs.unlink(&cx, &mut scope, old_dir, OsStr::new("F1234567.DEL"))
+                .unwrap();
+
+            fs.rename(
+                &cx,
+                &mut scope,
+                from,
+                OsStr::new("SOURCE"),
+                to,
+                OsStr::new("DEST"),
+            )
+            .unwrap();
+            fs.rename(
+                &cx,
+                &mut scope,
+                to,
+                OsStr::new("DEST"),
+                ROOT,
+                OsStr::new("MOVED"),
+            )
+            .unwrap();
+            fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("FROM")).unwrap();
+            fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("TO")).unwrap();
+            assert_held_directory(&fs, old_dir, to);
+            assert_held_directory(&fs, from, ROOT);
+            assert_held_directory(&fs, to, ROOT);
+            // chmod after removal changes the held inode's native attribute.
+            // Retiring its previously unlinked child must preserve that value.
+            fs.setattr(
+                &cx,
+                &mut scope,
+                old_dir,
+                &SetAttrRequest {
+                    mode: Some(0o555),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(fs.getattr(&cx, &mut scope, old_dir).unwrap().perm, 0o555);
+            assert_eq!(read(&fs, kept), b"source child");
+            assert_eq!(read(&fs, held), b"destination child");
+            let free = clean(&fs);
+            if destroy {
+                fs.flush_on_destroy(&cx).unwrap();
+            } else {
+                release(&fs, held, fh).unwrap();
+            }
+            assert!(locked(&fs.lifetime).unwrap().retained.is_empty());
+            assert_eq!(
+                clean(&fs),
+                free + 4,
+                "child, old directory and both parents"
+            );
+            drop(fs);
+
+            let fs = mount(&args);
+            let dir = fs
+                .lookup(&cx, &mut scope, ROOT, OsStr::new("MOVED"))
+                .unwrap()
+                .ino;
+            let file = fs
+                .lookup(&cx, &mut scope, dir, OsStr::new("KEPT"))
+                .unwrap()
+                .ino;
+            assert_eq!(read(&fs, file), b"source child");
+            assert_eq!(fs.readdir(&cx, &mut scope, ROOT, 0).unwrap().len(), 3);
+            clean(&fs);
+        }
+    }
 }
 
 #[test]
@@ -1268,6 +1412,7 @@ fn handle_and_retention_capacity_refuse_before_destructive_operations() {
                 Retained {
                     slot: u64::MAX - index as u64,
                     visible_to_handles: false,
+                    physical_parent: ROOT,
                     directory_parent: None,
                 },
             );
