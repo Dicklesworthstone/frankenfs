@@ -9076,6 +9076,14 @@ fn run_native_mount_background_scrub_daemon(
                     }
                 }
                 Err(ffs_error::FfsError::Cancelled) => break,
+                Err(ffs_error::FfsError::MvccConflict { .. }) => {
+                    debug!(
+                        target: "ffs::cli::mount",
+                        operation_id,
+                        scenario_id,
+                        "native_mount_background_scrub_deferred_active_write"
+                    );
+                }
                 Err(error) => {
                     warn!(
                         target: "ffs::cli::mount",
@@ -9089,8 +9097,16 @@ fn run_native_mount_background_scrub_daemon(
                 }
             }
         } else {
-            match native_fs.check_native_repair(cx) {
-                Ok(report) => {
+            match native_fs.check_native_repair_if_clean(cx) {
+                Ok(None) => {
+                    debug!(
+                        target: "ffs::cli::mount",
+                        operation_id,
+                        scenario_id,
+                        "native_mount_background_scrub_deferred_active_write"
+                    );
+                }
+                Ok(Some(report)) => {
                     let detail = monitor.observe_counts(report.source_blocks, 0);
                     divisor = monitor.recommended_interval_divisor().max(1);
                     metrics.blocks_scanned_total = metrics
@@ -14214,8 +14230,6 @@ mod tests {
         root_item[239..247].copy_from_slice(&generation.to_le_bytes()); // generation_v2 must equal generation
         root_item[247..263].copy_from_slice(&uuid);
         root_item[263..279].copy_from_slice(&parent_uuid);
-        let last = root_item.len() - 1;
-        root_item[last] = 0;
         root_item
     }
 

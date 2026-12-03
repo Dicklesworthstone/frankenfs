@@ -1093,9 +1093,33 @@ impl NativeFreshnessDevice {
         )
     }
 
+    fn inspect_repair_if_clean(&self, cx: &Cx) -> Result<Option<NativeRepairReport>, FfsError> {
+        let state = self.lock(cx)?;
+        if state.phase == FreshnessPhase::Dirty || state.defer_seal != 0 {
+            return Ok(None);
+        }
+        self.inspect_clean_validation(cx, &state)?;
+        for index in 0..state.baseline.storage.tails.len() {
+            self.check_group_authority(cx, &state, index, false)?;
+        }
+        native_repair_report(
+            &self.id,
+            &state.baseline,
+            state
+                .parity
+                .iter()
+                .map(|intent| intent.generation())
+                .collect(),
+        )
+        .map(Some)
+    }
+
     fn scrub_and_heal_all_groups(&self, cx: &Cx) -> Result<NativeScrubHealReport, FfsError> {
         let mut state = self.lock(cx)?;
-        if state.phase != FreshnessPhase::Clean || state.defer_seal != 0 {
+        if state.phase == FreshnessPhase::Dirty || state.defer_seal != 0 {
+            return Err(FfsError::MvccConflict { tx: 0, block: 0 });
+        }
+        if state.phase != FreshnessPhase::Clean {
             return Err(freshness_error(
                 "background native scrub requires a sealed clean epoch",
             ));
@@ -5288,6 +5312,24 @@ impl OpenFs {
             )?);
         }
         native_repair_report(&id, &baseline, generations)
+    }
+
+    /// Background-scrub variant of [`Self::check_native_repair`].
+    ///
+    /// Returns `Ok(None)` when a live writable mount currently holds an
+    /// unsealed dirty epoch or deferred durability seal, so background scrub
+    /// ticks defer quietly until the commit seals instead of recording false
+    /// corruption alarms. Poisoned epochs and real checksum/parity mismatches
+    /// still fail closed with `Err`.
+    pub fn check_native_repair_if_clean(
+        &self,
+        cx: &Cx,
+    ) -> Result<Option<NativeRepairReport>, FfsError> {
+        self.require_native_mode("check_native_repair_if_clean")?;
+        if let Some(device) = &self.native_repair_device {
+            return device.inspect_repair_if_clean(cx);
+        }
+        self.check_native_repair(cx).map(Some)
     }
 
     /// Read-only check of current ext4 sources and all committed native parity.

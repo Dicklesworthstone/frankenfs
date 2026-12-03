@@ -2248,6 +2248,26 @@ mod native_repair_crash_cuts_and_healing {
             fenced
                 .write_all_at(&cx, ByteOffset(target_blk * 1024), &newer_bytes)
                 .expect("write newer unsealed block");
+            // While an active write holds the epoch Dirty, background scrub APIs must defer
+            // quietly (MvccConflict / Ok(None)) rather than raising false corruption alarms,
+            // while strict explicit check_native_repair still fails closed.
+            let scrub_busy = fs
+                .scrub_and_heal_native(&cx)
+                .expect_err("dirty epoch must defer background scrub_and_heal_native");
+            assert!(
+                matches!(scrub_busy, FfsError::MvccConflict { .. }),
+                "expected transient MvccConflict on dirty epoch, got {scrub_busy:?}"
+            );
+            assert!(
+                fs.check_native_repair_if_clean(&cx)
+                    .expect("dirty epoch should defer background check cleanly")
+                    .is_none(),
+                "dirty epoch must return Ok(None) from check_native_repair_if_clean"
+            );
+            assert!(
+                matches!(fs.check_native_repair(&cx), Err(FfsError::RepairFailed(_))),
+                "strict check_native_repair must still fail closed on dirty epoch"
+            );
             // Corrupt a different block while the epoch is Dirty (unsealed): stale parity must be refused!
             dev.corrupt_block_byte(tail0.group_start.0 + 51, 0, 0x11);
             let mut buf = [0_u8; 1024];
