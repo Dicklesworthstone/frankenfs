@@ -5778,5 +5778,33 @@ mod bd_tqrnc {
             verify_manifest_native_binding("zfs", &live_zfs, "zfs", &zfs_bad_label_txg).is_err(),
             "disagreeing ZFS label_txg must fail closed"
         );
+
+        // 6. --zfs-label / --zfs-slot must fail closed on non-ZFS, read-only ZFS, or stale slot rollback.
+        assert!(
+            verify_zfs_uberblock_selection("ext4", true, Some(0), None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("require a ZFS pool")
+        );
+        assert!(
+            verify_zfs_uberblock_selection("zfs", false, Some(0), Some(3), None)
+                .unwrap_err()
+                .to_string()
+                .contains("only valid with --rw")
+        );
+        assert!(
+            verify_zfs_uberblock_selection("zfs", true, Some(1), Some(3), Some((0, 3)))
+                .unwrap_err()
+                .to_string()
+                .contains("refusing stale rollback")
+        );
+        assert!(
+            verify_zfs_uberblock_selection("zfs", true, Some(0), Some(2), Some((0, 3)))
+                .unwrap_err()
+                .to_string()
+                .contains("refusing stale rollback")
+        );
+        verify_zfs_uberblock_selection("zfs", true, Some(0), Some(3), Some((0, 3)))
+            .expect("matching verified active ZFS label and slot must pass");
     }
 }
