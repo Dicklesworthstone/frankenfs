@@ -482,13 +482,18 @@ fn extract_native_binding_for_set(
             if sb.validate_checksum(&region).is_err() {
                 return Ok(None);
             }
-            if sb.has_compat(ffs_ondisk::Ext4CompatFeatures::HAS_JOURNAL)
+            let has_external_journal = sb.has_compat(ffs_ondisk::Ext4CompatFeatures::HAS_JOURNAL)
                 && sb.journal_inum == 0
-                && sb.journal_uuid != [0_u8; 16]
-                && log_count == 0
-            {
+                && sb.journal_uuid != [0_u8; 16];
+            if has_external_journal && log_count == 0 {
                 return Err(FfsError::Format(
                     "ext4 uses an external journal device (journal_inum == 0); supply --log-member to bind the complete storage set"
+                        .into(),
+                ));
+            }
+            if !has_external_journal && log_count > 0 {
+                return Err(FfsError::Format(
+                    "ext4 superblock does not declare an external journal; omit --log-member"
                         .into(),
                 ));
             }
@@ -1685,5 +1690,37 @@ mod tests {
                 ..
             } if uuid == [0x33_u8; 16] && journal_uuid == [0xAB_u8; 16]
         ));
+
+        // 5. Internal-journal ext4 paired with --log-member fails closed without publishing artifacts.
+        let internal_img = dir.path().join("ext4_internal_jnl.img");
+        let internal_rq = dir.path().join("ext4_internal_jnl.ffsrq");
+        let internal_log_rq = dir.path().join("ext4_internal_log.ffsrq");
+        let internal_manifest = dir.path().join("internal_with_log.ffsrqsm");
+        let mut internal_bytes = ext4_bytes;
+        internal_bytes[EXT4_SUPERBLOCK_OFFSET + 0xE0..EXT4_SUPERBLOCK_OFFSET + 0xE4]
+            .copy_from_slice(&8_u32.to_le_bytes()); // internal journal inode 8
+        std::fs::write(&internal_img, &internal_bytes).unwrap();
+        let err = run(Cli::try_parse_from([
+            "ffs-image-repair",
+            "protect-set",
+            internal_manifest.to_str().unwrap(),
+            "--filesystem",
+            "ext4",
+            "--member",
+            internal_img.to_str().unwrap(),
+            internal_rq.to_str().unwrap(),
+            "--log-member",
+            log_img.to_str().unwrap(),
+            internal_log_rq.to_str().unwrap(),
+            "--offline",
+        ])
+        .unwrap())
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not declare an external journal"),
+            "{err}"
+        );
+        assert!(!internal_manifest.exists() && !internal_rq.exists() && !internal_log_rq.exists());
     }
 }
