@@ -1,0 +1,171 @@
+name: Storage integrity validation (2026-12-03)
+
+on:
+  push:
+    branches: [validation/storage-projects-20261203-680081]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storage-projects-20261203-680081-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTUP_TOOLCHAIN: nightly-2026-08-31
+  CARGO_BUILD_JOBS: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-Z threads=1 -Z unstable-options --jobs-backend=1"
+  CFLAGS: "-g0 -O2"
+  CARGO_HTTP_USER_AGENT: "frankenfs-agent (+https://github.com/Dicklesworthstone/frankenfs)"
+  EXPECTED_CODE_COMMIT: 39c88727384f09f6d8a7039906fba950d38c37e3
+  EXPECTED_CODE_TREE: ff6aaec56cbc5f494db8901770abe862f85851d2
+
+jobs:
+  validate:
+    name: Storage integrity / ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [gates, block, native-repair]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify exact source and prepare pinned resources
+        id: prepare
+        run: |
+          set -euo pipefail
+          validation_logs="$RUNNER_TEMP/ffs-storage-projects-logs"
+          mkdir -p "$validation_logs"
+          printf 'FFS_LOG_DIR=%s\n' "$validation_logs" >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$EXPECTED_CODE_COMMIT"
+          test "$(git rev-parse HEAD^1^{tree})" = "$EXPECTED_CODE_TREE"
+          git diff --check
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY' | tee "$validation_logs/source.log"
+          import os
+          import subprocess
+          workflow = os.environ["GITHUB_WORKFLOW_REF"].split("@", 1)[0]
+          workflow = workflow.removeprefix(os.environ["GITHUB_REPOSITORY"] + "/")
+          assert workflow.startswith(".github/workflows/"), workflow
+          changed = set(subprocess.check_output(
+              ["git", "diff", "--name-only", "HEAD^1", "HEAD"], text=True
+          ).splitlines())
+          assert changed == {workflow}, (changed, workflow)
+          for label, ref in (("validation", "HEAD"), ("code", "HEAD^1")):
+              for kind, suffix in (("commit", ""), ("tree", "^{tree}")):
+                  value = subprocess.check_output(["git", "rev-parse", ref + suffix], text=True).strip()
+                  print(f"FFS_TESTED_{label.upper()}_{kind.upper()}|{value}")
+          PY
+          git checkout --detach "$EXPECTED_CODE_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_CODE_TREE"
+          printf 'ulimit -c 0\n' > "$RUNNER_TEMP/ffs-validation-shell-env"
+          printf 'BASH_ENV=%s\nCARGO_TARGET_DIR=%s\nCARGO_BUILD_BUILD_DIR=%s\nTMPDIR=%s\n' \
+            "$RUNNER_TEMP/ffs-validation-shell-env" "$RUNNER_TEMP/ffs-storage-projects-target" \
+            "$RUNNER_TEMP/ffs-storage-projects-target" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfuse3-dev e2fsprogs btrfs-progs
+          validation_swap=$(sudo mktemp /mnt/ffs-storage-projects-XXXXXX.swap)
+          sudo fallocate -l 12G "$validation_swap"
+          sudo chmod 0600 "$validation_swap"
+          sudo mkswap "$validation_swap"
+          sudo swapon "$validation_swap"
+          rustc -Vv | tee -a "$validation_logs/source.log"
+          cargo -V | tee -a "$validation_logs/source.log"
+          free -h
+          df -h . "$RUNNER_TEMP" /mnt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ffs-native-registry-v1
+          shared-key: nightly-2026-08-31
+          cache-targets: "false"
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          cache-on-failure: "true"
+
+      - name: Workspace formatting without source rewrites
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'gates' }}
+        run: cargo fmt --check 2>&1 | tee "$FFS_LOG_DIR/fmt.log"
+
+      - name: Full workspace compiler check
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'gates' }}
+        run: cargo check --locked --workspace --all-targets 2>&1 | tee "$FFS_LOG_DIR/check.log"
+
+      - name: Full workspace strict Clippy
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'gates' }}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee "$FFS_LOG_DIR/clippy.log"
+
+      - name: Read-buffer cancellation regressions
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'block' }}
+        run: |
+          set -euo pipefail
+          for filter in \
+            default_vectored_read_cancellation_preserves_destinations \
+            byte_block_device_staged_read_cancellation_preserves_destinations; do
+            test_log="$FFS_LOG_DIR/block-$filter.log"
+            cargo test --locked -p ffs-block --lib "$filter" -- --nocapture --test-threads=1 2>&1 | tee "$test_log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$test_log"
+          done
+
+      - name: Complete block-device library suite
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'block' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-block --lib -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/block-library.log"
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$FFS_LOG_DIR/block-library.log"
+
+      - name: Native repair publication cancellation regressions
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'native-repair' }}
+        run: |
+          set -euo pipefail
+          for filter in \
+            native_freshness_sealed_barrier_cancellation_preserves_durable_publication \
+            native_freshness_completed_clean_and_deferred_barriers_preserve_success \
+            native_freshness_publication_cancellation_preserves_real_failures; do
+            test_log="$FFS_LOG_DIR/$filter.log"
+            cargo test --locked -p ffs-core --lib "$filter" -- --nocapture --test-threads=1 2>&1 | tee "$test_log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$test_log"
+          done
+
+      - name: Native repair freshness controls
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && matrix.lane == 'native-repair' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ffs-core --lib native_freshness_ -- --nocapture --test-threads=1 2>&1 | tee "$FFS_LOG_DIR/native-freshness.log"
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$FFS_LOG_DIR/native-freshness.log"
+
+      - name: Verify candidate source stayed unchanged
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          {
+            test "$(git rev-parse HEAD)" = "$EXPECTED_CODE_COMMIT"
+            test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_CODE_TREE"
+            git diff --check
+            git diff --exit-code HEAD
+            test -z "$(git status --porcelain)"
+            printf 'FFS_SOURCE_UNCHANGED|%s\n' "$(git rev-parse HEAD)"
+          } 2>&1 | tee "$FFS_LOG_DIR/source-unchanged.log"
+
+      - name: Retain all validation logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-projects-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ffs-storage-projects-logs/
+          if-no-files-found: warn
