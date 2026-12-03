@@ -769,8 +769,12 @@ fn cancelled_cache_miss_waiter_returns_before_the_leader_io_completes() {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let waiter = scope.spawn(|| {
-                done_tx.send(cache.read_block(&waiter_cx, block)).unwrap();
+            let cache_ref = &cache;
+            let waiter_cx_ref = &waiter_cx;
+            let waiter = scope.spawn(move || {
+                done_tx
+                    .send(cache_ref.read_block(waiter_cx_ref, block))
+                    .unwrap();
             });
             let shard = &cache.page_locks.shards[cache.page_locks.shard_index(block)];
             let deadline = Instant::now() + Duration::from_secs(2);

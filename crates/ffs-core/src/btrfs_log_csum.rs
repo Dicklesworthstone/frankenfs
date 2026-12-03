@@ -18,15 +18,15 @@ fn checksum_end(offset: u64, bytes: usize, sector: u64, width: usize) -> Result<
         .ok_or_else(fail)
 }
 
-pub(super) struct LoggedChecksums<'a> {
+pub struct LoggedChecksums<'a> {
     /// (native item, exclusive end of its sector range), sorted by bytenr.
-    pub(super) items: Vec<(&'a BtrfsLeafEntry, u64)>,
+    pub items: Vec<(&'a BtrfsLeafEntry, u64)>,
     sector: u64,
     width: usize,
 }
 
 impl<'a> LoggedChecksums<'a> {
-    pub(super) fn new(
+    pub fn new(
         log: &'a [BtrfsLeafEntry],
         sectorsize: u32,
         csum_type: u16,
@@ -68,7 +68,7 @@ impl<'a> LoggedChecksums<'a> {
 
     /// Preserve committed prefixes and suffixes outside each logged sector range.
     /// In particular a short logged item at an existing key cannot hide its tail.
-    pub(super) fn overlay(&self, committed: BtrfsCsumItems) -> Result<BtrfsCsumItems, FfsError> {
+    pub fn overlay(&self, committed: BtrfsCsumItems) -> Result<BtrfsCsumItems, FfsError> {
         if self.items.is_empty() {
             return Ok(committed);
         }

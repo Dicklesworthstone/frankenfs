@@ -46334,7 +46334,7 @@ impl OpenFs {
         for (key, data) in items {
             // Linux BTRFS_UUID_KEY_SUBVOL / BTRFS_UUID_KEY_RECEIVED_SUBVOL.
             let value = if matches!(key.item_type, 251 | 252) {
-                if data.is_empty() || data.len() % 8 != 0 {
+                if data.is_empty() || !data.len().is_multiple_of(8) {
                     return Err(FfsError::Corruption {
                         block: 0,
                         detail: "malformed btrfs UUID root-id list".into(),
@@ -46342,8 +46342,8 @@ impl OpenFs {
                 }
                 let mut seen = std::collections::HashSet::new();
                 let mut remaining = Vec::with_capacity(data.len());
-                for bytes in data.chunks_exact(8) {
-                    let id = u64::from_le_bytes(bytes.try_into().expect("eight-byte UUID entry"));
+                for bytes in data.as_chunks::<8>().0 {
+                    let id = u64::from_le_bytes(*bytes);
                     if !seen.insert(id) {
                         return Err(FfsError::Corruption {
                             block: 0,
@@ -124194,8 +124194,12 @@ pub(crate) mod scrub;\n";
                     inode.mode = u32::from(ffs_types::S_IFDIR) | 0o700;
                     OpenFs::btrfs_store_inode_item(&mut alloc, temporary.0, &inode).unwrap();
                 }
-                "dangling" => alloc.fs_tree.delete(&inode_key).unwrap(),
-                "inode_body" => alloc.fs_tree.update(&inode_key, &[0; 8]).unwrap(),
+                "dangling" => {
+                    alloc.fs_tree.delete(&inode_key).unwrap();
+                }
+                "inode_body" => {
+                    alloc.fs_tree.update(&inode_key, &[0; 8]).unwrap();
+                }
                 "inode_mode" | "linked_truncate" => {
                     let mut inode = writer
                         .btrfs_read_inode_from_tree(&alloc, temporary.0)
@@ -127485,7 +127489,7 @@ pub(crate) mod scrub;\n";
                 "FORGET retirement and same-name recreation: {output}"
             );
         }
-        fs.btrfs_semantic_view_stale.store(true, Ordering::Release);
+        *fs.btrfs_semantic_view_stale.write() = true;
         assert!(
             FsOps::pin_lookup_inode(&fs, &cx, &replacement).is_err(),
             "a raw publication invalidating the view must also reject later lookup pins"
