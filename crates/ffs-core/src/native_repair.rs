@@ -1095,8 +1095,15 @@ impl NativeFreshnessDevice {
 
     fn inspect_repair_if_clean(&self, cx: &Cx) -> Result<Option<NativeRepairReport>, FfsError> {
         let state = self.lock(cx)?;
-        if state.phase == FreshnessPhase::Dirty || state.defer_seal != 0 {
-            return Ok(None);
+        match state.phase {
+            FreshnessPhase::Dirty => return Ok(None),
+            FreshnessPhase::Clean if state.defer_seal != 0 => return Ok(None),
+            FreshnessPhase::Clean => {}
+            FreshnessPhase::Poisoned => {
+                return Err(freshness_error(
+                    "native repair epoch is poisoned; refusing background scrub",
+                ));
+            }
         }
         self.inspect_clean_validation(cx, &state)?;
         for index in 0..state.baseline.storage.tails.len() {
@@ -1116,13 +1123,17 @@ impl NativeFreshnessDevice {
 
     fn scrub_and_heal_all_groups(&self, cx: &Cx) -> Result<NativeScrubHealReport, FfsError> {
         let mut state = self.lock(cx)?;
-        if state.phase == FreshnessPhase::Dirty || state.defer_seal != 0 {
-            return Err(FfsError::MvccConflict { tx: 0, block: 0 });
-        }
-        if state.phase != FreshnessPhase::Clean {
-            return Err(freshness_error(
-                "background native scrub requires a sealed clean epoch",
-            ));
+        match state.phase {
+            FreshnessPhase::Dirty => return Err(FfsError::MvccConflict { tx: 0, block: 0 }),
+            FreshnessPhase::Clean if state.defer_seal != 0 => {
+                return Err(FfsError::MvccConflict { tx: 0, block: 0 });
+            }
+            FreshnessPhase::Clean => {}
+            FreshnessPhase::Poisoned => {
+                return Err(freshness_error(
+                    "background native scrub requires a sealed clean epoch",
+                ));
+            }
         }
         self.check_plan(
             cx,
