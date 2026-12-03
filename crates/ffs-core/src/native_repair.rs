@@ -8386,6 +8386,7 @@ mod tests {
         struct LateCancelOnPayloadWriteDevice {
             inner: Arc<NativeDeltaTestDevice>,
             payload_offset: u64,
+            armed: std::sync::atomic::AtomicBool,
         }
 
         impl ByteDevice for LateCancelOnPayloadWriteDevice {
@@ -8409,7 +8410,7 @@ mod tests {
                 bytes: &[u8],
             ) -> Result<(), FfsError> {
                 self.inner.write_all_at(cx, offset, bytes)?;
-                if offset.0 == self.payload_offset {
+                if offset.0 == self.payload_offset && self.armed.swap(false, Ordering::SeqCst) {
                     cx.set_cancel_requested(true);
                 }
                 Ok(())
@@ -8422,7 +8423,7 @@ mod tests {
                 bufs: &[&[u8]],
             ) -> Result<(), FfsError> {
                 self.inner.write_vectored_all_at(cx, offset, bufs)?;
-                if offset.0 == self.payload_offset {
+                if offset.0 == self.payload_offset && self.armed.swap(false, Ordering::SeqCst) {
                     cx.set_cancel_requested(true);
                 }
                 Ok(())
@@ -8438,6 +8439,7 @@ mod tests {
         device.inner = Arc::new(LateCancelOnPayloadWriteDevice {
             inner: Arc::clone(&backing),
             payload_offset: 1024,
+            armed: std::sync::atomic::AtomicBool::new(true),
         });
         assert!(device.preserves_read_exact_at_destination_on_error());
 
