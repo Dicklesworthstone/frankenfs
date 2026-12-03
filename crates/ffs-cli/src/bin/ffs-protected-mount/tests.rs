@@ -5645,12 +5645,12 @@ mod bd_tqrnc {
         let set = ProtectedStorageSet::open_manifest(
             &cx,
             &spoof_manifest,
-            &[(img0.clone(), rq0.clone()), (img1, rq1)],
+            &[(img0.clone(), rq0), (img1, rq1)],
             &StorageSetOpenOptions::default(),
         )
         .unwrap();
         let manifest = set.manifest().expect("manifest loaded");
-        let ro_err = verify_storage_set_manifest_admission(
+        let read_only_err = verify_storage_set_manifest_admission(
             "zfs",
             false,
             &set,
@@ -5659,12 +5659,12 @@ mod bd_tqrnc {
         )
         .expect_err("spoofed ZfsMirror manifest on 2-disk stripe must fail closed on RO");
         assert!(
-            ro_err
+            read_only_err
                 .to_string()
                 .contains("disagrees with on-disk ZFS topology"),
-            "{ro_err:#}"
+            "{read_only_err:#}"
         );
-        let rw_err = verify_storage_set_manifest_admission(
+        let writable_err = verify_storage_set_manifest_admission(
             "zfs",
             true,
             &set,
@@ -5673,8 +5673,10 @@ mod bd_tqrnc {
         )
         .expect_err("spoofed ZfsMirror manifest on 2-disk stripe must fail closed on --rw");
         assert!(
-            rw_err.to_string().contains("read-only filesystem access"),
-            "{rw_err:#}"
+            writable_err
+                .to_string()
+                .contains("read-only filesystem access"),
+            "{writable_err:#}"
         );
 
         // Multi-member ext4 is refused unconditionally.
