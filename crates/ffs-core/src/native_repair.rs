@@ -1886,9 +1886,14 @@ impl NativeFreshnessDevice {
             ValidationIntent::Sealed(plan_root),
             None,
         )?;
-        self.check_plan(cx, &next, ValidationIntent::Sealed(plan_root))?;
-        self.inner.sync(cx)?;
-        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        // The sealed epoch is durable. Complete its bounded authority
+        // readback and trailing barrier without changing success into a
+        // cancellation error. Real validation and I/O failures still poison
+        // the live handle; cancellation remains pending for the next request.
+        cx.masked(|| {
+            self.check_plan(cx, &next, ValidationIntent::Sealed(plan_root))?;
+            self.inner.sync(cx)
+        })?;
         state.baseline = next;
         state.tables = tables;
         state.parity = parity;
@@ -1916,8 +1921,7 @@ impl NativeFreshnessDevice {
                 &state.baseline.roots[index],
             )?;
         }
-        self.inner.sync(cx)?;
-        cx.checkpoint().map_err(|_| FfsError::Cancelled)
+        self.inner.sync(cx)
     }
 }
 
@@ -1946,9 +1950,7 @@ impl ByteDevice for NativeFreshnessDevice {
     fn sync(&self, cx: &Cx) -> Result<(), FfsError> {
         let mut state = self.lock(cx)?;
         let result = if state.defer_seal > 0 {
-            self.inner
-                .sync(cx)
-                .and_then(|()| cx.checkpoint().map_err(|_| FfsError::Cancelled))
+            self.inner.sync(cx)
         } else if state.phase == FreshnessPhase::Clean {
             self.sync_clean(cx, &state)
         } else {
@@ -7619,6 +7621,100 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum NativeBarrierAction {
+        LateCancellation,
+        IoFailure,
+        CorruptReadback,
+    }
+
+    struct NativeBarrierTestDevice {
+        inner: Arc<NativeDeltaTestDevice>,
+        durable: Mutex<Vec<u8>>,
+        plan_start: usize,
+        plan_state: u32,
+        occurrence: usize,
+        matches: AtomicUsize,
+        action: NativeBarrierAction,
+    }
+
+    impl ByteDevice for NativeBarrierTestDevice {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+
+        fn read_exact_at(
+            &self,
+            cx: &Cx,
+            offset: ByteOffset,
+            bytes: &mut [u8],
+        ) -> Result<(), FfsError> {
+            self.inner.read_exact_at(cx, offset, bytes)
+        }
+
+        fn write_all_at(&self, cx: &Cx, offset: ByteOffset, bytes: &[u8]) -> Result<(), FfsError> {
+            self.inner.write_all_at(cx, offset, bytes)
+        }
+
+        fn sync(&self, cx: &Cx) -> Result<(), FfsError> {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            let plan_state = {
+                let bytes = self.inner.bytes.lock();
+                u32::from_le_bytes(
+                    bytes[self.plan_start + 96..self.plan_start + 100]
+                        .try_into()
+                        .unwrap(),
+                )
+            };
+            let trigger = plan_state == self.plan_state
+                && self.matches.fetch_add(1, Ordering::SeqCst) + 1 == self.occurrence;
+            if trigger && matches!(self.action, NativeBarrierAction::IoFailure) {
+                cx.set_cancel_requested(true);
+                return Err(FfsError::Io(std::io::Error::other(
+                    "injected native barrier failure concurrent with cancellation",
+                )));
+            }
+            self.inner.sync(cx)?;
+            *self.durable.lock() = self.inner.bytes.lock().clone();
+            if trigger {
+                if matches!(self.action, NativeBarrierAction::CorruptReadback) {
+                    self.inner.bytes.lock()[self.plan_start + 64] ^= 1;
+                }
+                cx.set_cancel_requested(true);
+            }
+            Ok(())
+        }
+    }
+
+    fn native_barrier_device(
+        device: &mut NativeFreshnessDevice,
+        backing: Arc<NativeDeltaTestDevice>,
+        plan_state: u32,
+        occurrence: usize,
+        action: NativeBarrierAction,
+    ) -> Arc<NativeBarrierTestDevice> {
+        let plan_start = usize::try_from(
+            device.state.try_lock().unwrap().baseline.storage.tails[0]
+                .start
+                .0
+                * u64::from(device.id.block_size),
+        )
+        .unwrap()
+            + PLAN_HEADER_START;
+        let durable = Mutex::new(backing.bytes.lock().clone());
+        let barrier = Arc::new(NativeBarrierTestDevice {
+            inner: backing,
+            durable,
+            plan_start,
+            plan_state,
+            occurrence,
+            matches: AtomicUsize::new(0),
+            action,
+        });
+        device.inner = Arc::clone(&barrier) as Arc<dyn ByteDevice>;
+        barrier
+    }
+
     fn native_delta_seed(
         cx: &Cx,
         sources: u32,
@@ -8046,5 +8142,181 @@ mod tests {
                 .is_err()
         );
         assert!(device.sync(&cx).is_err());
+    }
+
+    fn assert_native_barrier_cold_epoch(
+        device: &NativeFreshnessDevice,
+        barrier: &NativeBarrierTestDevice,
+    ) {
+        // This device sees only bytes captured at successful barriers. Verify
+        // source digests and complete parity without the live handle's tables.
+        let cx = Cx::for_testing();
+        let cold = NativeDeltaTestDevice {
+            bytes: Mutex::new(barrier.durable.lock().clone()),
+            syncs: AtomicUsize::new(0),
+            fail_sync_at: AtomicUsize::new(usize::MAX),
+        };
+        let raw = ByteDeviceBlockAdapter {
+            dev: &cold,
+            block_size: device.id.block_size,
+        };
+        let state = device.state.try_lock().unwrap();
+        let storage = state.baseline.storage.clone();
+        let owner = raw.read_block(&cx, storage.tails[0].start).unwrap();
+        let plan = &owner.as_slice()[PLAN_HEADER_START..PLAN_HEADER_END];
+        let ValidationIntent::Sealed(root) =
+            validation_plan_intent(plan, &device.id, &storage, 1).unwrap()
+        else {
+            panic!("completed publication must leave a sealed plan");
+        };
+        let epoch = validation_plan_epoch(plan).unwrap();
+        assert_eq!(epoch, 2);
+        assert_eq!(root, state.baseline.plan_root);
+        assert_eq!(
+            native_epoch_records(&device.id, &storage, 1, owner.as_slice()).unwrap(),
+            (None, None)
+        );
+        let cold_baseline =
+            read_native_group_baseline(&cx, &raw, &device.id, storage, 1, epoch, root).unwrap();
+        for tail in &cold_baseline.storage.tails {
+            let (root, table) =
+                read_sealed_table(&cx, &raw, &device.id, &cold_baseline.storage, 1, tail).unwrap();
+            verify_validation_table(&cx, &raw, &device.id, tail, &table, &root).unwrap();
+            native_sealed_generation(&cx, &raw, &device.id, &cold_baseline, tail, false).unwrap();
+        }
+        assert_eq!(
+            raw.read_block(&cx, BlockNumber(1)).unwrap().as_slice(),
+            &[0xA4; 1024]
+        );
+    }
+
+    #[test]
+    fn native_freshness_sealed_barrier_cancellation_preserves_durable_publication() {
+        for occurrence in [1, 2] {
+            let cx = Cx::for_testing();
+            let (mut device, backing) = native_delta_device(&cx, 16);
+            device
+                .write_all_at(&cx, ByteOffset(1024), &[0xA4; 1024])
+                .unwrap();
+            let barrier = native_barrier_device(
+                &mut device,
+                Arc::clone(&backing),
+                VALIDATION_SEALED,
+                occurrence,
+                NativeBarrierAction::LateCancellation,
+            );
+
+            device
+                .sync(&cx)
+                .expect("a successful sealed-plan barrier must survive cancellation");
+            assert!(cx.checkpoint().is_err(), "cancellation must remain pending");
+            assert_eq!(barrier.matches.load(Ordering::SeqCst), 2);
+
+            let state = device.state.try_lock().unwrap();
+            assert!(matches!(state.phase, FreshnessPhase::Clean));
+            assert_eq!(state.baseline.epoch, 2);
+            assert!(state.intended.is_empty());
+            assert!(state.beforeimages.is_empty());
+            assert!(state.epoch_token.is_none());
+            assert!(state.write_intent.is_none());
+            assert!(state.dirty_groups.iter().all(|dirty| !dirty));
+            drop(state);
+            assert_native_barrier_cold_epoch(&device, &barrier);
+
+            // New requests still observe cancellation. A fresh request can
+            // mutate and heal using the newly published generation.
+            assert!(matches!(device.sync(&cx), Err(FfsError::Cancelled)));
+            let fresh = Cx::for_testing();
+            device
+                .write_all_at(&fresh, ByteOffset(3072), &[0x3D; 1024])
+                .unwrap();
+            device.sync(&fresh).unwrap();
+            assert_native_delta_parity_and_healing(&fresh, &device, &backing);
+        }
+    }
+
+    #[test]
+    fn native_freshness_completed_clean_and_deferred_barriers_preserve_success() {
+        for deferred in [false, true] {
+            let cx = Cx::for_testing();
+            let (mut device, backing) = native_delta_device(&cx, 16);
+            let before = backing.bytes.lock().clone();
+            let barrier = native_barrier_device(
+                &mut device,
+                Arc::clone(&backing),
+                VALIDATION_SEALED,
+                1,
+                NativeBarrierAction::LateCancellation,
+            );
+            if deferred {
+                ByteDevice::begin_durability_commit(&device, &cx).unwrap();
+            }
+            device
+                .sync(&cx)
+                .expect("completed inner barriers must keep their successful outcome");
+            assert!(cx.checkpoint().is_err());
+            assert_eq!(barrier.matches.load(Ordering::SeqCst), 1);
+            assert_eq!(*barrier.durable.lock(), before);
+            if deferred {
+                ByteDevice::complete_durability_commit(&device);
+            }
+            let state = device.state.try_lock().unwrap();
+            assert!(matches!(state.phase, FreshnessPhase::Clean));
+            assert_eq!(state.defer_seal, 0);
+            drop(state);
+            device.sync(&Cx::for_testing()).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_freshness_publication_cancellation_preserves_real_failures() {
+        for (plan_state, occurrence, action) in [
+            (VALIDATION_PENDING, 1, NativeBarrierAction::LateCancellation),
+            (VALIDATION_SEALED, 1, NativeBarrierAction::IoFailure),
+            (VALIDATION_SEALED, 2, NativeBarrierAction::IoFailure),
+            (VALIDATION_SEALED, 1, NativeBarrierAction::CorruptReadback),
+        ] {
+            let cx = Cx::for_testing();
+            let (mut device, backing) = native_delta_device(&cx, 16);
+            device
+                .write_all_at(&cx, ByteOffset(1024), &[0xA4; 1024])
+                .unwrap();
+            let barrier = native_barrier_device(
+                &mut device,
+                Arc::clone(&backing),
+                plan_state,
+                occurrence,
+                action,
+            );
+            let error = device.sync(&cx).unwrap_err();
+            assert!(cx.checkpoint().is_err());
+            match action {
+                NativeBarrierAction::LateCancellation => {
+                    assert!(matches!(error, FfsError::Cancelled));
+                }
+                NativeBarrierAction::IoFailure => assert!(matches!(error, FfsError::Io(_))),
+                NativeBarrierAction::CorruptReadback => {
+                    assert!(matches!(error, FfsError::Corruption { .. }), "{error}");
+                }
+            }
+            let state = device.state.try_lock().unwrap();
+            assert!(matches!(state.phase, FreshnessPhase::Poisoned));
+            assert_eq!(state.baseline.epoch, 1);
+            assert!(!state.intended.is_empty());
+            drop(state);
+            let before_retry = backing.bytes.lock().clone();
+            let barriers = barrier.matches.load(Ordering::SeqCst);
+            let fresh = Cx::for_testing();
+            assert!(matches!(
+                device.sync(&fresh),
+                Err(FfsError::RepairFailed(_))
+            ));
+            assert!(matches!(
+                device.write_all_at(&fresh, ByteOffset(3072), &[0x3D; 1024]),
+                Err(FfsError::RepairFailed(_))
+            ));
+            assert_eq!(barrier.matches.load(Ordering::SeqCst), barriers);
+            assert_eq!(*backing.bytes.lock(), before_retry);
+        }
     }
 }
