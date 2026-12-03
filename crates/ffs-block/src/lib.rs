@@ -7025,8 +7025,8 @@ mod tests {
         assert_eq!(&backing.bytes.lock()[2048..2560], &[0x44; 512]);
 
         // VolumeDevice preserves completed aligned writes, RMW writes, and trusted reads.
-        let vol = VolumeDevice::new(Arc::clone(&backing), 0, 4096, 512, 512, false)
-            .expect("volume device");
+        let vol =
+            VolumeDevice::new(Arc::clone(&backing), 0, 4096, 512, 512).expect("volume device");
         assert!(vol.preserves_read_exact_at_destination_on_error());
 
         let cx_vol_aligned = Cx::for_testing();
