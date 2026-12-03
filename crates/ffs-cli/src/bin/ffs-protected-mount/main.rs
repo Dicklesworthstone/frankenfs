@@ -1351,6 +1351,41 @@ fn verify_storage_set_manifest_admission(
     Ok(())
 }
 
+fn verify_zfs_uberblock_selection(
+    filesystem: &str,
+    rw: bool,
+    requested_label: Option<usize>,
+    requested_slot: Option<usize>,
+    active: Option<(usize, usize)>,
+) -> Result<()> {
+    if requested_label.is_none() && requested_slot.is_none() {
+        return Ok(());
+    }
+    if filesystem != "zfs" {
+        bail!("--zfs-label and --zfs-slot require a ZFS pool");
+    }
+    if !rw {
+        bail!("--zfs-label and --zfs-slot are only valid with --rw");
+    }
+    if let Some((active_label, active_slot)) = active {
+        if let Some(label) = requested_label
+            && label != active_label
+        {
+            bail!(
+                "--zfs-label {label} disagrees with verified active ZFS uberblock label {active_label}; refusing stale rollback"
+            );
+        }
+        if let Some(slot) = requested_slot
+            && slot != active_slot
+        {
+            bail!(
+                "--zfs-slot {slot} disagrees with verified active ZFS uberblock slot {active_slot}; refusing stale rollback"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
     cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
     let checked = checked_paths(args)?;
@@ -1408,6 +1443,13 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
         .context("open bounded primary member slice")?;
     let filesystem = clean_single_slice(cx, probe_slice.as_ref(), storage_set.members().len())?;
     drop(probe_slice);
+    verify_zfs_uberblock_selection(
+        filesystem,
+        args.rw,
+        args.set.zfs_label,
+        args.set.zfs_slot,
+        None,
+    )?;
 
     let manifest = storage_set.manifest();
     let multi_btrfs = filesystem == "btrfs" && storage_set.members().len() > 1;
@@ -1583,12 +1625,19 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
                 let (active_label, active_slot, _) = probe_pool
                     .import_active(cx, args.set.pool_guid)
                     .context("discover active ZFS Uberblock across protected storage set")?;
+                verify_zfs_uberblock_selection(
+                    filesystem,
+                    args.rw,
+                    args.set.zfs_label,
+                    args.set.zfs_slot,
+                    Some((active_label, active_slot)),
+                )?;
                 let write_opts = zfs::ZfsWriteOptions {
                     offline_image: args.authority.exclusive_image,
                     allow_write: true,
                     pool_guid: args.set.pool_guid.unwrap_or(verified_pool_guid),
-                    label: args.set.zfs_label.unwrap_or(active_label),
-                    slot: args.set.zfs_slot.unwrap_or(active_slot),
+                    label: active_label,
+                    slot: active_slot,
                     reconcile_torn_uberblocks: false,
                 };
                 let engine =
