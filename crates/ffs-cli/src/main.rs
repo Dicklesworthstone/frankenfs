@@ -9011,6 +9011,7 @@ fn run_native_mount_background_scrub_daemon(
     let tick = Duration::from_millis(100);
     let mut divisor = 1_u32;
     let mut first_round = true;
+    let mut pending_retry = false;
     let mut previous = cx.now();
 
     info!(
@@ -9023,7 +9024,7 @@ fn run_native_mount_background_scrub_daemon(
     );
 
     while cx.checkpoint().is_ok() {
-        if !first_round {
+        if !first_round && !pending_retry {
             let effective = interval / divisor.max(1);
             let now = cx.now();
             let elapsed = Duration::from_nanos(now.duration_since(previous));
@@ -9037,8 +9038,10 @@ fn run_native_mount_background_scrub_daemon(
             }
         }
         first_round = false;
+        pending_retry = false;
 
         let started = Instant::now();
+        let mut deferred = false;
         if repair_writes_enabled {
             match native_fs.scrub_and_heal_native(cx) {
                 Ok(report) => {
@@ -9077,6 +9080,7 @@ fn run_native_mount_background_scrub_daemon(
                 }
                 Err(ffs_error::FfsError::Cancelled) => break,
                 Err(ffs_error::FfsError::MvccConflict { .. }) => {
+                    deferred = true;
                     debug!(
                         target: "ffs::cli::mount",
                         operation_id,
@@ -9099,6 +9103,7 @@ fn run_native_mount_background_scrub_daemon(
         } else {
             match native_fs.check_native_repair_if_clean(cx) {
                 Ok(None) => {
+                    deferred = true;
                     debug!(
                         target: "ffs::cli::mount",
                         operation_id,
@@ -9152,7 +9157,17 @@ fn run_native_mount_background_scrub_daemon(
                 }
             }
         }
-        previous = cx.now();
+        if deferred {
+            // Retry shortly after an in-flight write finishes instead of
+            // discarding the entire scrub interval on a busy mount.
+            let retry_delay = (interval / divisor.max(1))
+                .min(Duration::from_millis(250))
+                .max(Duration::from_millis(10));
+            mount_worker::sleep_with_cx(cx, retry_delay);
+            pending_retry = true;
+        } else {
+            previous = cx.now();
+        }
     }
 
     Ok(metrics)
