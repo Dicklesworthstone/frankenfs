@@ -459,11 +459,13 @@ fn clean_single_slice(
             if sb.has_compat(ffs_ondisk::Ext4CompatFeatures::HAS_JOURNAL)
                 && sb.journal_inum == 0
                 && sb.journal_uuid != [0_u8; 16]
-                && member_count == 1
             {
                 bail!(
-                    "ext4 uses an external journal device (journal_inum == 0); single-member sidecar omits required log member"
+                    "ext4 uses an external journal device (journal_inum == 0); external split-device journal recovery is not admitted"
                 );
+            }
+            if member_count != 1 {
+                bail!("ext4 requires a single data member");
             }
             Ok("ext4")
         }
@@ -550,8 +552,12 @@ fn zfs_normal_vdev(tree: &ffs_ondisk::zfs::nvlist::NvList) -> bool {
         "resilver_defer",
     ]
     .iter()
-    .all(|&key| matches!(tree.fields.get(key), None | Some(Value::Unsigned(0))))
-        && !tree.fields.contains_key("allocation_bias")
+    .all(|&key| {
+        matches!(
+            tree.fields.get(key),
+            None | Some(Value::Unsigned(0) | Value::Unsigned32(0))
+        )
+    }) && !tree.fields.contains_key("allocation_bias")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -571,6 +577,8 @@ struct ParsedZfsMemberLabel {
     version: u64,
     label_txg: u64,
     vdev_children: u64,
+    state: Option<u64>,
+    read_features: Option<ffs_ondisk::zfs::nvlist::NvList>,
     top: ZfsTopVdev,
 }
 
@@ -584,6 +592,7 @@ struct VerifiedZfsMembers {
     ashift: u8,
     asize: u64,
     label_txg: u64,
+    topology: StorageSetTopology,
 }
 
 fn parse_zfs_member_label(
@@ -610,7 +619,10 @@ fn parse_zfs_member_label(
     let version = req_u64(config, "version")?;
     let label_txg = req_u64(config, "txg")?;
     let vdev_children = req_u64(config, "vdev_children")?;
-    if label_txg == 0
+    let state = config.unsigned("state");
+    let read_features = config.list("features_for_read").cloned();
+    if state.is_some_and(|s| s > 1)
+        || label_txg == 0
         || vdev_children == 0
         || (!(1..=28).contains(&version) && version != 5000)
         || config.fields.contains_key("hole_array")
@@ -673,6 +685,8 @@ fn parse_zfs_member_label(
         version,
         label_txg,
         vdev_children,
+        state,
+        read_features,
         top: ZfsTopVdev {
             id: top_id,
             guid: top_guid,
@@ -701,15 +715,17 @@ fn verify_complete_zfs_member_labels(
     let mut max_label_txg = first.label_txg;
     let mut member_guids = Vec::with_capacity(parsed.len());
     let mut supplied = BTreeSet::new();
-    let mut tops: BTreeMap<u64, &ZfsTopVdev> = BTreeMap::new();
+    let mut tops: BTreeMap<u64, (u64, &ZfsTopVdev)> = BTreeMap::new();
 
     for member in &parsed {
         if member.pool_guid != first.pool_guid
             || member.version != first.version
             || member.vdev_children != first.vdev_children
+            || member.state != first.state
+            || member.read_features != first.read_features
         {
             return Err(format_err(
-                "ZFS members disagree on pool GUID, version, or vdev_children",
+                "ZFS members disagree on pool GUID, version, state, features, or vdev_children",
             ));
         }
         if !supplied.insert(member.leaf_guid) {
@@ -717,8 +733,8 @@ fn verify_complete_zfs_member_labels(
                 "duplicate ZFS physical leaf GUID in storage set",
             ));
         }
-        if let Some(prev) = tops.insert(member.top.id, &member.top)
-            && *prev != member.top
+        if let Some(prev) = tops.insert(member.top.id, (member.label_txg, &member.top))
+            && prev != (member.label_txg, &member.top)
         {
             return Err(format_err(
                 "ZFS labels disagree on their shared top-level vdev",
@@ -736,7 +752,7 @@ fn verify_complete_zfs_member_labels(
     }
     let mut identities = BTreeSet::from([first.pool_guid]);
     let mut expected_leaves = BTreeSet::new();
-    for top in tops.into_values() {
+    for (_, top) in tops.into_values() {
         if !identities.insert(top.guid) {
             return Err(format_err(
                 "top-level GUID aliases another native pool identity",
@@ -755,6 +771,21 @@ fn verify_complete_zfs_member_labels(
                 .into(),
         ));
     }
+    let topology = if first.vdev_children == 1 && member_guids.len() == 1 {
+        StorageSetTopology::ZfsSingleLeaf
+    } else if first.vdev_children == 1 && first.top.kind == "mirror" {
+        StorageSetTopology::ZfsMirror {
+            width: u8::try_from(member_guids.len())
+                .map_err(|_| format_err("ZFS mirror width exceeds u8"))?,
+        }
+    } else {
+        StorageSetTopology::ZfsMultiMemberReadOnly {
+            vdev_children: u32::try_from(first.vdev_children)
+                .map_err(|_| format_err("ZFS vdev_children exceeds u32"))?,
+            member_count: u32::try_from(member_guids.len())
+                .map_err(|_| format_err("ZFS member count exceeds u32"))?,
+        }
+    };
     let guid_sum = identities.into_iter().fold(0_u64, u64::wrapping_add);
     Ok(VerifiedZfsMembers {
         pool_guid: first.pool_guid,
@@ -765,6 +796,7 @@ fn verify_complete_zfs_member_labels(
         ashift: first.top.ashift,
         asize: first.top.asize,
         label_txg: max_label_txg,
+        topology,
     })
 }
 
@@ -774,25 +806,38 @@ fn compute_live_native_binding(
     filesystem: &str,
     pool_guid_hint: Option<u64>,
 ) -> ffs_error::Result<NativeCommitBinding> {
+    compute_live_native_binding_with_topology(cx, storage_set, filesystem, pool_guid_hint)
+        .map(|(binding, _)| binding)
+}
+
+fn compute_live_native_binding_with_topology(
+    cx: &Cx,
+    storage_set: &ProtectedStorageSet,
+    filesystem: &str,
+    pool_guid_hint: Option<u64>,
+) -> ffs_error::Result<(NativeCommitBinding, Option<StorageSetTopology>)> {
     let primary = storage_set.members()[0].open_bounded_device(false)?;
     let len = storage_set.members()[0].length;
     match filesystem {
         "ext4" => match detect_all_filesystems_on_device(cx, primary.as_ref())
             .map_err(|err| FfsError::Format(err.to_string()))?
         {
-            DetectedFilesystem::Ext4(sb) => Ok(NativeCommitBinding::Ext4 {
-                uuid: sb.uuid,
-                blocks_count: sb.blocks_count,
-                journal_uuid: sb.journal_uuid,
-                journal_inum: sb.journal_inum,
-                state: sb.state,
-            }),
+            DetectedFilesystem::Ext4(sb) => Ok((
+                NativeCommitBinding::Ext4 {
+                    uuid: sb.uuid,
+                    blocks_count: sb.blocks_count,
+                    journal_uuid: sb.journal_uuid,
+                    journal_inum: sb.journal_inum,
+                    state: sb.state,
+                },
+                None,
+            )),
             _ => Err(FfsError::Format("expected ext4 superblock".into())),
         },
         "btrfs" => match detect_all_filesystems_on_device(cx, primary.as_ref())
             .map_err(|err| FfsError::Format(err.to_string()))?
         {
-            DetectedFilesystem::Btrfs(sb) => Ok(NativeCommitBinding::from(sb.as_ref())),
+            DetectedFilesystem::Btrfs(sb) => Ok((NativeCommitBinding::from(sb.as_ref()), None)),
             _ => Err(FfsError::Format("expected btrfs superblock".into())),
         },
         "fat16" | "fat32" => {
@@ -800,11 +845,9 @@ fn compute_live_native_binding(
             primary.read_exact_at(cx, ByteOffset(0), &mut boot)?;
             let volume = fat::reader::FatVolume::from_device(cx, primary, 0, len)?;
             let check = volume.check(cx)?;
-            Ok(NativeCommitBinding::from_fat_boot(
-                &volume.geometry,
-                &boot,
-                len,
-                check.clean,
+            Ok((
+                NativeCommitBinding::from_fat_boot(&volume.geometry, &boot, len, check.clean),
+                None,
             ))
         }
         "ntfs" => {
@@ -826,22 +869,25 @@ fn compute_live_native_binding(
                 });
             }
             let restart_lsn = log_state.current_lsn;
-            Ok(NativeCommitBinding::Ntfs {
-                volume_serial: geo.serial(),
-                volume_bytes: geo.volume_bytes(),
-                cluster_bytes: geo.cluster_bytes(),
-                record_bytes: geo.record_bytes(),
-                index_bytes: geo.index_bytes(),
-                mft_cluster: geo.mft_cluster(),
-                mirror_cluster: geo.mirror_cluster(),
-                boot_blake3,
-                transaction_id: 0,
-                commit_lsn: restart_lsn,
-                checkpoint_lsn: (log_state.client_restart_lsn != 0)
-                    .then_some(log_state.client_restart_lsn),
-                generation: restart_lsn,
-                operation_digest: [0_u8; 32],
-            })
+            Ok((
+                NativeCommitBinding::Ntfs {
+                    volume_serial: geo.serial(),
+                    volume_bytes: geo.volume_bytes(),
+                    cluster_bytes: geo.cluster_bytes(),
+                    record_bytes: geo.record_bytes(),
+                    index_bytes: geo.index_bytes(),
+                    mft_cluster: geo.mft_cluster(),
+                    mirror_cluster: geo.mirror_cluster(),
+                    boot_blake3,
+                    transaction_id: 0,
+                    commit_lsn: restart_lsn,
+                    checkpoint_lsn: (log_state.client_restart_lsn != 0)
+                        .then_some(log_state.client_restart_lsn),
+                    generation: restart_lsn,
+                    operation_digest: [0_u8; 32],
+                },
+                None,
+            ))
         }
         "zfs" => {
             let mut leaves = Vec::with_capacity(storage_set.members().len());
@@ -872,24 +918,36 @@ fn compute_live_native_binding(
                     ),
                 });
             }
+            if root_block.uberblock.txg < verified.label_txg {
+                return Err(FfsError::Corruption {
+                    block: 0,
+                    detail: format!(
+                        "ZFS active uberblock txg ({}) predates label config txg ({})",
+                        root_block.uberblock.txg, verified.label_txg
+                    ),
+                });
+            }
             let root_bp_blake3 =
                 blake3_digest(format!("{:?}", root_block.uberblock.root).as_bytes());
             let published_slot = u32::try_from(active_slot).unwrap_or(u32::MAX);
-            Ok(NativeCommitBinding::Zfs {
-                pool_guid: verified.pool_guid,
-                top_guid: verified.top_guid,
-                member_guids: verified.member_guids,
-                guid_sum: root_block.uberblock.guid_sum,
-                version: verified.version,
-                ashift: verified.ashift,
-                asize: verified.asize,
-                label_txg: verified.label_txg,
-                committed_txg: root_block.uberblock.txg,
-                published_slot,
-                root_bp_blake3,
-                generation: root_block.uberblock.txg,
-                operation_digest: [0_u8; 32],
-            })
+            Ok((
+                NativeCommitBinding::Zfs {
+                    pool_guid: verified.pool_guid,
+                    top_guid: verified.top_guid,
+                    member_guids: verified.member_guids,
+                    guid_sum: root_block.uberblock.guid_sum,
+                    version: verified.version,
+                    ashift: verified.ashift,
+                    asize: verified.asize,
+                    label_txg: verified.label_txg,
+                    committed_txg: root_block.uberblock.txg,
+                    published_slot,
+                    root_bp_blake3,
+                    generation: root_block.uberblock.txg,
+                    operation_digest: [0_u8; 32],
+                },
+                Some(verified.topology),
+            ))
         }
         other => Err(FfsError::UnsupportedFeature(format!(
             "unsupported protected filesystem {other}"
@@ -1051,6 +1109,7 @@ fn verify_manifest_native_binding(
                 version: expected_version,
                 ashift: expected_ashift,
                 asize: expected_asize,
+                label_txg: expected_label_txg,
                 committed_txg: ex,
                 root_bp_blake3: expected_root_digest,
                 ..
@@ -1063,6 +1122,7 @@ fn verify_manifest_native_binding(
                 version: actual_version,
                 ashift: actual_ashift,
                 asize: actual_asize,
+                label_txg: actual_label_txg,
                 committed_txg: ax,
                 root_bp_blake3: actual_root_digest,
                 ..
@@ -1075,6 +1135,7 @@ fn verify_manifest_native_binding(
                 || (*expected_version != 0 && expected_version != actual_version)
                 || (*expected_ashift != 0 && expected_ashift != actual_ashift)
                 || (*expected_asize != 0 && expected_asize != actual_asize)
+                || (*expected_label_txg != 0 && expected_label_txg != actual_label_txg)
                 || ex != ax
                 || (*expected_root_digest != [0_u8; 32]
                     && expected_root_digest != actual_root_digest)
@@ -1097,6 +1158,16 @@ fn verify_manifest_member_identities(
 ) -> Result<()> {
     let multi_btrfs = filesystem == "btrfs" && storage_set.members().len() > 1;
     let multi_zfs = filesystem == "zfs" && storage_set.members().len() > 1;
+    if filesystem == "zfs"
+        && let NativeCommitBinding::Zfs { member_guids, .. } = live_binding
+        && member_guids.len() != storage_set.members().len()
+    {
+        bail!(
+            "storage-set manifest ZFS member count ({}) disagrees with live ZFS member GUID list ({})",
+            storage_set.members().len(),
+            member_guids.len()
+        );
+    }
     let mut devids = std::collections::BTreeSet::new();
     let mut uuids = std::collections::BTreeSet::new();
     let mut zfs_guids = std::collections::BTreeSet::new();
@@ -1112,6 +1183,11 @@ fn verify_manifest_member_identities(
         }
         match (filesystem, live_binding) {
             ("zfs", NativeCommitBinding::Zfs { member_guids, .. }) => {
+                if member.native_member_id[8..] != [0_u8; 8] {
+                    bail!(
+                        "storage-set manifest member {idx} has unexpected trailing bytes in ZFS native GUID"
+                    );
+                }
                 let Some(&actual_guid) = member_guids.get(idx) else {
                     bail!(
                         "storage-set manifest member {idx} is missing from live ZFS member GUID list"
@@ -1165,14 +1241,93 @@ fn verify_manifest_member_identities(
 type NativeBindingExtractor =
     Arc<dyn Fn(&Cx) -> ffs_error::Result<NativeCommitBinding> + Send + Sync>;
 
-fn verify_multi_member_manifest_admission(
+fn verify_storage_set_manifest_admission(
     filesystem: &str,
     rw: bool,
     storage_set: &ProtectedStorageSet,
     manifest: Option<&ffs_repair::sidecar::StorageSetManifest>,
+    live_zfs_topology: Option<&StorageSetTopology>,
 ) -> Result<()> {
     let count = storage_set.members().len();
+    let all_data_members = storage_set
+        .members()
+        .iter()
+        .all(|member| member.role == MemberRole::Data);
+    if !all_data_members {
+        bail!(
+            "protected {filesystem} storage sets require data-only members until split-device recovery is admitted"
+        );
+    }
+    if filesystem == "zfs" {
+        if let Some(live_topology @ StorageSetTopology::ZfsMultiMemberReadOnly { .. }) =
+            live_zfs_topology
+            && rw
+        {
+            bail!(
+                "protected multi-member ZFS topology {live_topology:?} supports read-only filesystem access"
+            );
+        }
+        if count == 1 {
+            if let Some(bound) = manifest
+                && (!matches!(
+                    bound.topology,
+                    StorageSetTopology::ZfsSingleLeaf | StorageSetTopology::SingleData
+                ) || live_zfs_topology != Some(&StorageSetTopology::ZfsSingleLeaf))
+            {
+                bail!(
+                    "storage-set manifest topology {:?} disagrees with live ZFS topology {:?}",
+                    bound.topology,
+                    live_zfs_topology
+                );
+            }
+            return Ok(());
+        }
+        let Some(bound) = manifest else {
+            bail!("protected multi-member ZFS requires a native storage-set manifest");
+        };
+        let Some(live_topology) = live_zfs_topology else {
+            bail!("missing live ZFS topology verification for multi-member storage set");
+        };
+        if &bound.topology != live_topology {
+            bail!(
+                "storage-set manifest ZFS topology {:?} disagrees with on-disk ZFS topology {live_topology:?}",
+                bound.topology
+            );
+        }
+        let topology_matches = match bound.topology {
+            StorageSetTopology::ZfsMirror { width } => usize::from(width) == count,
+            StorageSetTopology::ZfsMultiMemberReadOnly { member_count, .. } => {
+                usize::try_from(member_count).ok() == Some(count)
+            }
+            _ => false,
+        };
+        if !topology_matches
+            || !matches!(
+                bound.native_binding,
+                NativeCommitBinding::Zfs { .. } | NativeCommitBinding::UninterpretedRaw
+            )
+        {
+            bail!("protected multi-member ZFS requires a manifest binding every data member");
+        }
+        return Ok(());
+    }
     if count <= 1 {
+        if let Some(bound) = manifest {
+            let valid_single = match filesystem {
+                "btrfs" => matches!(
+                    bound.topology,
+                    StorageSetTopology::SingleData
+                        | StorageSetTopology::BtrfsDevices { num_devices: 1 }
+                ),
+                _ => bound.topology == StorageSetTopology::SingleData,
+            };
+            if !valid_single {
+                bail!(
+                    "storage-set manifest topology {:?} disagrees with single-member {filesystem} image",
+                    bound.topology
+                );
+            }
+        }
         return Ok(());
     }
     if filesystem == "btrfs" {
@@ -1187,42 +1342,11 @@ fn verify_multi_member_manifest_admission(
         };
         if bound.topology != expected
             || !matches!(bound.native_binding, NativeCommitBinding::Btrfs { .. })
-            || storage_set
-                .members()
-                .iter()
-                .any(|member| member.role != MemberRole::Data)
         {
             bail!("protected btrfs requires a native manifest binding every data member");
         }
-    } else if filesystem == "zfs" {
-        let Some(bound) = manifest else {
-            bail!("protected multi-member ZFS requires a native storage-set manifest");
-        };
-        let topology_matches = match bound.topology {
-            StorageSetTopology::ZfsMirror { width } => usize::from(width) == count,
-            StorageSetTopology::ZfsMultiMemberReadOnly { member_count, .. } => {
-                if rw {
-                    bail!(
-                        "protected multi-member ZFS topology {:?} supports read-only filesystem access",
-                        bound.topology
-                    );
-                }
-                usize::try_from(member_count).ok() == Some(count)
-            }
-            _ => false,
-        };
-        if !topology_matches
-            || !matches!(
-                bound.native_binding,
-                NativeCommitBinding::Zfs { .. } | NativeCommitBinding::UninterpretedRaw
-            )
-            || storage_set
-                .members()
-                .iter()
-                .any(|member| member.role != MemberRole::Data)
-        {
-            bail!("protected multi-member ZFS requires a manifest binding every data member");
-        }
+    } else {
+        bail!("protected {filesystem} does not admit multi-member storage sets");
     }
     Ok(())
 }
@@ -1287,15 +1411,21 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
 
     let manifest = storage_set.manifest();
     let multi_btrfs = filesystem == "btrfs" && storage_set.members().len() > 1;
-    verify_multi_member_manifest_admission(filesystem, args.rw, &storage_set, manifest.as_ref())?;
     let dataset_components = protected_dataset_components(
         filesystem,
         args.set.zfs_dataset.as_deref(),
         manifest.as_ref().map(|m| &m.view),
     )?;
-    let live_binding =
-        compute_live_native_binding(cx, &storage_set, filesystem, args.set.pool_guid)
+    let (live_binding, live_zfs_topology) =
+        compute_live_native_binding_with_topology(cx, &storage_set, filesystem, args.set.pool_guid)
             .context("verify native filesystem commit identity across storage set")?;
+    verify_storage_set_manifest_admission(
+        filesystem,
+        args.rw,
+        &storage_set,
+        manifest.as_ref(),
+        live_zfs_topology.as_ref(),
+    )?;
     if let Some(manifest) = manifest {
         verify_manifest_native_binding(
             &manifest.filesystem,
@@ -1441,10 +1571,13 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
                         .with_context(|| format!("open writable protected ZFS member {idx}"))?;
                     member_devices.push(mutable_dev);
                 }
-                let discovered_pool_guid = first_valid_zfs_label(cx, &probe_leaves[0])
-                    .ok()
-                    .and_then(|l| l.config.unsigned("pool_guid"))
-                    .unwrap_or(0);
+                let NativeCommitBinding::Zfs {
+                    pool_guid: verified_pool_guid,
+                    ..
+                } = live_binding
+                else {
+                    bail!("missing verified ZFS pool GUID for writable protected mount");
+                };
                 let probe_pool = zfs::reader::Pool::from_leaves(probe_leaves)
                     .context("admit complete ZFS pool topology for protected writes")?;
                 let (active_label, active_slot, _) = probe_pool
@@ -1453,7 +1586,7 @@ fn prepare(cx: &Cx, args: &Args) -> Result<Prepared> {
                 let write_opts = zfs::ZfsWriteOptions {
                     offline_image: args.authority.exclusive_image,
                     allow_write: true,
-                    pool_guid: args.set.pool_guid.unwrap_or(discovered_pool_guid),
+                    pool_guid: args.set.pool_guid.unwrap_or(verified_pool_guid),
                     label: args.set.zfs_label.unwrap_or(active_label),
                     slot: args.set.zfs_slot.unwrap_or(active_slot),
                     reconcile_torn_uberblocks: false,

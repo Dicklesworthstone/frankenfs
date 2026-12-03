@@ -438,9 +438,37 @@ fn extract_native_binding_for_set(
     };
     match filesystem {
         "ext4" => {
+            let mut data_count = 0_usize;
+            let mut log_count = 0_usize;
+            let mut primary_data = None;
+            for spec in specs.iter() {
+                match spec.role {
+                    MemberRole::Data => {
+                        data_count += 1;
+                        if primary_data.is_none() {
+                            primary_data = Some(spec);
+                        }
+                    }
+                    MemberRole::Log => log_count += 1,
+                    MemberRole::Special => {
+                        return Err(FfsError::Format(
+                            "ext4 protection does not support special-device members".into(),
+                        ));
+                    }
+                }
+            }
+            if data_count != 1 || log_count > 1 {
+                return Err(FfsError::Format(
+                    "ext4 protection requires one data member and at most one external log member"
+                        .into(),
+                ));
+            }
+            let Some(data_spec) = primary_data else {
+                return Ok(None);
+            };
             let mut region = vec![0_u8; EXT4_SUPERBLOCK_SIZE];
             if read_spec_range(
-                primary,
+                data_spec,
                 u64::try_from(EXT4_SUPERBLOCK_OFFSET).unwrap_or(1024),
                 &mut region,
             )
@@ -454,6 +482,21 @@ fn extract_native_binding_for_set(
             if sb.validate_checksum(&region).is_err() {
                 return Ok(None);
             }
+            if sb.has_compat(ffs_ondisk::Ext4CompatFeatures::HAS_JOURNAL)
+                && sb.journal_inum == 0
+                && sb.journal_uuid != [0_u8; 16]
+                && log_count == 0
+            {
+                return Err(FfsError::Format(
+                    "ext4 uses an external journal device (journal_inum == 0); supply --log-member to bind the complete storage set"
+                        .into(),
+                ));
+            }
+            let topology_hint = Some(if log_count == 1 {
+                StorageSetTopology::Ext4WithExternalLog
+            } else {
+                StorageSetTopology::SingleData
+            });
             Ok(Some(ExtractedNativeSet {
                 binding: NativeCommitBinding::Ext4 {
                     uuid: sb.uuid,
@@ -462,7 +505,7 @@ fn extract_native_binding_for_set(
                     journal_inum: sb.journal_inum,
                     state: sb.state,
                 },
-                topology_hint: None,
+                topology_hint,
             }))
         }
         "btrfs" => extract_btrfs_native_binding(specs),
@@ -687,8 +730,15 @@ fn run(cli: Cli) -> Result<u8> {
                 hint
             } else if specs.len() == 1 {
                 StorageSetTopology::SingleData
-            } else if filesystem == "ext4" && !log_members.is_empty() {
-                StorageSetTopology::Ext4WithExternalLog
+            } else if filesystem == "ext4" {
+                if specs.len() == 2 && log_members.len() == 2 && special_members.is_empty() {
+                    StorageSetTopology::Ext4WithExternalLog
+                } else {
+                    return Err(FfsError::Format(
+                        "ext4 protection requires one data member and at most one external log member"
+                            .into(),
+                    ));
+                }
             } else if filesystem == "zfs" {
                 let width = u8::try_from(specs.len()).map_err(|_| FfsError::Corruption {
                     block: 0,
@@ -1509,5 +1559,131 @@ mod tests {
         ])
         .unwrap();
         assert!(run(multi_cli).is_err());
+    }
+
+    #[test]
+    fn protect_set_rejects_invalid_ext4_member_mixes_and_unpaired_external_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_img = dir.path().join("ext4_extjnl.img");
+        let log_img = dir.path().join("ext4_log.img");
+        let extra_img = dir.path().join("ext4_extra.img");
+        let data_rq = dir.path().join("ext4_extjnl.ffsrq");
+        let log_rq = dir.path().join("ext4_log.ffsrq");
+        let extra_rq = dir.path().join("ext4_extra.ffsrq");
+
+        // Valid minimal ext4 superblock advertising an external journal (HAS_JOURNAL, journal_inum=0, journal_uuid!=0).
+        let mut ext4_bytes = vec![0_u8; 8192];
+        let sb =
+            &mut ext4_bytes[EXT4_SUPERBLOCK_OFFSET..EXT4_SUPERBLOCK_OFFSET + EXT4_SUPERBLOCK_SIZE];
+        sb[0x04..0x08].copy_from_slice(&2_u32.to_le_bytes()); // blocks_lo
+        sb[0x18..0x1C].copy_from_slice(&2_u32.to_le_bytes()); // log_block_size -> 4096
+        sb[0x38..0x3A].copy_from_slice(&ffs_types::EXT4_SUPER_MAGIC.to_le_bytes());
+        sb[0x3A..0x3C].copy_from_slice(&1_u16.to_le_bytes()); // EXT4_VALID_FS
+        sb[0x5C..0x60]
+            .copy_from_slice(&ffs_ondisk::Ext4CompatFeatures::HAS_JOURNAL.0.to_le_bytes());
+        sb[0x68..0x78].copy_from_slice(&[0x33_u8; 16]); // fs uuid
+        sb[0xD0..0xE0].copy_from_slice(&[0xAB_u8; 16]); // external journal_uuid
+        sb[0xE0..0xE4].copy_from_slice(&0_u32.to_le_bytes()); // journal_inum == 0 (external)
+        std::fs::write(&data_img, &ext4_bytes).unwrap();
+        std::fs::write(&log_img, [0x44_u8; 8192]).unwrap();
+        std::fs::write(&extra_img, [0x55_u8; 8192]).unwrap();
+
+        // 1. Two ext4 data members fail closed without publishing manifest or sidecars.
+        let two_data_manifest = dir.path().join("two_data.ffsrqsm");
+        let err = run(Cli::try_parse_from([
+            "ffs-image-repair",
+            "protect-set",
+            two_data_manifest.to_str().unwrap(),
+            "--filesystem",
+            "ext4",
+            "--member",
+            data_img.to_str().unwrap(),
+            data_rq.to_str().unwrap(),
+            "--member",
+            extra_img.to_str().unwrap(),
+            extra_rq.to_str().unwrap(),
+            "--offline",
+        ])
+        .unwrap())
+        .unwrap_err();
+        assert!(err.to_string().contains("one data member"), "{err}");
+        assert!(!two_data_manifest.exists() && !data_rq.exists() && !extra_rq.exists());
+
+        // 2. Special member on ext4 fails closed without publishing manifest or sidecars.
+        let special_manifest = dir.path().join("special.ffsrqsm");
+        let err = run(Cli::try_parse_from([
+            "ffs-image-repair",
+            "protect-set",
+            special_manifest.to_str().unwrap(),
+            "--filesystem",
+            "ext4",
+            "--member",
+            data_img.to_str().unwrap(),
+            data_rq.to_str().unwrap(),
+            "--special-member",
+            extra_img.to_str().unwrap(),
+            extra_rq.to_str().unwrap(),
+            "--offline",
+        ])
+        .unwrap())
+        .unwrap_err();
+        assert!(err.to_string().contains("special-device"), "{err}");
+        assert!(!special_manifest.exists() && !data_rq.exists() && !extra_rq.exists());
+
+        // 3. External-journal ext4 without --log-member fails closed.
+        let unpaired_manifest = dir.path().join("unpaired.ffsrqsm");
+        let err = run(Cli::try_parse_from([
+            "ffs-image-repair",
+            "protect-set",
+            unpaired_manifest.to_str().unwrap(),
+            "--filesystem",
+            "ext4",
+            "--member",
+            data_img.to_str().unwrap(),
+            data_rq.to_str().unwrap(),
+            "--offline",
+        ])
+        .unwrap())
+        .unwrap_err();
+        assert!(err.to_string().contains("external journal"), "{err}");
+        assert!(!unpaired_manifest.exists() && !data_rq.exists());
+
+        // 4. Pairing the external-journal ext4 with --log-member succeeds and binds Ext4WithExternalLog.
+        let paired_manifest = dir.path().join("paired.ffsrqsm");
+        assert_eq!(
+            run(Cli::try_parse_from([
+                "ffs-image-repair",
+                "protect-set",
+                paired_manifest.to_str().unwrap(),
+                "--filesystem",
+                "ext4",
+                "--member",
+                data_img.to_str().unwrap(),
+                data_rq.to_str().unwrap(),
+                "--log-member",
+                log_img.to_str().unwrap(),
+                log_rq.to_str().unwrap(),
+                "--offline",
+                "--require-native-binding",
+            ])
+            .unwrap())
+            .unwrap(),
+            0
+        );
+        let decoded = ffs_repair::sidecar::StorageSetManifest::decode(
+            &std::fs::read(&paired_manifest).unwrap(),
+            TrustPolicy::AllowUnauthenticated,
+        )
+        .unwrap();
+        assert_eq!(decoded.topology, StorageSetTopology::Ext4WithExternalLog);
+        assert!(matches!(
+            decoded.native_binding,
+            NativeCommitBinding::Ext4 {
+                uuid,
+                journal_uuid,
+                journal_inum: 0,
+                ..
+            } if uuid == [0x33_u8; 16] && journal_uuid == [0xAB_u8; 16]
+        ));
     }
 }

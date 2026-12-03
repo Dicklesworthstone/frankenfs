@@ -5506,4 +5506,275 @@ mod bd_tqrnc {
             verify_manifest_native_binding("ntfs", &ntfs_good, "ntfs", &ntfs_bad_ckpt).is_err()
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bd_tqrnc_zfs_topology_spoofing_trailing_guid_bytes_and_label_txg_fail_closed() {
+        use ffs_ondisk::zfs::nvlist::{NvList, Value};
+
+        let make_list = |fields: Vec<(&str, Value)>| NvList {
+            fields: fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        };
+        let make_label = |pool: u64,
+                          top_id: u64,
+                          top_guid: u64,
+                          guids: &[u64],
+                          leaf: u64,
+                          count: u64,
+                          txg: u64| {
+            let mut tree = make_list(vec![
+                ("id", Value::Unsigned(top_id)),
+                ("guid", Value::Unsigned(top_guid)),
+                ("ashift", Value::Unsigned(12)),
+                ("asize", Value::Unsigned(4 * 1024 * 1024)),
+                // OpenZFS frequently encodes zero flags as UINT32; must be accepted.
+                ("is_log", Value::Unsigned32(0)),
+                (
+                    "type",
+                    Value::String(if guids.len() == 1 { "file" } else { "mirror" }.into()),
+                ),
+            ]);
+            if guids.len() > 1 {
+                let children = guids
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &g)| {
+                        make_list(vec![
+                            ("id", Value::Unsigned(idx as u64)),
+                            ("guid", Value::Unsigned(g)),
+                            ("type", Value::String("file".into())),
+                        ])
+                    })
+                    .collect();
+                tree.fields
+                    .insert("children".into(), Value::Lists(children));
+            }
+            make_list(vec![
+                ("pool_guid", Value::Unsigned(pool)),
+                ("version", Value::Unsigned(5000)),
+                ("txg", Value::Unsigned(txg)),
+                ("vdev_children", Value::Unsigned(count)),
+                ("guid", Value::Unsigned(leaf)),
+                ("top_guid", Value::Unsigned(top_guid)),
+                ("vdev_tree", Value::List(tree)),
+            ])
+        };
+
+        // 1. Live ZFS topology classification distinguishes single leaf, mirror, and stripe.
+        let single = make_label(7, 0, 11, &[11], 11, 1, 8);
+        assert_eq!(
+            verify_complete_zfs_member_labels(&[&single])
+                .expect("single leaf with Unsigned32(0) is_log must pass")
+                .topology,
+            StorageSetTopology::ZfsSingleLeaf
+        );
+        let mirror_l = make_label(7, 0, 11, &[21, 22], 21, 1, 8);
+        let mirror_r = make_label(7, 0, 11, &[21, 22], 22, 1, 8);
+        assert_eq!(
+            verify_complete_zfs_member_labels(&[&mirror_l, &mirror_r])
+                .expect("2-way mirror must classify as ZfsMirror")
+                .topology,
+            StorageSetTopology::ZfsMirror { width: 2 }
+        );
+        let mirror_r_stale = make_label(7, 0, 11, &[21, 22], 22, 1, 9);
+        assert!(
+            verify_complete_zfs_member_labels(&[&mirror_l, &mirror_r_stale]).is_err(),
+            "mirror siblings disagreeing on label txg must fail closed"
+        );
+        let stripe_0 = make_label(7, 0, 11, &[11], 11, 2, 8);
+        let stripe_1 = make_label(7, 1, 12, &[12], 12, 2, 8);
+        let stripe_topology = verify_complete_zfs_member_labels(&[&stripe_0, &stripe_1])
+            .expect("2-disk stripe must classify as ZfsMultiMemberReadOnly")
+            .topology;
+        assert_eq!(
+            stripe_topology,
+            StorageSetTopology::ZfsMultiMemberReadOnly {
+                vdev_children: 2,
+                member_count: 2,
+            }
+        );
+
+        // 2. Manifest claiming ZfsMirror on a real 2-disk stripe fails closed on both RO and --rw.
+        let cx = Cx::for_testing();
+        let dir = TempDir::new().unwrap();
+        let img0 = dir.path().join("m0.zfs");
+        let img1 = dir.path().join("m1.zfs");
+        let rq0 = dir.path().join("m0.ffsrq");
+        let rq1 = dir.path().join("m1.ffsrq");
+        std::fs::write(&img0, [0x55_u8; 8192]).unwrap();
+        std::fs::write(&img1, [0x66_u8; 8192]).unwrap();
+
+        let mut trailing_garbage_id0 = [0_u8; 16];
+        trailing_garbage_id0[..8].copy_from_slice(&11_u64.to_le_bytes());
+        trailing_garbage_id0[15] = 0x01; // non-zero trailing byte must fail closed
+        let mut clean_id1 = [0_u8; 16];
+        clean_id1[..8].copy_from_slice(&12_u64.to_le_bytes());
+
+        let spoof_manifest = dir.path().join("spoof.ffsrqset");
+        protect_storage_set(
+            &cx,
+            &StorageSetProtectRequest {
+                manifest_path: spoof_manifest.clone(),
+                filesystem: "zfs".to_owned(),
+                topology: StorageSetTopology::ZfsMirror { width: 2 },
+                view: ProtectedViewIdentity::default(),
+                native_binding: NativeCommitBinding::UninterpretedRaw,
+                members: vec![
+                    StorageSetMemberSpec {
+                        role: MemberRole::Data,
+                        image_path: img0.clone(),
+                        sidecar_path: rq0.clone(),
+                        native_member_id: trailing_garbage_id0,
+                        offset: 0,
+                        length: None,
+                    },
+                    StorageSetMemberSpec {
+                        role: MemberRole::Data,
+                        image_path: img1.clone(),
+                        sidecar_path: rq1.clone(),
+                        native_member_id: clean_id1,
+                        offset: 0,
+                        length: None,
+                    },
+                ],
+                options: SidecarOptions::default(),
+                signing_key: None,
+            },
+        )
+        .unwrap();
+        let set = ProtectedStorageSet::open_manifest(
+            &cx,
+            &spoof_manifest,
+            &[(img0.clone(), rq0.clone()), (img1, rq1)],
+            &StorageSetOpenOptions::default(),
+        )
+        .unwrap();
+        let manifest = set.manifest().expect("manifest loaded");
+        let ro_err = verify_storage_set_manifest_admission(
+            "zfs",
+            false,
+            &set,
+            Some(&manifest),
+            Some(&stripe_topology),
+        )
+        .expect_err("spoofed ZfsMirror manifest on 2-disk stripe must fail closed on RO");
+        assert!(
+            ro_err
+                .to_string()
+                .contains("disagrees with on-disk ZFS topology"),
+            "{ro_err:#}"
+        );
+        let rw_err = verify_storage_set_manifest_admission(
+            "zfs",
+            true,
+            &set,
+            Some(&manifest),
+            Some(&stripe_topology),
+        )
+        .expect_err("spoofed ZfsMirror manifest on 2-disk stripe must fail closed on --rw");
+        assert!(
+            rw_err.to_string().contains("read-only filesystem access"),
+            "{rw_err:#}"
+        );
+
+        // Multi-member ext4 is refused unconditionally.
+        let ext4_err =
+            verify_storage_set_manifest_admission("ext4", false, &set, Some(&manifest), None)
+                .expect_err("multi-member ext4 must be refused");
+        assert!(
+            ext4_err.to_string().contains("multi-member"),
+            "{ext4_err:#}"
+        );
+
+        // 3. Non-zero trailing bytes in ZFS native_member_id[8..16] fail closed.
+        let live_zfs = NativeCommitBinding::Zfs {
+            pool_guid: 7,
+            top_guid: 11,
+            member_guids: vec![11, 12],
+            guid_sum: 7 + 11 + 12,
+            version: 5000,
+            ashift: 12,
+            asize: 4 * 1024 * 1024,
+            label_txg: 8,
+            committed_txg: 10,
+            published_slot: 0,
+            root_bp_blake3: [0xBB; 32],
+            generation: 10,
+            operation_digest: [0; 32],
+        };
+        let trailing_err = verify_manifest_member_identities(&cx, &set, "zfs", &live_zfs)
+            .expect_err("non-zero trailing bytes in ZFS native_member_id must fail closed");
+        assert!(
+            trailing_err
+                .to_string()
+                .contains("unexpected trailing bytes"),
+            "{trailing_err:#}"
+        );
+        drop(set);
+
+        // 4. Single-member manifest with bogus ZfsMirror topology fails closed.
+        let single_manifest = dir.path().join("single_bogus.ffsrqset");
+        let single_rq = dir.path().join("single.ffsrq");
+        protect_storage_set(
+            &cx,
+            &StorageSetProtectRequest {
+                manifest_path: single_manifest.clone(),
+                filesystem: "zfs".to_owned(),
+                topology: StorageSetTopology::ZfsMirror { width: 2 },
+                view: ProtectedViewIdentity::default(),
+                native_binding: NativeCommitBinding::UninterpretedRaw,
+                members: vec![StorageSetMemberSpec {
+                    role: MemberRole::Data,
+                    image_path: img0.clone(),
+                    sidecar_path: single_rq.clone(),
+                    native_member_id: [0; 16],
+                    offset: 0,
+                    length: None,
+                }],
+                options: SidecarOptions::default(),
+                signing_key: None,
+            },
+        )
+        .unwrap();
+        let single_set = ProtectedStorageSet::open_manifest(
+            &cx,
+            &single_manifest,
+            &[(img0, single_rq)],
+            &StorageSetOpenOptions::default(),
+        )
+        .unwrap();
+        let single_m = single_set.manifest().expect("single manifest loaded");
+        assert!(
+            verify_storage_set_manifest_admission(
+                "zfs",
+                false,
+                &single_set,
+                Some(&single_m),
+                Some(&StorageSetTopology::ZfsSingleLeaf),
+            )
+            .is_err(),
+            "single-member ZFS with ZfsMirror manifest must fail closed"
+        );
+        assert!(
+            verify_storage_set_manifest_admission(
+                "ext4",
+                false,
+                &single_set,
+                Some(&single_m),
+                None
+            )
+            .is_err(),
+            "single-member ext4 with ZfsMirror manifest must fail closed"
+        );
+
+        // 5. Tampered ZFS label_txg fails closed in verify_manifest_native_binding.
+        let mut zfs_bad_label_txg = live_zfs.clone();
+        if let NativeCommitBinding::Zfs { label_txg, .. } = &mut zfs_bad_label_txg {
+            *label_txg += 1;
+        }
+        assert!(
+            verify_manifest_native_binding("zfs", &live_zfs, "zfs", &zfs_bad_label_txg).is_err(),
+            "disagreeing ZFS label_txg must fail closed"
+        );
+    }
 }
