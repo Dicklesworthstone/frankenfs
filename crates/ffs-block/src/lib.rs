@@ -908,19 +908,19 @@ pub trait ByteDevice: Send + Sync {
                 .checked_add(len)
                 .ok_or_else(|| FfsError::Format("read range overflows u64".to_owned()))?;
         }
+        // Nothing may fail after the first destination is published. In
+        // particular, a backing read can complete while requesting cancellation.
+        cx_checkpoint(cx)?;
         copied = 0;
         for buf in bufs.iter_mut() {
             let len = buf.len();
             if len == 0 {
                 continue;
             }
-            let next_copied = copied
-                .checked_add(len)
-                .ok_or_else(|| FfsError::Format("read length overflows usize".to_owned()))?;
+            let next_copied = copied + len;
             (**buf).copy_from_slice(&read_buf[copied..next_copied]);
             copied = next_copied;
         }
-        cx_checkpoint(cx)?;
         Ok(())
     }
 
@@ -1043,14 +1043,11 @@ pub struct FileByteDevice {
     writable: bool,
     /// True when the backing object is a block special (bd-5rxz0).
     ///
-    /// Two things follow, and both matter. Its length cannot come from
+    /// Its length cannot come from
     /// `metadata().len()` — `st_size` is 0 for a block device, which is why
     /// `ffs-cli` used to reject `/dev/loopN` as "not a recognized ext4 or btrfs
-    /// filesystem" on bytes the kernel mounts happily. And its length cannot
-    /// CHANGE under us the way a regular file can be truncated, so the
-    /// large-read guards must not re-`stat` it: re-deriving would either cost a
-    /// `seek` syscall per read on a path deliberately kept at one, or (as
-    /// before) compare against 0 and fail every large read.
+    /// filesystem" on bytes the kernel mounts happily. This also determines
+    /// whether device discard is available.
     block_device: bool,
     sync_state: Arc<FileDeviceSyncState>,
 }
@@ -1142,32 +1139,12 @@ fn file_device_clean_sync_skip() -> bool {
     })
 }
 
-/// Default size at or above which reads skip the per-read staging scratch in
-/// `FileByteDevice::read_exact_at` and read straight into the caller buffer.
-/// Chosen at the allocator's mmap threshold: below it a scratch `Vec` is served
-/// from the freelist with no page faults (cheaper than an extra `fstat`); at or
-/// above it the scratch mmaps fresh pages whose first-touch faults dominate.
-const FILE_DEVICE_DIRECT_READ_MIN_DEFAULT: usize = 64 * 1024;
+/// Retain only metadata-sized read scratch between requests. Larger preserving
+/// reads use temporary storage; disposable reads use `read_exact_at_volatile`.
+const FILE_DEVICE_READ_STAGING_LIMIT: usize = 64 * 1024;
 
-/// Max iovec count for the single-`preadv` vectored direct-read fast path. The
-/// kernel caps a vectored read at `IOV_MAX` (1024) iovecs; beyond that `preadv`
-/// would short-read, so larger buffer arrays fall back to the staged scratch.
+/// Maximum number of vectors in one positioned write syscall.
 const FILE_DEVICE_PREADV_IOV_MAX: usize = 1024;
-
-/// Resolve the direct-read threshold, allowing `FFS_DIRECT_READ_MIN_BYTES` to
-/// override the default (read once). Set it to a huge value to force the staged
-/// path for every read (used to A/B the lever in a single binary); set it low to
-/// widen the direct path. Parsed lazily so the env read is off the hot path.
-fn file_device_direct_read_min() -> usize {
-    use std::sync::OnceLock;
-    static MIN: OnceLock<usize> = OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("FFS_DIRECT_READ_MIN_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(FILE_DEVICE_DIRECT_READ_MIN_DEFAULT)
-    })
-}
 
 /// Read-ahead advice applied to a `FileByteDevice`'s fd at open via
 /// `posix_fadvise`, controlled by `FFS_READ_FADVISE` (parsed once).
@@ -1204,12 +1181,45 @@ fn file_device_open_fadvise() -> Option<nix::fcntl::PosixFadviseAdvice> {
 }
 
 thread_local! {
-    /// Per-thread scratch for the small-read staging path (`read_exact_at` on a
-    /// sub-`file_device_direct_read_min` read). Reused across reads so a hot
-    /// metadata read stream does not allocate and zero-init a fresh buffer that
-    /// the positioned read then overwrites in full. Grows only.
+    /// Bounded per-thread scratch for preserving metadata reads.
     static FILE_READ_STAGING: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Complete I/O and observe cancellation before publishing any caller bytes.
+/// A length preflight cannot guarantee an atomic read: a concurrent truncate,
+/// a partial I/O error, or cancellation can occur after that preflight.
+fn staged_file_read(
+    cx: &Cx,
+    len: usize,
+    fill: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
+    publish: impl FnOnce(&[u8]),
+) -> Result<()> {
+    let read = |staging: &mut [u8]| {
+        fill(staging)?;
+        cx_checkpoint(cx)?;
+        publish(staging);
+        Ok(())
+    };
+    if len > FILE_DEVICE_READ_STAGING_LIMIT {
+        let mut staging = Vec::new();
+        staging.try_reserve_exact(len).map_err(|error| {
+            FfsError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))
+        })?;
+        staging.resize(len, 0);
+        return read(&mut staging);
+    }
+    FILE_READ_STAGING.with(|cell| {
+        let mut staging = cell.borrow_mut();
+        if staging.len() < len {
+            let additional = len - staging.len();
+            staging.try_reserve_exact(additional).map_err(|error| {
+                FfsError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))
+            })?;
+            staging.resize(len, 0);
+        }
+        read(&mut staging[..len])
+    })
 }
 
 impl FileByteDevice {
@@ -1367,68 +1377,12 @@ impl ByteDevice for FileByteDevice {
             )));
         }
 
-        // For a large read, a fresh `vec![0; len]` staging buffer crosses the
-        // allocator's mmap threshold, so it mmaps anon pages and pays a
-        // first-touch page fault per 4 KiB on the zero-init AND again on the
-        // post-read copy — pure overhead that dominates a warm read (measured
-        // ~13x on a 1 MiB A/B). Read straight into the caller's buffer instead.
-        // A positioned read on a regular file fills the whole buffer in one
-        // `pread` when the range is within the live file length, and `pread`
-        // writes zero bytes on error, so the only way `buf` could be partially
-        // dirtied before an `Err` is the backing file having shrunk below the
-        // length cached at `open` (TOCTOU). Guard that rare case with a single
-        // length re-check up front so the destination is never touched on a
-        // short read — preserving the all-or-nothing contract this device
-        // advertises. The extra `fstat` is negligible against a >=64 KiB read.
-        //
-        // For small reads (e.g. 4 KiB metadata blocks) the staging buffer is
-        // served from the allocator's freelist with no page faults and the
-        // memset/copy is a few hundred bytes, so the scratch is cheaper than an
-        // extra syscall — keep it, which also preserves the destination for
-        // free and leaves the hot metadata read path byte-identical.
-        if buf.len() >= file_device_direct_read_min() {
-            // A block special cannot shrink under us, and its `st_size` is 0,
-            // so re-stat'ing would fail every large read (bd-5rxz0). Use the
-            // length established at open; regular files still re-stat, which is
-            // the point of this guard.
-            let live_len = if self.block_device {
-                self.len
-            } else {
-                self.file.metadata()?.len()
-            };
-            if end > live_len {
-                return Err(FfsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "short backing read: offset={offset} len={} live_len={live_len}",
-                        buf.len()
-                    ),
-                )));
-            }
-            self.file.read_exact_at(buf, offset.0)?;
-            cx_checkpoint(cx)?;
-            return Ok(());
-        }
-
-        // Reuse a per-thread staging buffer instead of a fresh `vec![0; n]` on
-        // every small read: `read_exact_at` overwrites the whole slice, so the
-        // zero-init is pure waste, and a hot metadata read stream would otherwise
-        // alloc + memset a scratch buffer per block. The buffer only ever grows
-        // (same-size 4 KiB block reads never resize after the first), the read
-        // fills exactly `buf.len()` bytes, and `buf` is written only on success —
-        // so the all-or-nothing destination contract and the bytes are identical.
-        FILE_READ_STAGING.with(|cell| -> Result<()> {
-            let mut staging = cell.borrow_mut();
-            if staging.len() < buf.len() {
-                staging.resize(buf.len(), 0);
-            }
-            let slot = &mut staging[..buf.len()];
-            self.file.read_exact_at(slot, offset.0)?;
-            buf.copy_from_slice(slot);
-            Ok(())
-        })?;
-        cx_checkpoint(cx)?;
-        Ok(())
+        staged_file_read(
+            cx,
+            buf.len(),
+            |staging| self.file.read_exact_at(staging, offset.0),
+            |staging| buf.copy_from_slice(staging),
+        )
     }
 
     fn read_exact_at_volatile(&self, cx: &Cx, offset: ByteOffset, buf: &mut [u8]) -> Result<()> {
@@ -1491,78 +1445,21 @@ impl ByteDevice for FileByteDevice {
             )));
         }
 
-        // Large vectored read: scatter straight into the caller's buffers with a
-        // single positioned `preadv`. This keeps the old syscall count (one),
-        // but removes the zeroed staging Vec, first-touch faults, and scatter
-        // copy. As in the scalar large-read path, re-check the live file length
-        // first so a backing-file shrink fails before partially dirtying any
-        // destination slices. Small reads keep the freelist-cheap scratch path.
-        if total_len >= file_device_direct_read_min() && bufs.len() <= FILE_DEVICE_PREADV_IOV_MAX {
-            // A block special cannot shrink under us, and its `st_size` is 0,
-            // so re-stat'ing would fail every large read (bd-5rxz0). Use the
-            // length established at open; regular files still re-stat, which is
-            // the point of this guard.
-            let live_len = if self.block_device {
-                self.len
-            } else {
-                self.file.metadata()?.len()
-            };
-            if end > live_len {
-                return Err(FfsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "short backing vectored read: offset={offset} len={total_len} live_len={live_len}"
-                    ),
-                )));
-            }
-            let off = i64::try_from(offset.0)
-                .map_err(|_| FfsError::Format("read offset overflows i64".to_owned()))?;
-            let read = if let [buf] = bufs {
-                nix::sys::uio::pread(self.file.as_ref(), buf, off)
-            } else {
-                nix::sys::uio::preadv(self.file.as_ref(), bufs, off)
-            }
-            .map_err(std::io::Error::from)
-            .map_err(FfsError::Io)?;
-            if read != total_len {
-                return Err(FfsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("short vectored read: got {read} of {total_len} bytes"),
-                )));
-            }
-            cx_checkpoint(cx)?;
-            return Ok(());
-        }
-
-        // Small vectored read: reuse the per-thread staging scratch (same as the
-        // scalar small-read path) instead of `vec![0; total_len]` per read — the
-        // positioned read overwrites the slot in full, so the zero-init is waste.
-        // The caller's `bufs` are scattered into only after the read succeeds, so
-        // the all-or-nothing destination contract and the bytes are unchanged.
-        FILE_READ_STAGING.with(|cell| -> Result<()> {
-            let mut staging = cell.borrow_mut();
-            if staging.len() < total_len {
-                staging.resize(total_len, 0);
-            }
-            let slot = &mut staging[..total_len];
-            self.file.read_exact_at(slot, offset.0)?;
-            let mut copied = 0_usize;
-            for buf in bufs {
-                let len = buf.len();
-                if len == 0 {
-                    continue;
+        staged_file_read(
+            cx,
+            total_len,
+            |staging| self.file.read_exact_at(staging, offset.0),
+            |staging| {
+                let mut copied = 0;
+                for buf in bufs {
+                    // The total was checked before I/O. Publication is now
+                    // infallible, including empty and more-than-IOV_MAX vectors.
+                    let end = copied + buf.len();
+                    buf.copy_from_slice(&staging[copied..end]);
+                    copied = end;
                 }
-                let end = copied
-                    .checked_add(len)
-                    .ok_or_else(|| FfsError::Format("read length overflows usize".to_owned()))?;
-                (**buf).copy_from_slice(&slot[copied..end]);
-                copied = end;
-            }
-            Ok(())
-        })?;
-
-        cx_checkpoint(cx)?;
-        Ok(())
+            },
+        )
     }
 
     fn write_all_at(&self, cx: &Cx, offset: ByteOffset, buf: &[u8]) -> Result<()> {
@@ -3492,15 +3389,17 @@ impl<D: ByteDevice> BlockDevice for ByteBlockDevice<D> {
                 .iter_mut()
                 .map(|buf| IoSliceMut::new(buf.make_mut()))
                 .collect();
-            self.inner
-                .read_vectored_exact_at(cx, ByteOffset(offset), &mut slices)?;
-            cx_checkpoint(cx)?;
-            return Ok(());
+            // The trusted backing owns the publication boundary. A further
+            // cancellation check could report failure after it changed bufs.
+            return self
+                .inner
+                .read_vectored_exact_at(cx, ByteOffset(offset), &mut slices);
         }
 
         let mut read_buf = vec![0_u8; total_len];
         self.inner
             .read_exact_at(cx, ByteOffset(offset), read_buf.as_mut_slice())?;
+        cx_checkpoint(cx)?;
         for (buf, chunk) in bufs.iter_mut().zip(read_buf.chunks_exact(block_size)) {
             if buf.len() == block_size {
                 buf.make_mut().copy_from_slice(chunk);
@@ -3508,7 +3407,6 @@ impl<D: ByteDevice> BlockDevice for ByteBlockDevice<D> {
                 *buf = BlockBuf::new(chunk.to_vec());
             }
         }
-        cx_checkpoint(cx)?;
         Ok(())
     }
 
@@ -3541,16 +3439,14 @@ impl<D: ByteDevice> BlockDevice for ByteBlockDevice<D> {
             .checked_mul(u64::from(self.block_size))
             .ok_or_else(|| FfsError::Format("block offset overflow".to_owned()))?;
         if self.inner.preserves_read_exact_at_destination_on_error() {
-            self.inner.read_exact_at(cx, ByteOffset(offset), dst)?;
-            cx_checkpoint(cx)?;
-            return Ok(());
+            return self.inner.read_exact_at(cx, ByteOffset(offset), dst);
         }
 
         let mut read_buf = vec![0_u8; dst.len()];
         self.inner
             .read_exact_at(cx, ByteOffset(offset), read_buf.as_mut_slice())?;
-        dst.copy_from_slice(read_buf.as_slice());
         cx_checkpoint(cx)?;
+        dst.copy_from_slice(read_buf.as_slice());
         Ok(())
     }
 
@@ -5811,7 +5707,7 @@ mod tests {
     /// the image with `metadata().len()` (0 for a block special, so the image
     /// looked empty and was refused), and the two large-read guards re-`stat`ed
     /// the backing file and compared against that same 0, failing every read at
-    /// or above `file_device_direct_read_min()`. A fix to `open` alone passes an
+    /// or above the old direct-read threshold. A fix to `open` alone passed an
     /// open-only test and still fails the large read, which is why the read here
     /// is deliberately far above the 64 KiB threshold.
     ///
@@ -5844,7 +5740,7 @@ mod tests {
         assert_eq!(dev.len, real_len, "open must size the device the same way");
         // The guard regression: a read at or above the large-read threshold must
         // succeed rather than trip the live-length check against a stale 0.
-        let big = file_device_direct_read_min().max(64 * 1024) * 2;
+        let big = FILE_DEVICE_READ_STAGING_LIMIT * 2;
         let mut buf = vec![0_u8; big];
         dev.read_exact_at(&Cx::for_testing(), ByteOffset(0), &mut buf)
             .expect("a large read through a block device must succeed");
@@ -6628,11 +6524,9 @@ mod tests {
     }
 
     #[test]
-    fn file_byte_device_large_direct_read_preserves_buffer_on_short_read() {
-        // Reads >= 64 KiB take the direct (no-scratch) path; verify it still
-        // honors the all-or-nothing contract when the backing file shrinks
-        // under the device — the up-front length re-check must error before any
-        // byte of the destination is touched.
+    fn file_byte_device_large_read_preserves_buffer_on_short_read() {
+        // The backing read consumes a prefix before EOF. That partial data
+        // must remain private even for reads larger than the retained scratch.
         let cx = Cx::for_testing();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("short-large-read.img");
@@ -6664,8 +6558,7 @@ mod tests {
     }
 
     #[test]
-    fn file_byte_device_large_direct_read_round_trips() {
-        // The direct path must still deliver byte-identical data on success.
+    fn file_byte_device_large_read_round_trips() {
         let cx = Cx::for_testing();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("large-read.img");
@@ -6678,8 +6571,72 @@ mod tests {
 
         let mut dst = vec![0_u8; len];
         dev.read_exact_at(&cx, ByteOffset(0), &mut dst)
-            .expect("direct read");
+            .expect("large read");
         assert_eq!(dst, data);
+    }
+
+    #[test]
+    fn file_read_publication_observes_late_cancellation_without_mutating_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cancelled-file-read.img");
+        let large = FILE_DEVICE_READ_STAGING_LIMIT * 2 + 17;
+        std::fs::write(&path, vec![0x5A; large]).expect("seed file");
+        let file = File::open(&path).expect("open file");
+
+        for len in [8, large] {
+            let cx = Cx::for_testing();
+            let mut dst = vec![0xAA; len];
+            let retained_capacity = FILE_READ_STAGING.with(|cell| cell.borrow().capacity());
+            let err = staged_file_read(
+                &cx,
+                len,
+                |staging| {
+                    file.read_exact_at(staging, 0)?;
+                    // Deterministically cancel after successful backing I/O,
+                    // at the same publication boundary used by both APIs.
+                    cx.set_cancel_requested(true);
+                    Ok(())
+                },
+                |staging| dst.copy_from_slice(staging),
+            )
+            .expect_err("cancellation before publication must preserve caller bytes");
+            assert!(matches!(err, FfsError::Cancelled));
+            assert!(dst.iter().all(|&byte| byte == 0xAA));
+            if len > FILE_DEVICE_READ_STAGING_LIMIT {
+                assert_eq!(
+                    FILE_READ_STAGING.with(|cell| cell.borrow().capacity()),
+                    retained_capacity,
+                    "large requests must not inflate per-thread retained scratch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn file_byte_device_large_vectored_short_read_preserves_every_destination() {
+        let cx = Cx::for_testing();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("short-large-vectored-read.img");
+        let part = FILE_DEVICE_READ_STAGING_LIMIT;
+        std::fs::write(&path, vec![0x5A; part * 2]).expect("seed file");
+        let dev = FileByteDevice::open(&path).expect("device");
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open for truncate")
+            .set_len(u64::try_from(part + 16).expect("length"))
+            .expect("truncate after device open");
+
+        let mut first = vec![0xAA; part];
+        let mut second = vec![0xBB; part];
+        let mut bufs = [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)];
+        let err = dev
+            .read_vectored_exact_at(&cx, ByteOffset(0), &mut bufs)
+            .expect_err("a later short read must preserve earlier destinations too");
+        assert!(matches!(err, FfsError::Io(ref error)
+            if error.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert!(first.iter().all(|&byte| byte == 0xAA));
+        assert!(second.iter().all(|&byte| byte == 0xBB));
     }
 
     #[test]
@@ -6807,6 +6764,146 @@ mod tests {
         );
         assert_eq!(first, [0xAA; 2]);
         assert_eq!(second, [0xBB; 3]);
+    }
+
+    struct CancellingReadByteDevice {
+        trusted: bool,
+    }
+
+    impl ByteDevice for CancellingReadByteDevice {
+        fn len_bytes(&self) -> u64 {
+            8
+        }
+
+        fn preserves_read_exact_at_destination_on_error(&self) -> bool {
+            self.trusted
+        }
+
+        fn read_exact_at(&self, cx: &Cx, _offset: ByteOffset, buf: &mut [u8]) -> Result<()> {
+            cx_checkpoint(cx)?;
+            buf.fill(0x5A);
+            cx.set_cancel_requested(true);
+            Ok(())
+        }
+
+        fn write_all_at(&self, _cx: &Cx, _offset: ByteOffset, _buf: &[u8]) -> Result<()> {
+            Err(FfsError::ReadOnly)
+        }
+
+        fn sync(&self, cx: &Cx) -> Result<()> {
+            cx_checkpoint(cx)
+        }
+    }
+
+    #[test]
+    fn default_vectored_read_cancellation_preserves_destinations() {
+        let cx = Cx::for_testing();
+        let dev = CancellingReadByteDevice { trusted: false };
+        let mut empty = [];
+        let mut dst = [0xAA; 8];
+        let mut bufs = [IoSliceMut::new(&mut empty), IoSliceMut::new(&mut dst)];
+        assert!(matches!(
+            dev.read_vectored_exact_at(&cx, ByteOffset(0), &mut bufs),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(dst, [0xAA; 8]);
+    }
+
+    #[test]
+    fn byte_block_device_staged_read_cancellation_preserves_destinations() {
+        let dev = ByteBlockDevice::new(CancellingReadByteDevice { trusted: false }, 4)
+            .expect("block device");
+        let mut dst = [0xAA; 8];
+        assert!(matches!(
+            dev.read_contiguous_into(&Cx::for_testing(), BlockNumber(0), &mut dst),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(dst, [0xAA; 8]);
+
+        // Exercise both reuse and replacement of caller-owned BlockBufs.
+        let mut bufs = [BlockBuf::new(vec![0xAA; 4]), BlockBuf::new(vec![0xBB; 2])];
+        assert!(matches!(
+            dev.read_contiguous_blocks(&Cx::for_testing(), BlockNumber(0), &mut bufs),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(bufs[0].as_slice(), &[0xAA; 4]);
+        assert_eq!(bufs[1].as_slice(), &[0xBB; 2]);
+    }
+
+    #[test]
+    fn byte_block_device_trusted_read_keeps_completed_publication_successful() {
+        let cx = Cx::for_testing();
+        let dev = ByteBlockDevice::new(CancellingReadByteDevice { trusted: true }, 4)
+            .expect("block device");
+        let mut dst = [0xAA; 8];
+        dev.read_contiguous_into(&cx, BlockNumber(0), &mut dst)
+            .expect("the trusted backing already published a complete successful read");
+        assert_eq!(dst, [0x5A; 8]);
+        assert!(matches!(cx_checkpoint(&cx), Err(FfsError::Cancelled)));
+
+        let mut next = [0xBB; 8];
+        assert!(matches!(
+            dev.read_contiguous_into(&cx, BlockNumber(0), &mut next),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(next, [0xBB; 8]);
+    }
+
+    struct CancellingVectoredReadByteDevice;
+
+    impl ByteDevice for CancellingVectoredReadByteDevice {
+        fn len_bytes(&self) -> u64 {
+            8
+        }
+
+        fn preserves_read_vectored_destinations_on_error(&self) -> bool {
+            true
+        }
+
+        fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, buf: &mut [u8]) -> Result<()> {
+            CancellingReadByteDevice { trusted: true }.read_exact_at(cx, offset, buf)
+        }
+
+        fn read_vectored_exact_at(
+            &self,
+            cx: &Cx,
+            _offset: ByteOffset,
+            bufs: &mut [IoSliceMut<'_>],
+        ) -> Result<()> {
+            cx_checkpoint(cx)?;
+            for buf in bufs {
+                buf.fill(0x5A);
+            }
+            cx.set_cancel_requested(true);
+            Ok(())
+        }
+
+        fn write_all_at(&self, _cx: &Cx, _offset: ByteOffset, _buf: &[u8]) -> Result<()> {
+            Err(FfsError::ReadOnly)
+        }
+
+        fn sync(&self, cx: &Cx) -> Result<()> {
+            cx_checkpoint(cx)
+        }
+    }
+
+    #[test]
+    fn byte_block_device_trusted_vectored_read_keeps_completed_publication_successful() {
+        let cx = Cx::for_testing();
+        let dev = ByteBlockDevice::new(CancellingVectoredReadByteDevice, 4).expect("block device");
+        let mut bufs = [BlockBuf::new(vec![0xAA; 4]), BlockBuf::new(vec![0xBB; 4])];
+        dev.read_contiguous_blocks(&cx, BlockNumber(0), &mut bufs)
+            .expect("trusted backing has already published every destination");
+        assert_eq!(bufs[0].as_slice(), &[0x5A; 4]);
+        assert_eq!(bufs[1].as_slice(), &[0x5A; 4]);
+        assert!(matches!(cx_checkpoint(&cx), Err(FfsError::Cancelled)));
+
+        let mut next = [BlockBuf::new(vec![0xCC; 4])];
+        assert!(matches!(
+            dev.read_contiguous_blocks(&cx, BlockNumber(0), &mut next),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(next[0].as_slice(), &[0xCC; 4]);
     }
 
     #[test]
