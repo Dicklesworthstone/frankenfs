@@ -73960,6 +73960,7 @@ mod tests {
         let mut root_item = vec![0_u8; root_item_size as usize];
         root_item[168..176].copy_from_slice(&256_u64.to_le_bytes());
         root_item[176..184].copy_from_slice(&fs_tree_logical.to_le_bytes());
+        root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
         let root_item_last = root_item.len() - 1;
         root_item[root_item_last] = 0;
         let root_data_off = root_leaf + root_item_offset as usize;
@@ -74053,6 +74054,7 @@ mod tests {
             vec![0_u8; usize::try_from(root_item_size).expect("root item size fits usize")];
         root_item[168..176].copy_from_slice(&BTRFS_FIRST_FREE_OBJECTID.to_le_bytes());
         root_item[176..184].copy_from_slice(&subvol_tree_logical.to_le_bytes());
+        root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
         let root_item_last = root_item.len() - 1;
         root_item[root_item_last] = 0;
         let root_item_start =
@@ -74363,6 +74365,7 @@ mod tests {
         let mut root_item = vec![0_u8; root_item_size as usize];
         root_item[168..176].copy_from_slice(&256_u64.to_le_bytes()); // root_dirid
         root_item[176..184].copy_from_slice(&fs_tree_logical.to_le_bytes()); // bytenr
+        root_item[216..220].copy_from_slice(&1_u32.to_le_bytes()); // refs
         let root_item_last = root_item.len() - 1;
         root_item[root_item_last] = 0; // level
         let root_data_off = root_leaf + root_item_offset as usize;
@@ -74556,6 +74559,7 @@ mod tests {
         let mut root_item = vec![0_u8; root_item_size as usize];
         root_item[168..176].copy_from_slice(&256_u64.to_le_bytes());
         root_item[176..184].copy_from_slice(&internal_logical.to_le_bytes());
+        root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
         let root_item_last = root_item.len() - 1;
         root_item[root_item_last] = 1; // FS tree root is level 1
         let root_data_off = root_leaf + 3000;
@@ -74816,6 +74820,7 @@ mod tests {
                 other_subvol_bytenr
             };
             root_item[176..184].copy_from_slice(&bytenr.to_le_bytes());
+            root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
             let last = root_item.len() - 1;
             root_item[last] = 0;
             image[leaf + 3000..leaf + 3000 + root_item.len()].copy_from_slice(&root_item);
@@ -78537,6 +78542,7 @@ mod tests {
         let mut root_item = vec![0_u8; root_item_size as usize];
         root_item[168..176].copy_from_slice(&256_u64.to_le_bytes()); // root_dirid
         root_item[176..184].copy_from_slice(&fs_tree_logical.to_le_bytes());
+        root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
         let root_item_last = root_item.len() - 1;
         root_item[root_item_last] = 0;
         let root_data_off = root_leaf + root_item_offset as usize;
@@ -79455,6 +79461,7 @@ mod tests {
         let mut root_item = vec![0_u8; root_item_size as usize];
         root_item[168..176].copy_from_slice(&256_u64.to_le_bytes()); // root_dirid
         root_item[176..184].copy_from_slice(&fs_tree_logical.to_le_bytes());
+        root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
         let last = root_item.len() - 1;
         root_item[last] = 0;
         let root_data_off = root_leaf + root_item_offset as usize;
@@ -160691,6 +160698,7 @@ pub(crate) mod scrub;\n";
             let mut ri = vec![0_u8; 239];
             ri[168..176].copy_from_slice(&256_u64.to_le_bytes());
             ri[176..184].copy_from_slice(&bytenr.to_le_bytes());
+            ri[216..220].copy_from_slice(&1_u32.to_le_bytes());
             let dst = root_leaf + off as usize;
             image[dst..dst + 239].copy_from_slice(&ri);
         }

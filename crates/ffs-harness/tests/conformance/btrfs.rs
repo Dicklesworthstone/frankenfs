@@ -427,6 +427,7 @@ fn build_btrfs_regular_extent_mount_image(
     let mut root_item = vec![0_u8; usize::try_from(root_item_size).expect("root item size")];
     root_item[168..176].copy_from_slice(&256_u64.to_le_bytes());
     root_item[176..184].copy_from_slice(&BTRFS_TEST_FS_TREE_LOGICAL.to_le_bytes());
+    root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
     let last = root_item.len() - 1;
     root_item[last] = 0;
     let root_item_off = usize::try_from(BTRFS_TEST_ROOT_ITEM_OFF).expect("root item offset");

@@ -14009,6 +14009,7 @@ mod tests {
             vec![0_u8; usize::try_from(root_item_size).expect("root item size fits")];
         root_item[168..176].copy_from_slice(&root_dir_objectid.to_le_bytes());
         root_item[176..184].copy_from_slice(&fs_tree_logical.to_le_bytes());
+        root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
         let root_item_last = root_item.len() - 1;
         root_item[root_item_last] = 0;
         let root_data_start =
@@ -14581,6 +14582,7 @@ mod tests {
             vec![0_u8; usize::try_from(root_item_size).expect("root item size fits")];
         root_item[168..176].copy_from_slice(&root_dir_objectid.to_le_bytes());
         root_item[176..184].copy_from_slice(&fs_tree_logical.to_le_bytes());
+        root_item[216..220].copy_from_slice(&1_u32.to_le_bytes());
         let root_item_last = root_item.len() - 1;
         root_item[root_item_last] = 0;
         let root_data_start =
