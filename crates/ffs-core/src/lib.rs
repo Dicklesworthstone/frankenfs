@@ -123902,8 +123902,21 @@ pub(crate) mod scrub;\n";
         );
     }
 
+    fn open_writable_btrfs_csum_with_device() -> (OpenFs, Cx, TestDevice) {
+        let device = TestDevice::from_vec(build_btrfs_csum_image());
+        let cx = Cx::for_testing();
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        fs.enable_writes(&cx).unwrap();
+        assert!(fs.is_writable());
+        (fs, cx, device)
+    }
+
     fn btrfs_cold_orphan_seed() -> (TestDevice, Cx, [InodeNumber; 3]) {
-        let (fs, cx, device) = open_writable_btrfs_with_device();
+        let (fs, cx, device) = open_writable_btrfs_csum_with_device();
         fs.set_btrfs_dirty_bytes_threshold(0);
         let root = InodeNumber(1);
         let gone = fs
@@ -124346,7 +124359,7 @@ pub(crate) mod scrub;\n";
 
     #[test]
     fn btrfs_cold_orphan_recovery_preserves_tree_log_markers_until_admission() {
-        let (fs, cx, device) = open_writable_btrfs_with_device();
+        let (fs, cx, device) = open_writable_btrfs_csum_with_device();
         fs.set_btrfs_dirty_bytes_threshold(0);
         let gone = fs
             .create(
