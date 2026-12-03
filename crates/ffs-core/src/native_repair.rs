@@ -1321,9 +1321,13 @@ impl NativeFreshnessDevice {
         }
         cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         self.inner.sync(cx)?;
-        verify_validation_table(cx, &dev, &self.id, tail, table, &baseline.roots[index])?;
-        self.check_read_repair_authority(cx, state, index)?;
-        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        // The attested restoration is durable. Complete its bounded readback
+        // verification without turning late cancellation into a false poison;
+        // real validation or I/O failures still leave the handle poisoned.
+        cx.masked(|| {
+            verify_validation_table(cx, &dev, &self.id, tail, table, &baseline.roots[index])?;
+            self.check_read_repair_authority(cx, state, index)
+        })?;
         state.phase = FreshnessPhase::Clean;
         Ok(())
     }
@@ -1336,6 +1340,7 @@ impl NativeFreshnessDevice {
             .filter(|end| *end <= self.inner.len_bytes())
             .ok_or_else(|| freshness_error("read exceeds admitted image"))?;
         let size = u64::from(self.id.block_size);
+        let mut staged = vec![0_u8; bytes.len()];
         let mut cursor = offset.0;
         let mut repaired = false;
         let result = (|| {
@@ -1358,7 +1363,7 @@ impl NativeFreshnessDevice {
                     if blake3::hash(data.as_slice()).as_bytes() != &expected {
                         self.repair_clean_read(cx, &mut state, block)?;
                         repaired = true;
-                        data = self.device().read_block(cx, block)?;
+                        data = cx.masked(|| self.device().read_block(cx, block))?;
                         if blake3::hash(data.as_slice()).as_bytes() != &expected {
                             state.phase = FreshnessPhase::Poisoned;
                             return Err(FfsError::Corruption {
@@ -1368,7 +1373,7 @@ impl NativeFreshnessDevice {
                             });
                         }
                     }
-                    bytes[output..output + count]
+                    staged[output..output + count]
                         .copy_from_slice(&data.as_slice()[start..start + count]);
                 } else {
                     // Owned control/parity storage and uncovered bytes (including
@@ -1377,14 +1382,16 @@ impl NativeFreshnessDevice {
                     self.inner.read_exact_at(
                         cx,
                         ByteOffset(cursor),
-                        &mut bytes[output..output + count],
+                        &mut staged[output..output + count],
                     )?;
                 }
                 cursor += count as u64;
             }
-            cx.checkpoint().map_err(|_| FfsError::Cancelled)
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            bytes.copy_from_slice(&staged);
+            Ok(())
         })();
-        if result.is_err() && repaired {
+        if result.is_err() && repaired && !matches!(result, Err(FfsError::Cancelled)) {
             state.phase = FreshnessPhase::Poisoned;
         }
         result
@@ -8318,5 +8325,51 @@ mod tests {
             assert_eq!(barrier.matches.load(Ordering::SeqCst), barriers);
             assert_eq!(*backing.bytes.lock(), before_retry);
         }
+    }
+
+    #[test]
+    fn native_freshness_read_repair_late_cancellation_preserves_clean_epoch_and_buffers() {
+        let cx = Cx::for_testing();
+        let (mut device, backing) = native_delta_device(&cx, 16);
+        let original = backing.bytes.lock()[1024..2048].to_vec();
+        // Corrupt source block 1 so read_verified must reconstruct and sync it.
+        backing.bytes.lock()[1024] ^= 0xFF;
+        let barrier = native_barrier_device(
+            &mut device,
+            Arc::clone(&backing),
+            VALIDATION_SEALED,
+            1,
+            NativeBarrierAction::LateCancellation,
+        );
+        let mut sentinel = [0xEE_u8; 1024];
+        let err = device
+            .read_exact_at(&cx, ByteOffset(1024), &mut sentinel)
+            .expect_err("late cancellation before caller publication must surface Cancelled");
+        assert!(matches!(err, FfsError::Cancelled), "got {err:?}");
+        assert!(cx.checkpoint().is_err());
+        assert_eq!(barrier.matches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sentinel, [0xEE_u8; 1024],
+            "cancelled read must not publish bytes into caller buffer"
+        );
+        assert_eq!(
+            backing.bytes.lock()[1024..2048],
+            original[..],
+            "durable repair must remain intact on disk"
+        );
+        {
+            let state = device.state.try_lock().unwrap();
+            assert!(
+                matches!(state.phase, FreshnessPhase::Clean),
+                "late cancellation after durable repair sync must not poison handle"
+            );
+        }
+        // Subsequent fresh request reads the already-repaired clean bytes cleanly.
+        let fresh = Cx::for_testing();
+        let mut repaired_out = [0_u8; 1024];
+        device
+            .read_exact_at(&fresh, ByteOffset(1024), &mut repaired_out)
+            .expect("fresh read after durable repair must succeed");
+        assert_eq!(repaired_out[..], original[..]);
     }
 }
