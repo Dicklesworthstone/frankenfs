@@ -1490,10 +1490,11 @@ impl ByteDevice for FileByteDevice {
         // Advance the write epoch before surfacing any error: a failed
         // `write_all_at` may have partially written, so it must dirty the
         // device exactly like a success — `sync` can then never treat a
-        // partial write as clean.
+        // partial write as clean. Once the write succeeds, bytes are already
+        // published to the backing file; do not turn late cancellation into a
+        // false failure (cancellation remains pending for the next request).
         self.sync_state.write_epoch.fetch_add(1, Ordering::Release);
         write_result?;
-        cx_checkpoint(cx)?;
         Ok(())
     }
 
@@ -1571,7 +1572,6 @@ impl ByteDevice for FileByteDevice {
         }
         self.sync_state.write_epoch.fetch_add(1, Ordering::Release);
         result?;
-        cx_checkpoint(cx)?;
         Ok(())
     }
 
@@ -1624,7 +1624,6 @@ impl ByteDevice for FileByteDevice {
             self.sync_state
                 .flushes_elided
                 .fetch_add(1, Ordering::Relaxed);
-            cx_checkpoint(cx)?;
             return Ok(());
         }
         // `sync_data` (fdatasync), NOT `sync_all` (fsync): this device CANNOT
@@ -1656,10 +1655,12 @@ impl ByteDevice for FileByteDevice {
             .fetch_add(1, Ordering::Relaxed);
         // Publish at most the pre-sync observation; `fetch_max` keeps a
         // concurrent sync that observed a newer epoch from being regressed.
+        // The durability barrier has already completed; leave any late
+        // cancellation pending for the next request instead of falsifying the
+        // committed sync outcome.
         self.sync_state
             .synced_epoch
             .fetch_max(observed, Ordering::AcqRel);
-        cx_checkpoint(cx)?;
         Ok(())
     }
 }
@@ -2023,6 +2024,10 @@ impl<D: ByteDevice> ByteDevice for VolumeDevice<D> {
         self.length
     }
 
+    fn preserves_read_exact_at_destination_on_error(&self) -> bool {
+        self.device.preserves_read_exact_at_destination_on_error()
+    }
+
     fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, buf: &mut [u8]) -> Result<()> {
         cx_checkpoint(cx)?;
         let len_u64 = u64::try_from(buf.len())
@@ -2044,10 +2049,9 @@ impl<D: ByteDevice> ByteDevice for VolumeDevice<D> {
         let phys_offset = self.base.checked_add(offset.0).ok_or_else(|| {
             FfsError::Format("volume physical read offset overflows u64".to_owned())
         })?;
-        self.device
-            .read_exact_at(cx, ByteOffset(phys_offset), buf)?;
-        cx_checkpoint(cx)?;
-        Ok(())
+        // The underlying device owns the publication boundary; do not turn a
+        // completed read into `Cancelled` after `buf` has already been filled.
+        self.device.read_exact_at(cx, ByteOffset(phys_offset), buf)
     }
 
     fn write_all_at(&self, cx: &Cx, offset: ByteOffset, buf: &[u8]) -> Result<()> {
@@ -2090,7 +2094,6 @@ impl<D: ByteDevice> ByteDevice for VolumeDevice<D> {
             self.device.write_all_at(cx, ByteOffset(phys_offset), buf)?;
             self.passthrough_writes.fetch_add(1, Ordering::Relaxed);
             drop(guards);
-            cx_checkpoint(cx)?;
             return Ok(());
         }
 
@@ -2138,11 +2141,14 @@ impl<D: ByteDevice> ByteDevice for VolumeDevice<D> {
         }
 
         stage[head_pad..head_pad + buf.len()].copy_from_slice(buf);
+        // Observe any cancellation requested during the pre-write RMW reads
+        // before mutating the backing device; once `write_all_at` succeeds,
+        // keep the completed write outcome and leave late cancellation pending.
+        cx_checkpoint(cx)?;
         self.device
             .write_all_at(cx, ByteOffset(phys_window_start), &stage)?;
         self.rmw_operations.fetch_add(1, Ordering::Relaxed);
         drop(guards);
-        cx_checkpoint(cx)?;
         Ok(())
     }
 
@@ -3471,9 +3477,7 @@ impl<D: ByteDevice> BlockDevice for ByteBlockDevice<D> {
             .0
             .checked_mul(u64::from(self.block_size))
             .ok_or_else(|| FfsError::Format("block offset overflow".to_owned()))?;
-        self.inner.write_all_at(cx, ByteOffset(offset), data)?;
-        cx_checkpoint(cx)?;
-        Ok(())
+        self.inner.write_all_at(cx, ByteOffset(offset), data)
     }
 
     fn supports_contiguous_writes(&self) -> bool {
@@ -3515,9 +3519,7 @@ impl<D: ByteDevice> BlockDevice for ByteBlockDevice<D> {
         // (bd-ryqep) coalesces dirty runs and relied on this override to avoid
         // N syscalls; without it the byte device silently fell back to scalar.
         // Mirrors `read_contiguous_into`.
-        self.inner.write_all_at(cx, ByteOffset(offset), data)?;
-        cx_checkpoint(cx)?;
-        Ok(())
+        self.inner.write_all_at(cx, ByteOffset(offset), data)
     }
 
     /// Gather the run straight to the byte device, skipping the concatenation the
@@ -3558,9 +3560,7 @@ impl<D: ByteDevice> BlockDevice for ByteBlockDevice<D> {
             .checked_mul(u64::from(self.block_size))
             .ok_or_else(|| FfsError::Format("block offset overflow".to_owned()))?;
         self.inner
-            .write_vectored_all_at(cx, ByteOffset(offset), chunks)?;
-        cx_checkpoint(cx)?;
-        Ok(())
+            .write_vectored_all_at(cx, ByteOffset(offset), chunks)
     }
 
     fn block_size(&self) -> u32 {
@@ -6904,6 +6904,182 @@ mod tests {
             Err(FfsError::Cancelled)
         ));
         assert_eq!(next[0].as_slice(), &[0xCC; 4]);
+    }
+
+    struct CancellingWriteAndReadByteDevice {
+        bytes: Mutex<Vec<u8>>,
+        cancel_on_read: std::sync::atomic::AtomicBool,
+        cancel_on_write: std::sync::atomic::AtomicBool,
+        cancel_on_sync: std::sync::atomic::AtomicBool,
+    }
+
+    impl CancellingWriteAndReadByteDevice {
+        fn new(len: usize) -> Self {
+            Self {
+                bytes: Mutex::new(vec![0_u8; len]),
+                cancel_on_read: std::sync::atomic::AtomicBool::new(false),
+                cancel_on_write: std::sync::atomic::AtomicBool::new(false),
+                cancel_on_sync: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ByteDevice for CancellingWriteAndReadByteDevice {
+        fn len_bytes(&self) -> u64 {
+            self.bytes.lock().len() as u64
+        }
+
+        fn preserves_read_exact_at_destination_on_error(&self) -> bool {
+            true
+        }
+
+        fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, buf: &mut [u8]) -> Result<()> {
+            cx_checkpoint(cx)?;
+            let start = usize::try_from(offset.0).expect("offset fits usize");
+            buf.copy_from_slice(&self.bytes.lock()[start..start + buf.len()]);
+            if self.cancel_on_read.load(Ordering::SeqCst) {
+                cx.set_cancel_requested(true);
+            }
+            Ok(())
+        }
+
+        fn write_all_at(&self, cx: &Cx, offset: ByteOffset, buf: &[u8]) -> Result<()> {
+            cx_checkpoint(cx)?;
+            let start = usize::try_from(offset.0).expect("offset fits usize");
+            self.bytes.lock()[start..start + buf.len()].copy_from_slice(buf);
+            if self.cancel_on_write.load(Ordering::SeqCst) {
+                cx.set_cancel_requested(true);
+            }
+            Ok(())
+        }
+
+        fn write_vectored_all_at(&self, cx: &Cx, offset: ByteOffset, bufs: &[&[u8]]) -> Result<()> {
+            cx_checkpoint(cx)?;
+            let mut cursor = usize::try_from(offset.0).expect("offset fits usize");
+            let mut backing = self.bytes.lock();
+            for slice in bufs {
+                backing[cursor..cursor + slice.len()].copy_from_slice(slice);
+                cursor += slice.len();
+            }
+            drop(backing);
+            if self.cancel_on_write.load(Ordering::SeqCst) {
+                cx.set_cancel_requested(true);
+            }
+            Ok(())
+        }
+
+        fn sync(&self, cx: &Cx) -> Result<()> {
+            cx_checkpoint(cx)?;
+            if self.cancel_on_sync.load(Ordering::SeqCst) {
+                cx.set_cancel_requested(true);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn byte_block_and_volume_preserve_completed_writes_reads_and_sync_across_late_cancellation() {
+        let backing = Arc::new(CancellingWriteAndReadByteDevice::new(4096));
+        backing.cancel_on_write.store(true, Ordering::SeqCst);
+        let block_dev = ByteBlockDevice::new(Arc::clone(&backing), 512).expect("block device");
+
+        // Single-block write completes and leaves cancellation pending for the next call.
+        let cx_single = Cx::for_testing();
+        block_dev
+            .write_block(&cx_single, BlockNumber(0), &[0x11; 512])
+            .expect("completed write_block must not turn late cancellation into failure");
+        assert!(matches!(
+            cx_checkpoint(&cx_single),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(&backing.bytes.lock()[..512], &[0x11; 512]);
+        assert!(matches!(
+            block_dev.write_block(&cx_single, BlockNumber(0), &[0x99; 512]),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(&backing.bytes.lock()[..512], &[0x11; 512]);
+
+        // Contiguous and vectored block writes also preserve completed publication.
+        let cx_contig = Cx::for_testing();
+        block_dev
+            .write_contiguous_blocks(&cx_contig, BlockNumber(1), &[0x22; 1024])
+            .expect("completed write_contiguous_blocks must survive late cancellation");
+        assert!(matches!(
+            cx_checkpoint(&cx_contig),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(&backing.bytes.lock()[512..1536], &[0x22; 1024]);
+
+        let cx_vec = Cx::for_testing();
+        let first_chunk = [0x33_u8; 512];
+        let second_chunk = [0x44_u8; 512];
+        block_dev
+            .write_contiguous_blocks_vectored(
+                &cx_vec,
+                BlockNumber(3),
+                &[&first_chunk, &second_chunk],
+            )
+            .expect("completed vectored write must survive late cancellation");
+        assert!(matches!(cx_checkpoint(&cx_vec), Err(FfsError::Cancelled)));
+        assert_eq!(&backing.bytes.lock()[1536..2048], &[0x33; 512]);
+        assert_eq!(&backing.bytes.lock()[2048..2560], &[0x44; 512]);
+
+        // VolumeDevice preserves completed aligned writes, RMW writes, and trusted reads.
+        let vol = VolumeDevice::new(Arc::clone(&backing), 0, 4096, 512, 512, false)
+            .expect("volume device");
+        assert!(vol.preserves_read_exact_at_destination_on_error());
+
+        let cx_vol_aligned = Cx::for_testing();
+        vol.write_all_at(&cx_vol_aligned, ByteOffset(0), &[0x55; 512])
+            .expect("aligned volume write must survive late cancellation");
+        assert!(matches!(
+            cx_checkpoint(&cx_vol_aligned),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(&backing.bytes.lock()[..512], &[0x55; 512]);
+
+        let cx_vol_rmw = Cx::for_testing();
+        vol.write_all_at(&cx_vol_rmw, ByteOffset(16), &[0x66; 8])
+            .expect("completed RMW volume write must survive late cancellation");
+        assert!(matches!(
+            cx_checkpoint(&cx_vol_rmw),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(&backing.bytes.lock()[16..24], &[0x66; 8]);
+
+        // Cancellation arriving during RMW pre-reads must abort BEFORE mutating the backing.
+        backing.cancel_on_write.store(false, Ordering::SeqCst);
+        backing.cancel_on_read.store(true, Ordering::SeqCst);
+        let cx_rmw_pre_cancel = Cx::for_testing();
+        assert!(matches!(
+            vol.write_all_at(&cx_rmw_pre_cancel, ByteOffset(16), &[0x77; 8]),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(
+            &backing.bytes.lock()[16..24],
+            &[0x66; 8],
+            "RMW cancelled during pre-read must not overwrite backing bytes"
+        );
+
+        // Trusted VolumeDevice read preserves already-published bytes instead of returning Cancelled.
+        let cx_vol_read = Cx::for_testing();
+        let mut out = [0_u8; 8];
+        vol.read_exact_at(&cx_vol_read, ByteOffset(16), &mut out)
+            .expect("completed trusted volume read must survive late cancellation");
+        assert_eq!(out, [0x66; 8]);
+        assert!(matches!(
+            cx_checkpoint(&cx_vol_read),
+            Err(FfsError::Cancelled)
+        ));
+
+        // Completed sync preserves success and leaves cancellation pending.
+        backing.cancel_on_read.store(false, Ordering::SeqCst);
+        backing.cancel_on_sync.store(true, Ordering::SeqCst);
+        let cx_sync = Cx::for_testing();
+        vol.sync(&cx_sync)
+            .expect("completed sync must survive late cancellation");
+        assert!(matches!(cx_checkpoint(&cx_sync), Err(FfsError::Cancelled)));
+        assert!(matches!(vol.sync(&cx_sync), Err(FfsError::Cancelled)));
     }
 
     #[test]

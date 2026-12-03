@@ -1609,7 +1609,11 @@ impl NativeFreshnessDevice {
                 state.dirty_groups[group.0 as usize] = changed;
             }
             state.source_roots = source_roots;
-            cx.checkpoint().map_err(|_| FfsError::Cancelled)
+            // The write intent, backing mutation, and in-memory freshness state
+            // are already published and mutually consistent. Leave any late
+            // cancellation pending for the next request instead of poisoning a
+            // valid dirty epoch.
+            Ok(())
         })();
         if result.is_err() {
             state.phase = FreshnessPhase::Poisoned;
@@ -1935,6 +1939,10 @@ impl NativeFreshnessDevice {
 impl ByteDevice for NativeFreshnessDevice {
     fn len_bytes(&self) -> u64 {
         self.inner.len_bytes()
+    }
+
+    fn preserves_read_exact_at_destination_on_error(&self) -> bool {
+        true
     }
 
     fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, bytes: &mut [u8]) -> Result<(), FfsError> {
@@ -8371,5 +8379,89 @@ mod tests {
             .read_exact_at(&fresh, ByteOffset(1024), &mut repaired_out)
             .expect("fresh read after durable repair must succeed");
         assert_eq!(repaired_out[..], original[..]);
+    }
+
+    #[test]
+    fn native_freshness_completed_write_late_cancellation_preserves_dirty_epoch() {
+        struct LateCancelOnPayloadWriteDevice {
+            inner: Arc<NativeDeltaTestDevice>,
+            payload_offset: u64,
+        }
+
+        impl ByteDevice for LateCancelOnPayloadWriteDevice {
+            fn len_bytes(&self) -> u64 {
+                self.inner.len_bytes()
+            }
+
+            fn read_exact_at(
+                &self,
+                cx: &Cx,
+                offset: ByteOffset,
+                bytes: &mut [u8],
+            ) -> Result<(), FfsError> {
+                self.inner.read_exact_at(cx, offset, bytes)
+            }
+
+            fn write_all_at(
+                &self,
+                cx: &Cx,
+                offset: ByteOffset,
+                bytes: &[u8],
+            ) -> Result<(), FfsError> {
+                self.inner.write_all_at(cx, offset, bytes)?;
+                if offset.0 == self.payload_offset {
+                    cx.set_cancel_requested(true);
+                }
+                Ok(())
+            }
+
+            fn write_vectored_all_at(
+                &self,
+                cx: &Cx,
+                offset: ByteOffset,
+                bufs: &[&[u8]],
+            ) -> Result<(), FfsError> {
+                self.inner.write_vectored_all_at(cx, offset, bufs)?;
+                if offset.0 == self.payload_offset {
+                    cx.set_cancel_requested(true);
+                }
+                Ok(())
+            }
+
+            fn sync(&self, cx: &Cx) -> Result<(), FfsError> {
+                self.inner.sync(cx)
+            }
+        }
+
+        let cx = Cx::for_testing();
+        let (mut device, backing) = native_delta_device(&cx, 16);
+        device.inner = Arc::new(LateCancelOnPayloadWriteDevice {
+            inner: Arc::clone(&backing),
+            payload_offset: 1024,
+        });
+        assert!(device.preserves_read_exact_at_destination_on_error());
+
+        device
+            .write_all_at(&cx, ByteOffset(1024), &[0xA4; 1024])
+            .expect("completed payload write must survive late cancellation");
+        assert!(cx.checkpoint().is_err(), "cancellation must remain pending");
+        {
+            let state = device.state.try_lock().unwrap();
+            assert!(
+                matches!(state.phase, FreshnessPhase::Dirty),
+                "completed write with late cancellation must stay Dirty, not Poisoned"
+            );
+            assert!(state.intended.contains_key(&BlockNumber(1)));
+        }
+
+        // The cancelled caller still fails before starting a new operation.
+        assert!(matches!(device.sync(&cx), Err(FfsError::Cancelled)));
+
+        // A fresh caller seals the valid dirty epoch and heals normally.
+        let fresh = Cx::for_testing();
+        device
+            .sync(&fresh)
+            .expect("fresh sync must seal the completed dirty epoch");
+        assert_native_delta_parity_and_healing(&fresh, &device, &backing);
     }
 }
