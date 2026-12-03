@@ -74254,7 +74254,9 @@ mod tests {
             assert!(logical >= previous_end, "checksum runs must not overlap");
             let end = logical + length.div_ceil(BTRFS_TEST_NODESIZE) * BTRFS_TEST_NODESIZE;
             let checksums: Vec<u8> = image[logical..end]
-                .chunks_exact(BTRFS_TEST_NODESIZE)
+                .as_chunks::<BTRFS_TEST_NODESIZE>()
+                .0
+                .iter()
                 .flat_map(|sector| ffs_types::crc32c(sector).to_le_bytes())
                 .collect();
             payload_offset -= checksums.len();

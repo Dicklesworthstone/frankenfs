@@ -203,7 +203,7 @@ fn payload(cx: &Cx, filesystem: &dyn FsOps, name: &str) -> Vec<u8> {
 fn image_hash(path: &Path) -> blake3::Hash {
     let mut file = File::open(path).unwrap();
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0_u8; 65_536];
+    let mut buffer = vec![0_u8; 65_536];
     loop {
         let count = file.read(&mut buffer).unwrap();
         if count == 0 {

@@ -46,7 +46,7 @@ fn assert_zvol_data_checksum(
     let node = native_zpl_file_dnode(cx, engine, &devices[0], dataset, 1);
     assert_eq!(node.checksum_type(), 0, "inherited checksum was pinned");
     let pointers = native_plain_leaf_pointers(&devices[0], &node);
-    assert!(!pointers.is_empty());
+    assert_ne!(pointers, Vec::new());
     for pointer in pointers {
         assert_eq!(pointer.checksum_type(), expected);
     }
@@ -1646,9 +1646,9 @@ fn zvol_writeback_lifecycle_discard_and_drop_release_only_the_writer() {
         )
         .into_result()
         .unwrap();
-    let mut observed = [0xFF; 512];
-    writer.read_at(&cx, 0, &mut observed).unwrap();
-    assert_eq!(observed, [0; 512]);
+    let mut read_buf = [0xFF; 512];
+    writer.read_at(&cx, 0, &mut read_buf).unwrap();
+    assert_eq!(read_buf, [0; 512]);
 
     // Explicit revocation is allowed, but does not masquerade as a flush.
     writer.write_at(&cx, 0, &[0x74; 512], false).unwrap();
@@ -1705,8 +1705,8 @@ fn zvol_writeback_lifecycle_discard_and_drop_release_only_the_writer() {
         .manager
         .open_readonly_session(&cx, &fixture.dataset, None)
         .unwrap();
-    reopened.read_at(&cx, 0, &mut observed).unwrap();
-    assert_eq!(observed, [0; 512]);
+    reopened.read_at(&cx, 0, &mut read_buf).unwrap();
+    assert_eq!(read_buf, [0; 512]);
     let slot = fixture.manager.committed_slot().unwrap();
     assert_zvol_and_pool_clean(
         &cx,

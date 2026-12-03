@@ -12761,7 +12761,7 @@ mod tests {
                         .expect("report cancellation");
                 });
                 wait_for_entry_lifetime_waiter(&gate, phase.opposite());
-                let joiner = scope.spawn(|| {
+                let participant = scope.spawn(|| {
                     let cx = Cx::for_testing();
                     let _permit = gate.enter(&cx, phase).expect("join existing phase");
                     joined.send(()).expect("report progress");
@@ -12776,7 +12776,7 @@ mod tests {
                 joined_result
                     .recv_timeout(ENTRY_LIFETIME_TEST_TIMEOUT)
                     .expect("cancellation wakes the blocked same-phase participant");
-                joiner.join().expect("same-phase participant finishes");
+                participant.join().expect("same-phase participant finishes");
                 assert_eq!(gate.state.lock().active[phase.index()], 1);
             });
             drop(first);
@@ -21072,7 +21072,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
         let source = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_CLOEXEC)

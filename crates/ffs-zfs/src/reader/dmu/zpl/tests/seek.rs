@@ -119,7 +119,7 @@ fn recovered_sparse_seek_preserves_existing_log_writes_and_truncates() {
         for whence in [SeekWhence::Data, SeekWhence::Hole] {
             assert_no_data(view.seek(&cx, 3, 0, whence));
         }
-        assert!(view.read(&cx, 3, 0, 1).unwrap().is_empty());
+        assert_eq!(view.read(&cx, 3, 0, 1).unwrap(), Vec::<u8>::new());
     }
 }
 

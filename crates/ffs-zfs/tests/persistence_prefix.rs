@@ -1664,7 +1664,7 @@ fn build_zpl_objectset(
                             .get(&15)
                             .copied()
                             .unwrap_or(default_value_flags),
-                        ..value_meta.clone()
+                        ..value_meta
                     };
                     let retained = make_dnode(
                         19,

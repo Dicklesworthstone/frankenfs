@@ -1457,8 +1457,7 @@ impl NtfsFs {
         // Finish registry publication and the dependency chain even if
         // cancellation arrives at a committed native cleanup barrier.
         cx.masked(|| {
-            let mut reclaimed = false;
-            if let Some(owned) = self.retained_stream(ino)? {
+            let mut reclaimed = if let Some(owned) = self.retained_stream(ino)? {
                 if !force && self.pinned(ino)? {
                     return Ok(false);
                 }
@@ -1467,8 +1466,10 @@ impl NtfsFs {
                     self.health.fail();
                     return Err(error);
                 }
-                reclaimed = true;
-            }
+                true
+            } else {
+                false
+            };
             loop {
                 // Even forced mount teardown must not remove a base FILE while
                 // root still owns another retained DATA in that FILE.

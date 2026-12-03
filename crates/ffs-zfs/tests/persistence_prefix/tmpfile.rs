@@ -120,7 +120,7 @@ fn tmpfile_fsops_keeps_anonymous_io_and_publishes_only_on_link() {
             default_write_opts(POOL_GUID, token.published_slot()),
         )
         .unwrap();
-        assert!(engine.pending_unlinks(&cx, &dataset).unwrap().is_empty());
+        assert_eq!(engine.pending_unlinks(&cx, &dataset).unwrap(), Vec::new());
         let mut head = engine
             .open_read_objects(&cx)
             .unwrap()
@@ -260,7 +260,7 @@ fn tmpfile_cold_mount_reaps_abandoned_data_and_retains_snapshot_blocks() {
         default_write_opts(POOL_GUID, token.published_slot()),
     )
     .unwrap();
-    assert!(engine.pending_unlinks(&cx, &dataset).unwrap().is_empty());
+    assert_eq!(engine.pending_unlinks(&cx, &dataset).unwrap(), Vec::new());
     let mut head = engine
         .open_read_objects(&cx)
         .unwrap()
@@ -394,7 +394,7 @@ fn tmpfile_native_acl_project_and_generation_survive_cold_link_publication() {
             .link_tmpfile(&cx, &dataset, identity, 6, b"ready", TMP_TIME)
             .into_result()
             .unwrap();
-        assert!(reopened.pending_unlinks(&cx, &dataset).unwrap().is_empty());
+        assert_eq!(reopened.pending_unlinks(&cx, &dataset).unwrap(), Vec::new());
         let mut head = reopened
             .open_read_objects(&cx)
             .unwrap()
@@ -704,7 +704,7 @@ fn tmpfile_birth_and_link_persistence_cuts_keep_queue_and_namespace_atomic() {
         )
         .unwrap();
         let (object, token) = operation(&mut probe).into_result().unwrap();
-        let identity = retained.unwrap_or(ZfsUnlinkedObject {
+        let identity = retained.unwrap_or_else(|| ZfsUnlinkedObject {
             object,
             generation: token.committed_txg(),
         });
@@ -882,7 +882,7 @@ fn tmpfile_admission_refuses_readonly_immutable_full_and_nondirectory_parents() 
             )
         });
         if errno != libc::EROFS {
-            assert!(engine.pending_unlinks(&cx, &dataset).unwrap().is_empty());
+            assert_eq!(engine.pending_unlinks(&cx, &dataset).unwrap(), Vec::new());
         }
         for (device, bytes) in devices.iter().zip(before) {
             assert_eq!(device.durable_snapshot(), bytes);
@@ -981,7 +981,7 @@ fn tmpfile_openzfs_zdb_checks_unnamed_linked_and_cold_reclaimed_native_images() 
         .link_tmpfile(&cx, &dataset, identity, 2, b"published", TMP_TIME)
         .into_result()
         .unwrap();
-    assert!(engine.pending_unlinks(&cx, &dataset).unwrap().is_empty());
+    assert_eq!(engine.pending_unlinks(&cx, &dataset).unwrap(), Vec::new());
     let (abandoned, _) = engine
         .create_tmpfile(
             &cx,
@@ -1034,7 +1034,7 @@ fn tmpfile_openzfs_zdb_checks_unnamed_linked_and_cold_reclaimed_native_images() 
         default_write_opts(built.pool_guid, token.published_slot()),
     )
     .unwrap();
-    assert!(engine.pending_unlinks(&cx, &dataset).unwrap().is_empty());
+    assert_eq!(engine.pending_unlinks(&cx, &dataset).unwrap(), Vec::new());
     let mut head = engine
         .open_read_objects(&cx)
         .unwrap()

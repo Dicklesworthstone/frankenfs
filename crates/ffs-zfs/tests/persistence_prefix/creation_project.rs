@@ -72,7 +72,7 @@ fn inheritable_acl_fixture(order: Endian, in_spill: bool, extra_named: u64) -> N
     }
 }
 
-pub(super) fn inherited_acl_spec(order: Endian, spilled: bool) -> PoolFixtureSpec {
+pub fn inherited_acl_spec(order: Endian, spilled: bool) -> PoolFixtureSpec {
     PoolFixtureSpec {
         zpl_contents_order: Some(order),
         directory_acls: BTreeMap::from([(
@@ -87,7 +87,7 @@ pub(super) fn inherited_acl_spec(order: Endian, spilled: bool) -> PoolFixtureSpe
 
 /// Decode persisted SA attributes through the actual dataset registration and
 /// layout ZAPs, including layouts first published by the operation under test.
-pub(super) fn stored_acl(
+pub fn stored_acl(
     cx: &Cx,
     mos: &mut Objects,
     device: &FaultableMemberDevice,

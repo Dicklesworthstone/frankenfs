@@ -221,8 +221,10 @@ fn edit_fixture_attribute(
             ));
             let units: Vec<_> = raw
                 [cursor + name_offset..cursor + name_offset + usize::from(raw[cursor + 9]) * 2]
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&unit| u16::from_le_bytes(unit))
                 .collect();
             if kind == DATA && units == name {
                 edit(&mut raw[cursor..cursor + length]);
@@ -576,7 +578,7 @@ fn retained_ads_multiple_streams_pin_base_until_release_or_destroy() {
         drop(fs);
         let engine = engine_for(&cx, &device);
         assert!(owned_streams(&cx, &engine).is_empty());
-        assert!(owned_files(&cx, &engine).is_empty());
+        assert_eq!(owned_files(&cx, &engine), Vec::new());
         let volume = engine.volume_view(&cx).unwrap();
         assert!(
             volume
@@ -687,7 +689,7 @@ fn retain_two_streams_and_base(cx: &Cx, device: &Arc<FaultInjectingNtfsDevice>) 
     target
 }
 
-fn refused<T: std::fmt::Debug>(outcome: NtfsTxOutcome<T>) {
+fn refused<T: std::fmt::Debug>(outcome: &NtfsTxOutcome<T>) {
     assert!(
         matches!(
             outcome,
@@ -710,10 +712,10 @@ fn retained_ads_root_markers_cannot_be_forged_or_mutated_by_public_stream_apis()
     let other = utf16("ordinary");
     let before = device.snapshot_durable_only();
     let writes = device.write_bytes_total();
-    refused(engine.create_stream(&cx, root, marker, b"forged"));
-    refused(engine.create_stream_at(&cx, root, marker, b"forged", DEFAULT_NTFS_FILETIME));
-    refused(engine.write_stream_range(&cx, root, marker, 0, b"forged"));
-    refused(engine.write_stream_at(
+    refused(&engine.create_stream(&cx, root, marker, b"forged"));
+    refused(&engine.create_stream_at(&cx, root, marker, b"forged", DEFAULT_NTFS_FILETIME));
+    refused(&engine.write_stream_range(&cx, root, marker, 0, b"forged"));
+    refused(&engine.write_stream_at(
         &cx,
         root,
         marker,
@@ -722,17 +724,17 @@ fn retained_ads_root_markers_cannot_be_forged_or_mutated_by_public_stream_apis()
         false,
         DEFAULT_NTFS_FILETIME,
     ));
-    refused(engine.replace_stream_at(&cx, root, marker, b"forged", DEFAULT_NTFS_FILETIME));
-    refused(engine.truncate_stream(&cx, root, marker, 0));
-    refused(engine.truncate_stream_at(&cx, root, marker, 0, DEFAULT_NTFS_FILETIME));
-    refused(engine.remove_stream(&cx, root, marker));
-    refused(engine.unlink_stream_at(&cx, root, marker, DEFAULT_NTFS_FILETIME));
-    refused(engine.rename_stream_at(&cx, root, marker, &other, false, DEFAULT_NTFS_FILETIME));
-    refused(engine.rename_stream_at(&cx, root, &other, marker, false, DEFAULT_NTFS_FILETIME));
-    refused(engine.create_file_stream(&cx, "/", marker, b"forged"));
-    refused(engine.write_file_stream_range(&cx, "/", marker, 0, b"forged"));
-    refused(engine.truncate_file_stream(&cx, "/", marker, 0));
-    refused(engine.remove_file_stream(&cx, "/", marker));
+    refused(&engine.replace_stream_at(&cx, root, marker, b"forged", DEFAULT_NTFS_FILETIME));
+    refused(&engine.truncate_stream(&cx, root, marker, 0));
+    refused(&engine.truncate_stream_at(&cx, root, marker, 0, DEFAULT_NTFS_FILETIME));
+    refused(&engine.remove_stream(&cx, root, marker));
+    refused(&engine.unlink_stream_at(&cx, root, marker, DEFAULT_NTFS_FILETIME));
+    refused(&engine.rename_stream_at(&cx, root, marker, &other, false, DEFAULT_NTFS_FILETIME));
+    refused(&engine.rename_stream_at(&cx, root, &other, marker, false, DEFAULT_NTFS_FILETIME));
+    refused(&engine.create_file_stream(&cx, "/", marker, b"forged"));
+    refused(&engine.write_file_stream_range(&cx, "/", marker, 0, b"forged"));
+    refused(&engine.truncate_file_stream(&cx, "/", marker, 0));
+    refused(&engine.remove_file_stream(&cx, "/", marker));
     assert_eq!(device.write_bytes_total(), writes);
     assert_eq!(device.snapshot_live(), before);
     assert_eq!(device.snapshot_durable_only(), before);
@@ -1006,7 +1008,7 @@ fn retained_ads_cleanup_recovers_after_every_native_barrier_and_failed_sync() {
         drop(NtfsFs::from_engine(&cx, engine_for(&cx, &crashed), 1000, 1000).unwrap());
         let engine = engine_for(&cx, &crashed);
         assert!(owned_streams(&cx, &engine).is_empty());
-        assert!(owned_files(&cx, &engine).is_empty());
+        assert_eq!(owned_files(&cx, &engine), Vec::new());
         let volume = engine.volume_view(&cx).unwrap();
         assert!(
             volume

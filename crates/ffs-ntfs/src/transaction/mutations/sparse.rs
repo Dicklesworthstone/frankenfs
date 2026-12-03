@@ -842,149 +842,6 @@ fn shift_run_mapping(
     Ok((normalize_ntfs_runs(prefix), retired))
 }
 
-#[cfg(test)]
-mod range_shift_tests {
-    use super::{Cx, NtfsRun, RangeShift, normalize_ntfs_runs, shift_run_mapping};
-
-    fn run(vcn: u64, clusters: u64, lcn: Option<u64>) -> NtfsRun {
-        NtfsRun { vcn, clusters, lcn }
-    }
-
-    fn expanded_mapping(runs: &[NtfsRun]) -> Vec<Option<u64>> {
-        let mut slots = Vec::new();
-        for run in runs {
-            assert_eq!(run.vcn, slots.len() as u64);
-            assert_ne!(run.clusters, 0);
-            slots.extend((0..run.clusters).map(|offset| run.lcn.map(|lcn| lcn + offset)));
-        }
-        slots
-    }
-
-    #[test]
-    fn range_shift_mapping_rejects_inserted_coverage_overflow_before_normalization() {
-        let cx = Cx::for_testing();
-        for runs in [
-            vec![run(0, u64::MAX, None)],
-            vec![run(0, u64::MAX - 1, None), run(u64::MAX - 1, 1, None)],
-            vec![run(0, 1, Some(100)), run(1, u64::MAX - 1, None)],
-        ] {
-            let error = shift_run_mapping(&cx, &runs, 0, 1, RangeShift::Insert).unwrap_err();
-            assert_eq!(error.to_errno(), libc::EFBIG);
-        }
-        // The exact representable boundary remains valid without allocating
-        // memory proportional to a sparse hole's logical size.
-        let (mapped, retired) =
-            shift_run_mapping(&cx, &[run(0, u64::MAX - 1, None)], 0, 1, RangeShift::Insert)
-                .unwrap();
-        assert_eq!(mapped, vec![run(0, u64::MAX, None)]);
-        assert_eq!(retired, Vec::<(u64, u64)>::new());
-    }
-
-    #[test]
-    fn range_shift_mapping_rejects_invalid_coverage_and_ranges() {
-        let cx = Cx::for_testing();
-        for (runs, start, count, operation) in [
-            (vec![], 0, 1, RangeShift::Insert),
-            (vec![], 0, 1, RangeShift::Collapse),
-            (vec![run(0, 0, None)], 0, 1, RangeShift::Insert),
-            (vec![run(1, 2, None)], 0, 1, RangeShift::Insert),
-            (
-                vec![run(0, 1, Some(100)), run(2, 2, None)],
-                0,
-                1,
-                RangeShift::Collapse,
-            ),
-            (
-                vec![run(0, 3, Some(100)), run(2, 1, None)],
-                0,
-                1,
-                RangeShift::Collapse,
-            ),
-            (vec![run(0, 3, None)], 3, 1, RangeShift::Insert),
-            (vec![run(0, 3, None)], 2, 2, RangeShift::Collapse),
-            (vec![run(0, 1, None)], u64::MAX, 2, RangeShift::Collapse),
-            (
-                vec![run(0, u64::MAX, None), run(u64::MAX, 1, None)],
-                0,
-                1,
-                RangeShift::Collapse,
-            ),
-        ] {
-            assert!(
-                shift_run_mapping(&cx, &runs, start, count, operation).is_err(),
-                "invalid mapping/range: {runs:?}, start={start}, count={count}"
-            );
-        }
-    }
-
-    #[test]
-    fn range_shift_mapping_matches_expanded_slots_and_conserves_physical_clusters() {
-        let cx = Cx::for_testing();
-        // Every hole pattern in eight clusters, with contiguous and fragmented
-        // physical allocations, in both split and normalized representations.
-        for holes in 0_u16..256 {
-            let slots: Vec<_> = (0_u64..8)
-                .map(|slot| (holes & (1 << slot) == 0).then_some(100 + slot + (slot / 3) * 7))
-                .collect();
-            let split: Vec<_> = slots
-                .iter()
-                .enumerate()
-                .map(|(slot, &lcn)| run(slot as u64, 1, lcn))
-                .collect();
-            for runs in [split.clone(), normalize_ntfs_runs(split)] {
-                assert_eq!(expanded_mapping(&runs), slots);
-                for start in 0..slots.len() {
-                    for operation in [RangeShift::Insert, RangeShift::Collapse] {
-                        let max_count = if operation == RangeShift::Insert {
-                            slots.len()
-                        } else {
-                            slots.len() - start
-                        };
-                        for count in 1..=max_count {
-                            let (mapped, retired) = shift_run_mapping(
-                                &cx,
-                                &runs,
-                                start as u64,
-                                count as u64,
-                                operation,
-                            )
-                            .unwrap();
-                            // The oracle edits individual logical slots rather
-                            // than splitting or merging any runlist.
-                            let mut expected = slots.clone();
-                            let removed: Vec<u64> = match operation {
-                                RangeShift::Insert => {
-                                    expected.splice(start..start, std::iter::repeat_n(None, count));
-                                    Vec::new()
-                                }
-                                RangeShift::Collapse => {
-                                    expected.drain(start..start + count).flatten().collect()
-                                }
-                            };
-                            assert_eq!(expanded_mapping(&mapped), expected);
-                            let retired_slots: Vec<_> = retired
-                                .iter()
-                                .flat_map(|&(lcn, clusters)| lcn..lcn + clusters)
-                                .collect();
-                            assert_eq!(retired_slots, removed);
-                            let mut before: Vec<_> = slots.iter().flatten().copied().collect();
-                            let mut after: Vec<_> = expected
-                                .iter()
-                                .flatten()
-                                .copied()
-                                .chain(retired_slots)
-                                .collect();
-                            before.sort_unstable();
-                            after.sort_unstable();
-                            assert_eq!(before, after);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Materialize only missing VCN intervals. Retaining allocated extents avoids
 /// reads or COW allocation for live bytes, including on an otherwise full volume.
 #[allow(clippy::too_many_lines)]
@@ -1609,4 +1466,147 @@ fn clear_boundary_cluster(
     *working = next;
     ws.free_clusters_deferred(&retired);
     Ok(())
+}
+
+#[cfg(test)]
+mod range_shift_tests {
+    use super::{Cx, NtfsRun, RangeShift, normalize_ntfs_runs, shift_run_mapping};
+
+    fn run(vcn: u64, clusters: u64, lcn: Option<u64>) -> NtfsRun {
+        NtfsRun { vcn, clusters, lcn }
+    }
+
+    fn expanded_mapping(runs: &[NtfsRun]) -> Vec<Option<u64>> {
+        let mut slots = Vec::new();
+        for run in runs {
+            assert_eq!(run.vcn, slots.len() as u64);
+            assert_ne!(run.clusters, 0);
+            slots.extend((0..run.clusters).map(|offset| run.lcn.map(|lcn| lcn + offset)));
+        }
+        slots
+    }
+
+    #[test]
+    fn range_shift_mapping_rejects_inserted_coverage_overflow_before_normalization() {
+        let cx = Cx::for_testing();
+        for runs in [
+            vec![run(0, u64::MAX, None)],
+            vec![run(0, u64::MAX - 1, None), run(u64::MAX - 1, 1, None)],
+            vec![run(0, 1, Some(100)), run(1, u64::MAX - 1, None)],
+        ] {
+            let error = shift_run_mapping(&cx, &runs, 0, 1, RangeShift::Insert).unwrap_err();
+            assert_eq!(error.to_errno(), libc::EFBIG);
+        }
+        // The exact representable boundary remains valid without allocating
+        // memory proportional to a sparse hole's logical size.
+        let (mapped, retired) =
+            shift_run_mapping(&cx, &[run(0, u64::MAX - 1, None)], 0, 1, RangeShift::Insert)
+                .unwrap();
+        assert_eq!(mapped, vec![run(0, u64::MAX, None)]);
+        assert_eq!(retired, Vec::<(u64, u64)>::new());
+    }
+
+    #[test]
+    fn range_shift_mapping_rejects_invalid_coverage_and_ranges() {
+        let cx = Cx::for_testing();
+        for (runs, start, count, operation) in [
+            (vec![], 0, 1, RangeShift::Insert),
+            (vec![], 0, 1, RangeShift::Collapse),
+            (vec![run(0, 0, None)], 0, 1, RangeShift::Insert),
+            (vec![run(1, 2, None)], 0, 1, RangeShift::Insert),
+            (
+                vec![run(0, 1, Some(100)), run(2, 2, None)],
+                0,
+                1,
+                RangeShift::Collapse,
+            ),
+            (
+                vec![run(0, 3, Some(100)), run(2, 1, None)],
+                0,
+                1,
+                RangeShift::Collapse,
+            ),
+            (vec![run(0, 3, None)], 3, 1, RangeShift::Insert),
+            (vec![run(0, 3, None)], 2, 2, RangeShift::Collapse),
+            (vec![run(0, 1, None)], u64::MAX, 2, RangeShift::Collapse),
+            (
+                vec![run(0, u64::MAX, None), run(u64::MAX, 1, None)],
+                0,
+                1,
+                RangeShift::Collapse,
+            ),
+        ] {
+            assert!(
+                shift_run_mapping(&cx, &runs, start, count, operation).is_err(),
+                "invalid mapping/range: {runs:?}, start={start}, count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_shift_mapping_matches_expanded_slots_and_conserves_physical_clusters() {
+        let cx = Cx::for_testing();
+        // Every hole pattern in eight clusters, with contiguous and fragmented
+        // physical allocations, in both split and normalized representations.
+        for holes in 0_u16..256 {
+            let slots: Vec<_> = (0_u64..8)
+                .map(|slot| (holes & (1 << slot) == 0).then_some(100 + slot + (slot / 3) * 7))
+                .collect();
+            let split: Vec<_> = slots
+                .iter()
+                .enumerate()
+                .map(|(slot, &lcn)| run(slot as u64, 1, lcn))
+                .collect();
+            for runs in [split.clone(), normalize_ntfs_runs(split)] {
+                assert_eq!(expanded_mapping(&runs), slots);
+                for start in 0..slots.len() {
+                    for operation in [RangeShift::Insert, RangeShift::Collapse] {
+                        let max_count = if operation == RangeShift::Insert {
+                            slots.len()
+                        } else {
+                            slots.len() - start
+                        };
+                        for count in 1..=max_count {
+                            let (mapped, retired) = shift_run_mapping(
+                                &cx,
+                                &runs,
+                                start as u64,
+                                count as u64,
+                                operation,
+                            )
+                            .unwrap();
+                            // The oracle edits individual logical slots rather
+                            // than splitting or merging any runlist.
+                            let mut expected = slots.clone();
+                            let removed: Vec<u64> = match operation {
+                                RangeShift::Insert => {
+                                    expected.splice(start..start, std::iter::repeat_n(None, count));
+                                    Vec::new()
+                                }
+                                RangeShift::Collapse => {
+                                    expected.drain(start..start + count).flatten().collect()
+                                }
+                            };
+                            assert_eq!(expanded_mapping(&mapped), expected);
+                            let retired_slots: Vec<_> = retired
+                                .iter()
+                                .flat_map(|&(lcn, clusters)| lcn..lcn + clusters)
+                                .collect();
+                            assert_eq!(retired_slots, removed);
+                            let mut before: Vec<_> = slots.iter().flatten().copied().collect();
+                            let mut after: Vec<_> = expected
+                                .iter()
+                                .flatten()
+                                .copied()
+                                .chain(retired_slots)
+                                .collect();
+                            before.sort_unstable();
+                            after.sort_unstable();
+                            assert_eq!(before, after);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

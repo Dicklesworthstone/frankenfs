@@ -8,7 +8,7 @@ mod sparse;
 
 pub use ea::NtfsEaSetMode;
 pub use orphans::ORPHAN_STREAM_NAME;
-pub(crate) use orphans::{MAX_RETAINED_STREAMS, RetainedStream, validated_retained_streams};
+pub use orphans::{MAX_RETAINED_STREAMS, RetainedStream, validated_retained_streams};
 
 use std::collections::{BTreeMap, BTreeSet};
 

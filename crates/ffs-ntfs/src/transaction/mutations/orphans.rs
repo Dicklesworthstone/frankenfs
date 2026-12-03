@@ -33,7 +33,7 @@ const MAX_RECOVERED_ORPHANS: usize = 4_096;
 
 // Each stream marker remains a small resident DATA attribute. Bounding their
 // count also bounds growth of the root's native $ATTRIBUTE_LIST and extensions.
-pub(crate) const MAX_RETAINED_STREAMS: usize = 128;
+pub const MAX_RETAINED_STREAMS: usize = 128;
 const STREAM_MARKER_PREFIX: &str = "$FrankenFS.RetainedStream.";
 const RETAINED_STREAM_PREFIX: &str = "$FrankenFS.UnlinkedStream.";
 const STREAM_MAGIC: &[u8; 16] = b"FFS_NTFS_STREAM\0";
@@ -44,14 +44,14 @@ const STREAM_MARKER_BYTES: usize = 184;
 /// lifetime identities: native catalog packing may assign them again. The FILE
 /// generation, exact canonical DATA name and separate root marker bind cleanup.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RetainedStream {
-    pub(crate) root: NtfsReference,
-    pub(crate) target: NtfsReference,
+pub struct RetainedStream {
+    pub root: NtfsReference,
+    pub target: NtfsReference,
     nonce: u64,
 }
 
 impl RetainedStream {
-    pub(crate) fn new(root: NtfsReference, target: NtfsReference, nonce: u64) -> Result<Self> {
+    pub fn new(root: NtfsReference, target: NtfsReference, nonce: u64) -> Result<Self> {
         root.encode().map_err(|error| parse_err(&error))?;
         target.encode().map_err(|error| parse_err(&error))?;
         if root.record != 5 || target.record < MIN_USER_MFT_SLOT || nonce == 0 {
@@ -76,7 +76,7 @@ impl RetainedStream {
         .collect()
     }
 
-    pub(crate) fn name(&self) -> Vec<u16> {
+    pub fn name(&self) -> Vec<u16> {
         self.name_with_prefix(RETAINED_STREAM_PREFIX)
     }
 
@@ -177,7 +177,7 @@ fn exact_stream_index(
 /// use the same parser as writable recovery, while leaving every survivor
 /// intact. Root markers are reserved metadata; unrelated prefix-only streams
 /// on ordinary FILE records are neither hidden nor treated as cleanup intent.
-pub(crate) fn validated_retained_streams(
+pub fn validated_retained_streams(
     cx: &Cx,
     volume: &NtfsVolume,
     volume_serial: u64,
@@ -528,8 +528,8 @@ impl NtfsTransactionEngine {
             let mut digest = blake3::Hasher::new();
             digest.update(b"ntfs.retain_stream_at:");
             digest.update(&marker);
-            for part in std::iter::once(exact_name)
-                .chain(replacement.into_iter().flat_map(|(old, new)| [old, new]))
+            for part in
+                std::iter::once(exact_name).chain(replacement.into_iter().flat_map(<[_; 2]>::from))
             {
                 digest.update(&(part.len() as u64).to_le_bytes());
                 for unit in part {
