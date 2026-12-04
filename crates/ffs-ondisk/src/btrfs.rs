@@ -9956,7 +9956,9 @@ mod tests {
 
     #[test]
     fn btrfs_superblock_to_bytes_and_patch_commit_preserve_xxhash64_checksum() {
-        let mut sb = BtrfsSuperblock::parse_superblock_region(&build_valid_superblock()).unwrap();
+        let mut sb =
+            BtrfsSuperblock::parse_superblock_region(&representative_sys_chunk_superblock())
+                .unwrap();
         sb.csum_type = 1; // XXHASH64
         let mut bytes = sb.to_bytes().expect("serialize xxhash64 superblock");
         verify_superblock_checksum(&bytes).expect("to_bytes xxhash64 checksum must verify");

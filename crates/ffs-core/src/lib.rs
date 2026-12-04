@@ -105025,7 +105025,7 @@ mod tests {
         <OpenFs as FsOps>::set_fs_label(&fs, &cx, &mut s, b"xxh64_lbl")
             .expect("set_fs_label on xxhash64 btrfs must succeed");
         let after = dev.snapshot_bytes();
-        ffs_ondisk::verify_superblock_checksum(&after[sb_off..sb_end])
+        ffs_ondisk::btrfs::verify_superblock_checksum(&after[sb_off..sb_end])
             .expect("updated xxhash64 btrfs superblock checksum must verify");
         let parsed = BtrfsSuperblock::parse_superblock_region(&after[sb_off..sb_end])
             .expect("parse updated xxhash64 superblock");
