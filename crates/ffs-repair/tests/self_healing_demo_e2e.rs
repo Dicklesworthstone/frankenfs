@@ -641,7 +641,7 @@ fn gate6_raptorq_self_healing() {
     }
     let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
     let gid = std::fs::metadata("/proc/self").map_or(0, |m| m.gid());
-    let mkfs_status = Command::new(&mkfs_bin)
+    let mkfs_out = Command::new(&mkfs_bin)
         .args([
             "-F",
             "-q",
@@ -657,9 +657,14 @@ fn gate6_raptorq_self_healing() {
         ])
         .arg(&staging)
         .arg(&img_path)
-        .status()
+        .output()
         .expect("run mkfs.ext4 128MiB");
-    assert!(mkfs_status.success(), "mkfs.ext4 128MiB failed");
+    assert!(
+        mkfs_out.status.success(),
+        "mkfs.ext4 128MiB failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&mkfs_out.stdout),
+        String::from_utf8_lossy(&mkfs_out.stderr)
+    );
 
     let mut raw_sb = [0_u8; EXT4_SUPERBLOCK_SIZE];
     std::fs::File::open(&img_path)
@@ -772,14 +777,16 @@ fn gate6_raptorq_self_healing() {
             "block {b} mismatch after 1% self-healing"
         );
     }
-    let fsck_status = Command::new(&e2fsck_bin)
+    let fsck_out = Command::new(&e2fsck_bin)
         .args(["-f", "-n"])
         .arg(&img_path)
-        .status()
+        .output()
         .expect("e2fsck -fn after 1% heal");
     assert!(
-        fsck_status.success(),
-        "e2fsck -fn failed after 1% RaptorQ repair"
+        fsck_out.status.success(),
+        "e2fsck -fn failed after 1% RaptorQ repair:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&fsck_out.stdout),
+        String::from_utf8_lossy(&fsck_out.stderr)
     );
 
     // Criterion 6: Repair symbol freshness after writing new data (plus stale-symbol rejection).
@@ -904,7 +911,7 @@ fn gate6_raptorq_self_healing() {
                 .parent()
                 .and_then(std::path::Path::parent)
                 .expect("workspace root");
-            let status = Command::new("cargo")
+            let output = Command::new("cargo")
                 .current_dir(workspace_root)
                 .args([
                     "test",
@@ -919,11 +926,13 @@ fn gate6_raptorq_self_healing() {
                     "--ignored",
                     "--nocapture",
                 ])
-                .status()
+                .output()
                 .expect("spawn release 128MiB 5% RaptorQ probe");
             assert!(
-                status.success(),
-                "release 128MiB 5% RaptorQ repair failed < 5s gate"
+                output.status.success(),
+                "release 128MiB 5% RaptorQ repair failed < 5s gate:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
         }
     }

@@ -461,6 +461,12 @@ pub fn partition_id_label(entry: Option<&PartitionEntry>) -> String {
     )
 }
 
+/// Maximum backing-image size (64 MiB) hashed inline before/after read-only CLI
+/// commands solely for `six_format_router_complete` telemetry. Larger regular
+/// files (e.g., 1 GiB+ images) and block devices skip full-image SHA-256
+/// telemetry so `ffs mount` / `info` / `inspect` startup and unmount stay O(1).
+pub const ROUTER_TELEMETRY_SHA256_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn sha256_regular_file(path: &Path) -> Option<[u8; 32]> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -479,6 +485,14 @@ pub fn sha256_regular_file(path: &Path) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
+pub fn sha256_regular_file_for_telemetry(path: &Path) -> Option<[u8; 32]> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > ROUTER_TELEMETRY_SHA256_MAX_BYTES {
+        return None;
+    }
+    sha256_regular_file(path)
+}
+
 pub fn emit_router_telemetry(
     command: &'static str,
     format: &'static str,
@@ -487,21 +501,29 @@ pub fn emit_router_telemetry(
     before_sha256: Option<[u8; 32]>,
     image_path: &Path,
 ) {
-    let after_sha256 = before_sha256.and_then(|_| sha256_regular_file(image_path));
-    let backing_unchanged = match (before_sha256, after_sha256) {
-        (Some(before), Some(after)) => before == after,
-        _ => false,
-    };
     let partition_id = partition_id_label(partition);
-    info!(
-        target: "ffs::cli::router",
-        command,
-        format,
-        partition_id = %partition_id,
-        capability_admitted,
-        backing_sha256_unchanged = backing_unchanged,
-        "six_format_router_complete"
-    );
+    if let Some(before) = before_sha256 {
+        let after_sha256 = sha256_regular_file_for_telemetry(image_path);
+        let backing_unchanged = after_sha256 == Some(before);
+        info!(
+            target: "ffs::cli::router",
+            command,
+            format,
+            partition_id = %partition_id,
+            capability_admitted,
+            backing_sha256_unchanged = backing_unchanged,
+            "six_format_router_complete"
+        );
+    } else {
+        info!(
+            target: "ffs::cli::router",
+            command,
+            format,
+            partition_id = %partition_id,
+            capability_admitted,
+            "six_format_router_complete"
+        );
+    }
 }
 
 pub fn detect_target_format(
@@ -597,7 +619,7 @@ const fn partition_scheme_str(scheme: PartitionScheme) -> &'static str {
 
 pub fn partitions_cmd(path: &Path, json: bool, six: &SixFormatCliArgs) -> Result<()> {
     let cx = cli_cx();
-    let before = sha256_regular_file(path);
+    let before = sha256_regular_file_for_telemetry(path);
     let opts = six.partition_parse_options();
     let table = discover_partitions(&cx, path, &opts)
         .with_context(|| format!("failed to discover partition table in {}", path.display()))?;
@@ -670,7 +692,7 @@ pub fn inspect_partitioned_cmd(
     six: &SixFormatCliArgs,
 ) -> Result<()> {
     let cx = cli_cx();
-    let before = sha256_regular_file(path);
+    let before = sha256_regular_file_for_telemetry(path);
     let (kind, detected, part_entry, part_dev) = detect_target_format(&cx, path, six)?;
     six.validate_format_compatibility(kind)?;
     let part_dev = part_dev.context("partitioned inspect requires --partition")?;
@@ -865,7 +887,7 @@ pub fn maybe_route_info_cmd(
     six: &SixFormatCliArgs,
 ) -> Result<bool> {
     let cx = cli_cx();
-    let before = sha256_regular_file(path);
+    let before = sha256_regular_file_for_telemetry(path);
     let (kind, detected, part_entry, _part_dev) = detect_target_format(&cx, path, six)?;
     six.validate_format_compatibility(kind)?;
     if part_entry.is_none() && matches!(kind, FsFormatKind::Ext4 | FsFormatKind::Btrfs) {
@@ -1034,7 +1056,7 @@ pub fn maybe_route_read_cmd(
         bail!("--bench-evidence is only supported on unpartitioned ext4/btrfs read benchmarks");
     }
 
-    let before = sha256_regular_file(path);
+    let before = sha256_regular_file_for_telemetry(path);
     let ro_opts = six.build_read_only_options(kind, None, &[], 0, 0)?;
     let opened = open_read_only(&cx, path, &ro_opts)
         .with_context(|| format!("failed to open {} ({})", path.display(), kind.as_str()))?;
@@ -1100,7 +1122,7 @@ struct LsEntryOutput {
 
 pub fn ls_cmd(path: &Path, dir_path: &str, json: bool, six: &SixFormatCliArgs) -> Result<()> {
     let cx = cli_cx();
-    let before = sha256_regular_file(path);
+    let before = sha256_regular_file_for_telemetry(path);
     let (kind, _detected, part_entry, _part_dev) = detect_target_format(&cx, path, six)?;
     let ro_opts = six.build_read_only_options(kind, None, &[], 0, 0)?;
     let opened = open_read_only(&cx, path, &ro_opts)
@@ -1177,7 +1199,7 @@ pub fn maybe_route_walk_cmd(
         return Ok(false);
     }
 
-    let before = sha256_regular_file(path);
+    let before = sha256_regular_file_for_telemetry(path);
     let started = std::time::Instant::now();
     let ro_opts = six.build_read_only_options(kind, None, &[], 0, 0)?;
     let opened = open_read_only(&cx, path, &ro_opts)
@@ -1354,7 +1376,9 @@ pub fn maybe_route_fsck_cmd(
         );
     }
 
-    let before = (!repair).then(|| sha256_regular_file(path)).flatten();
+    let before = (!repair)
+        .then(|| sha256_regular_file_for_telemetry(path))
+        .flatten();
     let (offset, length) = part_entry
         .as_ref()
         .map_or((0_u64, None), |p| (p.start_byte, Some(p.byte_len)));
@@ -1545,7 +1569,7 @@ pub fn maybe_route_scrub_cmd(path: &Path, json: bool, six: &SixFormatCliArgs) ->
         return Ok(false);
     }
 
-    let before = sha256_regular_file(path);
+    let before = sha256_regular_file_for_telemetry(path);
     let (offset, length) = part_entry
         .as_ref()
         .map_or((0_u64, None), |p| (p.start_byte, Some(p.byte_len)));
@@ -1814,7 +1838,7 @@ pub fn maybe_route_mount_cmd(
     };
 
     let before = (!options.read_write)
-        .then(|| sha256_regular_file(image_path))
+        .then(|| sha256_regular_file_for_telemetry(image_path))
         .flatten();
 
     let fs_ops: Box<dyn ffs_core::FsOps> = if let Some(write_opts) = write_opts {
@@ -2445,7 +2469,7 @@ pub fn streams_cmd(
     six: &SixFormatCliArgs,
 ) -> Result<()> {
     let cx = cli_cx();
-    let before = sha256_regular_file(image);
+    let before = sha256_regular_file_for_telemetry(image);
     let (kind, _detected, part_entry, _part_dev) = detect_target_format(&cx, image, six)?;
     if kind != FsFormatKind::Ntfs {
         bail!(
@@ -2551,7 +2575,7 @@ pub fn pool_cmd(command: &PoolCommand, six: &SixFormatCliArgs) -> Result<()> {
     let cx = cli_cx();
     match command {
         PoolCommand::Inspect { image, json } => {
-            let before = sha256_regular_file(image);
+            let before = sha256_regular_file_for_telemetry(image);
             let (kind, _detected, part_entry, _part_dev) = detect_target_format(&cx, image, six)?;
             if kind != FsFormatKind::Zfs {
                 bail!(
@@ -2614,7 +2638,7 @@ pub fn pool_cmd(command: &PoolCommand, six: &SixFormatCliArgs) -> Result<()> {
             Ok(())
         }
         PoolCommand::Status { image, json } => {
-            let before = sha256_regular_file(image);
+            let before = sha256_regular_file_for_telemetry(image);
             let (kind, _detected, part_entry, _part_dev) = detect_target_format(&cx, image, six)?;
             if kind != FsFormatKind::Zfs {
                 bail!(
@@ -2654,7 +2678,7 @@ pub fn dataset_cmd(command: &DatasetCommand, six: &SixFormatCliArgs) -> Result<(
     let cx = cli_cx();
     match command {
         DatasetCommand::List { image, json } => {
-            let before = sha256_regular_file(image);
+            let before = sha256_regular_file_for_telemetry(image);
             let (kind, _detected, part_entry, _part_dev) = detect_target_format(&cx, image, six)?;
             if kind != FsFormatKind::Zfs {
                 bail!(
@@ -2715,7 +2739,7 @@ pub fn dataset_cmd(command: &DatasetCommand, six: &SixFormatCliArgs) -> Result<(
             dataset,
             json,
         } => {
-            let before = sha256_regular_file(image);
+            let before = sha256_regular_file_for_telemetry(image);
             let (kind, _detected, part_entry, _part_dev) = detect_target_format(&cx, image, six)?;
             if kind != FsFormatKind::Zfs {
                 bail!(
@@ -2777,7 +2801,7 @@ pub fn dataset_cmd(command: &DatasetCommand, six: &SixFormatCliArgs) -> Result<(
             verify_redundancy,
             json,
         } => {
-            let before = sha256_regular_file(image);
+            let before = sha256_regular_file_for_telemetry(image);
             let (kind, _detected, part_entry, _part_dev) = detect_target_format(&cx, image, six)?;
             if kind != FsFormatKind::Zfs {
                 bail!(
@@ -4589,5 +4613,27 @@ mod tests {
             )
             .expect("readback written file");
         assert_eq!(readback, payload);
+    }
+
+    #[test]
+    fn sha256_regular_file_for_telemetry_caps_large_images() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let small = tmp.path().join("small.img");
+        fs::write(&small, b"frankenfs-telemetry-small").expect("write small");
+        assert_eq!(
+            sha256_regular_file_for_telemetry(&small),
+            sha256_regular_file(&small),
+            "images within the 64 MiB telemetry cap must be hashed"
+        );
+
+        let large_sparse = tmp.path().join("large_sparse.img");
+        let file = File::create(&large_sparse).expect("create large_sparse");
+        file.set_len(ROUTER_TELEMETRY_SHA256_MAX_BYTES + 4096)
+            .expect("size large_sparse");
+        drop(file);
+        assert!(
+            sha256_regular_file_for_telemetry(&large_sparse).is_none(),
+            "images above the 64 MiB telemetry cap must skip full-file SHA-256 hashing"
+        );
     }
 }

@@ -5456,10 +5456,10 @@ fn sigkill_cli_mount(child: &mut std::process::Child, mnt: &Path) {
     let unmounted = Command::new("fusermount3")
         .args(["-u", "-z"])
         .arg(mnt)
-        .status()
-        .is_ok_and(|status| status.success());
+        .output()
+        .is_ok_and(|out| out.status.success());
     if !unmounted {
-        let _ = Command::new("umount").arg("-l").arg(mnt).status();
+        let _ = Command::new("umount").arg("-l").arg(mnt).output();
     }
 }
 
@@ -6377,7 +6377,7 @@ fn gate7_full_conformance_and_tools() {
     }
     let uid = fs::metadata("/proc/self").map_or(0, |m| m.uid());
     let gid = fs::metadata("/proc/self").map_or(0, |m| m.gid());
-    let mkfs_st = Command::new("mkfs.ext4")
+    let mkfs_out = Command::new("mkfs.ext4")
         .args([
             "-F",
             "-q",
@@ -6391,9 +6391,14 @@ fn gate7_full_conformance_and_tools() {
             &format!("root_owner={uid}:{gid},lazy_itable_init=0,lazy_journal_init=0"),
         ])
         .arg(&real_img)
-        .status()
+        .output()
         .expect("run mkfs.ext4 gate7");
-    assert!(mkfs_st.success(), "mkfs.ext4 gate7 failed");
+    assert!(
+        mkfs_out.status.success(),
+        "mkfs.ext4 gate7 failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&mkfs_out.stdout),
+        String::from_utf8_lossy(&mkfs_out.stderr)
+    );
 
     let mnt = tmpdir.join("mnt_ffs");
     fs::create_dir_all(&mnt).expect("mkdir mnt_ffs");
@@ -6539,14 +6544,16 @@ fn gate7_full_conformance_and_tools() {
     assert_eq!(fsck_json["outcome"], "clean");
     assert_eq!(fsck_json["exit_code"], 0);
 
-    let e2fsck_st = Command::new("e2fsck")
+    let e2fsck_out = Command::new("e2fsck")
         .args(["-f", "-n"])
         .arg(&real_img)
-        .status()
+        .output()
         .expect("e2fsck -fn after Gate 7 workflow");
     assert!(
-        e2fsck_st.success(),
-        "e2fsck -fn failed after Gate 7 workflow"
+        e2fsck_out.status.success(),
+        "e2fsck -fn failed after Gate 7 workflow:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&e2fsck_out.stdout),
+        String::from_utf8_lossy(&e2fsck_out.stderr)
     );
 }
 

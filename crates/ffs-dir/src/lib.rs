@@ -3331,37 +3331,50 @@ mod tests {
                     return Some(pb);
                 }
             }
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(deps_dir) = exe.parent()
-                && let Some(profile_dir) = deps_dir.parent()
-            {
-                let sibling = profile_dir.join("ffs-cli");
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-            }
             let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
-                .and_then(Path::parent)?;
-            let status = Command::new("cargo")
-                .current_dir(workspace_root)
-                .args(["build", "-p", "ffs-cli", "--bin", "ffs-cli"])
-                .status()
-                .ok()?;
-            if !status.success() {
-                return None;
-            }
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(deps_dir) = exe.parent()
-                && let Some(profile_dir) = deps_dir.parent()
-            {
-                let sibling = profile_dir.join("ffs-cli");
-                if sibling.is_file() {
-                    return Some(sibling);
+                .and_then(Path::parent);
+            if let Some(root) = workspace_root {
+                let output = Command::new("cargo")
+                    .current_dir(root)
+                    .args([
+                        "-Z",
+                        "checksum-freshness",
+                        "build",
+                        "-p",
+                        "ffs-cli",
+                        "--bin",
+                        "ffs-cli",
+                    ])
+                    .output()
+                    .ok()?;
+                if !output.status.success() {
+                    return None;
                 }
             }
-            let default_bin = workspace_root.join("target/debug/ffs-cli");
-            default_bin.is_file().then_some(default_bin)
+            if let Ok(exe) = std::env::current_exe() {
+                for ancestor in exe.ancestors().skip(1) {
+                    let candidate = ancestor.join("ffs-cli");
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                    if ancestor
+                        .file_name()
+                        .is_some_and(|n| n == "debug" || n == "release")
+                    {
+                        break;
+                    }
+                }
+            }
+            if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+                let candidate = PathBuf::from(target_dir).join("debug/ffs-cli");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            workspace_root
+                .map(|root| root.join("target/debug/ffs-cli"))
+                .filter(|path| path.is_file())
         }
 
         fn normalize_ls_output(raw: &str, mnt: &Path) -> String {
@@ -3416,8 +3429,8 @@ mod tests {
         let require_fuse = section22_corpus::require_fuse_enabled();
         let can_sudo_loop = Command::new("sudo")
             .args(["-n", "true"])
-            .status()
-            .is_ok_and(|s| s.success());
+            .output()
+            .is_ok_and(|o| o.status.success());
         let has_fuse = Path::new("/dev/fuse").exists()
             && (section22_corpus::command_exists("fusermount3")
                 || section22_corpus::command_exists("fusermount"));
@@ -3474,7 +3487,7 @@ mod tests {
                 let _ = Command::new("sudo")
                     .args(["-n", "umount"])
                     .arg(&kern_mnt)
-                    .status();
+                    .output();
                 assert!(
                     kern_ls.status.success(),
                     "kernel ls -laR failed on {}",
@@ -3539,7 +3552,7 @@ mod tests {
                 let _ = Command::new(umount_bin)
                     .args(["-u"])
                     .arg(&ffs_mnt_canon)
-                    .status();
+                    .output();
                 let _ = daemon.wait();
                 assert!(
                     ffs_ls.status.success(),

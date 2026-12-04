@@ -1688,7 +1688,7 @@ fn gate4_mvcc_concurrency() {
                 .parent()
                 .and_then(std::path::Path::parent)
                 .expect("workspace root");
-            let status = std::process::Command::new("cargo")
+            let output = std::process::Command::new("cargo")
                 .current_dir(workspace_root)
                 .args([
                     "test",
@@ -1703,11 +1703,13 @@ fn gate4_mvcc_concurrency() {
                     "--ignored",
                     "--nocapture",
                 ])
-                .status()
+                .output()
                 .expect("spawn cargo test --release mvcc_release_latency_probe");
             assert!(
-                status.success(),
-                "release MVCC latency probe failed (<500ns read / <2us write)"
+                output.status.success(),
+                "release MVCC latency probe failed (<500ns read / <2us write):\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
         }
     }

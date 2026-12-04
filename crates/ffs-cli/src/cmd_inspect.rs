@@ -37,7 +37,7 @@ pub fn inspect(
     info!(target: "ffs::cli::inspect", "inspect_start");
 
     let cx = cli_cx();
-    let before = crate::cmd_six_format::sha256_regular_file(path);
+    let before = crate::cmd_six_format::sha256_regular_file_for_telemetry(path);
     let open_opts = OpenOptions {
         ext4_journal_replay_mode: Ext4JournalReplayMode::SimulateOverlay,
         ..OpenOptions::default()

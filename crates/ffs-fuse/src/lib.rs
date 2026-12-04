@@ -32427,18 +32427,18 @@ AllowOther"#;
         // Kernel ext4 readback verification when passwordless sudo loop mount is available.
         if Command::new("sudo")
             .args(["-n", "true"])
-            .status()
-            .is_ok_and(|s| s.success())
+            .output()
+            .is_ok_and(|o| o.status.success())
         {
             let kern_mnt = work_dir.join("kern_verify_mnt");
             fs::create_dir_all(&kern_mnt).expect("mkdir kern_verify_mnt");
-            let st = Command::new("sudo")
+            let mount_out = Command::new("sudo")
                 .args(["-n", "mount", "-t", "ext4", "-o", "loop,ro"])
                 .arg(&rw_img)
                 .arg(&kern_mnt)
-                .status()
+                .output()
                 .expect("sudo mount -t ext4");
-            if st.success() {
+            if mount_out.status.success() {
                 let readback = fs::read(kern_mnt.join("clean_final.bin"))
                     .expect("kernel ext4 readback clean_final.bin");
                 let moved = fs::read(kern_mnt.join("dir_b/moved.bin"))
@@ -32446,7 +32446,7 @@ AllowOther"#;
                 let _ = Command::new("sudo")
                     .args(["-n", "umount"])
                     .arg(&kern_mnt)
-                    .status();
+                    .output();
                 assert_eq!(
                     readback, known_final_pattern,
                     "kernel ext4 readback mismatch"
@@ -32493,6 +32493,8 @@ AllowOther"#;
             .env("FFS_GATE5_DAEMON_IMAGE", &crash_img)
             .env("FFS_GATE5_DAEMON_MNT", &crash_mnt)
             .env("FFS_GATE5_DAEMON_READY", &ready_marker)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn child gate5 FUSE daemon");
 
@@ -32529,7 +32531,7 @@ AllowOther"#;
         let _ = Command::new(umount_bin)
             .args(["-u", "-z"])
             .arg(&crash_mnt)
-            .status();
+            .output();
 
         // Remount with JBD2 replay (`Ext4JournalReplayMode::Apply`) and verify fsync'd data!
         let remount_dir = work_dir.join("remount_after_crash");

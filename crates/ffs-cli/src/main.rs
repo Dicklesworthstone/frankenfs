@@ -2831,7 +2831,7 @@ fn execute_command(
                 Ok(())
             } else {
                 let before = (!bench_evidence)
-                    .then(|| cmd_six_format::sha256_regular_file(&image))
+                    .then(|| cmd_six_format::sha256_regular_file_for_telemetry(&image))
                     .flatten();
                 read_file_cmd(&image, &path, discard, bench_evidence)?;
                 if !bench_evidence {
@@ -2922,7 +2922,7 @@ fn execute_command(
             if cmd_six_format::maybe_route_walk_cmd(&image, no_stat, read_data, six_format)? {
                 Ok(())
             } else {
-                let before = cmd_six_format::sha256_regular_file(&image);
+                let before = cmd_six_format::sha256_regular_file_for_telemetry(&image);
                 walk_cmd(&image, no_stat, parallel, read_data)?;
                 emit_unpartitioned_ro_telemetry("walk", &image, before);
                 Ok(())
@@ -2952,7 +2952,7 @@ fn execute_command(
             if cmd_six_format::maybe_route_info_cmd(&image, info_opts, six_format)? {
                 Ok(())
             } else {
-                let before = cmd_six_format::sha256_regular_file(&image);
+                let before = cmd_six_format::sha256_regular_file_for_telemetry(&image);
                 info_cmd(&image, info_opts)?;
                 emit_unpartitioned_ro_telemetry("info", &image, before);
                 Ok(())
@@ -2979,7 +2979,7 @@ fn execute_command(
                 Ok(())
             } else {
                 let before = (!repair)
-                    .then(|| cmd_six_format::sha256_regular_file(&image))
+                    .then(|| cmd_six_format::sha256_regular_file_for_telemetry(&image))
                     .flatten();
                 fsck_cmd(&image, fsck_opts)?;
                 if !repair {
@@ -3163,7 +3163,7 @@ fn execute_command(
                 Ok(())
             } else {
                 let before = (!rw)
-                    .then(|| cmd_six_format::sha256_regular_file(&image))
+                    .then(|| cmd_six_format::sha256_regular_file_for_telemetry(&image))
                     .flatten();
                 mount_cmd(&image, &mountpoint, &mount_opts)?;
                 if !rw {
@@ -3182,7 +3182,7 @@ fn execute_command(
             if cmd_six_format::maybe_route_scrub_cmd(&image, json, six_format)? {
                 Ok(())
             } else {
-                let before = cmd_six_format::sha256_regular_file(&image);
+                let before = cmd_six_format::sha256_regular_file_for_telemetry(&image);
                 scrub_cmd(&image, json)?;
                 emit_unpartitioned_ro_telemetry("scrub", &image, before);
                 Ok(())
