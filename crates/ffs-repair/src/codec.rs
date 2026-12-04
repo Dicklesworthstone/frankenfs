@@ -770,30 +770,110 @@ pub fn update_encoded_group_delta(
         return Ok(());
     }
 
-    let coefficient_encoder = build_source_coefficient_encoder(source_count, encoded.seed)
+    let cache_key = SourceCoefficientEncoderKey {
+        source_count,
+        seed: encoded.seed,
+    };
+    let cached_or_small = cached_source_coefficient_encoder(cache_key).or_else(|| {
+        (source_count <= 256)
+            .then(|| build_source_coefficient_encoder(source_count, encoded.seed))
+            .flatten()
+    });
+    if let Some(coefficient_encoder) = cached_or_small {
+        let apply_to_symbol = |symbol: &mut EmittedSymbol| {
+            let mut coefficients = vec![0_u8; source_count];
+            coefficient_encoder.repair_symbol_into(symbol.esi, &mut coefficients);
+            for &(src_idx, ref diff) in &active_diffs {
+                let coefficient = Gf256::new(coefficients[src_idx]);
+                if coefficient.is_zero() {
+                    continue;
+                }
+                if coefficient == Gf256::ONE {
+                    gf256_add_slice(&mut symbol.data, diff);
+                } else {
+                    gf256_addmul_slice(&mut symbol.data, diff, coefficient);
+                }
+            }
+        };
+        if encoded.repair_symbols.len() >= 16 {
+            encoded
+                .repair_symbols
+                .par_iter_mut()
+                .for_each(apply_to_symbol);
+        } else {
+            encoded.repair_symbols.iter_mut().for_each(apply_to_symbol);
+        }
+    } else {
+        apply_cold_group_delta(encoded, source_count, symbol_size, &active_diffs)?;
+    }
+    Ok(())
+}
+
+/// Apply sparse or wide `GF(256)` parity deltas to a large uncached group
+/// without solving the full `K x K` identity basis: solves only the `D` active
+/// columns when `D < symbol_size` (memory `O(K * D)`), or encodes the XOR-diff
+/// source blocks directly when `D >= symbol_size` (memory `O(K * symbol_size)`).
+fn apply_cold_group_delta(
+    encoded: &mut EncodedGroup,
+    source_count: usize,
+    symbol_size: usize,
+    active_diffs: &[(usize, Vec<u8>)],
+) -> Result<()> {
+    if active_diffs.len() < symbol_size {
+        let active_count = active_diffs.len();
+        let mut basis = vec![vec![0_u8; active_count]; source_count];
+        for (col, &(src_idx, _)) in active_diffs.iter().enumerate() {
+            basis[src_idx][col] = 1;
+        }
+        let basis_encoder =
+            SystematicEncoder::new(&basis, active_count, encoded.seed).ok_or_else(|| {
+                FfsError::RepairFailed(format!(
+                    "constraint matrix singular for group {} (K={source_count})",
+                    encoded.group.0
+                ))
+            })?;
+        let apply_to_symbol = |symbol: &mut EmittedSymbol| {
+            let mut coefficients = vec![0_u8; active_count];
+            basis_encoder.repair_symbol_into(symbol.esi, &mut coefficients);
+            for (col, &(_, ref diff)) in active_diffs.iter().enumerate() {
+                let coefficient = Gf256::new(coefficients[col]);
+                if coefficient.is_zero() {
+                    continue;
+                }
+                if coefficient == Gf256::ONE {
+                    gf256_add_slice(&mut symbol.data, diff);
+                } else {
+                    gf256_addmul_slice(&mut symbol.data, diff, coefficient);
+                }
+            }
+        };
+        if encoded.repair_symbols.len() >= 16 {
+            encoded
+                .repair_symbols
+                .par_iter_mut()
+                .for_each(apply_to_symbol);
+        } else {
+            encoded.repair_symbols.iter_mut().for_each(apply_to_symbol);
+        }
+        return Ok(());
+    }
+
+    let mut delta_sources = vec![vec![0_u8; symbol_size]; source_count];
+    for (src_idx, diff) in active_diffs {
+        delta_sources[*src_idx].copy_from_slice(diff);
+    }
+    let delta_encoder = SystematicEncoder::new(&delta_sources, symbol_size, encoded.seed)
         .ok_or_else(|| {
             FfsError::RepairFailed(format!(
                 "constraint matrix singular for group {} (K={source_count})",
                 encoded.group.0
             ))
         })?;
-
     let apply_to_symbol = |symbol: &mut EmittedSymbol| {
-        let mut coefficients = vec![0_u8; source_count];
-        coefficient_encoder.repair_symbol_into(symbol.esi, &mut coefficients);
-        for &(src_idx, ref diff) in &active_diffs {
-            let coefficient = Gf256::new(coefficients[src_idx]);
-            if coefficient.is_zero() {
-                continue;
-            }
-            if coefficient == Gf256::ONE {
-                gf256_add_slice(&mut symbol.data, diff);
-            } else {
-                gf256_addmul_slice(&mut symbol.data, diff, coefficient);
-            }
-        }
+        let mut delta_repair = vec![0_u8; symbol_size];
+        delta_encoder.repair_symbol_into(symbol.esi, &mut delta_repair);
+        gf256_add_slice(&mut symbol.data, &delta_repair);
     };
-
     if encoded.repair_symbols.len() >= 16 {
         encoded
             .repair_symbols
@@ -4661,6 +4741,144 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn update_encoded_group_delta_large_cold_group_matches_full_reencode_for_sparse_and_wide_deltas()
+     {
+        let cx = Cx::for_testing();
+        // Distinct UUID so the source coefficient cache stays cold for K=300 (> 256).
+        let uuid = [0xD3_u8; 16];
+        let group = GroupNumber(19);
+        let k = 300_u32;
+        let r = 16_u32;
+        // Small symbol_size=16 lets us exercise BOTH cold sub-branches:
+        // 1) sparse (D=3 < 16 -> compact D-column basis)
+        // 2) wide   (D=20 >= 16 -> direct delta_sources encoding)
+        let block_size = 16_u32;
+        let device = setup_device(k, block_size);
+        let mut encoded = encode_group_direct(
+            &cx,
+            &device,
+            &uuid,
+            DirectEncodeRequest {
+                group,
+                first_block: BlockNumber(0),
+                source_block_count: k,
+                repair_count: r,
+                max_working_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .expect("initial direct encode");
+        assert!(
+            cached_source_coefficient_encoder(SourceCoefficientEncoderKey {
+                source_count: k as usize,
+                seed: encoded.seed,
+            })
+            .is_none(),
+            "cache must remain cold after direct encode"
+        );
+
+        // 1. Sparse cold delta (D = 3 < symbol_size = 16).
+        let sparse_indices = [0_u32, 137, 299];
+        let mut sparse_old = Vec::new();
+        let mut sparse_new = Vec::new();
+        for &idx in &sparse_indices {
+            let old = device
+                .read_block(&cx, BlockNumber(u64::from(idx)))
+                .unwrap()
+                .into_inner();
+            let new: Vec<u8> = (0..block_size as usize)
+                .map(|i| u8::try_from((i * 19 + idx as usize * 7 + 5) & 0xFF).unwrap())
+                .collect();
+            device
+                .write_block(&cx, BlockNumber(u64::from(idx)), &new)
+                .unwrap();
+            sparse_old.push(old);
+            sparse_new.push(new);
+        }
+        let sparse_deltas: Vec<BlockDelta<'_>> = sparse_indices
+            .iter()
+            .enumerate()
+            .map(|(i, &idx)| BlockDelta {
+                source_index: idx,
+                old_block: &sparse_old[i],
+                new_block: &sparse_new[i],
+            })
+            .collect();
+        update_encoded_group_delta(&mut encoded, &sparse_deltas).expect("sparse cold delta");
+        let fresh_sparse = encode_group_direct(
+            &cx,
+            &device,
+            &uuid,
+            DirectEncodeRequest {
+                group,
+                first_block: BlockNumber(0),
+                source_block_count: k,
+                repair_count: r,
+                max_working_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .expect("fresh sparse direct encode");
+        for (inc, full) in encoded
+            .repair_symbols
+            .iter()
+            .zip(&fresh_sparse.repair_symbols)
+        {
+            assert_eq!(inc.esi, full.esi);
+            assert_eq!(inc.data, full.data, "sparse cold delta must be bit-exact");
+        }
+
+        // 2. Wide cold delta (D = 20 >= symbol_size = 16).
+        let wide_indices: Vec<u32> = (0..20).map(|i| i * 15).collect();
+        let mut wide_old = Vec::new();
+        let mut wide_new = Vec::new();
+        for &idx in &wide_indices {
+            let old = device
+                .read_block(&cx, BlockNumber(u64::from(idx)))
+                .unwrap()
+                .into_inner();
+            let new: Vec<u8> = (0..block_size as usize)
+                .map(|i| u8::try_from((i * 31 + idx as usize * 11 + 3) & 0xFF).unwrap())
+                .collect();
+            device
+                .write_block(&cx, BlockNumber(u64::from(idx)), &new)
+                .unwrap();
+            wide_old.push(old);
+            wide_new.push(new);
+        }
+        let wide_deltas: Vec<BlockDelta<'_>> = wide_indices
+            .iter()
+            .enumerate()
+            .map(|(i, &idx)| BlockDelta {
+                source_index: idx,
+                old_block: &wide_old[i],
+                new_block: &wide_new[i],
+            })
+            .collect();
+        update_encoded_group_delta(&mut encoded, &wide_deltas).expect("wide cold delta");
+        let fresh_wide = encode_group_direct(
+            &cx,
+            &device,
+            &uuid,
+            DirectEncodeRequest {
+                group,
+                first_block: BlockNumber(0),
+                source_block_count: k,
+                repair_count: r,
+                max_working_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .expect("fresh wide direct encode");
+        for (inc, full) in encoded
+            .repair_symbols
+            .iter()
+            .zip(&fresh_wide.repair_symbols)
+        {
+            assert_eq!(inc.esi, full.esi);
+            assert_eq!(inc.data, full.data, "wide cold delta must be bit-exact");
+        }
     }
 
     #[test]

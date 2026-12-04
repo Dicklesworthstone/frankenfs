@@ -409,10 +409,12 @@ impl BtrfsSuperblock {
         buf[BTRFS_SYS_CHUNK_ARRAY_OFFSET..BTRFS_SYS_CHUNK_ARRAY_OFFSET + array_len]
             .copy_from_slice(&self.sys_chunk_array[..array_len]);
 
-        // Compute CRC32C over [0x20..4096) and store at [0x00..0x20)
-        let csum = ffs_types::crc32c(&buf[0x20..]);
-        buf[0..4].copy_from_slice(&csum.to_le_bytes());
-        // Rest of csum field is zeros (CRC32C produces 4 bytes, field is 32)
+        // Compute the superblock's declared checksum over [0x20..4096) and store at [0x00..0x20).
+        validate_supported_csum_type(self.csum_type)?;
+        let csum_size = btrfs_csum_size(self.csum_type).expect("validated checksum type");
+        let csum = btrfs_csum(self.csum_type, &buf[0x20..]).expect("validated checksum type");
+        buf[..0x20].fill(0);
+        buf[..csum_size].copy_from_slice(&csum[..csum_size]);
 
         Ok(buf)
     }
@@ -429,9 +431,18 @@ impl BtrfsSuperblock {
         data[0x48..0x50].copy_from_slice(&generation.to_le_bytes());
         // chunk_root_generation at 0xA4
         data[0xA4..0xAC].copy_from_slice(&generation.to_le_bytes());
-        // Recompute checksum
-        let csum = ffs_types::crc32c(&data[0x20..]);
-        data[0..4].copy_from_slice(&csum.to_le_bytes());
+        // Recompute checksum using the superblock's own csum_type (0xC4).
+        let csum_type = u16::from_le_bytes([data[0xC4], data[0xC5]]);
+        data[..0x20].fill(0);
+        if let (Some(csum_size), Some(csum)) = (
+            btrfs_csum_size(csum_type),
+            btrfs_csum(csum_type, &data[0x20..]),
+        ) {
+            data[..csum_size].copy_from_slice(&csum[..csum_size]);
+        } else {
+            let csum = ffs_types::crc32c(&data[0x20..]);
+            data[0..4].copy_from_slice(&csum.to_le_bytes());
+        }
     }
 
     /// Patch an existing superblock blob to publish a TREE LOG (bd-jhuob).
@@ -9941,5 +9952,22 @@ mod tests {
         let data = vec![0u8; 50];
         let err = parse_dev_item(&data).unwrap_err();
         assert!(matches!(err, ParseError::InsufficientData { .. }));
+    }
+
+    #[test]
+    fn btrfs_superblock_to_bytes_and_patch_commit_preserve_xxhash64_checksum() {
+        let mut sb = BtrfsSuperblock::parse_superblock_region(&build_valid_superblock()).unwrap();
+        sb.csum_type = 1; // XXHASH64
+        let mut bytes = sb.to_bytes().expect("serialize xxhash64 superblock");
+        verify_superblock_checksum(&bytes).expect("to_bytes xxhash64 checksum must verify");
+        let parsed = BtrfsSuperblock::parse_superblock_region(&bytes).expect("parse xxhash64 sb");
+        assert_eq!(parsed.csum_type, 1);
+
+        BtrfsSuperblock::patch_commit(&mut bytes, sb.root + 16_384, 1, sb.generation + 1);
+        verify_superblock_checksum(&bytes).expect("patch_commit xxhash64 checksum must verify");
+        let patched = BtrfsSuperblock::parse_superblock_region(&bytes).expect("parse patched sb");
+        assert_eq!(patched.generation, sb.generation + 1);
+        assert_eq!(patched.root, sb.root + 16_384);
+        assert_eq!(patched.csum_type, 1);
     }
 }

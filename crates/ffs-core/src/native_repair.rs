@@ -24,7 +24,7 @@ use ffs_block::{BlockBuf, ByteDevice};
 use ffs_btrfs::{BTRFS_INODE_NODATACOW, BtrfsBTree};
 use ffs_repair::codec::{
     BlockDelta, DirectEncodeRequest, EncodedGroup, direct_encode_workspace_bytes,
-    encode_group_direct, update_encoded_group_delta, warm_group_delta_encoder,
+    encode_group_direct, update_encoded_group_delta,
 };
 use ffs_repair::evidence::AnytimeScrubMonitorDetail;
 use ffs_repair::recovery::{GroupRecoveryOrchestrator, RecoveryWriteback, RecoveryWritebackBlock};
@@ -5173,27 +5173,6 @@ impl OpenFs {
         }
         let report = native_repair_report(&id, &baseline, generations)?;
         ensure_native_baseline_with_recovery(self, cx, &baseline, allow_recovery)?;
-        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-        {
-            use rayon::prelude::*;
-            let warm_targets: Vec<(u32, u64)> = storage
-                .tails
-                .iter()
-                .take(16)
-                .filter_map(|tail| {
-                    let (sources, _, _) = validation_sizes(&id, tail).ok()?;
-                    let delta_ok = u64::from(sources)
-                        .saturating_mul(u64::from(sources))
-                        .saturating_mul(3)
-                        <= codec_budget;
-                    (sources <= 2_048 && delta_ok)
-                        .then(|| (sources, repair_seed(&id.uuid, tail.group)))
-                })
-                .collect();
-            warm_targets.into_par_iter().for_each(|(sources, seed)| {
-                warm_group_delta_encoder(sources, seed);
-            });
-        }
         cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         let source_roots = storage
             .tails

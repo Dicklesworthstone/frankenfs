@@ -104996,6 +104996,48 @@ mod tests {
     }
 
     #[test]
+    fn btrfs_set_fs_label_preserves_xxhash64_superblock_checksum() {
+        let cx = Cx::for_testing();
+        let mut image = build_btrfs_csum_image();
+        let sb_off = BTRFS_SUPER_INFO_OFFSET;
+        let sb_end = sb_off + BTRFS_SUPER_INFO_SIZE;
+        // Switch the fixture superblock to XXHASH64 (csum_type = 1) and stamp
+        // its initial checksum before opening writable.
+        image[sb_off + 0xC4..sb_off + 0xC6].copy_from_slice(&1_u16.to_le_bytes());
+        let sb_csum = ffs_ondisk::btrfs_csum(1, &image[sb_off + 0x20..sb_end]).unwrap();
+        image[sb_off..sb_off + 0x20].fill(0);
+        image[sb_off..sb_off + 8].copy_from_slice(&sb_csum[..8]);
+        let dev = TestDevice::from_vec(image);
+        let opts = OpenOptions {
+            skip_validation: true,
+            ..OpenOptions::default()
+        };
+        let fs = OpenFs::from_devices(
+            &cx,
+            Box::new(dev.clone()),
+            &opts,
+            VolumeAccess::ReadWrite,
+            None,
+            Vec::new(),
+        )
+        .expect("open rw xxhash64 btrfs");
+        let mut s = RequestScope::empty();
+        <OpenFs as FsOps>::set_fs_label(&fs, &cx, &mut s, b"xxh64_lbl")
+            .expect("set_fs_label on xxhash64 btrfs must succeed");
+        let after = dev.snapshot_bytes();
+        ffs_ondisk::verify_superblock_checksum(&after[sb_off..sb_end])
+            .expect("updated xxhash64 btrfs superblock checksum must verify");
+        let parsed = BtrfsSuperblock::parse_superblock_region(&after[sb_off..sb_end])
+            .expect("parse updated xxhash64 superblock");
+        assert_eq!(parsed.csum_type, 1);
+        assert_eq!(parsed.label, "xxh64_lbl");
+        assert_eq!(
+            <OpenFs as FsOps>::btrfs_get_fslabel(&fs, &cx, &mut s).unwrap(),
+            b"xxh64_lbl"
+        );
+    }
+
+    #[test]
     fn btrfs_space_info_works_on_readonly_and_rw_mounts() {
         let cx = Cx::for_testing();
         let image = build_btrfs_csum_image();

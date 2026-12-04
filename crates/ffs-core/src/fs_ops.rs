@@ -2750,6 +2750,7 @@ impl FsOps for OpenFs {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn set_fs_label(
         &self,
         cx: &Cx,
@@ -2821,7 +2822,7 @@ impl FsOps for OpenFs {
                     .store(0, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
-            FsFlavor::Btrfs(_) => {
+            FsFlavor::Btrfs(sb) => {
                 const BTRFS_LABEL_MAX: usize = 256;
                 const BTRFS_LABEL_OFFSET: usize = 0x12B;
 
@@ -2833,18 +2834,49 @@ impl FsOps for OpenFs {
                     )));
                 }
 
+                // Serialize against concurrent btrfs_commit_locked superblock
+                // read-modify-writes and bracket native-protected mounts with a
+                // sealed durability boundary.
+                let btrfs_alloc_guard = self
+                    .btrfs_alloc_state
+                    .as_ref()
+                    .map(parking_lot::RwLock::write);
+                let generation = btrfs_alloc_guard
+                    .as_ref()
+                    .map_or(sb.generation, |alloc| alloc.generation);
+
                 let sb_region = read_btrfs_superblock_region(cx, self.dev.as_ref())?;
                 let mut sb_data = sb_region.to_vec();
+
+                let sb_csum_type =
+                    u16::from_le_bytes(sb_data[0xC4..0xC6].try_into().map_err(|_| {
+                        FfsError::Format("btrfs superblock too short for csum_type".into())
+                    })?);
+                let csum_size = ffs_ondisk::btrfs_csum_size(sb_csum_type).ok_or_else(|| {
+                    FfsError::UnsupportedFeature(format!(
+                        "btrfs checksum algorithm {sb_csum_type} is not supported for set_fs_label"
+                    ))
+                })?;
 
                 sb_data[BTRFS_LABEL_OFFSET..BTRFS_LABEL_OFFSET + BTRFS_LABEL_MAX].fill(0);
                 sb_data[BTRFS_LABEL_OFFSET..BTRFS_LABEL_OFFSET + label.len()]
                     .copy_from_slice(label);
 
-                let csum = ffs_types::crc32c(&sb_data[0x20..]);
-                sb_data[0..4].copy_from_slice(&csum.to_le_bytes());
+                let csum = ffs_ondisk::btrfs_csum(sb_csum_type, &sb_data[0x20..])
+                    .ok_or_else(|| FfsError::Format("btrfs superblock checksum failed".into()))?;
+                sb_data[..0x20].fill(0);
+                sb_data[..csum_size].copy_from_slice(&csum[..csum_size]);
 
                 let sb_offset = ByteOffset(u64::try_from(BTRFS_SUPER_INFO_OFFSET).unwrap());
+                let sb_sector_block = BlockNumber(
+                    BTRFS_SUPER_INFO_OFFSET as u64 / u64::from(self.block_size()).max(1),
+                );
+                let mut durability_guard =
+                    self.begin_durability_commit(cx, generation, &[sb_sector_block])?;
                 self.dev.write_all_at(cx, sb_offset, &sb_data)?;
+                durability_guard.arm_final_seal(cx)?;
+                self.dev.sync(cx)?;
+                drop(btrfs_alloc_guard);
 
                 Ok(())
             }
