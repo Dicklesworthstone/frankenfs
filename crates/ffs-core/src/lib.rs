@@ -161298,7 +161298,7 @@ pub(crate) mod scrub;\n";
         patch_orphan(42);
         set_label(b"mvcc_lbl_2");
 
-        let mut verify_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Getattr)
+        let verify_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Getattr)
             .expect("begin verify scope");
         let sb_after = fs
             .read_block_with_scope(&cx, &verify_scope, sb_block)
