@@ -103,8 +103,10 @@ impl OpenFs {
         ffs_inode::touch_ctime(&mut inode, secs, nanos);
 
         if let Some(tx) = &mut scope.tx {
+            let snapshot_dev =
+                RegisteredSnapshotBlockAdapter::new(&block_dev, &self.mvcc_store, tx.snapshot());
             let tx_dev = TransactionBlockAdapter {
-                base: &block_dev,
+                base: &snapshot_dev,
                 tx: Mutex::new(tx),
             };
             let alloc = alloc_mutex.read();
@@ -2463,8 +2465,13 @@ impl FsOps for OpenFs {
                 inode.generation = generation;
 
                 if let Some(tx) = &mut scope.tx {
+                    let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                        &block_dev,
+                        &self.mvcc_store,
+                        tx.snapshot(),
+                    );
                     let tx_dev = TransactionBlockAdapter {
-                        base: &block_dev,
+                        base: &snapshot_dev,
                         tx: Mutex::new(tx),
                     };
                     let alloc = alloc_mutex.read();
@@ -2564,12 +2571,24 @@ impl FsOps for OpenFs {
         }
     }
 
-    fn get_fs_label(&self, cx: &Cx, _scope: &mut RequestScope) -> ffs_error::Result<Vec<u8>> {
+    fn get_fs_label(&self, cx: &Cx, scope: &mut RequestScope) -> ffs_error::Result<Vec<u8>> {
         let _view = self.btrfs_semantic_view_guard()?;
         match &self.flavor {
             FsFlavor::Ext4(_) => {
-                let sb_region = read_ext4_superblock_region(cx, self.dev.as_ref())?;
-                let sb = Ext4Superblock::parse_superblock_region(&sb_region)
+                // Read through the active MVCC scope/store so an uncommitted or
+                // committed-but-unflushed `FS_IOC_SETFSLABEL` is immediately
+                // visible before the next checkpoint flush.
+                let (sb_block, sb_off) = self.ext4_superblock_location();
+                let block_data = self.read_block_with_scope(cx, scope, sb_block)?;
+                let sb_end = sb_off.saturating_add(ffs_types::EXT4_SUPERBLOCK_SIZE);
+                let sb_region =
+                    block_data
+                        .get(sb_off..sb_end)
+                        .ok_or_else(|| FfsError::Corruption {
+                            block: sb_block.0,
+                            detail: "ext4 superblock region exceeds block size".into(),
+                        })?;
+                let sb = Ext4Superblock::parse_superblock_region(sb_region)
                     .map_err(|e| parse_to_ffs_error(&e))?;
                 let mut label = sb.volume_name.as_bytes().to_vec();
                 label.push(0);
@@ -2748,10 +2767,11 @@ impl FsOps for OpenFs {
                     .ext4_superblock()
                     .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
                 // The superblock may not be in block 0 on a 1024-byte-block fs
-                // (bd-icebl): use its true block + in-block offset.
+                // (bd-icebl): use its true block + in-block offset, and read
+                // through the MVCC scope so unflushed superblock mutations
+                // (e.g., s_last_orphan or an earlier label update) are preserved.
                 let (sb_block, sb_off) = self.ext4_superblock_location();
-                let block_dev = self.direct_block_device_adapter();
-                let mut block_data = block_dev.read_block(cx, sb_block)?.into_inner();
+                let mut block_data = self.read_block_with_scope(cx, scope, sb_block)?;
 
                 let label_start = sb_off + EXT4_VOLUME_NAME_OFFSET;
                 let label_end = label_start + EXT4_LABEL_MAX;
@@ -2768,9 +2788,15 @@ impl FsOps for OpenFs {
                         .copy_from_slice(&checksum.to_le_bytes());
                 }
 
+                let block_dev = self.block_device_adapter();
                 if let Some(tx) = &mut scope.tx {
+                    let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                        &block_dev,
+                        &self.mvcc_store,
+                        tx.snapshot(),
+                    );
                     let tx_dev = TransactionBlockAdapter {
-                        base: &block_dev,
+                        base: &snapshot_dev,
                         tx: Mutex::new(tx),
                     };
                     tx_dev.write_block(cx, sb_block, &block_data)?;

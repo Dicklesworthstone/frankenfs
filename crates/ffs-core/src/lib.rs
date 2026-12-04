@@ -24442,27 +24442,31 @@ impl OpenFs {
 
         // Read the inode-table block with read-your-writes (a prior write in THIS tx
         // — e.g. another inode sharing this block — must be seen), patch the slot,
-        // then stage the whole block. When this tx has not yet touched the block (the
-        // common one-inode-per-block case) stage it under a SLOT-SCOPED merge proof:
-        // two concurrent txns writing DISJOINT inode slots of this block then MERGE
-        // instead of first-committer-wins conflicting — the parallel-create/setattr
-        // bottleneck (bd-bhh0i). When the tx already touched the block, fall back to
-        // the default `Unsafe` proof (the block carries >1 of this tx's changes, so a
-        // single-slot range would be invalid) — the pre-existing behavior. Byte-
-        // identical single-threaded: the proof is consulted ONLY on a commit conflict,
-        // which cannot occur without a concurrent writer; the STAGED BYTES are the
-        // same block-with-slot-patched the adapter path produced.
+        // then stage the whole block. Multiple `write_inode_with_scope` calls on
+        // the same block union their slot ranges via `Transaction::insert_staged_write`
+        // while keeping the original snapshot base, so concurrent txns touching
+        // disjoint inode slots merge instead of first-committer-wins conflicting
+        // (bd-bhh0i). If an earlier write in this tx already staged the block with
+        // a non-RangeOverlay proof (e.g. `Unsafe`), preserve `MergeProof::Unsafe`
+        // so we never narrow an opaque whole-block write into a single-slot proof.
         let staged = tx.staged_write(loc.block).map(<[u8]>::to_vec);
         let already_staged = staged.is_some();
         let mut block_data = match staged {
             Some(bytes) => bytes,
             // A latest-head base could include post-snapshot flag changes and
             // falsely authorize merging this captured inode over those flags.
-            None => block_dev
-                .read_merge_ancestor_at_snapshot(cx, loc.block, tx.snapshot())?
-                .0
-                .as_slice()
-                .to_vec(),
+            None => {
+                fs_mvcc_store::clear_last_ssi_read();
+                let bytes = block_dev
+                    .read_merge_ancestor_at_snapshot(cx, loc.block, tx.snapshot())?
+                    .0
+                    .as_slice()
+                    .to_vec();
+                if let Some((read_block, observed_seq)) = fs_mvcc_store::take_last_ssi_read() {
+                    tx.record_read(read_block, observed_seq);
+                }
+                bytes
+            }
         };
         if loc.byte_offset + inode_size > block_data.len() {
             return Err(FfsError::Corruption {
@@ -24472,7 +24476,15 @@ impl OpenFs {
         }
         let staged_base = (!already_staged).then(|| block_data.clone());
         block_data[loc.byte_offset..loc.byte_offset + inode_size].copy_from_slice(slot);
-        let proof = MergeProof::timestamp_only_inode_range(loc.byte_offset, inode_size);
+        let proof = if already_staged
+            && tx
+                .merge_proof(loc.block)
+                .is_some_and(|prev| prev.mechanism() != ffs_mvcc::MergeProofMechanism::RangeOverlay)
+        {
+            MergeProof::Unsafe
+        } else {
+            MergeProof::timestamp_only_inode_range(loc.byte_offset, inode_size)
+        };
         tx.stage_write_with_proof_and_base(loc.block, block_data, proof, staged_base);
         Ok(())
     }
@@ -29432,8 +29444,10 @@ impl OpenFs {
             ..
         } = &mut *alloc;
         if let Some(tx) = &mut scope.tx {
+            let snapshot_dev =
+                RegisteredSnapshotBlockAdapter::new(&dev, &self.mvcc_store, tx.snapshot());
             let tx_dev = TransactionBlockAdapter {
-                base: &dev,
+                base: &snapshot_dev,
                 tx: Mutex::new(tx),
             };
             ffs_alloc::free_blocks_persist(cx, &tx_dev, geo, groups, block, 1, persist_ctx)?;
@@ -38743,8 +38757,13 @@ impl OpenFs {
                         let mut root_bytes = Self::extent_root(&inode);
                         let mapping = loop {
                             let attempt = if let Some(tx) = &mut scope.tx {
+                                let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                                    &block_dev,
+                                    &self.mvcc_store,
+                                    tx.snapshot(),
+                                );
                                 let tx_dev = TransactionBlockAdapter {
-                                    base: &block_dev,
+                                    base: &snapshot_dev,
                                     tx: Mutex::new(tx),
                                 };
                                 let Ext4AllocState {
@@ -38872,8 +38891,13 @@ impl OpenFs {
                 if mark_unwritten_written {
                     let mut root_bytes = Self::extent_root(&inode);
                     if let Some(tx) = &mut scope.tx {
+                        let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                            &block_dev,
+                            &self.mvcc_store,
+                            tx.snapshot(),
+                        );
                         let tx_dev = TransactionBlockAdapter {
-                            base: &block_dev,
+                            base: &snapshot_dev,
                             tx: Mutex::new(tx),
                         };
                         let Ext4AllocState {
@@ -38959,8 +38983,13 @@ impl OpenFs {
             ffs_inode::touch_mtime_ctime(&mut inode, tstamp_secs, tstamp_nanos);
 
             if let Some(tx) = &mut scope.tx {
+                let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                    &block_dev,
+                    &self.mvcc_store,
+                    tx.snapshot(),
+                );
                 let tx_dev = TransactionBlockAdapter {
-                    base: &block_dev,
+                    base: &snapshot_dev,
                     tx: Mutex::new(tx),
                 };
                 ffs_inode::write_inode(
@@ -39168,8 +39197,13 @@ impl OpenFs {
             ffs_inode::touch_mtime_ctime(&mut inode, tstamp_secs, tstamp_nanos);
 
             if let Some(tx) = &mut scope.tx {
+                let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                    &block_dev,
+                    &self.mvcc_store,
+                    tx.snapshot(),
+                );
                 let tx_dev = TransactionBlockAdapter {
-                    base: &block_dev,
+                    base: &snapshot_dev,
                     tx: Mutex::new(tx),
                 };
                 ffs_inode::write_inode(
@@ -39478,8 +39512,13 @@ impl OpenFs {
 
             ffs_inode::touch_mtime_ctime(&mut inode, tstamp_secs, tstamp_nanos);
             if let Some(tx) = &mut scope.tx {
+                let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                    &block_dev,
+                    &self.mvcc_store,
+                    tx.snapshot(),
+                );
                 let tx_dev = TransactionBlockAdapter {
-                    base: &block_dev,
+                    base: &snapshot_dev,
                     tx: Mutex::new(tx),
                 };
                 ffs_inode::write_inode(
@@ -39645,8 +39684,13 @@ impl OpenFs {
                 // Write updated inode and free superseded cluster blocks.
                 {
                     if let Some(tx) = &mut scope.tx {
+                        let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                            &block_dev,
+                            &self.mvcc_store,
+                            tx.snapshot(),
+                        );
                         let tx_dev = TransactionBlockAdapter {
-                            base: &block_dev,
+                            base: &snapshot_dev,
                             tx: Mutex::new(tx),
                         };
                         ffs_inode::write_inode(
@@ -39722,8 +39766,13 @@ impl OpenFs {
             if write_result.is_ok()
                 && let Some(tx) = &mut scope.tx
             {
+                let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
+                    &block_dev,
+                    &self.mvcc_store,
+                    tx.snapshot(),
+                );
                 let tx_dev = TransactionBlockAdapter {
-                    base: &block_dev,
+                    base: &snapshot_dev,
                     tx: Mutex::new(tx),
                 };
                 Self::ext4_write_group_descriptors_to(cx, alloc, &tx_dev)?;
@@ -41159,8 +41208,10 @@ impl OpenFs {
         let block_dev = self.block_device_adapter();
         let alloc = alloc_mutex.read();
         if let Some(tx) = &mut scope.tx {
+            let snapshot_dev =
+                RegisteredSnapshotBlockAdapter::new(&block_dev, &self.mvcc_store, tx.snapshot());
             let tx_dev = TransactionBlockAdapter {
-                base: &block_dev,
+                base: &snapshot_dev,
                 tx: Mutex::new(tx),
             };
             ffs_inode::write_inode(
@@ -57336,8 +57387,10 @@ impl OpenFs {
             };
 
         if let Some(tx) = &mut scope.tx {
+            let snapshot_dev =
+                RegisteredSnapshotBlockAdapter::new(&block_dev, &self.mvcc_store, tx.snapshot());
             let tx_dev = TransactionBlockAdapter {
-                base: &block_dev,
+                base: &snapshot_dev,
                 tx: Mutex::new(tx),
             };
             apply_exchange(&tx_dev, &mut alloc)?;
@@ -161390,5 +161443,207 @@ mod overlay_byte_device_fast_path_tests {
                 .is_err()
         );
         assert_eq!(untouched, sentinel);
+    }
+
+    #[test]
+    fn ext4_set_and_get_fs_label_observe_unflushed_mvcc_and_preserve_superblock_fields() {
+        let cx = Cx::for_testing();
+        let Some((fs, dev, tmp)) = open_writable_ext4_mkfs_with_device(16) else {
+            oracle_unavailable("ext4 image formatter");
+            return;
+        };
+
+        // Update label inside a managed RequestScope WITHOUT flushing to the backing image.
+        let mut set_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Setattr)
+            .expect("begin set_fs_label scope");
+        <OpenFs as FsOps>::set_fs_label(&fs, &cx, &mut set_scope, b"mvcc_lbl_1")
+            .expect("set_fs_label 1");
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut set_scope)
+            .expect("commit set_fs_label 1");
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Setattr, set_scope)
+            .expect("end set_fs_label 1");
+
+        // Before flush_mvcc_to_device, get_fs_label must immediately see the MVCC label.
+        let mut read_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Getattr)
+            .expect("begin get_fs_label scope");
+        let observed = <OpenFs as FsOps>::get_fs_label(&fs, &cx, &mut read_scope)
+            .expect("get_fs_label before flush");
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Getattr, read_scope)
+            .expect("end get_fs_label scope");
+        assert_eq!(observed, b"mvcc_lbl_1\0");
+
+        // Stage another MVCC superblock field (s_last_orphan) without flushing, then update
+        // the label again. set_fs_label must read through MVCC so s_last_orphan is preserved.
+        let (sb_block, sb_off) = fs.ext4_superblock_location();
+        let has_csum = fs
+            .ext4_superblock()
+            .is_some_and(Ext4Superblock::has_metadata_csum);
+        {
+            let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Setattr)
+                .expect("begin orphan patch scope");
+            let mut sb_data = fs
+                .read_block_with_scope(&cx, &scope, sb_block)
+                .expect("read sb_block");
+            sb_data[sb_off + 0xE8..sb_off + 0xEC].copy_from_slice(&42_u32.to_le_bytes());
+            if has_csum {
+                let csum = ffs_ondisk::ext4::ext4_chksum_skip_zero_tail(
+                    !0u32,
+                    &sb_data[sb_off..sb_off + EXT4_SB_CHECKSUM_OFFSET],
+                );
+                sb_data[sb_off + EXT4_SB_CHECKSUM_OFFSET..sb_off + EXT4_SB_CHECKSUM_OFFSET + 4]
+                    .copy_from_slice(&csum.to_le_bytes());
+            }
+            let block_dev = fs.block_device_adapter();
+            OpenFs::write_block_with_scope(&cx, &mut scope, &block_dev, sb_block, &sb_data)
+                .expect("stage orphan patch");
+            <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope)
+                .expect("commit orphan patch");
+            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Setattr, scope)
+                .expect("end orphan patch");
+        }
+
+        let mut set_scope_2 = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Setattr)
+            .expect("begin set_fs_label 2");
+        <OpenFs as FsOps>::set_fs_label(&fs, &cx, &mut set_scope_2, b"mvcc_lbl_2")
+            .expect("set_fs_label 2");
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut set_scope_2)
+            .expect("commit set_fs_label 2");
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Setattr, set_scope_2)
+            .expect("end set_fs_label 2");
+
+        let mut verify_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Getattr)
+            .expect("begin verify scope");
+        let after_second =
+            <OpenFs as FsOps>::get_fs_label(&fs, &cx, &mut verify_scope).expect("get_fs_label 2");
+        let sb_after = fs
+            .read_block_with_scope(&cx, &verify_scope, sb_block)
+            .expect("read sb_after");
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Getattr, verify_scope)
+            .expect("end verify scope");
+        assert_eq!(after_second, b"mvcc_lbl_2\0");
+        assert_eq!(
+            u32::from_le_bytes(sb_after[sb_off + 0xE8..sb_off + 0xEC].try_into().unwrap()),
+            42,
+            "set_fs_label must preserve unflushed MVCC superblock fields"
+        );
+
+        // Clear synthetic s_last_orphan back to 0, flush to disk, and verify label survives on disk.
+        {
+            let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Setattr)
+                .expect("begin clear orphan");
+            let mut sb_data = fs
+                .read_block_with_scope(&cx, &scope, sb_block)
+                .expect("read sb_block");
+            sb_data[sb_off + 0xE8..sb_off + 0xEC].copy_from_slice(&0_u32.to_le_bytes());
+            if has_csum {
+                let csum = ffs_ondisk::ext4::ext4_chksum_skip_zero_tail(
+                    !0u32,
+                    &sb_data[sb_off..sb_off + EXT4_SB_CHECKSUM_OFFSET],
+                );
+                sb_data[sb_off + EXT4_SB_CHECKSUM_OFFSET..sb_off + EXT4_SB_CHECKSUM_OFFSET + 4]
+                    .copy_from_slice(&csum.to_le_bytes());
+            }
+            let block_dev = fs.block_device_adapter();
+            OpenFs::write_block_with_scope(&cx, &mut scope, &block_dev, sb_block, &sb_data)
+                .expect("clear orphan");
+            <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope)
+                .expect("commit clear orphan");
+            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Setattr, scope)
+                .expect("end clear orphan");
+        }
+        fs.flush_mvcc_to_device(&cx).expect("flush label to device");
+        let on_disk_sb = read_ext4_superblock_region(&cx, &dev).expect("read on-disk sb");
+        let parsed = Ext4Superblock::parse_superblock_region(&on_disk_sb).expect("parse sb");
+        assert_eq!(parsed.volume_name, "mvcc_lbl_2");
+        native_parity_fsck(&dev, &tmp.path().join("fslabel.ext4"));
+    }
+
+    #[test]
+    fn write_inode_with_scope_records_ssi_read_and_preserves_prior_unsafe_proof() {
+        let cx = Cx::for_testing();
+        let Some((fs, _dev, _tmp)) = open_writable_ext4_mkfs_with_device(16) else {
+            oracle_unavailable("ext4 image formatter");
+            return;
+        };
+        fs.set_mvcc_isolation_mode(MvccIsolationMode::Serializable);
+        let root = InodeNumber(2);
+        let ino = fs
+            .create(&cx, root, OsStr::new("ssi_slot.bin"), 0o644, 0, 0)
+            .expect("create")
+            .ino;
+        let inode = fs.read_inode(&cx, ino).expect("read inode");
+        let csum_seed = fs.ext4_superblock().expect("ext4 sb").csum_seed();
+
+        // 1. Fresh write_inode_with_scope under SSI records the inode-table block read on `tx`
+        //    and leaves no dangling thread-local SSI read.
+        let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Setattr)
+            .expect("begin ssi scope");
+        let loc = {
+            let alloc = fs.require_alloc_state().expect("alloc").read();
+            let loc = ffs_inode::locate_inode(ino, &alloc.geo, &alloc.groups).expect("locate");
+            OpenFs::write_inode_with_scope(
+                &cx,
+                &mut scope,
+                &fs.block_device_adapter(),
+                &alloc.geo,
+                &alloc.groups,
+                ino,
+                &inode,
+                csum_seed,
+            )
+            .expect("write_inode_with_scope");
+            loc
+        };
+        assert!(
+            fs_mvcc_store::take_last_ssi_read().is_none(),
+            "write_inode_with_scope must consume thread-local SSI read"
+        );
+        {
+            let tx = scope.tx.as_ref().expect("tx");
+            assert!(
+                tx.read_set().contains_key(&loc.block),
+                "write_inode_with_scope must record inode-table block in tx read_set under SSI"
+            );
+            assert!(matches!(
+                tx.merge_proof(loc.block),
+                Some(MergeProof::TimestampOnlyInode { .. })
+            ));
+        }
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Setattr, scope)
+            .expect("end ssi scope");
+
+        // 2. If the same inode-table block was previously staged as `MergeProof::Unsafe`,
+        //    `write_inode_with_scope` must keep `MergeProof::Unsafe` instead of narrowing it.
+        let mut unsafe_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Setattr)
+            .expect("begin unsafe scope");
+        let block_bytes = fs
+            .read_block_with_scope(&cx, &unsafe_scope, loc.block)
+            .expect("read table block");
+        unsafe_scope
+            .tx
+            .as_mut()
+            .expect("tx")
+            .stage_write(loc.block, block_bytes);
+        {
+            let alloc = fs.require_alloc_state().expect("alloc").read();
+            OpenFs::write_inode_with_scope(
+                &cx,
+                &mut unsafe_scope,
+                &fs.block_device_adapter(),
+                &alloc.geo,
+                &alloc.groups,
+                ino,
+                &inode,
+                csum_seed,
+            )
+            .expect("write_inode_with_scope after Unsafe");
+        }
+        assert_eq!(
+            unsafe_scope.tx.as_ref().expect("tx").merge_proof(loc.block),
+            Some(&MergeProof::Unsafe),
+            "prior Unsafe whole-block write must not be narrowed to TimestampOnlyInode"
+        );
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Setattr, unsafe_scope)
+            .expect("end unsafe scope");
     }
 }

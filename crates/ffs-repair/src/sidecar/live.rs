@@ -1354,6 +1354,10 @@ impl ByteDevice for SidecarImageDevice {
         self.image_bytes
     }
 
+    fn preserves_read_exact_at_destination_on_error(&self) -> bool {
+        true
+    }
+
     fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, buf: &mut [u8]) -> Result<()> {
         checkpoint(cx)?;
         let end = self.range_end(offset, buf.len())?;
@@ -1440,14 +1444,16 @@ impl ByteDevice for SidecarImageDevice {
             // Intermediate barrier inside a multi-sync native transaction:
             // flush physical backing storage ONLY, keeping `PENDING_MAGIC` on disk
             // so intermediate dirty format states are never sealed into parity!
+            // Once `sync_all` succeeds, preserve the completed durability barrier
+            // instead of turning late cancellation into a false failure.
             self.check_image_len()?;
             self.image.sync_all()?;
-            return checkpoint(cx);
+            return Ok(());
         }
         if matches!(state.phase, Phase::Clean) {
             self.check_image_len()?;
             self.image.sync_all()?;
-            return checkpoint(cx);
+            return Ok(());
         }
         let result = self.refresh(cx, &mut state);
         if let Err(ref err) = result {
@@ -1908,6 +1914,10 @@ impl std::fmt::Debug for MemberAccessDevice {
 impl ByteDevice for MemberAccessDevice {
     fn len_bytes(&self) -> u64 {
         self.inner.len_bytes()
+    }
+
+    fn preserves_read_exact_at_destination_on_error(&self) -> bool {
+        self.inner.preserves_read_exact_at_destination_on_error()
     }
 
     fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, buf: &mut [u8]) -> Result<()> {
@@ -6350,5 +6360,31 @@ mod tests {
             assert_eq!(std::fs::read(&manifest_path).unwrap(), pending_manifest);
             assert_eq!(std::fs::read(&members[0].0).unwrap(), expected_image);
         }
+    }
+
+    #[test]
+    fn sidecar_and_member_devices_advertise_destination_preservation_on_read_error() {
+        let _flock_holder = crate::sidecar::test_flock_holder();
+        let cx = Cx::for_testing();
+        let (_dir, _manifest_path, _members, set) = manifest_lock_fixture();
+        let handle = &set.members[0];
+        assert!(handle.device.preserves_read_exact_at_destination_on_error());
+
+        let reader = handle.open_bounded_device(false).unwrap();
+        assert!(reader.preserves_read_exact_at_destination_on_error());
+
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        let mut buf = [0x5C_u8; 64];
+        assert!(matches!(
+            reader.read_exact_at(&cancelled, ByteOffset(0), &mut buf),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(buf, [0x5C_u8; 64]);
+
+        // Clean sync on a healthy device succeeds; a pre-cancelled sync still fails closed.
+        let writer = handle.open_bounded_device(true).unwrap();
+        writer.sync(&cx).unwrap();
+        assert!(matches!(writer.sync(&cancelled), Err(FfsError::Cancelled)));
     }
 }
