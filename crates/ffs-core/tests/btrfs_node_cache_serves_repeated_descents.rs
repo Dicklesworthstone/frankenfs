@@ -46,16 +46,9 @@ const SECURITY_CAPABILITY: &str = "security.capability";
 /// something to cache. The bead's cliff opens near 5k; this stays well under it
 /// deliberately — the question here is whether a repeat descent hits AT ALL, and
 /// that must be true at every size.
-/// Sizes chosen to straddle `BTRFS_TREE_NODE_CACHE_LIMIT` (512). Below the cap
-/// every node the sweep touches can be retained; above it the cache is
-/// fill-and-freeze, so whichever nodes arrive after it is full are never
-/// retained and are re-read on every subsequent descent.
+/// Sizes chosen to cover small, medium, and the 20,048-entry directory where
+/// the former 512-entry fill-and-freeze cache suffered a 35.3x re-read cliff.
 const SIZES: [usize; 3] = [600, 6_000, 20_048];
-
-/// Entry count below which the whole sweep's node working set comfortably fits
-/// `BTRFS_TREE_NODE_CACHE_LIMIT` (512 nodes), measured rather than derived: at
-/// 6,000 entries pass 2 takes 0 misses, at 20,048 it takes ~1,676.
-const BTRFS_TREE_NODE_CACHE_LIMIT_ENTRIES_EQUIVALENT: usize = 20_000;
 
 static COUNTER_MEASUREMENT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -204,29 +197,15 @@ fn a_repeated_capability_sweep_is_served_from_the_node_cache_bd_2s8zy() {
 
         // Pass 2 walks an IMMUTABLE tree that pass 1 already read in full.
         //
-        // BELOW THE CACHE CAP it must be served ENTIRELY from cache, and is:
-        // 600 and 6000 entries both take 0 misses on pass 2. That is pinned
-        // exactly, because "mostly cached" is how a cache regression hides.
-        //
-        // AT 20048 IT IS NOT, and that is the live defect this bead is about —
-        // pass 2 still takes ~1676 misses. `BTRFS_TREE_NODE_CACHE_LIMIT` is 512
-        // and the sweep touches ~782 distinct nodes, so the fill-and-freeze cache
-        // cannot hold the working set and whatever arrives after it is full is
-        // re-read on every later descent. Guarded rather than asserted to zero so
-        // main stays green: pass 2 must at least not be WORSE than pass 1, which
-        // is the property that breaks if the cache starts thrashing instead of
-        // merely being too small.
-        if entries * 2 < BTRFS_TREE_NODE_CACHE_LIMIT_ENTRIES_EQUIVALENT {
-            if p2m != 0 {
-                inert.push(format!(
-                    "entries={entries}: pass2 took {p2m} misses over an immutable tree that \
-                     fits the cache (pass1 {p1l}/{p1h}/{p1m})"
-                ));
-            }
-        } else if p2m > p1m {
+        // With `ShardedClockCache` sized at `BTRFS_TREE_NODE_CACHE_LIMIT = 4096`
+        // (bd-2s8zy), all three sizes (600, 6,000, and 20,048 entries / ~782
+        // distinct nodes) fit comfortably in the parsed-node cache and must take
+        // ZERO misses on pass 2 (down from ~1,676 misses at 20,048 under the
+        // old 512-entry fill-and-freeze cache).
+        if p2m != 0 {
             inert.push(format!(
-                "entries={entries}: pass2 is WORSE than pass1 ({p2m} vs {p1m} misses) — the \
-                 cache is thrashing, not merely undersized"
+                "entries={entries}: pass2 took {p2m} misses over an immutable tree that \
+                 fits the cache (pass1 {p1l}/{p1h}/{p1m})"
             ));
         }
         drop(fs);

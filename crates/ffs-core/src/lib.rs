@@ -3686,9 +3686,11 @@ pub struct OpenFs {
     /// node is inserted, so every cached node is already-verified. Only
     /// consulted/populated when writes are disabled (`btrfs_alloc_state` is
     /// `None`), since COW writes reuse logical addresses after a commit. Bounded
-    /// by `BTRFS_TREE_NODE_CACHE_LIMIT` (the hot upper nodes are read first, so
-    /// a small cache captures most of the benefit).
-    btrfs_parsed_node_cache: ShardedCache<u64, Arc<BtrfsParsedNode>>,
+    /// by `BTRFS_TREE_NODE_CACHE_LIMIT` with per-shard second-chance (Clock)
+    /// eviction (bd-2s8zy) so working sets up to ~100k directory entries stay
+    /// 100% resident and larger trees retain hot upper internal nodes without
+    /// fill-and-freeze thrashing.
+    btrfs_parsed_node_cache: ShardedClockCache<u64, Arc<BtrfsParsedNode>>,
     /// Last leaf a floor descent reached, reusable when the next target lands in
     /// its key span (bd-5vis3).
     ///
@@ -4746,7 +4748,13 @@ fn btrfs_floor_memo_reuse_slot(
         .or_else(|| identities.iter().position(Option::is_none))
 }
 
-const BTRFS_TREE_NODE_CACHE_LIMIT: usize = 512;
+/// Capacity of the read-only btrfs parsed tree-node cache (bd-2s8zy).
+///
+/// Sized at 4,096 nodes (~64 MiB at 16 KiB `nodesize`, 256 nodes per shard across
+/// `FFS_CACHE_SHARDS = 16`) so 20k–100k entry directories remain 100% resident
+/// without re-reading tree nodes, while `ShardedClockCache` second-chance
+/// eviction pins hot upper internal nodes when a tree exceeds 4,096 nodes.
+const BTRFS_TREE_NODE_CACHE_LIMIT: usize = 4096;
 
 /// Diagnostic counters for the read-only btrfs tree-node cache (bd-5vis3).
 ///
@@ -5075,6 +5083,216 @@ impl<K: std::hash::Hash + Eq + CacheShard, V: Clone> ShardedCache<K, V> {
             resident = resident.saturating_add(shard.map.len());
         }
         (hits, misses, resident)
+    }
+}
+
+const CLOCK_MAX_FREQ: u8 = 3;
+
+struct ClockSlot<K, V> {
+    key: K,
+    value: V,
+    /// Scan-resistant 2-bit CLOCK frequency counter (`0..=CLOCK_MAX_FREQ`).
+    /// Newly inserted nodes start at `0` (cold until actually re-hit); each
+    /// `get()` hit increments up to `CLOCK_MAX_FREQ`, pinning hot upper tree
+    /// nodes (root + internal nodes) against cold leaf scans.
+    freq: u8,
+}
+
+struct ShardedClockShard<K, V> {
+    index: rustc_hash::FxHashMap<K, usize>,
+    slots: Vec<ClockSlot<K, V>>,
+    hand: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl<K, V> Default for ShardedClockShard<K, V> {
+    fn default() -> Self {
+        Self {
+            index: rustc_hash::FxHashMap::default(),
+            slots: Vec::new(),
+            hand: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+}
+
+/// Lock-striped, bounded scan-resistant 2-bit Clock cache (bd-2s8zy).
+///
+/// Unlike fill-and-freeze `ShardedCache::insert_within`, once a shard reaches
+/// `per_shard_limit` entries this cache advances a shard-local clock hand,
+/// decrementing warm frequency counters and evicting `freq == 0` cold leaves.
+/// Newly admitted nodes start at `freq = 0` while re-hit upper internal nodes
+/// saturate at `CLOCK_MAX_FREQ = 3`, keeping hot upper tree nodes pinned under
+/// cold scans. Hits stay O(1) with zero heap allocations under one shard mutex.
+struct ShardedClockCache<K, V> {
+    shards: Box<[Mutex<ShardedClockShard<K, V>>]>,
+    per_shard_limit: usize,
+}
+
+impl<K: Copy + std::hash::Hash + Eq + CacheShard, V: Clone> ShardedClockCache<K, V> {
+    fn new(total_limit: usize) -> Self {
+        Self::with_shards(FFS_CACHE_SHARDS, total_limit)
+    }
+
+    fn with_shards(shard_count: usize, total_limit: usize) -> Self {
+        let shard_count = shard_count.max(1);
+        let per_shard_limit = if total_limit == 0 {
+            0
+        } else {
+            (total_limit / shard_count).max(1)
+        };
+        Self {
+            shards: (0..shard_count)
+                .map(|_| Mutex::new(ShardedClockShard::default()))
+                .collect(),
+            per_shard_limit,
+        }
+    }
+
+    #[inline]
+    fn shard(&self, key: &K) -> &Mutex<ShardedClockShard<K, V>> {
+        &self.shards[key.cache_shard() % self.shards.len()]
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        let mut shard = self.shard(key).lock();
+        let Some(&idx) = shard.index.get(key) else {
+            shard.misses = shard.misses.saturating_add(1);
+            return None;
+        };
+        shard.hits = shard.hits.saturating_add(1);
+        let slot = &mut shard.slots[idx];
+        slot.freq = slot.freq.saturating_add(1).min(CLOCK_MAX_FREQ);
+        Some(slot.value.clone())
+    }
+
+    fn insert(&self, key: K, value: V) {
+        if self.per_shard_limit == 0 {
+            return;
+        }
+        let mut shard = self.shard(&key).lock();
+        if let Some(&idx) = shard.index.get(&key) {
+            let slot = &mut shard.slots[idx];
+            slot.value = value;
+            slot.freq = slot.freq.saturating_add(1).min(CLOCK_MAX_FREQ);
+            return;
+        }
+        if shard.slots.len() < self.per_shard_limit {
+            let idx = shard.slots.len();
+            shard.slots.push(ClockSlot {
+                key,
+                value,
+                freq: 0,
+            });
+            shard.index.insert(key, idx);
+            return;
+        }
+        let len = shard.slots.len();
+        loop {
+            let idx = shard.hand % len;
+            shard.hand = (idx + 1) % len;
+            if shard.slots[idx].freq > 0 {
+                shard.slots[idx].freq -= 1;
+            } else {
+                let evicted_key = shard.slots[idx].key;
+                shard.index.remove(&evicted_key);
+                shard.slots[idx] = ClockSlot {
+                    key,
+                    value,
+                    freq: 0,
+                };
+                shard.index.insert(key, idx);
+                shard.evictions = shard.evictions.saturating_add(1);
+                break;
+            }
+        }
+    }
+
+    fn clear(&self) {
+        for shard_mutex in &self.shards {
+            let mut shard = shard_mutex.lock();
+            shard.index.clear();
+            shard.slots.clear();
+            shard.hand = 0;
+        }
+    }
+
+    fn stats_with_evictions(&self) -> (u64, u64, usize, u64) {
+        let mut hits = 0_u64;
+        let mut misses = 0_u64;
+        let mut resident = 0_usize;
+        let mut evictions = 0_u64;
+        for shard_mutex in &self.shards {
+            let shard = shard_mutex.lock();
+            hits = hits.saturating_add(shard.hits);
+            misses = misses.saturating_add(shard.misses);
+            resident = resident.saturating_add(shard.slots.len());
+            evictions = evictions.saturating_add(shard.evictions);
+        }
+        (hits, misses, resident, evictions)
+    }
+}
+
+#[cfg(test)]
+mod sharded_clock_cache_tests {
+    use super::ShardedClockCache;
+
+    #[test]
+    fn sharded_clock_cache_retains_hot_nodes_under_cold_scan_bd_2s8zy() {
+        // Single shard with 4 slots: 2 hot upper nodes (root + internal) + 2 leaf slots.
+        let cache = ShardedClockCache::<u64, u64>::with_shards(1, 4);
+        let root = 48_300_032_u64;
+        let internal = 48_316_416_u64;
+        cache.insert(root, 1);
+        cache.insert(internal, 2);
+
+        // Stream 200 distinct cold leaves while touching root + internal on every descent.
+        for leaf_idx in 0..200_u64 {
+            assert_eq!(cache.get(&root), Some(1));
+            assert_eq!(cache.get(&internal), Some(2));
+            let leaf = 64_000_000_u64 + leaf_idx * 16_384;
+            cache.insert(leaf, leaf_idx + 10);
+            let (_, _, resident, _) = cache.stats_with_evictions();
+            assert!(resident <= 4, "clock cache must never exceed capacity");
+        }
+
+        // Hot upper nodes stay pinned; cold leaves evicted without freezing the cache.
+        assert_eq!(cache.get(&root), Some(1));
+        assert_eq!(cache.get(&internal), Some(2));
+        let newest_leaf = 64_000_000_u64 + 199 * 16_384;
+        assert_eq!(cache.get(&newest_leaf), Some(209));
+        let oldest_leaf = 64_000_000_u64;
+        assert_eq!(cache.get(&oldest_leaf), None);
+        let (_, _, resident, evictions) = cache.stats_with_evictions();
+        assert_eq!(resident, 4);
+        assert!(evictions >= 198);
+    }
+
+    #[test]
+    fn sharded_clock_cache_duplicate_insert_and_clear_preserve_invariants_bd_2s8zy() {
+        let cache = ShardedClockCache::<u64, u64>::new(64);
+        for round in 0..3_u64 {
+            for k in 0..16_u64 {
+                cache.insert(k * 16_384, round * 100 + k);
+            }
+        }
+        let (_, _, resident, evictions) = cache.stats_with_evictions();
+        assert!(resident <= 16);
+        for k in 0..16_u64 {
+            if let Some(v) = cache.get(&(k * 16_384)) {
+                assert_eq!(v, 200 + k);
+            }
+        }
+        assert!(evictions <= 16);
+        cache.clear();
+        let (_, _, after_clear, _) = cache.stats_with_evictions();
+        assert_eq!(after_clear, 0);
+        cache.insert(4096, 42);
+        assert_eq!(cache.get(&4096), Some(42));
     }
 }
 
@@ -8963,7 +9181,7 @@ impl OpenFs {
             btrfs_fs_tree_root_cache: Mutex::new(rustc_hash::FxHashMap::default()),
             btrfs_fs_tree_root_fast: AtomicU64::new(0),
             btrfs_verified_dir_inode: AtomicU64::new(0),
-            btrfs_parsed_node_cache: ShardedCache::new(),
+            btrfs_parsed_node_cache: ShardedClockCache::new(BTRFS_TREE_NODE_CACHE_LIMIT),
             btrfs_floor_leaf_memo: Mutex::new(btrfs_floor_memo_new_slots()),
             btrfs_floor_memo_next_slot: std::sync::atomic::AtomicUsize::new(0),
             btrfs_floor_memo_disabled: std::sync::atomic::AtomicBool::new(
@@ -9688,7 +9906,7 @@ impl OpenFs {
         let data_ext_cap_tiles = data_ext.capacity_bytes / tile_unit_bytes.max(1);
         let mut hits = ext.hits.saturating_add(data_ext.hits);
         let mut misses = ext.misses.saturating_add(data_ext.misses);
-        let evictions = ext.evictions.saturating_add(data_ext.evictions);
+        let mut evictions = ext.evictions.saturating_add(data_ext.evictions);
         let mut t1_len = ext.entries;
         let mut t2_len = data_ext.resident_tiles;
         let mut capacity = ext.capacity.saturating_add(data_ext_cap_tiles);
@@ -9736,11 +9954,14 @@ impl OpenFs {
                     .saturating_add(ext4_file_data_block_cache_limit());
             }
             FsFlavor::Btrfs(_) => {
-                let (pn_h, pn_m, pn_r) = self.btrfs_parsed_node_cache.stats();
+                let (pn_h, pn_m, pn_r, pn_evictions) =
+                    self.btrfs_parsed_node_cache.stats_with_evictions();
                 let (ie_h, ie_m, ie_r) = self.btrfs_ro_inode_extents.stats();
                 let (de_h, de_m, de_r) = self.btrfs_dir_entry_cache.stats();
                 let (decompressed_hits, decompressed_misses, decompressed_resident) =
                     self.btrfs_decompressed_extent_cache.stats();
+
+                evictions = evictions.saturating_add(pn_evictions);
 
                 hits = hits
                     .saturating_add(pn_h)
@@ -17182,11 +17403,8 @@ impl OpenFs {
         }
         let (node, _) = self.btrfs_read_parsed_node_with_metadata(cx, logical)?;
         if cacheable {
-            self.btrfs_parsed_node_cache.insert_within(
-                logical,
-                Arc::clone(&node),
-                BTRFS_TREE_NODE_CACHE_LIMIT,
-            );
+            self.btrfs_parsed_node_cache
+                .insert(logical, Arc::clone(&node));
         }
         Ok(node)
     }
