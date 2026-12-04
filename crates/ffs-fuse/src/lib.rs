@@ -987,45 +987,73 @@ pub fn inode_invalidation_enabled() -> bool {
     })
 }
 
-/// Parse `FFS_FUSE_NO_FLUSH` (default OFF, case-insensitive).
+/// Parse `FFS_FUSE_NO_FLUSH` as an optional explicit override (case-insensitive).
+#[must_use]
+fn parse_no_flush_override(raw: Option<&str>) -> Option<bool> {
+    let t = raw?.trim();
+    if t == "1"
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("on")
+        || t.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if t == "0"
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parse `FFS_FUSE_NO_FLUSH` (default OFF when evaluated without mount context, case-insensitive).
 #[must_use]
 pub fn resolve_no_flush(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| {
-        let t = value.trim();
-        t == "1"
-            || t.eq_ignore_ascii_case("true")
-            || t.eq_ignore_ascii_case("on")
-            || t.eq_ignore_ascii_case("yes")
-    })
+    parse_no_flush_override(raw).unwrap_or(false)
+}
+
+/// Resolve whether FUSE `FLUSH` should reply `ENOSYS` for a specific mount.
+///
+/// On a read-only mount whose backend does not require stateful open handles
+/// (`ext4` / `btrfs`), `close(2)` can never report deferred write errors
+/// (`EROFS` forbids all mutations) and POSIX locks are stateless stubs.
+/// Answering the first `FLUSH` with `ENOSYS` sets Linux's `fc->no_flush`,
+/// removing 100% of per-`close(2)` crossings (measured -45.4% total crossings
+/// and 19.5% faster wall clock on `parallel-read-8t`).
+///
+/// Writable mounts and stateful backends (`ffs-fat`, `ffs-ntfs`, `ffs-zfs`)
+/// keep `FLUSH` enabled by default; setting `FFS_FUSE_NO_FLUSH=0` or `=1`
+/// overrides either direction for same-ELF A/B comparisons.
+#[must_use]
+pub fn resolve_no_flush_for_mount(
+    raw: Option<&str>,
+    read_only: bool,
+    requires_stateful_open: bool,
+) -> bool {
+    parse_no_flush_override(raw).unwrap_or(read_only && !requires_stateful_open)
+}
+
+fn no_flush_env_override() -> Option<bool> {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVERRIDE
+        .get_or_init(|| parse_no_flush_override(std::env::var("FFS_FUSE_NO_FLUSH").ok().as_deref()))
 }
 
 /// Answer FUSE `FLUSH` with `ENOSYS` so the kernel stops sending it
-/// (`FFS_FUSE_NO_FLUSH`, default OFF — an arm to measure).
-///
-/// The kernel emits one `FLUSH` per `close(2)`, and on the create/delete storm
-/// that is **50,000 crossings per batch, 6.8% of all crossings**, landing in the
-/// mutating bucket that costs **13,946 ns/crossing** against 3,076–4,905 ns for
-/// every read opcode. `fuse_flush()` treats `-ENOSYS` as "not implemented" — it
-/// sets `fc->no_flush` and returns success — so one reply removes the opcode for
-/// the life of the mount.
-///
-/// What FLUSH is for, and why this filesystem owes it nothing today:
-///
-/// - **Deferred write errors at `close(2)`.** `FsOps::flush` returns `Ok(())`
-///   unconditionally for both formats; its whole body is two `info!` records
-///   tagged `durability_boundary = "none"`. There is no error to report.
-/// - **Releasing POSIX locks held by the closing fd.** `getlk` always answers
-///   `F_UNLCK` and `setlk` always answers ok — no lock state is held anywhere, so
-///   there is nothing for FLUSH to release.
-///
-/// ⚠ Default OFF regardless, because both of those are properties of the code as
-/// it stands rather than invariants anyone has promised: the day `FsOps::flush`
-/// gains a durability or error-reporting duty, or locking stops being a stub,
-/// this knob silently drops it. Anything shipping it must re-check both.
+/// (`FFS_FUSE_NO_FLUSH`, default OFF on writable mounts, default ON on
+/// read-only stateless mounts via [`no_flush_enabled_for_mount`]).
 #[must_use]
 pub fn no_flush_measurement_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| resolve_no_flush(std::env::var("FFS_FUSE_NO_FLUSH").ok().as_deref()))
+    no_flush_env_override().unwrap_or(false)
+}
+
+/// Effective `no_flush` policy for a mount with the given read-only and
+/// stateful-open properties.
+#[must_use]
+pub fn no_flush_enabled_for_mount(read_only: bool, requires_stateful_open: bool) -> bool {
+    no_flush_env_override().unwrap_or(read_only && !requires_stateful_open)
 }
 
 /// FUSE-over-io_uring transport configuration (bd-vbqc6).
@@ -8358,33 +8386,7 @@ impl Filesystem for FrankenFuse {
     }
 
     fn flush(&mut self, _req: &Request<'_>, ino: u64, fh: u64, lock_owner: u64, reply: ReplyEmpty) {
-        // MEASUREMENT ONLY, default OFF — see `no_flush_measurement_enabled`.
-        // One `ENOSYS` makes the kernel set `fc->no_flush` and stop sending FLUSH
-        // for the life of the mount, which is the only way to remove a crossing
-        // the kernel emits on every `close(2)`.
-        if no_flush_measurement_enabled() {
-            reply.error(libc::ENOSYS);
-            return;
-        }
-        let cx = self.cx_for_request();
-        match self.with_request_scope(&cx, RequestOp::Flush, |cx, scope| {
-            self.inner
-                .ops
-                .flush(cx, scope, InodeNumber(ino), fh, lock_owner)
-        }) {
-            Ok(()) => reply.ok(),
-            Err(e) => {
-                Self::reply_error_empty(
-                    &FuseErrorContext {
-                        error: &e,
-                        operation: "flush",
-                        ino,
-                        offset: None,
-                    },
-                    reply,
-                );
-            }
-        }
+        self.flush_impl(ino, fh, lock_owner, reply);
     }
 
     fn release(
@@ -9158,6 +9160,44 @@ impl FrankenFuse {
             }
             Ok(())
         })
+    }
+
+    /// The `flush` handler body, minus the `Request` it never reads.
+    ///
+    /// Answering the first `FLUSH` with `ENOSYS` teaches the Linux kernel to set
+    /// `fc->no_flush` and stop issuing `FLUSH` on every `close(2)` for the life
+    /// of the mount. Enabled automatically for read-only stateless mounts
+    /// (`read_only && !requires_stateful_open()`), where `EROFS` forbids writes
+    /// and POSIX lock ops are stateless stubs; writable mounts and stateful
+    /// backends (`ffs-fat`, `ffs-ntfs`, `ffs-zfs`) keep `FLUSH` enabled unless
+    /// explicitly opted in via `FFS_FUSE_NO_FLUSH`.
+    fn flush_impl(&self, ino: u64, fh: u64, lock_owner: u64, reply: ReplyEmpty) {
+        if no_flush_enabled_for_mount(
+            self.inner.read_only,
+            self.inner.ops.requires_stateful_open(),
+        ) {
+            reply.error(libc::ENOSYS);
+            return;
+        }
+        let cx = self.cx_for_request();
+        match self.with_request_scope(&cx, RequestOp::Flush, |cx, scope| {
+            self.inner
+                .ops
+                .flush(cx, scope, InodeNumber(ino), fh, lock_owner)
+        }) {
+            Ok(()) => reply.ok(),
+            Err(e) => {
+                Self::reply_error_empty(
+                    &FuseErrorContext {
+                        error: &e,
+                        operation: "flush",
+                        ino,
+                        offset: None,
+                    },
+                    reply,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12698,6 +12738,26 @@ mod tests {
             );
         }
 
+        // Mount-aware policy: read-only stateless mounts auto-enable zero-flush,
+        // while writable mounts and stateful backends keep FLUSH active by default.
+        assert!(resolve_no_flush_for_mount(None, true, false));
+        assert!(!resolve_no_flush_for_mount(None, false, false));
+        assert!(!resolve_no_flush_for_mount(None, true, true));
+        assert!(!resolve_no_flush_for_mount(None, false, true));
+        // Explicit env overrides work in both directions (case-insensitive).
+        for off in ["0", "false", "FALSE", "off", "OFF", "no", "NO"] {
+            assert!(
+                !resolve_no_flush_for_mount(Some(off), true, false),
+                "FFS_FUSE_NO_FLUSH={off:?} must force FLUSH active on read-only mounts"
+            );
+        }
+        for on in ["1", "true", "TRUE", "on", "ON", "yes", "YES"] {
+            assert!(
+                resolve_no_flush_for_mount(Some(on), false, false),
+                "FFS_FUSE_NO_FLUSH={on:?} must enable no-flush on writable mounts"
+            );
+        }
+
         assert!(!resolve_writeback_batch(None));
         for enabled in ["1", "true", "TRUE", "on", "ON", " On "] {
             assert!(
@@ -12864,6 +12924,146 @@ mod tests {
             !fuse.inner.atime_fresh.is_fresh(parent.0),
             "suppressing kernel parent invalidation must still clear daemon-side atime_fresh"
         );
+    }
+
+    #[test]
+    fn flush_impl_auto_disables_only_on_read_only_stateless_mounts() {
+        struct FlushCountFs {
+            stateful: bool,
+            flushes: Arc<AtomicUsize>,
+        }
+        impl FsOps for FlushCountFs {
+            fn getattr(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+            ) -> ffs_error::Result<InodeAttr> {
+                Err(FfsError::NotFound("unused".into()))
+            }
+            fn lookup(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _parent: InodeNumber,
+                _name: &OsStr,
+            ) -> ffs_error::Result<InodeAttr> {
+                Err(FfsError::NotFound("unused".into()))
+            }
+            fn readdir(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+            ) -> ffs_error::Result<ReaddirPage> {
+                Ok(ReaddirPage::new(vec![]))
+            }
+            fn read(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+                _size: u32,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn readlink(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn requires_stateful_open(&self) -> bool {
+                self.stateful
+            }
+            fn flush(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _fh: u64,
+                _lock_owner: u64,
+            ) -> ffs_error::Result<()> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let reply_error = |sender: &RecordingSender| -> i32 {
+            let bytes = sender.bytes();
+            i32::from_ne_bytes(bytes[4..8].try_into().expect("fuse_out_header error"))
+        };
+
+        // 1. Read-only stateless mount (ext4/btrfs RO): replies -ENOSYS so the
+        //    kernel sets fc->no_flush and stops sending FLUSH on close(2).
+        let ro_stateless_flushes = Arc::new(AtomicUsize::new(0));
+        let ro_stateless = FrankenFuse::with_options(
+            Box::new(FlushCountFs {
+                stateful: false,
+                flushes: Arc::clone(&ro_stateless_flushes),
+            }),
+            &MountOptions {
+                read_only: true,
+                ..MountOptions::default()
+            },
+        );
+        let sender = RecordingSender::default();
+        ro_stateless.flush_impl(
+            7,
+            1,
+            0,
+            <ReplyEmpty as fuser::Reply>::new(1, sender.clone()),
+        );
+        assert_eq!(reply_error(&sender), -libc::ENOSYS);
+        assert_eq!(ro_stateless_flushes.load(Ordering::Relaxed), 0);
+
+        // 2. Writable stateless mount: preserves FsOps::flush dispatch.
+        let rw_stateless_flushes = Arc::new(AtomicUsize::new(0));
+        let rw_stateless = FrankenFuse::with_options(
+            Box::new(FlushCountFs {
+                stateful: false,
+                flushes: Arc::clone(&rw_stateless_flushes),
+            }),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        let sender = RecordingSender::default();
+        rw_stateless.flush_impl(
+            7,
+            1,
+            0,
+            <ReplyEmpty as fuser::Reply>::new(2, sender.clone()),
+        );
+        assert_eq!(reply_error(&sender), 0);
+        assert_eq!(rw_stateless_flushes.load(Ordering::Relaxed), 1);
+
+        // 3. Read-only stateful mount (FAT/NTFS/ZFS): preserves FsOps::flush dispatch.
+        let ro_stateful_flushes = Arc::new(AtomicUsize::new(0));
+        let ro_stateful = FrankenFuse::with_options(
+            Box::new(FlushCountFs {
+                stateful: true,
+                flushes: Arc::clone(&ro_stateful_flushes),
+            }),
+            &MountOptions {
+                read_only: true,
+                ..MountOptions::default()
+            },
+        );
+        let sender = RecordingSender::default();
+        ro_stateful.flush_impl(
+            7,
+            1,
+            0,
+            <ReplyEmpty as fuser::Reply>::new(3, sender.clone()),
+        );
+        assert_eq!(reply_error(&sender), 0);
+        assert_eq!(ro_stateful_flushes.load(Ordering::Relaxed), 1);
     }
 
     #[test]

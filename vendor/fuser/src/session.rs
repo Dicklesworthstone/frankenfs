@@ -684,22 +684,22 @@ impl<FS: Filesystem> Session<FS> {
     /// Receive into the CPU-keyed queues, then dispatch a ready local request
     /// or steal one from the busiest donor.  Queued bytes have one owner at all
     /// times, so the same kernel request cannot be processed twice.
-    fn dispatch_next_per_core(&mut self, buf: &mut [u8]) -> io::Result<bool> {
+    fn dispatch_next_per_core(&mut self, buf: &mut [u8]) -> io::Result<DispatchStep> {
         let Some(scheduler) = self.per_core_scheduler.clone() else {
-            return self.dispatch_next(buf);
+            return self.dispatch_next_step(buf);
         };
         let processing_lane = scheduler.lane_for_cpu(self.current_cpu());
         if let Some(request) = scheduler.pop_local(processing_lane) {
             self.dispatch_per_core_queued(&scheduler, processing_lane, processing_lane, request);
-            return Ok(true);
+            return Ok(DispatchStep::Dispatched);
         }
         if let Some((source_lane, request)) = scheduler.steal_ready(processing_lane) {
             self.dispatch_per_core_queued(&scheduler, source_lane, processing_lane, request);
-            return Ok(true);
+            return Ok(DispatchStep::Dispatched);
         }
 
         match self.ch.receive(buf) {
-            Ok(0) => Ok(false),
+            Ok(0) => Ok(DispatchStep::End),
             Ok(size) => {
                 let bytes = buf[..size].to_vec();
                 let Some(request) = Request::new(self.ch.sender(), &bytes) else {
@@ -710,17 +710,17 @@ impl<FS: Filesystem> Session<FS> {
                 };
                 if request.is_interrupt() {
                     self.dispatch_request(&request);
-                    return Ok(true);
+                    return Ok(DispatchStep::Dispatched);
                 }
                 let file_handle = request.ordering_file_handle();
                 drop(request);
                 let requesting_lane = scheduler.lane_for_cpu(self.current_cpu());
                 scheduler.enqueue(requesting_lane, bytes, file_handle);
-                Ok(true)
+                Ok(DispatchStep::Retry)
             }
             Err(err) => match err.raw_os_error() {
-                Some(ENOENT | EINTR | EAGAIN) => Ok(true),
-                Some(ENODEV) => Ok(false),
+                Some(ENOENT | EINTR | EAGAIN) => Ok(DispatchStep::Retry),
+                Some(ENODEV) => Ok(DispatchStep::End),
                 _ => Err(err),
             },
         }
@@ -746,8 +746,9 @@ impl<FS: Filesystem> Session<FS> {
         let mut served = 0_u64;
         loop {
             match self.dispatch_next_per_core(buf) {
-                Ok(true) => served = served.saturating_add(1),
-                Ok(false) => return (served, Ok(())),
+                Ok(DispatchStep::Dispatched) => served = served.saturating_add(1),
+                Ok(DispatchStep::Retry) => {}
+                Ok(DispatchStep::End) => return (served, Ok(())),
                 Err(error) => return (served, Err(error)),
             }
         }
@@ -881,10 +882,11 @@ impl<FS: Filesystem> Session<FS> {
         let cpus = per_core_cpus(worker_count)?;
         let mut init_served = 0_u64;
         while !self.initialized {
-            if !self.dispatch_next(buf)? {
-                return Ok(());
+            match self.dispatch_next_step(buf)? {
+                DispatchStep::Dispatched => init_served = init_served.saturating_add(1),
+                DispatchStep::Retry => {}
+                DispatchStep::End => return Ok(()),
             }
-            init_served = init_served.saturating_add(1);
         }
 
         let scheduler = Arc::new(PerCoreScheduler::with_metrics(cpus.clone(), metrics));

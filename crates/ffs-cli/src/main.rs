@@ -9671,9 +9671,10 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
             // 2026-08-27: read back from jemalloc, not echoed from the env, so the
             // line attests what the allocator actually holds.
             DIRTY_DECAY_MS_IN_FORCE.load(std::sync::atomic::Ordering::Relaxed),
-            // 2026-08-27: ENOSYS on FLUSH removes one crossing per close(2);
-            // reported so the arm can be A/B'd from ONE ELF.
-            ffs_fuse::no_flush_measurement_enabled(),
+            // ENOSYS on FLUSH removes one crossing per close(2): default ON for
+            // read-only stateless mounts, OFF for writable mounts; FFS_FUSE_NO_FLUSH
+            // overrides either direction for same-ELF A/B.
+            ffs_fuse::no_flush_enabled_for_mount(!options.read_write, false),
             // 2026-08-27: the create-side half of entry invalidation, split out so
             // it can be A/B'd from ONE ELF without touching the removal paths.
             ffs_fuse::create_entry_invalidation_enabled(),

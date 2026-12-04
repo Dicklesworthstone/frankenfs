@@ -24812,13 +24812,15 @@ impl OpenFs {
             use std::sync::OnceLock;
             static ENABLED: OnceLock<bool> = OnceLock::new();
             *ENABLED.get_or_init(|| {
-                !matches!(
-                    std::env::var("FFS_HOT_EXTENTS_DEEP")
-                        .ok()
-                        .as_deref()
-                        .map(str::trim),
-                    Some("0" | "off" | "false")
-                )
+                std::env::var("FFS_HOT_EXTENTS_DEEP")
+                    .ok()
+                    .is_none_or(|raw| {
+                        let t = raw.trim();
+                        !(t == "0"
+                            || t.eq_ignore_ascii_case("off")
+                            || t.eq_ignore_ascii_case("false")
+                            || t.eq_ignore_ascii_case("no"))
+                    })
             })
         }
         enabled() && parse_inode_extent_tree(inode).is_ok_and(|(header, _)| header.depth >= 1)

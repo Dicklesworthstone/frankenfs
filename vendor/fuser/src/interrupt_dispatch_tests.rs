@@ -398,9 +398,44 @@ fn per_core_receiver_dispatches_interrupt_without_enqueuing_it() {
     let len = u32::from_ne_bytes(bytes[0..4].try_into().unwrap()) as usize;
     peer.send(&bytes[..len]).unwrap();
     let mut buffer = AlignedData([0_u8; 1024]);
-    assert!(session.dispatch_next_per_core(&mut buffer[..]).unwrap());
+    assert_eq!(
+        session.dispatch_next_per_core(&mut buffer[..]).unwrap(),
+        DispatchStep::Dispatched
+    );
     assert_eq!(session.filesystem.notifications.load(Ordering::SeqCst), 1);
     assert!(scheduler.pop_local(0).is_none());
+    session
+        .filesystem
+        .reply
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .error(EINTR);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn per_core_enqueue_returns_retry_so_each_request_is_counted_once() {
+    let (socket, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let mut session = Session::from_fd(DeferredFs::default(), socket.into(), SessionACL::All);
+    session.initialized = true;
+    let scheduler = Arc::new(PerCoreScheduler::new(1));
+    session.per_core_scheduler = Some(Arc::clone(&scheduler));
+    let bytes = read_packet(9);
+    let len = u32::from_ne_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    peer.send(&bytes[..len]).unwrap();
+    let mut buffer = AlignedData([0_u8; 1024]);
+    // Step 1 receives from /dev/fuse and enqueues into the CPU lane -> Retry (not counted).
+    assert_eq!(
+        session.dispatch_next_per_core(&mut buffer[..]).unwrap(),
+        DispatchStep::Retry
+    );
+    // Step 2 pops and dispatches -> Dispatched (counted exactly once).
+    assert_eq!(
+        session.dispatch_next_per_core(&mut buffer[..]).unwrap(),
+        DispatchStep::Dispatched
+    );
     session
         .filesystem
         .reply
