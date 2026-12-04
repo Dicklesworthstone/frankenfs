@@ -10646,10 +10646,8 @@ fn proc_status_reports_exited(contents: &str) -> bool {
 }
 
 fn process_has_exited(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-        Ok(contents) => proc_status_reports_exited(&contents),
-        Err(_) => true,
-    }
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_or(true, |contents| proc_status_reports_exited(&contents))
 }
 
 fn umount_cmd(mountpoint: &Path, timeout_secs: u64, json: bool) -> Result<()> {
