@@ -25,6 +25,10 @@ impl FrankenFuse {
         let probe_cx = mount_scope.mint_request_cx();
         let initial_xattr_empty = auto_xattr_fast_path_enabled()
             && ops.xattr_presence(&probe_cx) == ffs_core::vfs::XattrPresence::ProvenAbsent;
+        let writeback = WritebackBatch::from_env_for_backend(
+            ops.supports_writeback_batch(),
+            ops.writeback_batch_max_bytes(),
+        );
         let ioctl_trace = options
             .ioctl_trace_path
             .clone()
@@ -55,10 +59,12 @@ impl FrankenFuse {
                 missing_capability_xattr: LastMissingCapabilityXattr::from_env(),
                 xattr_empty_fast_path: std::sync::atomic::AtomicBool::new(initial_xattr_empty),
                 inode_locks: Arc::new(FuseInodeLocks::default()),
-                // bd-2i2ez: `from_env`, not `default` — this is the one
-                // production mount, and `FFS_FUSE_WRITEBACK_BATCH` has to reach
-                // it for the comparator to A/B the batch from a single ELF.
-                writeback: WritebackBatch::from_env(),
+                // bd-2i2ez: `from_env_for_backend`, not `default` — this is the
+                // one production mount, and `FFS_FUSE_WRITEBACK_BATCH` has to
+                // reach it for the comparator to A/B the batch from a single
+                // ELF, while staying safely disabled on non-MVCC backends and
+                // bounded below the ext4 JBD2 journal budget.
+                writeback,
                 // bd-q0xnl: starts false and is armed at `init` from the env, the
                 // same as the crate's other two `FuseInner` constructors. This one
                 // was missed when the field landed, which broke every build of
@@ -248,7 +254,7 @@ impl FrankenFuse {
     fn start_periodic_commit(&self, configured: Option<Duration>) {
         if !self.inner.read_only {
             self.mount_scope
-                .start_periodic_commit(&self.inner.ops, configured);
+                .start_periodic_commit(&self.inner, configured);
         }
     }
 
@@ -3849,41 +3855,12 @@ impl FrankenFuse {
 
     /// Commit any outstanding writeback batch (bd-2i2ez).
     ///
-    /// THE VISIBILITY INVARIANT LIVES HERE. Staged writes are in an uncommitted
-    /// MVCC transaction and are invisible through a fresh scope, so every
-    /// non-WRITE request commits the batch before it runs. A missed call site
-    /// here does not fail loudly — it serves a stale read — which is why the
-    /// call is in the single funnel every handler already goes through rather
-    /// than sprinkled across the handlers that happen to observe.
-    ///
-    /// Failure to commit is propagated: the batch holds writes whose `write()`
-    /// already returned success, and swallowing the error would lose them
-    /// silently. The batch is taken out of the slot before the commit is
-    /// attempted, so a failed commit does not leave a poisoned scope behind for
-    /// the next request to retry forever.
+    /// Delegates to [`FuseInner::flush_writeback_batch`], which holds the
+    /// writeback mutex and `outstanding` latch across `commit_writeback_batch_scope`
+    /// so no concurrent observer (`read`, `getattr`, `fsync`, `O_SYNC`,
+    /// `copy_file_range`, or next `write`) can bypass an in-flight commit.
     fn flush_writeback_batch(&self, cx: &Cx) -> ffs_error::Result<()> {
-        if !self.inner.writeback.has_outstanding() {
-            return Ok(());
-        }
-        let taken = {
-            let mut slot = self.inner.writeback.lock();
-            let taken = slot.take();
-            self.inner.writeback.set_outstanding(false);
-            taken
-        };
-        let Some((pending, scope)) = taken else {
-            return Ok(());
-        };
-        let staged = pending.staged;
-        let seq = self.inner.ops.commit_writeback_batch_scope(cx, scope)?;
-        trace!(
-            target: "ffs::fuse::writeback",
-            ino = pending.ino,
-            staged,
-            commit_seq = seq.0,
-            "writeback_batch_committed"
-        );
-        Ok(())
+        self.inner.flush_writeback_batch(cx)
     }
 
     /// The `notify_change` rules for `chattr +i` / `+a` inodes: neither an
@@ -3934,10 +3911,12 @@ impl FrankenFuse {
         // why requests_total once read 22 for 6,001 stats, fixed in bdd0fd1b.
         crate::OP_COUNTS[op.as_index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _active_request_guard = self.mount_scope.register_active_request(cx);
-        // bd-2i2ez: everything that is not a WRITE observes, so it commits the
-        // outstanding batch first. `has_outstanding` makes this one relaxed load
-        // when batching is off or nothing is staged.
-        if op != RequestOp::Write && self.inner.writeback.has_outstanding() {
+        // bd-2i2ez: every request entering `with_request_scope` — including
+        // non-write observers, O_SYNC/O_DSYNC writes, and `copy_file_range`
+        // (batched plain writes bypass `with_request_scope`) — commits any
+        // outstanding batch first. `has_outstanding` makes this one acquire
+        // load when batching is off or nothing is staged.
+        if self.inner.writeback.has_outstanding() {
             // Earlier writes have already returned success. A read interrupt
             // must not cancel their mandatory commit after taking the batch
             // out of its slot. This adapter-owned context deliberately does
@@ -4384,32 +4363,42 @@ impl FrankenFuse {
         data: &[u8],
         intent: WriteIntent,
     ) -> Result<u32, MutationDispatchError> {
+        crate::OP_COUNTS[RequestOp::Write.as_index()]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _active_request_guard = self.mount_scope.register_active_request(cx);
+        let started = crate::dispatch_timing_enabled().then(Instant::now);
         let mut operation_offset = byte_offset;
 
-        {
+        let result = (|| -> Result<u32, MutationDispatchError> {
             let _inode_guards = if intent.nowait() {
                 self.try_acquire_mutation_inode_guards(&[InodeNumber(ino)])
                     .ok_or(MutationDispatchError::Errno(libc::EAGAIN))?
             } else {
                 self.acquire_mutation_inode_guards(&[InodeNumber(ino)])
             };
-            // A batch belongs to exactly one inode. Writing to a different one
-            // commits the old batch rather than mixing two files' staged writes
-            // into a transaction that a single fsync would then publish together.
-            let flush_other = {
-                let slot = self.inner.writeback.lock();
-                slot.as_ref().is_some_and(|(pending, _)| pending.ino != ino)
-            };
-            if flush_other {
-                self.flush_writeback_batch(cx).map_err(|error| {
-                    MutationDispatchError::Operation {
-                        error,
-                        offset: Some(byte_offset),
-                    }
-                })?;
-            }
 
             let mut slot = self.inner.writeback.lock();
+            // Flush while STILL holding `slot` (eliminating TOCTOU between
+            // unlock and re-lock across concurrent writers to different
+            // inodes), and use a non-cancellable flush context so interrupting
+            // this writer cannot discard earlier already-acknowledged writes.
+            let must_flush_existing = slot.as_ref().is_some_and(|(pending, _)| {
+                let different_inode = pending.ino != ino;
+                let exceeds_byte_cap = self.inner.writeback.max_staged_bytes.is_some_and(|cap| {
+                    pending.staged > 0 && pending.staged_bytes.saturating_add(data.len()) > cap
+                });
+                different_inode || exceeds_byte_cap
+            });
+            if must_flush_existing {
+                let flush_cx = self.mount_scope.mint_flush_cx();
+                self.inner
+                    .flush_writeback_batch_locked(&flush_cx, &mut slot)
+                    .map_err(|error| MutationDispatchError::Operation {
+                        error,
+                        offset: Some(byte_offset),
+                    })?;
+            }
+
             if slot.is_none() {
                 let scope = self
                     .inner
@@ -4419,7 +4408,14 @@ impl FrankenFuse {
                         error,
                         offset: Some(byte_offset),
                     })?;
-                *slot = Some((PendingWriteback { ino, staged: 0 }, scope));
+                *slot = Some((
+                    PendingWriteback {
+                        ino,
+                        staged: 0,
+                        staged_bytes: 0,
+                    },
+                    scope,
+                ));
                 self.inner.writeback.set_outstanding(true);
             }
             let (pending, scope) = slot
@@ -4441,20 +4437,30 @@ impl FrankenFuse {
             match staged {
                 Ok(bytes) => {
                     pending.staged += 1;
-                    let full = pending.staged >= self.inner.writeback.max_staged_writes;
-                    drop(slot);
+                    pending.staged_bytes = pending
+                        .staged_bytes
+                        .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+                    let full = pending.staged >= self.inner.writeback.max_staged_writes
+                        || self
+                            .inner
+                            .writeback
+                            .max_staged_bytes
+                            .is_some_and(|cap| pending.staged_bytes >= cap);
                     self.inner.readahead.invalidate_inode(InodeNumber(ino));
                     self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
                     self.inner.atime_fresh.forget(ino);
-                    // Bounded dirty state: a writer that never fsyncs must not
-                    // pin an unbounded transaction.
+                    // Bounded dirty state: commit while still holding `slot`
+                    // with a non-cancellable flush context so a racing reader
+                    // cannot observe pre-commit state and a late signal cannot
+                    // drop already-acknowledged writes.
                     if full {
-                        self.flush_writeback_batch(cx).map_err(|error| {
-                            MutationDispatchError::Operation {
+                        let flush_cx = self.mount_scope.mint_flush_cx();
+                        self.inner
+                            .flush_writeback_batch_locked(&flush_cx, &mut slot)
+                            .map_err(|error| MutationDispatchError::Operation {
                                 error,
                                 offset: Some(operation_offset),
-                            }
-                        })?;
+                            })?;
                     }
                     Ok(bytes)
                 }
@@ -4472,11 +4478,13 @@ impl FrankenFuse {
                             target: "ffs::fuse::writeback",
                             ino = pending.ino,
                             staged = pending.staged,
+                            staged_bytes = pending.staged_bytes,
                             error = %error,
                             "writeback batch abandoned after a staged write failed; \
                              its earlier writes are lost and were never fsync'd"
                         );
-                        let _ = self.inner.ops.abort_writeback_batch_scope(cx, scope);
+                        let abort_cx = self.mount_scope.mint_flush_cx();
+                        let _ = self.inner.ops.abort_writeback_batch_scope(&abort_cx, scope);
                     }
                     Err(MutationDispatchError::Operation {
                         error,
@@ -4484,7 +4492,17 @@ impl FrankenFuse {
                     })
                 }
             }
+        })();
+
+        if result.is_ok() {
+            self.inner.metrics.record_ok();
+        } else {
+            self.inner.metrics.record_err();
         }
+        self.inner
+            .metrics
+            .record_dispatch_duration(RequestOp::Write, started.map(|started| started.elapsed()));
+        result
     }
 
     fn kernel_open_flags(request_flags: i32, backend_open_flags: u32) -> u32 {
@@ -4603,6 +4621,9 @@ impl FrankenFuse {
         })?;
         if copied > 0 {
             self.inner.readahead.invalidate_inode(InodeNumber(ino_out));
+            self.inner
+                .invalidate_readdirplus_attrs(InodeNumber(ino_out));
+            self.inner.atime_fresh.forget(ino_out);
         }
         Ok(u32::try_from(copied).unwrap_or(u32::MAX))
     }

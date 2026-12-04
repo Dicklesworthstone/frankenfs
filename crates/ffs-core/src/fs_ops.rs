@@ -5555,13 +5555,38 @@ impl FsOps for OpenFs {
     }
     /// Expose the writeback-batch primitives through the trait (bd-2i2ez).
     ///
-    /// These bodies are one line each because the work has existed since
-    /// bd-xhm5g.401 — as INHERENT methods on `OpenFs`. The production mount holds
-    /// `Arc<dyn FsOps>` and could not name them, so the amortization they enable
-    /// was unreachable from the code that ships. These impls plus the `Arc<T>`
-    /// forwards in `vfs.rs` are the entire difference between a primitive and a
-    /// feature.
-    ///
+    /// Only ext4 stages writes inside an MVCC `RequestScope`; btrfs mutates
+    /// its own COW `fs_tree` directly. Advertising support only on ext4 keeps
+    /// btrfs (and other non-MVCC backends) on per-request dispatch, and
+    /// exposing the JBD2 pressure byte budget prevents a single batch from
+    /// overflowing a small journal when the kernel issues large (e.g. 1 MiB)
+    /// FUSE writes.
+    fn supports_writeback_batch(&self) -> bool {
+        self.is_ext4()
+    }
+
+    fn writeback_batch_max_bytes(&self) -> Option<usize> {
+        if !self.is_ext4() {
+            return None;
+        }
+        let limit_blocks = self
+            .jbd2_pressure_limit
+            .load(std::sync::atomic::Ordering::Acquire);
+        if limit_blocks == 0 {
+            return None;
+        }
+        let bs = usize::try_from(self.block_size()).unwrap_or(4096).max(512);
+        // Leave 12.5% headroom below `jbd2_pressure_limit` for metadata,
+        // descriptor, and unaligned partial-block amplification so even two
+        // back-to-back batches cannot overflow the JBD2 journal.
+        let safe_blocks = (usize::try_from(limit_blocks)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(7)
+            / 8)
+        .max(1);
+        Some(safe_blocks.saturating_mul(bs))
+    }
+
     /// # Errors
     ///
     /// Propagates the underlying scope error unchanged.

@@ -125,7 +125,7 @@ struct PeriodicCommitWorker {
 }
 
 impl PeriodicCommitWorker {
-    fn start(parent_cx: &Cx, ops: Arc<dyn FsOps>, interval: Duration) -> Option<Self> {
+    fn start(parent_cx: &Cx, inner: Arc<FuseInner>, interval: Duration) -> Option<Self> {
         let region = match ffs_block::OwnedChildRegion::open_sync(parent_cx) {
             Ok(region) => region,
             Err(error) => {
@@ -145,7 +145,7 @@ impl PeriodicCommitWorker {
                 if worker_cx.checkpoint().is_err() {
                     break;
                 }
-                let ops_tick = Arc::clone(&ops);
+                let inner_tick = Arc::clone(&inner);
                 let (done_tx, mut done_rx) = asupersync::channel::oneshot::channel::<()>();
                 if let Ok(mut blocking) = worker_cx.spawn_blocking(move |tick_cx| {
                     if tick_cx.checkpoint().is_err() {
@@ -154,7 +154,10 @@ impl PeriodicCommitWorker {
                     let Ok(permit) = tick_cx.masked(|| done_tx.reserve(&tick_cx)) else {
                         return;
                     };
-                    if let Err(error) = ops_tick.periodic_commit(&tick_cx) {
+                    if let Err(error) = inner_tick.flush_writeback_batch(&tick_cx) {
+                        warn!(%error, "FUSE managed periodic writeback batch commit failed");
+                    }
+                    if let Err(error) = inner_tick.ops.periodic_commit(&tick_cx) {
                         warn!(%error, "FUSE managed periodic commit failed");
                     }
                     let _ = permit.send(());
@@ -461,14 +464,14 @@ impl MountRuntimeScope {
         }
     }
 
-    fn start_periodic_commit(&self, ops: &Arc<dyn FsOps>, configured: Option<Duration>) {
-        let Some(interval) = configured.or_else(|| ops.default_commit_interval()) else {
+    fn start_periodic_commit(&self, inner: &Arc<FuseInner>, configured: Option<Duration>) {
+        let Some(interval) = configured.or_else(|| inner.ops.default_commit_interval()) else {
             return;
         };
         if interval.is_zero() {
             return;
         }
-        let worker = PeriodicCommitWorker::start(&self.principal_cx, Arc::clone(ops), interval);
+        let worker = PeriodicCommitWorker::start(&self.principal_cx, Arc::clone(inner), interval);
         let previous = self
             .periodic_commit
             .lock()
@@ -767,6 +770,13 @@ pub fn splice_enabled() -> bool {
 #[must_use]
 pub fn writeback_batch_enabled() -> bool {
     resolve_writeback_batch(std::env::var("FFS_FUSE_WRITEBACK_BATCH").ok().as_deref())
+}
+
+/// Whether writeback batching is enabled for a backend with the given
+/// capability (`FsOps::supports_writeback_batch`).
+#[must_use]
+pub fn writeback_batch_enabled_for_backend(backend_supported: bool) -> bool {
+    backend_supported && writeback_batch_enabled()
 }
 
 /// Parse `FFS_FUSE_WRITEBACK_BATCH` (default OFF, case-insensitive).
@@ -5152,6 +5162,48 @@ impl FuseInner {
     fn invalidate_readdirplus_entries(&self) {
         self.readdirplus_attr_memo.clear();
     }
+
+    /// Commit any outstanding writeback batch (bd-2i2ez), holding the writeback
+    /// mutex and `outstanding` flag across `commit_writeback_batch_scope` so no
+    /// concurrent observer (`read`, `getattr`, `fsync`, or subsequent `write`)
+    /// can bypass an in-flight commit and read a pre-commit snapshot.
+    fn flush_writeback_batch(&self, cx: &Cx) -> ffs_error::Result<()> {
+        if !self.writeback.has_outstanding() {
+            return Ok(());
+        }
+        let mut slot = self.writeback.lock();
+        self.flush_writeback_batch_locked(cx, &mut slot)
+    }
+
+    fn flush_writeback_batch_locked(
+        &self,
+        cx: &Cx,
+        slot: &mut Option<(PendingWriteback, RequestScope)>,
+    ) -> ffs_error::Result<()> {
+        let Some((pending, scope)) = slot.take() else {
+            self.writeback.set_outstanding(false);
+            return Ok(());
+        };
+        struct ClearOutstandingOnDrop<'a>(&'a WritebackBatch);
+        impl Drop for ClearOutstandingOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.set_outstanding(false);
+            }
+        }
+        let _clear_outstanding = ClearOutstandingOnDrop(&self.writeback);
+        let staged = pending.staged;
+        let staged_bytes = pending.staged_bytes;
+        let seq = self.ops.commit_writeback_batch_scope(cx, scope)?;
+        trace!(
+            target: "ffs::fuse::writeback",
+            ino = pending.ino,
+            staged,
+            staged_bytes,
+            commit_seq = seq.0,
+            "writeback_batch_committed"
+        );
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for FuseInner {
@@ -5214,11 +5266,16 @@ struct PendingWriteback {
     ino: u64,
     /// Number of FUSE writes staged so far, for the bounded-dirty threshold.
     staged: usize,
+    /// Cumulative payload bytes staged so far, bounded below the backend's
+    /// durability-log capacity (`max_staged_bytes`) so a single batch cannot
+    /// overflow the journal on kernels with large `max_write` (e.g. 1 MiB).
+    staged_bytes: usize,
 }
 
 /// Writeback batching state (bd-2i2ez). Default OFF.
 struct WritebackBatch {
-    /// Off unless `FFS_FUSE_WRITEBACK_BATCH` opts in.
+    /// Off unless `FFS_FUSE_WRITEBACK_BATCH` opts in and the backend supports
+    /// caller-held writeback scopes.
     ///
     /// A per-store field rather than a build flag, so ONE ELF supplies both A/B
     /// arms for the mounted comparator's `--candidate-b-env` and the ISA/PGO
@@ -5227,9 +5284,13 @@ struct WritebackBatch {
     /// Commit and start over once this many writes are staged, so a writer that
     /// never fsyncs cannot pin unbounded dirty state.
     max_staged_writes: usize,
-    /// Non-zero when a batch is outstanding. Read on EVERY non-write request, so
-    /// it is a relaxed atomic and not the mutex: with batching off, or on with
-    /// nothing staged, the flush hook costs one load.
+    /// Optional byte budget from [`FsOps::writeback_batch_max_bytes`]. When
+    /// set, staging flushes before exceeding this byte budget so a single
+    /// transaction never outgrows the ext4 JBD2 journal.
+    max_staged_bytes: Option<usize>,
+    /// Non-zero when a batch is outstanding or mid-commit. Read on EVERY
+    /// non-write request, so it is an atomic acquire load rather than taking
+    /// the mutex when nothing is staged.
     outstanding: std::sync::atomic::AtomicUsize,
     state: Mutex<Option<(PendingWriteback, RequestScope)>>,
 }
@@ -5239,6 +5300,7 @@ impl std::fmt::Debug for WritebackBatch {
         f.debug_struct("WritebackBatch")
             .field("enabled", &self.enabled)
             .field("max_staged_writes", &self.max_staged_writes)
+            .field("max_staged_bytes", &self.max_staged_bytes)
             .field(
                 "outstanding",
                 &self.outstanding.load(std::sync::atomic::Ordering::Relaxed),
@@ -5250,25 +5312,16 @@ impl std::fmt::Debug for WritebackBatch {
 /// Default bound on staged writes before an involuntary commit.
 ///
 /// 64 is the bulk-durable-write job's exact write count, so that job commits
-/// once at its fsync rather than once mid-run: the threshold is a memory bound,
-/// and picking it below the target run would silently halve the amortization
-/// this lever exists to measure.
+/// once at its fsync rather than once mid-run when the journal budget allows;
+/// on smaller journals `max_staged_bytes` bounds the batch below journal
+/// capacity automatically.
 const DEFAULT_MAX_STAGED_WRITES: usize = 64;
 
 impl WritebackBatch {
-    /// Reads `FFS_FUSE_WRITEBACK_BATCH`. Default OFF.
-    ///
-    /// This was hard-refused while the underlying scope primitive was known to
-    /// lose data. That defect is fixed (bd-2i2ez: `ext4_write` read the inode
-    /// through a FRESH scope, so a second write in one transaction could not see
-    /// the first's staged extent and only the last survived), and
-    /// `fuse_writeback_batch_crash_matrix.rs` now passes all five cases
-    /// including crash-replay, so the knob is honoured again.
-    ///
-    /// Still default OFF: it changes when writes become durable, and nothing has
-    /// measured it yet against the live kernel.
-    fn from_env() -> Self {
-        let enabled = writeback_batch_enabled();
+    /// Reads `FFS_FUSE_WRITEBACK_BATCH` for a backend with the given support
+    /// and byte cap. Default OFF.
+    fn from_env_for_backend(backend_supported: bool, max_staged_bytes: Option<usize>) -> Self {
+        let enabled = writeback_batch_enabled_for_backend(backend_supported);
         let max_staged_writes = std::env::var("FFS_FUSE_WRITEBACK_MAX_WRITES")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
@@ -5277,9 +5330,17 @@ impl WritebackBatch {
         Self {
             enabled,
             max_staged_writes,
+            max_staged_bytes: max_staged_bytes.filter(|bytes| *bytes > 0),
             outstanding: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(None),
         }
+    }
+
+    /// Reads `FFS_FUSE_WRITEBACK_BATCH` assuming backend support with no byte
+    /// cap (used by unit tests constructing `FuseInner` directly).
+    #[cfg(test)]
+    fn from_env() -> Self {
+        Self::from_env_for_backend(true, None)
     }
 
     /// Cheap "is anything staged" check for the hot non-write path.
@@ -7149,6 +7210,21 @@ impl Filesystem for FrankenFuse {
             );
         }
         let cx = self.mount_scope.mint_flush_cx();
+        // Commit any staged writeback batch BEFORE `flush_on_destroy`, so
+        // acknowledged writes are not silently dropped on clean unmount when
+        // no trailing non-WRITE request flushed them (bd-2i2ez). Proceed to
+        // `flush_on_destroy` even if this fails so previously committed
+        // transactions still reach storage.
+        if let Err(e) = self.flush_writeback_batch(&cx) {
+            self.record_final_flush_failure(&e);
+            error!(
+                error = %e,
+                error_class = "writeback_batch_flush_on_destroy_failed",
+                durability_boundary = "fuse_destroy",
+                consequence = "staged writeback batch not committed",
+                "FUSE destroy could not commit staged writeback batch: acknowledged writes are LOST"
+            );
+        }
         if let Err(e) = self.inner.ops.flush_on_destroy(&cx) {
             self.record_final_flush_failure(&e);
             // Filesystem::destroy cannot return errors through fuser. Both
@@ -7832,6 +7908,8 @@ impl Filesystem for FrankenFuse {
             });
         match result {
             Ok(attr) => {
+                self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
+                self.inner.atime_fresh.forget(ino);
                 reply.attr(&ATTR_TTL, &to_file_attr(&attr));
                 self.notify_inode_invalidation(ino);
             }
@@ -8278,6 +8356,8 @@ impl Filesystem for FrankenFuse {
             Ok(())
         }) {
             Ok(()) => {
+                self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
+                self.inner.atime_fresh.forget(ino);
                 reply.ok();
                 self.notify_inode_invalidation(ino);
             }
@@ -8323,6 +8403,8 @@ impl Filesystem for FrankenFuse {
                 // shows the old ctime (xfstests generic/277).
                 if matches!(cmd, EXT4_IOC_SETFLAGS | FS_IOC_FSSETXATTR) {
                     self.inner.casefold_dirs.forget(ino);
+                    self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
+                    self.inner.atime_fresh.forget(ino);
                     if let Some(notifier) = self.kernel_notifier() {
                         notifier.inode(ino);
                     }
@@ -13130,6 +13212,420 @@ mod tests {
         );
         assert_eq!(reply_error(&sender), 0);
         assert_eq!(zfs_flushes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn writeback_batch_flushes_on_destroy_osync_copy_file_range_cross_inode_and_byte_cap() {
+        #[derive(Default)]
+        struct BatchSpyState {
+            events: Vec<String>,
+            current_batch_writes: usize,
+            committed_batches: Vec<usize>,
+            commit_seq: u64,
+        }
+
+        struct BatchSpyFs {
+            state: Arc<Mutex<BatchSpyState>>,
+            supported: bool,
+            max_bytes: Option<usize>,
+        }
+
+        impl FsOps for BatchSpyFs {
+            fn getattr(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                ino: InodeNumber,
+            ) -> ffs_error::Result<InodeAttr> {
+                let mut attr = make_test_attr(FfsFileType::RegularFile, 1024);
+                attr.ino = ino;
+                Ok(attr)
+            }
+            fn lookup(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _parent: InodeNumber,
+                _name: &OsStr,
+            ) -> ffs_error::Result<InodeAttr> {
+                Err(FfsError::NotFound("unused".into()))
+            }
+            fn readdir(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+            ) -> ffs_error::Result<Vec<ffs_core::vfs::DirEntry>> {
+                Ok(vec![])
+            }
+            fn read(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+                _size: u32,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn readlink(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn supports_writeback_batch(&self) -> bool {
+                self.supported
+            }
+            fn writeback_batch_max_bytes(&self) -> Option<usize> {
+                self.max_bytes
+            }
+            fn begin_writeback_batch_scope(&self, _cx: &Cx) -> ffs_error::Result<RequestScope> {
+                let mut state = self.state.lock().unwrap();
+                state.events.push("begin_batch".to_owned());
+                Ok(RequestScope::empty())
+            }
+            fn write(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                ino: InodeNumber,
+                _offset: u64,
+                data: &[u8],
+            ) -> ffs_error::Result<u32> {
+                let mut state = self.state.lock().unwrap();
+                state.current_batch_writes += 1;
+                state.events.push(format!("write:{}:{}", ino.0, data.len()));
+                Ok(u32::try_from(data.len()).expect("test write fits u32"))
+            }
+            fn commit_writeback_batch_scope(
+                &self,
+                _cx: &Cx,
+                _scope: RequestScope,
+            ) -> ffs_error::Result<CommitSeq> {
+                let mut state = self.state.lock().unwrap();
+                let count = state.current_batch_writes;
+                state.current_batch_writes = 0;
+                state.committed_batches.push(count);
+                state.commit_seq += 1;
+                state.events.push(format!("commit_batch:{count}"));
+                Ok(CommitSeq(state.commit_seq))
+            }
+            fn copy_file_range(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                ino_in: InodeNumber,
+                _offset_in: u64,
+                ino_out: InodeNumber,
+                _offset_out: u64,
+                len: u64,
+            ) -> ffs_error::Result<u64> {
+                let mut state = self.state.lock().unwrap();
+                state
+                    .events
+                    .push(format!("copy_range:{}->{}", ino_in.0, ino_out.0));
+                Ok(len)
+            }
+            fn fsync(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                ino: InodeNumber,
+                _fh: u64,
+                _datasync: bool,
+            ) -> ffs_error::Result<()> {
+                let mut state = self.state.lock().unwrap();
+                state.events.push(format!("fsync:{}", ino.0));
+                Ok(())
+            }
+            fn flush_on_destroy(&self, _cx: &Cx) -> ffs_error::Result<()> {
+                let mut state = self.state.lock().unwrap();
+                state.events.push("flush_on_destroy".to_owned());
+                Ok(())
+            }
+        }
+
+        // 1. Unsupported backend (FAT/NTFS/ZFS/btrfs) stays disabled even when requested.
+        assert!(
+            !WritebackBatch::from_env_for_backend(false, Some(4096)).enabled,
+            "unsupported backends must never arm writeback batching"
+        );
+        assert!(
+            !writeback_batch_enabled_for_backend(false),
+            "backend capability gate must suppress writeback batching when unsupported"
+        );
+
+        // 2. Byte cap flushes BEFORE staging a write that would overflow the budget.
+        let state = Arc::new(Mutex::new(BatchSpyState::default()));
+        let mut fuse = FrankenFuse::with_options(
+            Box::new(BatchSpyFs {
+                state: Arc::clone(&state),
+                supported: true,
+                max_bytes: Some(10),
+            }),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        {
+            let inner = Arc::get_mut(&mut fuse.inner).expect("unshared test adapter");
+            inner.writeback.enabled = true;
+            inner.writeback.max_staged_writes = 64;
+            inner.readdirplus_attr_memo = ReaddirplusAttrMemo::with_slots(8, true);
+        }
+
+        // Stage 6 bytes on ino 10 (stays staged: 6 < 10).
+        fuse.dispatch_write_with_intent(10, 0, b"123456", WriteIntent::from_fuse(1, 0, 0))
+            .expect("stage 6 bytes");
+        assert!(fuse.inner.writeback.has_outstanding());
+
+        // Staging 6 more bytes on ino 10 would exceed cap (12 > 10), so the
+        // first 6-byte batch must flush BEFORE the second write stages.
+        fuse.dispatch_write_with_intent(10, 6, b"abcdef", WriteIntent::from_fuse(1, 0, 0))
+            .expect("stage 6 more bytes after pre-flush");
+        assert!(fuse.inner.writeback.has_outstanding());
+
+        // Cross-inode write to ino 11 flushes ino 10's pending batch first.
+        fuse.dispatch_write_with_intent(11, 0, b"xy", WriteIntent::from_fuse(2, 0, 0))
+            .expect("stage write to second inode");
+        assert!(fuse.inner.writeback.has_outstanding());
+
+        // O_SYNC write MUST flush the staged batch BEFORE running its own write!
+        fuse.dispatch_write_with_intent(11, 2, b"zz", WriteIntent::from_fuse(2, 0, libc::O_SYNC))
+            .expect("O_SYNC write succeeds");
+        assert!(
+            !fuse.inner.writeback.has_outstanding(),
+            "O_SYNC write must flush any staged batch before executing"
+        );
+
+        // Stage a write to ino 10, then run copy_file_range(10 -> 12):
+        // must flush the staged batch before copying AND clear ino 12's local caches.
+        fuse.dispatch_write_with_intent(10, 0, b"src", WriteIntent::from_fuse(1, 0, 0))
+            .expect("stage source write before copy_file_range");
+        let mut stale_dst = make_test_attr(FfsFileType::RegularFile, 0);
+        stale_dst.ino = InodeNumber(12);
+        fuse.inner
+            .readdirplus_attr_memo
+            .remember(InodeNumber(12), &stale_dst);
+        fuse.inner.atime_fresh.mark(12);
+        let copied = fuse
+            .dispatch_copy_file_range(10, 0, 12, 0, 3, 0)
+            .expect("copy_file_range succeeds");
+        assert_eq!(copied, 3);
+        assert!(
+            !fuse.inner.writeback.has_outstanding(),
+            "copy_file_range must flush any staged batch first"
+        );
+        assert!(
+            fuse.inner
+                .readdirplus_attr_memo
+                .take(InodeNumber(12))
+                .is_none(),
+            "copy_file_range must evict destination readdirplus attr memo"
+        );
+        assert!(
+            !fuse.inner.atime_fresh.is_fresh(12),
+            "copy_file_range must clear destination atime_fresh"
+        );
+
+        // Stage one final write without any trailing non-WRITE op, then unmount
+        // via Filesystem::destroy: MUST commit the batch BEFORE flush_on_destroy.
+        fuse.dispatch_write_with_intent(10, 3, b"tail", WriteIntent::from_fuse(1, 0, 0))
+            .expect("stage tail write before destroy");
+        assert!(fuse.inner.writeback.has_outstanding());
+        fuser::Filesystem::destroy(&mut fuse);
+        assert!(
+            !fuse.inner.writeback.has_outstanding(),
+            "destroy must commit any remaining staged writeback batch"
+        );
+
+        let events = state.lock().unwrap().events.clone();
+        let destroy_idx = events
+            .iter()
+            .position(|e| e == "flush_on_destroy")
+            .expect("flush_on_destroy recorded");
+        let last_commit_idx = events
+            .iter()
+            .rposition(|e| e.starts_with("commit_batch:"))
+            .expect("commit_batch recorded");
+        assert!(
+            last_commit_idx < destroy_idx,
+            "destroy must commit staged writeback batch BEFORE flush_on_destroy; events={events:?}"
+        );
+        let copy_idx = events
+            .iter()
+            .position(|e| e == "copy_range:10->12")
+            .expect("copy_range recorded");
+        assert_eq!(
+            events[copy_idx - 1],
+            "commit_batch:1",
+            "copy_file_range must commit staged batch immediately before copying; events={events:?}"
+        );
+        let osync_fsync_idx = events
+            .iter()
+            .position(|e| e == "fsync:11")
+            .expect("O_SYNC fsync recorded");
+        assert_eq!(
+            events[osync_fsync_idx - 2],
+            "commit_batch:1",
+            "O_SYNC write must commit staged batch before its own write; events={events:?}"
+        );
+    }
+
+    #[test]
+    fn writeback_batch_blocks_concurrent_observer_until_commit_publishes() {
+        struct BarrierCommitFs {
+            entered_commit: Arc<std::sync::Barrier>,
+            allow_commit_finish: Arc<std::sync::Barrier>,
+            committed: Arc<AtomicBool>,
+            observed_committed: Arc<AtomicBool>,
+        }
+
+        impl FsOps for BarrierCommitFs {
+            fn getattr(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                ino: InodeNumber,
+            ) -> ffs_error::Result<InodeAttr> {
+                self.observed_committed
+                    .store(self.committed.load(Ordering::Acquire), Ordering::Release);
+                let mut attr = make_test_attr(FfsFileType::RegularFile, 4096);
+                attr.ino = ino;
+                Ok(attr)
+            }
+            fn lookup(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _parent: InodeNumber,
+                _name: &OsStr,
+            ) -> ffs_error::Result<InodeAttr> {
+                Err(FfsError::NotFound("unused".into()))
+            }
+            fn readdir(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+            ) -> ffs_error::Result<Vec<ffs_core::vfs::DirEntry>> {
+                Ok(vec![])
+            }
+            fn read(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+                _size: u32,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn readlink(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn supports_writeback_batch(&self) -> bool {
+                true
+            }
+            fn begin_writeback_batch_scope(&self, _cx: &Cx) -> ffs_error::Result<RequestScope> {
+                Ok(RequestScope::empty())
+            }
+            fn write(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+                data: &[u8],
+            ) -> ffs_error::Result<u32> {
+                Ok(u32::try_from(data.len()).expect("test write fits u32"))
+            }
+            fn commit_writeback_batch_scope(
+                &self,
+                _cx: &Cx,
+                _scope: RequestScope,
+            ) -> ffs_error::Result<CommitSeq> {
+                self.entered_commit.wait();
+                self.allow_commit_finish.wait();
+                self.committed.store(true, Ordering::Release);
+                Ok(CommitSeq(1))
+            }
+        }
+
+        let entered_commit = Arc::new(std::sync::Barrier::new(2));
+        let allow_commit_finish = Arc::new(std::sync::Barrier::new(2));
+        let committed = Arc::new(AtomicBool::new(false));
+        let observed_committed = Arc::new(AtomicBool::new(false));
+
+        let mut fuse = FrankenFuse::with_options(
+            Box::new(BarrierCommitFs {
+                entered_commit: Arc::clone(&entered_commit),
+                allow_commit_finish: Arc::clone(&allow_commit_finish),
+                committed: Arc::clone(&committed),
+                observed_committed: Arc::clone(&observed_committed),
+            }),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        {
+            let inner = Arc::get_mut(&mut fuse.inner).expect("unshared test adapter");
+            inner.writeback.enabled = true;
+            inner.writeback.max_staged_writes = 64;
+        }
+        fuse.dispatch_write_with_intent(55, 0, b"staged", WriteIntent::from_fuse(1, 0, 0))
+            .expect("stage write");
+
+        let flusher = fuse.shared_handle();
+        let observer = fuse.shared_handle();
+        std::thread::scope(|scope| {
+            let flush_thread = scope.spawn(move || {
+                let cx = Cx::for_testing();
+                flusher
+                    .flush_writeback_batch(&cx)
+                    .expect("flush_writeback_batch succeeds");
+            });
+
+            // Wait until the flusher is mid-commit inside `commit_writeback_batch_scope`.
+            entered_commit.wait();
+
+            let obs_thread = scope.spawn(move || {
+                let cx = Cx::for_testing();
+                observer
+                    .with_request_scope(&cx, RequestOp::Getattr, |cx, scope| {
+                        observer.inner.ops.getattr(cx, scope, InodeNumber(55))
+                    })
+                    .expect("observer getattr succeeds");
+            });
+
+            // Give the observer time to attempt bypassing the in-flight commit.
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !observed_committed.load(Ordering::Acquire),
+                "observer must remain blocked until in-flight writeback batch finishes publishing"
+            );
+            allow_commit_finish.wait();
+
+            flush_thread.join().expect("flush thread joins");
+            obs_thread.join().expect("observer thread joins");
+        });
+
+        assert!(
+            observed_committed.load(Ordering::Acquire),
+            "observer getattr must observe committed=true after waiting for the in-flight batch commit"
+        );
     }
 
     #[test]

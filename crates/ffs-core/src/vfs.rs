@@ -3293,6 +3293,24 @@ pub trait FsOps: Send + Sync {
         Ok(CommitSeq(0))
     }
 
+    /// Whether this backend supports [`Self::begin_writeback_batch_scope`]
+    /// staging multiple FUSE writes into one caller-held scope.
+    ///
+    /// Defaults to `false` so backends that do not stage writes in MVCC scopes
+    /// (FAT, NTFS, ZFS, btrfs) automatically keep per-request dispatch even if
+    /// `FFS_FUSE_WRITEBACK_BATCH=1` is set in the environment.
+    fn supports_writeback_batch(&self) -> bool {
+        false
+    }
+
+    /// Optional byte cap for a single writeback batch, bounding dirty blocks
+    /// below the backend's durability-log capacity (e.g. half of the ext4 JBD2
+    /// journal) so a single batch cannot overflow the journal on kernels with
+    /// large `max_write` (such as 1 MiB FUSE writes).
+    fn writeback_batch_max_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Begin a caller-held write scope for writeback batching (bd-2i2ez).
     ///
     /// The FUSE layer holds the returned scope across several WRITE requests and
@@ -4599,10 +4617,18 @@ impl<T: FsOps + ?Sized> FsOps for Arc<T> {
         self.as_ref().commit_request_scope(cx, scope)
     }
 
-    // ⚠️ These two forwards are the load-bearing half of bd-2i2ez. A method added
+    // ⚠️ These forwards are the load-bearing half of bd-2i2ez. A method added
     // to `FsOps` and NOT forwarded here is dead code in the production mount,
     // which serves `Arc<OpenFs>` — the same trap that left the writeback
     // primitives unreachable for two months.
+    fn supports_writeback_batch(&self) -> bool {
+        self.as_ref().supports_writeback_batch()
+    }
+
+    fn writeback_batch_max_bytes(&self) -> Option<usize> {
+        self.as_ref().writeback_batch_max_bytes()
+    }
+
     fn begin_writeback_batch_scope(&self, cx: &Cx) -> ffs_error::Result<RequestScope> {
         self.as_ref().begin_writeback_batch_scope(cx)
     }
@@ -5956,6 +5982,14 @@ macro_rules! delegate_fs_ops {
             scope: &mut $crate::vfs::__delegate_support::RequestScope,
         ) -> $crate::vfs::__delegate_support::Result<$crate::vfs::__delegate_support::CommitSeq> {
             ($target).commit_request_scope(cx, scope)
+        }
+
+        fn supports_writeback_batch(&$self) -> bool {
+            ($target).supports_writeback_batch()
+        }
+
+        fn writeback_batch_max_bytes(&$self) -> Option<usize> {
+            ($target).writeback_batch_max_bytes()
         }
 
         fn begin_writeback_batch_scope(
@@ -7960,6 +7994,14 @@ mod fs_ops_wrapper_completeness_pins {
             self.record("commit_request_scope");
             Ok(CommitSeq(1))
         }
+        fn supports_writeback_batch(&self) -> bool {
+            self.record("supports_writeback_batch");
+            true
+        }
+        fn writeback_batch_max_bytes(&self) -> Option<usize> {
+            self.record("writeback_batch_max_bytes");
+            Some(4096 * 64)
+        }
         fn begin_writeback_batch_scope(&self, _cx: &Cx) -> ffs_error::Result<RequestScope> {
             self.record("begin_writeback_batch_scope");
             Ok(RequestScope::empty())
@@ -8170,6 +8212,8 @@ mod fs_ops_wrapper_completeness_pins {
         let _ = ops.begin_request_scope(&cx, RequestOp::Getattr);
         let _ = ops.end_request_scope(&cx, RequestOp::Getattr, RequestScope::empty());
         let _ = ops.commit_request_scope(&cx, &mut s);
+        assert!(ops.supports_writeback_batch());
+        assert_eq!(ops.writeback_batch_max_bytes(), Some(4096 * 64));
         let _ = ops.begin_writeback_batch_scope(&cx);
         let _ = ops.commit_writeback_batch_scope(&cx, RequestScope::empty());
         let _ = ops.abort_writeback_batch_scope(&cx, RequestScope::empty());

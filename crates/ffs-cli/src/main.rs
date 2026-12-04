@@ -9602,102 +9602,17 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
     });
     let options = block_options.as_ref().unwrap_or(options);
 
-    if env_bool("FFS_MOUNT_BENCH_EVIDENCE", false)? {
+    if options.max_dirty_mib.is_some() {
+        configure_bounded_dirty_decay();
+    }
+
+    let bench_evidence = env_bool("FFS_MOUNT_BENCH_EVIDENCE", false)?;
+    if bench_evidence {
         let sha = elf_self_sha256().context("self-hash executing mounted benchmark ELF")?;
         eprintln!("mount_bench_evidence,binary_sha256={sha}");
         eprintln!(
             "mount_build_profile,pgo_profile_sha256={}",
             env!("FFS_PGO_PROFILE_SHA256")
-        );
-        // Effective values of the runtime knobs a same-window
-        // candidate-vs-candidate A/B may vary (bd-3tqgc), each resolved through
-        // the function the runtime itself calls. The comparator requires this
-        // line and requires the two candidate configurations to disagree on it,
-        // so an ELF that predates a knob — the bd-d9378 failure — fails the run
-        // closed instead of silently comparing a configuration against itself.
-        eprintln!(
-            "mount_candidate_knobs,count_memoized_requests={},fuse_dispatch_workers={},capability_memo={},capability_memo_slots={},capability_memo_bitmap={},io_uring={},io_uring_queue_depth={},io_uring_payload_bytes={},splice={},receive_spin={},receive_spin_adaptive={},spin_pause={},readdirplus_attr_memo={},readdirplus_batch_attrs={},readdirplus_inode_order={},btrfs_readdir_prefetch={},writeback_batch={},btrfs_floor_memo_slots={},ext4_file_data_extent_cache_bytes={},entry_inval={},mvcc_flush_reserve={},mvcc_flush_borrow={},btrfs_commit_fst_early={},mvcc_flush_buf_reuse={},mvcc_flush_vectored={},jemalloc_dirty_decay_ms={},fuse_no_flush={},fuse_create_inval={},parent_inval={},btrfs_verify_data_on_read={},btrfs_grow_chunks={},inode_inval={}",
-            ffs_fuse::count_memoized_requests_enabled(),
-            fuse_dispatch_workers_from_env()?,
-            ffs_fuse::capability_memo_enabled(),
-            ffs_fuse::capability_memo_slots(),
-            ffs_fuse::capability_memo_bitmap(),
-            ffs_fuse::io_uring_enabled(),
-            ffs_fuse::io_uring_queue_depth(),
-            ffs_fuse::io_uring_payload_bytes(),
-            ffs_fuse::splice_enabled(),
-            ffs_fuse::receive_spin(),
-            // bd-3d2c0: both were implemented in the transport and readable from
-            // the environment while ABSENT from this line, so neither could be
-            // A/B'd admissibly. A knob the daemon does not self-report is
-            // unattestable (bd-087wt).
-            ffs_fuse::receive_spin_adaptive(),
-            ffs_fuse::spin_pause(),
-            ffs_fuse::readdirplus_attr_memo_enabled(),
-            ffs_fuse::readdirplus_batch_attrs_enabled(),
-            ffs_fuse::readdirplus_inode_order_enabled(),
-            ffs_core::btrfs_readdir_prefetch_enabled(),
-            // bd-2i2ez: without this field the comparator refuses a
-            // --candidate-b-env FFS_FUSE_WRITEBACK_BATCH run outright, because it
-            // cannot prove the two arms differ.
-            ffs_fuse::writeback_batch_enabled(),
-            // bd-2s8zy: reported so the comparator can A/B the floor-leaf memo
-            // sizing from ONE ELF. A compile-time slot count is unmeasurable
-            // against the live kernel.
-            ffs_core::btrfs_floor_memo_slots_effective(),
-            // bd-mf9z9: the cache is useful only if its byte budget is attested
-            // by the daemon that owns it; report the resolved value, not merely
-            // the environment the comparator requested.
-            ffs_core::ext4_file_data_extent_cache_bytes(),
-            // bd-avg6f: reported so the storm's per-mutation invalidation can be
-            // A/B'd from ONE ELF, and so the lever is ATTESTABLE in-process
-            // rather than only in the env the harness set (bd-087wt).
-            ffs_fuse::entry_invalidation_enabled(),
-            // 2026-08-27: reported so the flush-path realloc chain can be A/B'd
-            // from ONE ELF on a mutating row, same rule as every knob above.
-            ffs_mvcc::flush_run_reserve_enabled(),
-            // 2026-08-27: the borrow path removes the flush's per-block clone; reported
-            // so it can be A/B'd from ONE ELF like every knob above.
-            ffs_mvcc::flush_borrow_enabled(),
-            // 2026-08-27: collapses a btrfs full commit's 3 device FLUSHes to 2;
-            // reported so the reorder can be A/B'd from ONE ELF like every knob above.
-            ffs_core::btrfs_commit_fst_early(),
-            // 2026-08-27: parks the flush run buffer instead of re-faulting 16,384
-            // pages per flush; reported so it can be A/B'd from ONE ELF.
-            ffs_mvcc::flush_buf_reuse_enabled(),
-            // 2026-08-27: the gather-list flush; reported so it can be A/B'd from
-            // ONE ELF like every knob here.
-            ffs_mvcc::flush_vectored_enabled(),
-            // 2026-08-27: read back from jemalloc, not echoed from the env, so the
-            // line attests what the allocator actually holds.
-            DIRTY_DECAY_MS_IN_FORCE.load(std::sync::atomic::Ordering::Relaxed),
-            // ENOSYS on FLUSH removes one crossing per close(2): default ON for
-            // read-only stateless mounts (ext4/btrfs), OFF for writable mounts;
-            // FFS_FUSE_NO_FLUSH overrides either direction for same-ELF A/B.
-            // (Stateful backends FAT/NTFS/ZFS always enforce FLUSH inside flush_impl.)
-            ffs_fuse::no_flush_enabled_for_mount(!options.read_write, false),
-            // 2026-08-27: the create-side half of entry invalidation, split out so
-            // it can be A/B'd from ONE ELF without touching the removal paths.
-            ffs_fuse::create_entry_invalidation_enabled(),
-            // 2026-08-27 (bd-087wt): this knob was NOT on the line, so a
-            // FFS_FUSE_PARENT_INVAL A/B could only be attested from the crossing
-            // census after the fact and the comparator could not prove the two
-            // arms differ at all. Reported now, like every other knob here.
-            ffs_fuse::parent_invalidation_enabled(),
-            // bd-6kpp4: the 2026-08-15 default flip made every banked btrfs READ
-            // row describe a configuration that no longer ships, and the flag was
-            // not on this line, so a verify-on-vs-off A/B could not be attested
-            // in-process at all. Reported now, like every other knob here.
-            options.btrfs_verify_data_on_read,
-            // bd-cjqhh: the btrfs write side hits ENOSPC once the first data
-            // chunk fills, and chunk growth (bd-a136s) is the capability that
-            // would relieve it — but it was NOT attestable, so a run could not
-            // tell "growth is off" from "growth ran and declined". Every other
-            // knob on this line is here for exactly that reason.
-            ffs_core::btrfs_grow_chunks_from_env_public(),
-            // bd-avg6f: the create phase's ~17% inode-attribute invalidation had no
-            // knob and therefore no attestation; both arrive together.
-            ffs_fuse::inode_invalidation_enabled(),
         );
     }
 
@@ -9831,6 +9746,101 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
     }
     require_jbd2_durability_for_mount(&open_fs, options.read_write)?;
 
+    if bench_evidence {
+        // Effective values of the runtime knobs a same-window
+        // candidate-vs-candidate A/B may vary (bd-3tqgc), emitted after
+        // opening the filesystem so backend-gated knobs (`writeback_batch`,
+        // `fuse_no_flush`) attest the true effective runtime state rather than
+        // merely echoing the requested environment variable (bd-087wt).
+        eprintln!(
+            "mount_candidate_knobs,count_memoized_requests={},fuse_dispatch_workers={},capability_memo={},capability_memo_slots={},capability_memo_bitmap={},io_uring={},io_uring_queue_depth={},io_uring_payload_bytes={},splice={},receive_spin={},receive_spin_adaptive={},spin_pause={},readdirplus_attr_memo={},readdirplus_batch_attrs={},readdirplus_inode_order={},btrfs_readdir_prefetch={},writeback_batch={},btrfs_floor_memo_slots={},ext4_file_data_extent_cache_bytes={},entry_inval={},mvcc_flush_reserve={},mvcc_flush_borrow={},btrfs_commit_fst_early={},mvcc_flush_buf_reuse={},mvcc_flush_vectored={},jemalloc_dirty_decay_ms={},fuse_no_flush={},fuse_create_inval={},parent_inval={},btrfs_verify_data_on_read={},btrfs_grow_chunks={},inode_inval={}",
+            ffs_fuse::count_memoized_requests_enabled(),
+            fuse_dispatch_workers_from_env()?,
+            ffs_fuse::capability_memo_enabled(),
+            ffs_fuse::capability_memo_slots(),
+            ffs_fuse::capability_memo_bitmap(),
+            ffs_fuse::io_uring_enabled(),
+            ffs_fuse::io_uring_queue_depth(),
+            ffs_fuse::io_uring_payload_bytes(),
+            ffs_fuse::splice_enabled(),
+            ffs_fuse::receive_spin(),
+            // bd-3d2c0: both were implemented in the transport and readable from
+            // the environment while ABSENT from this line, so neither could be
+            // A/B'd admissibly. A knob the daemon does not self-report is
+            // unattestable (bd-087wt).
+            ffs_fuse::receive_spin_adaptive(),
+            ffs_fuse::spin_pause(),
+            ffs_fuse::readdirplus_attr_memo_enabled(),
+            ffs_fuse::readdirplus_batch_attrs_enabled(),
+            ffs_fuse::readdirplus_inode_order_enabled(),
+            ffs_core::btrfs_readdir_prefetch_enabled(),
+            // bd-2i2ez: attest effective backend-gated writeback batching
+            // (ext4 only; stays false on btrfs/non-MVCC backends even if env=1).
+            ffs_fuse::writeback_batch_enabled_for_backend(
+                ffs_core::vfs::FsOps::supports_writeback_batch(&open_fs)
+            ),
+            // bd-2s8zy: reported so the comparator can A/B the floor-leaf memo
+            // sizing from ONE ELF. A compile-time slot count is unmeasurable
+            // against the live kernel.
+            ffs_core::btrfs_floor_memo_slots_effective(),
+            // bd-mf9z9: the cache is useful only if its byte budget is attested
+            // by the daemon that owns it; report the resolved value, not merely
+            // the environment the comparator requested.
+            ffs_core::ext4_file_data_extent_cache_bytes(),
+            // bd-avg6f: reported so the storm's per-mutation invalidation can be
+            // A/B'd from ONE ELF, and so the lever is ATTESTABLE in-process
+            // rather than only in the env the harness set (bd-087wt).
+            ffs_fuse::entry_invalidation_enabled(),
+            // 2026-08-27: reported so the flush-path realloc chain can be A/B'd
+            // from ONE ELF on a mutating row, same rule as every knob above.
+            ffs_mvcc::flush_run_reserve_enabled(),
+            // 2026-08-27: the borrow path removes the flush's per-block clone; reported
+            // so it can be A/B'd from ONE ELF like every knob above.
+            ffs_mvcc::flush_borrow_enabled(),
+            // 2026-08-27: collapses a btrfs full commit's 3 device FLUSHes to 2;
+            // reported so the reorder can be A/B'd from ONE ELF like every knob above.
+            ffs_core::btrfs_commit_fst_early(),
+            // 2026-08-27: parks the flush run buffer instead of re-faulting 16,384
+            // pages per flush; reported so it can be A/B'd from ONE ELF.
+            ffs_mvcc::flush_buf_reuse_enabled(),
+            // 2026-08-27: the gather-list flush; reported so it can be A/B'd from
+            // ONE ELF like every knob here.
+            ffs_mvcc::flush_vectored_enabled(),
+            // 2026-08-27: read back from jemalloc, not echoed from the env, so the
+            // line attests what the allocator actually holds.
+            DIRTY_DECAY_MS_IN_FORCE.load(std::sync::atomic::Ordering::Relaxed),
+            // ENOSYS on FLUSH removes one crossing per close(2): default ON for
+            // read-only stateless mounts (ext4/btrfs), OFF for writable mounts;
+            // always false on stateful backends (FAT/NTFS/ZFS).
+            ffs_fuse::no_flush_enabled_for_mount(
+                !options.read_write,
+                ffs_core::vfs::FsOps::requires_stateful_open(&open_fs)
+            ),
+            // 2026-08-27: the create-side half of entry invalidation, split out so
+            // it can be A/B'd from ONE ELF without touching the removal paths.
+            ffs_fuse::create_entry_invalidation_enabled(),
+            // 2026-08-27 (bd-087wt): this knob was NOT on the line, so a
+            // FFS_FUSE_PARENT_INVAL A/B could only be attested from the crossing
+            // census after the fact and the comparator could not prove the two
+            // arms differ at all. Reported now, like every other knob here.
+            ffs_fuse::parent_invalidation_enabled(),
+            // bd-6kpp4: the 2026-08-15 default flip made every banked btrfs READ
+            // row describe a configuration that no longer ships, and the flag was
+            // not on this line, so a verify-on-vs-off A/B could not be attested
+            // in-process at all. Reported now, like every other knob here.
+            options.btrfs_verify_data_on_read,
+            // bd-cjqhh: the btrfs write side hits ENOSPC once the first data
+            // chunk fills, and chunk growth (bd-a136s) is the capability that
+            // would relieve it — but it was NOT attestable, so a run could not
+            // tell "growth is off" from "growth ran and declined". Every other
+            // knob on this line is here for exactly that reason.
+            ffs_core::btrfs_grow_chunks_from_env_public(),
+            // bd-avg6f: the create phase's ~17% inode-attribute invalidation had no
+            // knob and therefore no attestation; both arrive together.
+            ffs_fuse::inode_invalidation_enabled(),
+        );
+    }
+
     if options.read_write {
         let cx = cli_cx();
         open_fs
@@ -9860,7 +9870,6 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
         let cap_blocks = usize::try_from((max_bytes / bs).max(1)).unwrap_or(usize::MAX);
         open_fs.set_mvcc_resident_block_cap(cap_blocks);
         open_fs.set_btrfs_dirty_bytes_threshold(max_bytes);
-        configure_bounded_dirty_decay();
     }
     // bd-dj725: resident MVCC blocks above which a journaled boundary evicts
     // what it made durable (default ffs_core::DEFAULT_MVCC_RESIDENT_BLOCK_CAP).

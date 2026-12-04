@@ -982,8 +982,12 @@ impl<FS: Filesystem> Session<FS> {
     where
         FS: Clone + Send,
     {
+        // `request.rs` clamps negotiated `max_write`/`max_readahead` to at
+        // least 8 KiB during INIT; use the exact same floor for ring buffer
+        // registration so `RingSlot` capacity always matches `fc->max_write`.
+        let effective_payload_size = payload_size.max(8 * 1024);
         self.io_uring_requested = true;
-        self.io_uring_payload_size = payload_size;
+        self.io_uring_payload_size = effective_payload_size;
 
         let mut buffer = vec![0; BUFFER_SIZE];
         let buf = aligned_sub_buf(
@@ -1002,7 +1006,7 @@ impl<FS: Filesystem> Session<FS> {
         }
 
         self.dispatch_lock = Some(Arc::new(Mutex::new(())));
-        crate::io_uring::run_hybrid(self, queue_depth, payload_size, buf)
+        crate::io_uring::run_hybrid(self, queue_depth, effective_payload_size, buf)
     }
 
     #[cfg(target_os = "linux")]

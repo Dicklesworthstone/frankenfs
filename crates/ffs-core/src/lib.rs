@@ -6320,6 +6320,10 @@ impl BlockDevice for ByteDeviceBlockAdapter<'_> {
         self.dev.write_all_at(cx, ByteOffset(offset), data)
     }
 
+    fn supports_contiguous_writes(&self) -> bool {
+        true
+    }
+
     /// Gather straight to the byte device rather than letting the DEFAULT
     /// concatenate. Same validation as the scalar path, applied to the summed
     /// length; see the note on `CachedByteDeviceBlockAdapter` for why an adapter
@@ -6500,6 +6504,10 @@ impl BlockDevice for CachedByteDeviceBlockAdapter<'_> {
     fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<(), FfsError> {
         self.invalidate_block(block);
         self.base.write_block(cx, block, data)
+    }
+
+    fn supports_contiguous_writes(&self) -> bool {
+        self.base.supports_contiguous_writes()
     }
 
     fn write_contiguous_blocks(
@@ -15151,9 +15159,7 @@ impl OpenFs {
                 self.ext4_journal_and_checkpoint(cx, &mut journal.lock(), &mut writes)?;
             } else {
                 let direct = self.direct_block_device_adapter();
-                for (&block, data) in &writes {
-                    direct.write_block(cx, block, data)?;
-                }
+                Self::write_sorted_blocks_vectored(&direct, cx, &writes).map_err(|(_, e)| e)?;
                 self.dev.sync(cx)?;
             }
         }
@@ -32174,6 +32180,43 @@ impl OpenFs {
         Ok(Some((flushed, durable_through)))
     }
 
+    /// Coalesce contiguous runs from a sorted block map into zero-copy vectored
+    /// writes (`pwritev`, batched at `IOV_MAX` in `FileByteDevice`) rather than
+    /// issuing one scalar `pwrite` per block.
+    fn write_sorted_blocks_vectored(
+        direct: &ByteDeviceBlockAdapter<'_>,
+        cx: &Cx,
+        writes: &BTreeMap<BlockNumber, Vec<u8>>,
+    ) -> Result<(), (BlockNumber, FfsError)> {
+        let mut run_start: Option<BlockNumber> = None;
+        let mut run_next = 0_u64;
+        let mut run_chunks: Vec<&[u8]> = Vec::new();
+        for (block, data) in writes {
+            if let Some(start) = run_start
+                && block.0 != run_next
+            {
+                let res = direct.write_contiguous_blocks_vectored(cx, start, &run_chunks);
+                run_chunks.clear();
+                if let Err(err) = res {
+                    return Err((start, err));
+                }
+                run_start = None;
+            }
+            if run_start.is_none() {
+                run_start = Some(*block);
+            }
+            run_chunks.push(data.as_slice());
+            run_next = block.0.saturating_add(1);
+        }
+        if let Some(start) = run_start
+            && !run_chunks.is_empty()
+            && let Err(err) = direct.write_contiguous_blocks_vectored(cx, start, &run_chunks)
+        {
+            return Err((start, err));
+        }
+        Ok(())
+    }
+
     /// Journal `writes` as ONE JBD2 transaction, then checkpoint them to their
     /// home locations, following the kernel's recovery contract: the log is
     /// marked live and `needs_recovery` set before the commit record can be
@@ -32289,20 +32332,20 @@ impl OpenFs {
                     "test fault: crash after jbd2 commit sync, before checkpoint",
                 )));
             }
-            // Phase 2 — checkpoint to home locations, then make THAT durable.
-            for (block, data) in writes.iter() {
-                if let Err(e) = direct.write_block(cx, *block, data) {
-                    warn!(
-                        target: "ffs::journal",
-                        block = block.0,
-                        error = %e,
-                        "flush_boundary_checkpoint_write_failed"
-                    );
-                    return Err(FfsError::Io(std::io::Error::other(format!(
-                        "jbd2 flush boundary checkpoint write failed at block {}: {e}",
-                        block.0
-                    ))));
-                }
+            // Phase 2 — checkpoint to home locations, coalescing contiguous block
+            // runs into zero-copy vectored writes (`pwritev`, batched at IOV_MAX
+            // in `FileByteDevice`) rather than issuing one scalar pwrite per block.
+            if let Err((start, e)) = Self::write_sorted_blocks_vectored(&direct, cx, writes) {
+                warn!(
+                    target: "ffs::journal",
+                    block = start.0,
+                    error = %e,
+                    "flush_boundary_checkpoint_write_failed"
+                );
+                return Err(FfsError::Io(std::io::Error::other(format!(
+                    "jbd2 flush boundary checkpoint write failed at block {}: {e}",
+                    start.0
+                ))));
             }
             if let Err(e) = self.dev.sync(cx) {
                 warn!(
@@ -49823,42 +49866,52 @@ impl OpenFs {
                 let alloc_size_usize = usize::try_from(alloc_size)
                     .map_err(|_| FfsError::InvalidGeometry("aligned write size overflow".into()))?;
 
-                // Build the sector-aligned buffer: zero-fill, restore the existing
-                // partial head [aligned_start, offset) and tail [end, aligned_end)
-                // sectors, then overlay the new data.
-                let mut merged = vec![0_u8; alloc_size_usize];
-                let head_end = offset.min(inode.size);
-                if head_end > aligned_start {
-                    let head_len = usize::try_from(head_end - aligned_start).map_err(|_| {
-                        FfsError::InvalidGeometry("rmw head length overflow".into())
+                // Sector-aligned writes borrow `data` directly without
+                // allocating or zero-filling an intermediate buffer; unaligned
+                // writes build a sector-aligned RMW buffer preserving any
+                // existing partial head [aligned_start, offset) and tail
+                // [end, aligned_end) sectors.
+                let merged: std::borrow::Cow<'_, [u8]> = if offset == aligned_start
+                    && end == aligned_end
+                {
+                    std::borrow::Cow::Borrowed(data)
+                } else {
+                    let mut buf = vec![0_u8; alloc_size_usize];
+                    let head_end = offset.min(inode.size);
+                    if head_end > aligned_start {
+                        let head_len = usize::try_from(head_end - aligned_start).map_err(|_| {
+                            FfsError::InvalidGeometry("rmw head length overflow".into())
+                        })?;
+                        self.btrfs_read_existing_range_into(
+                            cx,
+                            &alloc,
+                            canonical,
+                            aligned_start,
+                            &mut buf[..head_len],
+                        )?;
+                    }
+                    let tail_end = aligned_end.min(inode.size);
+                    if tail_end > end {
+                        let tail_off = usize::try_from(end - aligned_start).map_err(|_| {
+                            FfsError::InvalidGeometry("rmw tail offset overflow".into())
+                        })?;
+                        let tail_len = usize::try_from(tail_end - end).map_err(|_| {
+                            FfsError::InvalidGeometry("rmw tail length overflow".into())
+                        })?;
+                        self.btrfs_read_existing_range_into(
+                            cx,
+                            &alloc,
+                            canonical,
+                            end,
+                            &mut buf[tail_off..tail_off + tail_len],
+                        )?;
+                    }
+                    let data_off = usize::try_from(offset - aligned_start).map_err(|_| {
+                        FfsError::InvalidGeometry("rmw data offset overflow".into())
                     })?;
-                    self.btrfs_read_existing_range_into(
-                        cx,
-                        &alloc,
-                        canonical,
-                        aligned_start,
-                        &mut merged[..head_len],
-                    )?;
-                }
-                let tail_end = aligned_end.min(inode.size);
-                if tail_end > end {
-                    let tail_off = usize::try_from(end - aligned_start).map_err(|_| {
-                        FfsError::InvalidGeometry("rmw tail offset overflow".into())
-                    })?;
-                    let tail_len = usize::try_from(tail_end - end).map_err(|_| {
-                        FfsError::InvalidGeometry("rmw tail length overflow".into())
-                    })?;
-                    self.btrfs_read_existing_range_into(
-                        cx,
-                        &alloc,
-                        canonical,
-                        end,
-                        &mut merged[tail_off..tail_off + tail_len],
-                    )?;
-                }
-                let data_off = usize::try_from(offset - aligned_start)
-                    .map_err(|_| FfsError::InvalidGeometry("rmw data offset overflow".into()))?;
-                merged[data_off..data_off + data.len()].copy_from_slice(data);
+                    buf[data_off..data_off + data.len()].copy_from_slice(data);
+                    std::borrow::Cow::Owned(buf)
+                };
 
                 let is_datasum = inode.flags & BTRFS_INODE_NODATASUM == 0;
                 if self.btrfs_try_write_into_prealloc(
@@ -54856,6 +54909,11 @@ impl OpenFs {
     /// then call [`Self::commit_writeback_batch_scope`] at the flush/fsync/release
     /// boundary.
     pub fn begin_writeback_batch_scope(&self, cx: &Cx) -> ffs_error::Result<RequestScope> {
+        if !self.is_ext4() {
+            return Err(FfsError::UnsupportedFeature(
+                "writeback batch scopes are only supported on ext4".to_owned(),
+            ));
+        }
         let mut scope = <Self as FsOps>::begin_request_scope(self, cx, RequestOp::Write)?;
         scope.defer_commit_until_flush();
         // A batch spans many requests; holding the mutation gate across them
@@ -161933,5 +161991,30 @@ mod overlay_byte_device_fast_path_tests {
                 .is_err()
         );
         assert_eq!(untouched, sentinel);
+    }
+
+    #[test]
+    fn byte_device_adapters_advertise_contiguous_writes_for_jbd2_and_mvcc() {
+        let mem = MemByteDevice::new(64 * 1024);
+        let direct = ByteDeviceBlockAdapter {
+            dev: &mem,
+            block_size: 4096,
+        };
+        assert!(
+            direct.supports_contiguous_writes(),
+            "ByteDeviceBlockAdapter implements write_contiguous_blocks and must advertise it so Jbd2Writer combines journal runs"
+        );
+        let cached = CachedByteDeviceBlockAdapter {
+            base: ByteDeviceBlockAdapter {
+                dev: &mem,
+                block_size: 4096,
+            },
+            cache: None,
+            extent_cache: None,
+        };
+        assert!(
+            cached.supports_contiguous_writes(),
+            "CachedByteDeviceBlockAdapter must forward supports_contiguous_writes from ByteDeviceBlockAdapter"
+        );
     }
 }
