@@ -835,7 +835,7 @@ fn apply_cold_group_delta(
         let apply_to_symbol = |symbol: &mut EmittedSymbol| {
             let mut coefficients = vec![0_u8; active_count];
             basis_encoder.repair_symbol_into(symbol.esi, &mut coefficients);
-            for (col, &(_, ref diff)) in active_diffs.iter().enumerate() {
+            for (col, (_, diff)) in active_diffs.iter().enumerate() {
                 let coefficient = Gf256::new(coefficients[col]);
                 if coefficient.is_zero() {
                     continue;

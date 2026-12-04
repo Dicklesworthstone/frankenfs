@@ -24453,22 +24453,21 @@ impl OpenFs {
         // so we never narrow an opaque whole-block write into a single-slot proof.
         let staged = tx.staged_write(loc.block).map(<[u8]>::to_vec);
         let already_staged = staged.is_some();
-        let mut block_data = match staged {
-            Some(bytes) => bytes,
+        let mut block_data = if let Some(bytes) = staged {
+            bytes
+        } else {
             // A latest-head base could include post-snapshot flag changes and
             // falsely authorize merging this captured inode over those flags.
-            None => {
-                fs_mvcc_store::clear_last_ssi_read();
-                let bytes = block_dev
-                    .read_merge_ancestor_at_snapshot(cx, loc.block, tx.snapshot())?
-                    .0
-                    .as_slice()
-                    .to_vec();
-                if let Some((read_block, observed_seq)) = fs_mvcc_store::take_last_ssi_read() {
-                    tx.record_read(read_block, observed_seq);
-                }
-                bytes
+            fs_mvcc_store::clear_last_ssi_read();
+            let bytes = block_dev
+                .read_merge_ancestor_at_snapshot(cx, loc.block, tx.snapshot())?
+                .0
+                .as_slice()
+                .to_vec();
+            if let Some((read_block, observed_seq)) = fs_mvcc_store::take_last_ssi_read() {
+                tx.record_read(read_block, observed_seq);
             }
+            bytes
         };
         if loc.byte_offset + inode_size > block_data.len() {
             return Err(FfsError::Corruption {
