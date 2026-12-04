@@ -161316,10 +161316,10 @@ pub(crate) mod scrub;\n";
         // on unjournaled sync), then set a third label WITHOUT any new allocation and fsync
         // again. set_fs_label must disarm the skip-memo so free counts stay e2fsck-valid!
         let fsync_file = || {
-            let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Sync)
+            let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Fsync)
                 .expect("begin fsync");
             <OpenFs as FsOps>::fsync(&fs, &cx, &mut scope, file.ino, 0, false).expect("fsync");
-            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Sync, scope)
+            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Fsync, scope)
                 .expect("end fsync");
         };
         patch_orphan(0);
