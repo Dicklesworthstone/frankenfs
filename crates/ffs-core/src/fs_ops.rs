@@ -507,6 +507,51 @@ impl OpenFs {
         // Calling `btrfs_tree_node_addresses` upfront defeated both early-exit
         // and the node limit because it walked every leaf in the entire tree
         // before inspecting a single item.
+        if self
+            .btrfs_tree_log_overlay_active
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .btrfs_tree_log_items
+                .iter()
+                .any(|item| item.key.item_type == BTRFS_ITEM_XATTR_ITEM)
+        {
+            return XattrPresence::Present;
+        }
+        if let Some(alloc_lock) = &self.btrfs_alloc_state {
+            let Some(alloc) = alloc_lock.try_read_recursive() else {
+                return XattrPresence::Unknown;
+            };
+            let min_key = BtrfsKey {
+                objectid: 0,
+                item_type: 0,
+                offset: 0,
+            };
+            let max_key = BtrfsKey {
+                objectid: u64::MAX,
+                item_type: u8::MAX,
+                offset: u64::MAX,
+            };
+            let mut found = false;
+            if alloc
+                .fs_tree
+                .range_until(&min_key, &max_key, |key, _| {
+                    if key.item_type == BTRFS_ITEM_XATTR_ITEM {
+                        found = true;
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    }
+                })
+                .is_err()
+            {
+                return XattrPresence::Unknown;
+            }
+            return if found {
+                XattrPresence::Present
+            } else {
+                XattrPresence::ProvenAbsent
+            };
+        }
         let subvol = self
             .btrfs_context()
             .map_or(BTRFS_FS_TREE_OBJECTID, |ctx| ctx.subvol_objectid);

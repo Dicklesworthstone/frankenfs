@@ -1091,3 +1091,62 @@ fn btrfs_xattr_presence_stops_at_first_hit_without_reading_whole_tree() {
          (root_dir={root_xattr_lookups}, first_file={first_file_lookups}, absent={absent_lookups})"
     );
 }
+
+#[test]
+fn btrfs_xattr_presence_sees_uncommitted_rw_and_replayed_tree_log_xattrs() {
+    let _measurement = isolate_counter_measurement();
+    let tmp = tempfile::TempDir::new().expect("temporary directory");
+    let cx = Cx::for_testing();
+    let Some(image) = seeded_image(&tmp.path().join("."), 8, "xattr-overlay.btrfs") else {
+        eprintln!("btrfs-progs unavailable; skipping xattr overlay test");
+        return;
+    };
+
+    // Uncommitted xattr on a writable mount must report Present immediately
+    // before any transaction commit.
+    {
+        let device = ffs_block::FileByteDevice::open(&image).expect("open rw");
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(device), &options).expect("open btrfs");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert_eq!(
+            FsOps::xattr_presence(&fs, &cx),
+            ffs_core::vfs::XattrPresence::ProvenAbsent
+        );
+        let first = fs
+            .lookup(&cx, BTRFS_ROOT_DIR, OsStr::new("f000000"))
+            .expect("lookup f000000")
+            .ino;
+        fs.setxattr(
+            &cx,
+            first,
+            "user.overlay_xattr",
+            b"v1",
+            ffs_core::XattrSetMode::Create,
+        )
+        .expect("setxattr in writable tree");
+        assert_eq!(
+            FsOps::xattr_presence(&fs, &cx),
+            ffs_core::vfs::XattrPresence::Present,
+            "writable mount must detect uncommitted XATTR_ITEM in alloc.fs_tree"
+        );
+        // Persist via ephemeral tree log only (no full commit -> on-disk fs tree
+        // still lacks the xattr; only the tree log carries it across reopen).
+        fs.fsync(&cx, first, 0, false)
+            .expect("tree-log fsync of xattr");
+    }
+
+    // Reopen read-only: tree-log replay populates btrfs_tree_log_items while the
+    // committed fs tree has no xattrs; xattr_presence must still report Present.
+    let device = ffs_block::FileByteDevice::open(&image).expect("reopen ro");
+    let fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default())
+        .expect("reopen btrfs ro with tree log");
+    assert_eq!(
+        FsOps::xattr_presence(&fs, &cx),
+        ffs_core::vfs::XattrPresence::Present,
+        "read-only mount with replayed tree-log XATTR_ITEM must not report ProvenAbsent"
+    );
+}

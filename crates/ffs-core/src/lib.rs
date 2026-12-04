@@ -3756,7 +3756,7 @@ pub struct OpenFs {
     /// This counter is what makes the lever one-signed. It saturates, so it costs
     /// one relaxed add on the miss path and one relaxed store on the hit path, and
     /// it never needs to be reset by anything but a hit.
-    btrfs_floor_memo_consecutive_misses: std::sync::atomic::AtomicU32,
+    btrfs_floor_memo_consecutive_misses: std::sync::atomic::AtomicU64,
     /// How many times the miss-streak gate has actually SUPPRESSED a replacement
     /// (bd-79li3).
     ///
@@ -9196,7 +9196,7 @@ impl OpenFs {
             btrfs_grow_data_chunks: std::sync::atomic::AtomicBool::new(
                 btrfs_growth_policy_from_env().data,
             ),
-            btrfs_floor_memo_consecutive_misses: std::sync::atomic::AtomicU32::new(0),
+            btrfs_floor_memo_consecutive_misses: std::sync::atomic::AtomicU64::new(0),
             btrfs_floor_memo_suppressions: std::sync::atomic::AtomicU64::new(0),
             btrfs_dir_entry_cache: ShardedCache::new(),
             btrfs_decompressed_extent_cache: ShardedCache::new(),
@@ -17675,10 +17675,10 @@ impl OpenFs {
         /// Consecutive misses before the memo stops replacing on every descent.
         /// Sized above the miss-per-leaf-crossing rate a sweep produces, so the
         /// sweep case never trips it.
-        const MISS_STREAK_SUPPRESS: u32 = 32;
+        const MISS_STREAK_SUPPRESS: u64 = 32;
         /// While suppressed, refresh on one descent in this many, so a workload
         /// that regains locality can re-arm.
-        const SUPPRESSED_PROBE_PERIOD: u32 = 64;
+        const SUPPRESSED_PROBE_PERIOD: u64 = 64;
 
         let misses = self
             .btrfs_floor_memo_consecutive_misses
@@ -17687,9 +17687,9 @@ impl OpenFs {
         if misses < MISS_STREAK_SUPPRESS {
             return true;
         }
-        // Saturating rather than wrapping: a very long miss streak must not fall
-        // back to `0` and read as "the memo just started working".
-        if misses == u32::MAX {
+        // Saturating rather than wrapping: u64 avoids the u32::MAX wrap-through-0
+        // window while keeping a single lock-free `fetch_add` on the miss path.
+        if misses == u64::MAX {
             self.btrfs_floor_memo_suppressions
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
@@ -95687,6 +95687,20 @@ mod tests {
             "the gate suppressed {replacements} of {PROBE} replacements but the counter \
              recorded {suppressions}; a counter that does not track the gate turns the \
              sweep arm's zero into an absence of measurement rather than a result"
+        );
+
+        // Passing u32::MAX must never wrap the streak back through 0 into the
+        // unsuppressed `< 32` regime; it must stay on the 1-in-64 probe schedule.
+        fs.btrfs_floor_memo_consecutive_misses.store(
+            u64::from(u32::MAX) - 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let across_u32_max = (0..128)
+            .filter(|_| fs.btrfs_floor_memo_should_replace())
+            .count();
+        assert_eq!(
+            across_u32_max, 2,
+            "crossing u32::MAX must remain on the 1-in-64 probe cadence (got {across_u32_max})"
         );
     }
 
