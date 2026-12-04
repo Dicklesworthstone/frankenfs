@@ -13000,11 +13000,11 @@ mod tests {
 
         // 1. Read-only stateless mount (ext4/btrfs RO): replies -ENOSYS so the
         //    kernel sets fc->no_flush and stops sending FLUSH on close(2).
-        let ro_stateless_flushes = Arc::new(AtomicUsize::new(0));
-        let ro_stateless = FrankenFuse::with_options(
+        let ext4_ro_flushes = Arc::new(AtomicUsize::new(0));
+        let ext4_ro_mount = FrankenFuse::with_options(
             Box::new(FlushCountFs {
                 stateful: false,
-                flushes: Arc::clone(&ro_stateless_flushes),
+                flushes: Arc::clone(&ext4_ro_flushes),
             }),
             &MountOptions {
                 read_only: true,
@@ -13012,21 +13012,21 @@ mod tests {
             },
         );
         let sender = RecordingSender::default();
-        ro_stateless.flush_impl(
+        ext4_ro_mount.flush_impl(
             7,
             1,
             0,
             <ReplyEmpty as fuser::Reply>::new(1, sender.clone()),
         );
         assert_eq!(reply_error(&sender), -libc::ENOSYS);
-        assert_eq!(ro_stateless_flushes.load(Ordering::Relaxed), 0);
+        assert_eq!(ext4_ro_flushes.load(Ordering::Relaxed), 0);
 
         // 2. Writable stateless mount: preserves FsOps::flush dispatch.
-        let rw_stateless_flushes = Arc::new(AtomicUsize::new(0));
-        let rw_stateless = FrankenFuse::with_options(
+        let writable_flushes = Arc::new(AtomicUsize::new(0));
+        let writable_mount = FrankenFuse::with_options(
             Box::new(FlushCountFs {
                 stateful: false,
-                flushes: Arc::clone(&rw_stateless_flushes),
+                flushes: Arc::clone(&writable_flushes),
             }),
             &MountOptions {
                 read_only: false,
@@ -13034,21 +13034,21 @@ mod tests {
             },
         );
         let sender = RecordingSender::default();
-        rw_stateless.flush_impl(
+        writable_mount.flush_impl(
             7,
             1,
             0,
             <ReplyEmpty as fuser::Reply>::new(2, sender.clone()),
         );
         assert_eq!(reply_error(&sender), 0);
-        assert_eq!(rw_stateless_flushes.load(Ordering::Relaxed), 1);
+        assert_eq!(writable_flushes.load(Ordering::Relaxed), 1);
 
         // 3. Read-only stateful mount (FAT/NTFS/ZFS): preserves FsOps::flush dispatch.
-        let ro_stateful_flushes = Arc::new(AtomicUsize::new(0));
-        let ro_stateful = FrankenFuse::with_options(
+        let zfs_flushes = Arc::new(AtomicUsize::new(0));
+        let zfs_mount = FrankenFuse::with_options(
             Box::new(FlushCountFs {
                 stateful: true,
-                flushes: Arc::clone(&ro_stateful_flushes),
+                flushes: Arc::clone(&zfs_flushes),
             }),
             &MountOptions {
                 read_only: true,
@@ -13056,14 +13056,14 @@ mod tests {
             },
         );
         let sender = RecordingSender::default();
-        ro_stateful.flush_impl(
+        zfs_mount.flush_impl(
             7,
             1,
             0,
             <ReplyEmpty as fuser::Reply>::new(3, sender.clone()),
         );
         assert_eq!(reply_error(&sender), 0);
-        assert_eq!(ro_stateful_flushes.load(Ordering::Relaxed), 1);
+        assert_eq!(zfs_flushes.load(Ordering::Relaxed), 1);
     }
 
     #[test]
