@@ -9672,8 +9672,9 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
             // line attests what the allocator actually holds.
             DIRTY_DECAY_MS_IN_FORCE.load(std::sync::atomic::Ordering::Relaxed),
             // ENOSYS on FLUSH removes one crossing per close(2): default ON for
-            // read-only stateless mounts, OFF for writable mounts; FFS_FUSE_NO_FLUSH
-            // overrides either direction for same-ELF A/B.
+            // read-only stateless mounts (ext4/btrfs), OFF for writable mounts;
+            // FFS_FUSE_NO_FLUSH overrides either direction for same-ELF A/B.
+            // (Stateful backends FAT/NTFS/ZFS always enforce FLUSH inside flush_impl.)
             ffs_fuse::no_flush_enabled_for_mount(!options.read_write, false),
             // 2026-08-27: the create-side half of entry invalidation, split out so
             // it can be A/B'd from ONE ELF without touching the removal paths.
@@ -10652,7 +10653,12 @@ fn proc_status_read_reports_exited(
 ) -> bool {
     match read_result {
         Ok(contents) => proc_status_reports_exited(&contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            true
+        }
         Err(_) => !proc_dir_exists(),
     }
 }
@@ -24430,6 +24436,10 @@ mod tests {
 
         assert!(proc_status_read_reports_exited(
             Err(Error::new(ErrorKind::NotFound, "gone")),
+            || true,
+        ));
+        assert!(proc_status_read_reports_exited(
+            Err(Error::from_raw_os_error(libc::ESRCH)),
             || true,
         ));
         assert!(!proc_status_read_reports_exited(
