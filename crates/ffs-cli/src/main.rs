@@ -10635,6 +10635,23 @@ struct UmountOutput {
     clean: bool,
 }
 
+fn proc_status_reports_exited(contents: &str) -> bool {
+    contents
+        .lines()
+        .find_map(|line| line.strip_prefix("State:"))
+        .is_some_and(|state| {
+            let code = state.trim_start();
+            code.starts_with('Z') || code.starts_with('X')
+        })
+}
+
+fn process_has_exited(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(contents) => proc_status_reports_exited(&contents),
+        Err(_) => true,
+    }
+}
+
 fn umount_cmd(mountpoint: &Path, timeout_secs: u64, json: bool) -> Result<()> {
     let started = Instant::now();
     let meta = std::fs::metadata(mountpoint).with_context(|| {
@@ -10709,7 +10726,11 @@ fn umount_cmd(mountpoint: &Path, timeout_secs: u64, json: bool) -> Result<()> {
     let deadline = started + Duration::from_secs(timeout_secs.max(1));
     loop {
         let mount_gone = find_active_fuse_mountinfo(&canon_mnt).is_none();
-        let daemon_gone = daemon_pid.is_none_or(|pid| !Path::new(&format!("/proc/{pid}")).exists());
+        // Treat a zombie (`Z`) or dead (`X`) daemon as exited: its memory,
+        // FUSE fd, and image handles are already flushed and closed, and only
+        // its parent's `waitpid` remains (which may itself be waiting for
+        // `ffs umount` to return).
+        let daemon_gone = daemon_pid.is_none_or(process_has_exited);
         if mount_gone && daemon_gone {
             break;
         }
@@ -24369,5 +24390,24 @@ mod tests {
             resolve_mountpoint_backing_image(&mnt).is_err(),
             "dropped ActiveMountGuard must mark active=false"
         );
+    }
+
+    #[test]
+    fn proc_status_reports_exited_treats_zombie_and_dead_as_exited() {
+        use super::proc_status_reports_exited;
+
+        assert!(proc_status_reports_exited(
+            "Name:\tffs-cli\nState:\tZ (zombie)\nPid:\t1234\n"
+        ));
+        assert!(proc_status_reports_exited(
+            "Name:\tffs-cli\nState:\tX (dead)\nPid:\t1234\n"
+        ));
+        assert!(!proc_status_reports_exited(
+            "Name:\tffs-cli\nState:\tS (sleeping)\nPid:\t1234\n"
+        ));
+        assert!(!proc_status_reports_exited(
+            "Name:\tffs-cli\nState:\tR (running)\nPid:\t1234\n"
+        ));
+        assert!(!proc_status_reports_exited("Name:\tffs-cli\nPid:\t1234\n"));
     }
 }

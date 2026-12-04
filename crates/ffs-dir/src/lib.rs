@@ -3136,7 +3136,7 @@ mod tests {
                         let trimmed = line.trim();
                         // Leaf lines look like: `<ino> 0x<maj:08x>-0x<min:08x> (<rec_len>) <name>`
                         let mut parts = trimmed.splitn(4, ' ');
-                        let (Some(ino_tok), Some(hash_tok), Some(rec_tok), Some(name_str)) =
+                        let (Some(ino_tok), Some(hash_tok), Some(rec_tok), Some(raw_name)) =
                             (parts.next(), parts.next(), parts.next(), parts.next())
                         else {
                             continue;
@@ -3147,6 +3147,13 @@ mod tests {
                         {
                             continue;
                         }
+                        // e2fsprogs >= 1.47 appends `   leaf block checksum: 0x...` to
+                        // the last entry line of each htree leaf block.
+                        let name_str = raw_name
+                            .split("   leaf block checksum:")
+                            .next()
+                            .unwrap_or(raw_name)
+                            .trim_end();
                         if name_str == "." || name_str == ".." {
                             continue;
                         }

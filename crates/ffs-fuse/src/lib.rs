@@ -32146,19 +32146,22 @@ AllowOther"#;
                 Err(e) => panic!("mount_background failed on {}: {e}", spec.name),
             };
 
-            let entries: Vec<_> = fs::read_dir(&mnt)
+            // Collect paths (not `DirEntry` values) so the directory stream fd
+            // held by `DirEntry`'s internal `Arc<InnerReadDir>` is closed before
+            // `handle.unmount()` invokes `umount2` (otherwise Linux returns EBUSY).
+            let entry_paths: Vec<PathBuf> = fs::read_dir(&mnt)
                 .unwrap_or_else(|e| panic!("readdir failed on {}: {e}", spec.name))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .expect("collect readdir entries");
+                .map(|res| res.expect("collect readdir entry").path())
+                .collect();
             assert!(
-                !entries.is_empty(),
+                !entry_paths.is_empty(),
                 "mounted {} root directory must not be empty",
                 spec.name
             );
-            for ent in &entries {
-                let meta = fs::symlink_metadata(ent.path()).expect("lstat entry");
+            for path in &entry_paths {
+                let meta = fs::symlink_metadata(path).expect("lstat entry");
                 if meta.is_file() && meta.len() > 0 && meta.len() <= 65_536 {
-                    let bytes = fs::read(ent.path()).expect("read mounted file");
+                    let bytes = fs::read(path).expect("read mounted file");
                     assert_eq!(bytes.len() as u64, meta.len());
                 }
             }

@@ -10,7 +10,7 @@ use ffs_types::{BlockNumber, Snapshot};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -1377,18 +1377,33 @@ fn gate4_mvcc_concurrency() {
 
         // Txn 0 & Txn 1 conflict on block 0 (FCW must abort second committer);
         // Txn 2 writes disjoint block 4; Txn 3 is a snapshot reader over all 8 blocks.
+        // Ensure Txn 0 and Txn 1 both call `begin()` before either commits so the
+        // schedule genuinely tests concurrent FCW rather than serial execution.
         let conflict_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let conflicting_begun = Arc::new(AtomicUsize::new(0));
         for tid in 0_u64..4 {
             let store = Arc::clone(&store);
             let conflict_outcomes = Arc::clone(&conflict_outcomes);
+            let conflicting_begun = Arc::clone(&conflicting_begun);
             let yields = ((schedule_idx >> (tid * 2)) & 3) + (tid % 2);
             let (task_id, _handle) = runtime
                 .state
                 .create_task(region, Budget::INFINITE, async move {
-                    for _ in 0..yields {
-                        yield_now().await;
+                    if tid >= 2 {
+                        for _ in 0..yields {
+                            yield_now().await;
+                        }
                     }
                     let mut txn = { store.lock().expect("lock").begin() };
+                    if tid < 2 {
+                        conflicting_begun.fetch_add(1, Ordering::AcqRel);
+                        while conflicting_begun.load(Ordering::Acquire) < 2 {
+                            yield_now().await;
+                        }
+                        for _ in 0..yields {
+                            yield_now().await;
+                        }
+                    }
                     let snap = txn.snapshot();
                     // Verify snapshot visibility across all 8 blocks and zero uncommitted leakage.
                     let baseline: Vec<u8> = {
