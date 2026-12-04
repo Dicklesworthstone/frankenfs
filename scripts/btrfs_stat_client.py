@@ -40,10 +40,11 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mountpoint")
-    p.add_argument("--mode", choices=("readdir", "path", "fstat", "lstat"),
+    p.add_argument("--mode", choices=("readdir", "path", "fstat", "lstat", "capxattr"),
                    default="path",
                    help="readdir = enumerate only, NO per-entry metadata op at all "
-                        "(the control arm); the others stat every entry the way named")
+                        "(the control arm); path/fstat/lstat stat every entry; "
+                        "capxattr stats every entry and probes security.capability")
     p.add_argument("--limit", type=int, default=0,
                    help="stat at most N entries (0 = all), so a huge directory "
                         "can be sampled without changing the traversal order")
@@ -81,6 +82,12 @@ def main() -> int:
                     os.stat(full)
                 elif args.mode == "lstat":
                     os.lstat(full)
+                elif args.mode == "capxattr":
+                    os.stat(full)
+                    try:
+                        os.getxattr(full, "security.capability")
+                    except OSError:
+                        pass
                 else:
                     fd = os.open(full, os.O_RDONLY)
                     try:

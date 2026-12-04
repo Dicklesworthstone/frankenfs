@@ -991,3 +991,103 @@ fn the_shipping_floor_memo_size_matches_the_measured_one_bd_2s8zy() {
          reads does not describe the configuration that priced fastest"
     );
 }
+
+#[test]
+fn btrfs_xattr_presence_stops_at_first_hit_without_reading_whole_tree() {
+    let _measurement = isolate_counter_measurement();
+    let tmp = tempfile::TempDir::new().expect("temporary directory");
+    let cx = Cx::for_testing();
+    let entries = 600;
+    let Some(image) = seeded_image(&tmp.path().join("."), entries, "xattr-early-exit.btrfs") else {
+        eprintln!("btrfs-progs unavailable; skipping xattr early-exit test");
+        return;
+    };
+
+    // Baseline: xattr-free multi-leaf tree must prove ProvenAbsent and scan all nodes.
+    let absent_lookups = {
+        let device = ffs_block::FileByteDevice::open(&image).expect("open image");
+        let fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default())
+            .expect("open btrfs read-only");
+        let (l0, _, _) = ffs_core::btrfs_node_cache_counters_full();
+        let presence = FsOps::xattr_presence(&fs, &cx);
+        let (l1, _, _) = ffs_core::btrfs_node_cache_counters_full();
+        assert_eq!(presence, ffs_core::vfs::XattrPresence::ProvenAbsent);
+        l1 - l0
+    };
+    assert!(
+        absent_lookups >= 15,
+        "600-entry fixture must span many tree nodes so early-exit is distinguishable \
+         (observed {absent_lookups} lookups)"
+    );
+
+    // Plant one xattr on `f000000` (objectid 257 — first leaf after root dir 256's
+    // DIR_ITEM/DIR_INDEX leaves) and commit: DFS must stop before walking later file leaves.
+    {
+        let device = ffs_block::FileByteDevice::open(&image).expect("open rw");
+        let mut fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default())
+            .expect("open btrfs");
+        fs.enable_writes(&cx).expect("enable writes");
+        let first = fs
+            .lookup(&cx, BTRFS_ROOT_DIR, OsStr::new("f000000"))
+            .expect("lookup f000000")
+            .ino;
+        fs.setxattr(
+            &cx,
+            first,
+            "user.early_exit_file",
+            b"1",
+            ffs_core::XattrSetMode::Create,
+        )
+        .expect("setxattr on first file");
+        fs.fsync(&cx, first, 0, false).expect("commit xattr");
+    }
+
+    let first_file_lookups = {
+        let device = ffs_block::FileByteDevice::open(&image).expect("reopen ro");
+        let fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default())
+            .expect("reopen btrfs ro");
+        let (l0, _, _) = ffs_core::btrfs_node_cache_counters_full();
+        let presence = FsOps::xattr_presence(&fs, &cx);
+        let (l1, _, _) = ffs_core::btrfs_node_cache_counters_full();
+        assert_eq!(presence, ffs_core::vfs::XattrPresence::Present);
+        l1 - l0
+    };
+    assert!(
+        first_file_lookups < absent_lookups,
+        "xattr_presence must stop at f000000's leaf instead of walking all leaves \
+         (first_file={first_file_lookups}, absent={absent_lookups})"
+    );
+
+    // Plant one xattr on BTRFS_ROOT_DIR (objectid 256, in the leftmost leaf):
+    // DFS must return Present in O(depth) node reads (root-tree + fs root + leaf 0).
+    {
+        let device = ffs_block::FileByteDevice::open(&image).expect("open rw root xattr");
+        let mut fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default())
+            .expect("open btrfs");
+        fs.enable_writes(&cx).expect("enable writes");
+        fs.setxattr(
+            &cx,
+            BTRFS_ROOT_DIR,
+            "user.early_exit_root",
+            b"1",
+            ffs_core::XattrSetMode::Create,
+        )
+        .expect("setxattr on root dir");
+        fs.fsync(&cx, BTRFS_ROOT_DIR, 0, false)
+            .expect("commit root xattr");
+    }
+
+    let device = ffs_block::FileByteDevice::open(&image).expect("reopen ro root xattr");
+    let fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default())
+        .expect("reopen btrfs ro");
+    let (l0, _, _) = ffs_core::btrfs_node_cache_counters_full();
+    let presence = FsOps::xattr_presence(&fs, &cx);
+    let (l1, _, _) = ffs_core::btrfs_node_cache_counters_full();
+    let root_xattr_lookups = l1 - l0;
+    assert_eq!(presence, ffs_core::vfs::XattrPresence::Present);
+    assert!(
+        root_xattr_lookups <= 6 && root_xattr_lookups < first_file_lookups,
+        "xattr_presence on leftmost leaf must finish in O(depth) node reads \
+         (root_dir={root_xattr_lookups}, first_file={first_file_lookups}, absent={absent_lookups})"
+    );
+}

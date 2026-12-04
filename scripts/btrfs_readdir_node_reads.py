@@ -98,9 +98,11 @@ PREAD = re.compile(r"pread64\((\d+), .*, (\d+), (\d+)\)\s+=\s+(-?\d+)$")
 # needs the pid map below.
 UNFINISHED = re.compile(r"^(\d+)\s+pread64\((\d+) <unfinished")
 RESUMED = re.compile(r"^(\d+)\s+<\.\.\. pread64 resumed>.*, (\d+), (\d+)\)\s+=\s+(-?\d+)$")
+DETACHED = re.compile(r"^(\d+)\s+pread64\((\d+) <detached")
 
-# The daemon opens the image as fd 3; fd 4 is /dev/fuse. Counting fd 4 would
-# measure the FUSE transport, which is a different question (bd-q0xnl).
+# Default fallback fd for parse-only tests; live probes resolve the actual open
+# image fd(s) from `/proc/<pid>/fd` because runtime eventpoll/eventfd/timerfd
+# descriptors shift the image fd off 3.
 IMAGE_FD = "3"
 
 
@@ -108,13 +110,41 @@ def _run(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, **kw)
 
 
-def parse_trace(path: Path) -> tuple[Counter, Counter, int]:
+def resolve_image_fds(pid: str, image: Path) -> set[str]:
+    """Return every numeric fd in `/proc/<pid>/fd` pointing at `image`."""
+    target = str(image.resolve())
+    fd_dir = Path(f"/proc/{pid}/fd")
+    matched: set[str] = set()
+    try:
+        entries = list(fd_dir.iterdir())
+    except PermissionError:
+        res = _run(["sudo", "-n", "ls", "-1", str(fd_dir)])
+        if res.returncode != 0:
+            return matched
+        for fd_name in res.stdout.split():
+            link = _run(["sudo", "-n", "readlink", "-f", str(fd_dir / fd_name)])
+            if link.returncode == 0 and link.stdout.strip() == target:
+                matched.add(fd_name)
+        return matched
+    except OSError:
+        return matched
+    for entry in entries:
+        try:
+            if str(entry.resolve()) == target:
+                matched.add(entry.name)
+        except OSError:
+            continue
+    return matched
+
+
+def parse_trace(path: Path, image_fds: set[str] | None = None) -> tuple[Counter, Counter, int]:
     """Return (offset -> count, size -> count, total pread64 lines seen).
 
     Handles BOTH completed lines and unfinished/resumed pairs. The third value
     is every `pread64` occurrence in the file regardless of shape, so the caller
     can assert that parsing accounted for all of them instead of trusting it.
     """
+    target_fds = image_fds if image_fds is not None else {IMAGE_FD}
     offsets: Counter = Counter()
     sizes: Counter = Counter()
     pending_fd: dict[str, str] = {}
@@ -132,20 +162,25 @@ def parse_trace(path: Path) -> tuple[Counter, Counter, int]:
                 seen += 1
                 pending_fd[u.group(1)] = u.group(2)
                 continue
+            d = DETACHED.match(line)
+            if d:
+                # Emitted when strace detaches while a thread is inside pread64.
+                pending_fd.pop(d.group(1), None)
+                continue
             r = RESUMED.match(line)
             if r:
-                if pending_fd.pop(r.group(1), None) == IMAGE_FD:
+                if pending_fd.pop(r.group(1), None) in target_fds:
                     sizes[int(r.group(2))] += 1
                     offsets[int(r.group(3))] += 1
                 continue
             m = PREAD.search(line)
             if m:
                 seen += 1
-                if m.group(1) == IMAGE_FD:
+                if m.group(1) in target_fds:
                     sizes[int(m.group(2))] += 1
                     offsets[int(m.group(3))] += 1
                 continue
-            # A pread64 line matching NONE of the three shapes is a silent
+            # A pread64 line matching NONE of the known shapes is a silent
             # undercount waiting to happen — which is exactly how this harness
             # reported 17 reads for a workload that made 1091. Surface it.
             unparsed.append(line[:120])
@@ -204,7 +239,8 @@ def unmount(mountpoint: Path) -> None:
 def probe(cli: Path, image: Path, mountpoint: Path, workdir: Path,
           label: str, listing: list[str], settle: float,
           daemon_env: dict[str, str] | None = None,
-          subdir: str = "") -> dict | None:
+          subdir: str = "",
+          mount_args: list[str] | None = None) -> dict | None:
     """Mount `image` fresh, strace the daemon across one listing, count reads.
 
     `daemon_env` is applied to the DAEMON only, so an A/B of a knob runs both
@@ -220,17 +256,29 @@ def probe(cli: Path, image: Path, mountpoint: Path, workdir: Path,
     if daemon_env:
         env.update(daemon_env)
     log = open(workdir / "mount.log", "ab")
-    daemon = subprocess.Popen([str(cli), "mount", str(scratch), str(mountpoint)],
-                              stdout=log, stderr=log, env=env)
+    mount_cmd = [str(cli), "mount", *(mount_args or []), str(scratch), str(mountpoint)]
+    daemon = subprocess.Popen(mount_cmd, stdout=log, stderr=log, env=env)
     time.sleep(settle)
 
     # The launcher forks, so the pid that serves requests is not `daemon.pid`.
-    pids = _run(["pgrep", "-f", f"ffs-cli mount {scratch}"]).stdout.split()
-    if not pids:
-        print(f"{label}: FATAL: daemon never appeared", file=sys.stderr)
+    # Match the process that actually holds `scratch` open so we also discover
+    # the real image fd(s) instead of hardcoding fd 3.
+    pids = _run(["pgrep", "-f", str(scratch)]).stdout.split()
+    pid = None
+    image_fds: set[str] = set()
+    for candidate in pids:
+        fds = resolve_image_fds(candidate, scratch)
+        if fds:
+            pid = candidate
+            image_fds = fds
+            break
+    if pid is None:
+        print(f"{label}: FATAL: daemon with open image {scratch} never appeared "
+              f"(pgrep candidates={pids})", file=sys.stderr)
+        unmount(mountpoint)
+        daemon.kill()
         scratch.unlink(missing_ok=True)
         return None
-    pid = pids[0]
 
     # The entry count is taken AFTER the traced listing, never before it.
     # Counting entries up front means calling `os.listdir` on the mount, which
@@ -261,7 +309,7 @@ def probe(cli: Path, image: Path, mountpoint: Path, workdir: Path,
         tracer.kill()
     time.sleep(1)
 
-    offsets, sizes, seen = parse_trace(trace)
+    offsets, sizes, seen = parse_trace(trace, image_fds=image_fds)
     total = sum(offsets.values())
     distinct = len(offsets)
     worst = offsets.most_common(1)[0][1] if offsets else 0
@@ -294,11 +342,14 @@ def selftest() -> int:
         # so it is pinned here rather than trusted.
         '1428894 pread64(3 <unfinished ...>',
         '1428894 <... pread64 resumed], "z"..., 16384, 777216) = 16384'.replace("]", ">"),
+        # Emitted if strace detaches mid-syscall; must not trigger unparsed alert.
+        '1428895 pread64(6 <detached ...>',
     ]
     with tempfile.NamedTemporaryFile("w", suffix=".strace", delete=False) as fh:
         fh.write("\n".join(sample) + "\n")
         path = Path(fh.name)
     offsets, sizes, seen = parse_trace(path)
+    offsets_fd4, sizes_fd4, _ = parse_trace(path, image_fds={"4"})
     path.unlink()
 
     failures = []
@@ -316,11 +367,13 @@ def selftest() -> int:
         failures.append(f"expected 5 pread64 calls seen, got {seen}")
     if sizes.get(16384) != 4:
         failures.append(f"expected 4 nodesize reads, got {sizes.get(16384)}")
+    if sum(offsets_fd4.values()) != 1 or sizes_fd4.get(4096) != 1:
+        failures.append(f"dynamic image_fds filter failed: {offsets_fd4} {sizes_fd4}")
     for f in failures:
         print(f"SELFTEST FAIL: {f}", file=sys.stderr)
     if failures:
         return 1
-    print("selftest OK: fd filter, tail anchor, histograms, unfinished/resumed pairs")
+    print("selftest OK: dynamic fd filter, tail anchor, histograms, unfinished/resumed pairs, detached")
     return 0
 
 
@@ -365,6 +418,9 @@ def main() -> int:
                    help="set an env var on the DAEMON, repeatable. Every arm then "
                         "runs from ONE ELF, so a knob A/B has no ISA/PGO confound "
                         "(bd-b9dug class C). Example: --daemon-env FFS_BTRFS_FLOOR_MEMO=0")
+    p.add_argument("--mount-arg", action="append", default=[], metavar="ARG",
+                   help="extra CLI argument passed to `ffs-cli mount` before the image "
+                        "(repeatable, e.g. --mount-arg=--no-background-scrub)")
     args = p.parse_args()
 
     if args.selftest:
@@ -429,7 +485,8 @@ def main() -> int:
             for arm, listing in arms:
                 label = f"{image.stem}_{arm}"
                 r = probe(args.cli, image, args.mountpoint, args.work_dir,
-                          label, listing, args.settle, daemon_env, args.subdir)
+                          label, listing, args.settle, daemon_env, args.subdir,
+                          args.mount_arg)
                 if not r:
                     continue
                 rows.append(r)

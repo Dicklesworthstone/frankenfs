@@ -502,35 +502,51 @@ impl OpenFs {
     /// suppression applies to -- the kernel's `no_getxattr` is per connection,
     /// and a connection serves one subvolume.
     fn btrfs_scan_for_any_xattr(&self, cx: &Cx) -> XattrPresence {
-        // One node at a time, and stop at the first hit. The previous version
-        // called `walk_btrfs_fs_tree`, which materialises EVERY item in the
-        // filesystem into one `Vec` before the first key is examined -- for a
-        // yes/no question whose answer is usually decided by the first
-        // `XATTR_ITEM` encountered, or not at all.
+        // True streaming DFS: read ONE node at a time and stop at the first
+        // `XATTR_ITEM` or as soon as `XATTR_SCAN_BTRFS_NODE_LIMIT` is exceeded.
+        // Calling `btrfs_tree_node_addresses` upfront defeated both early-exit
+        // and the node limit because it walked every leaf in the entire tree
+        // before inspecting a single item.
         let subvol = self
             .btrfs_context()
             .map_or(BTRFS_FS_TREE_OBJECTID, |ctx| ctx.subvol_objectid);
         let Ok(root) = self.btrfs_fs_tree_root_bytenr(cx, subvol) else {
             return XattrPresence::Unknown;
         };
-        let Ok(nodes) = self.btrfs_tree_node_addresses(cx, root) else {
-            return XattrPresence::Unknown;
-        };
-        if nodes.len() > XATTR_SCAN_BTRFS_NODE_LIMIT {
-            return XattrPresence::Unknown;
-        }
-        for logical in nodes {
+        let mut stack = vec![root];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(logical) = stack.pop() {
+            if cx.checkpoint().is_err() {
+                return XattrPresence::Unknown;
+            }
+            if !seen.insert(logical) {
+                // Cyclic tree pointer: refuse to bless absence on corrupt structure.
+                return XattrPresence::Unknown;
+            }
+            if seen.len() > XATTR_SCAN_BTRFS_NODE_LIMIT {
+                return XattrPresence::Unknown;
+            }
             let Ok(node) = self.btrfs_read_parsed_node(cx, logical) else {
                 // An unreadable node is not proof of absence, and this answer
                 // gates a switch that cannot be un-thrown.
                 return XattrPresence::Unknown;
             };
-            if let BtrfsParsedNode::Leaf { items, .. } = node.as_ref()
-                && items
-                    .iter()
-                    .any(|item| item.key.item_type == BTRFS_ITEM_XATTR_ITEM)
-            {
-                return XattrPresence::Present;
+            match node.as_ref() {
+                BtrfsParsedNode::Leaf { items, .. } => {
+                    if items
+                        .iter()
+                        .any(|item| item.key.item_type == BTRFS_ITEM_XATTR_ITEM)
+                    {
+                        return XattrPresence::Present;
+                    }
+                }
+                BtrfsParsedNode::Internal { ptrs } => {
+                    // Push in reverse so leftmost (lowest-objectid) leaves are
+                    // inspected first.
+                    for ptr in ptrs.iter().rev() {
+                        stack.push(ptr.blockptr);
+                    }
+                }
             }
         }
         XattrPresence::ProvenAbsent
