@@ -927,7 +927,7 @@ const PARITY_CONTRACTS: &[(&str, &str, &str, &[&str])] = &[
         &[
             "tests::verify_jbd2_async_commit_commit_checksum_roundtrip_and_tamper_detection",
             "tests::verify_jbd2_async_commit_descriptor_checksum_roundtrip_and_tamper_detection",
-            "tests::replay_jbd2_csum_v3_data_checksum_mismatch_skips_write",
+            "tests::replay_jbd2_csum_v3_data_checksum_mismatch_fails_recovery",
         ],
     ),
     (
@@ -1514,7 +1514,7 @@ const PARITY_SUITES: &[ParitySuite] = &[
             "fc_tests::replay_head_with_unsupported_fc_features_forces_fallback",
             "tests::verify_jbd2_async_commit_commit_checksum_roundtrip_and_tamper_detection",
             "tests::verify_jbd2_async_commit_descriptor_checksum_roundtrip_and_tamper_detection",
-            "tests::replay_jbd2_csum_v3_data_checksum_mismatch_skips_write",
+            "tests::replay_jbd2_csum_v3_data_checksum_mismatch_fails_recovery",
         ],
     },
     ParitySuite {
