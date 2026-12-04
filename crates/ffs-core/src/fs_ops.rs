@@ -241,6 +241,9 @@ impl OpenFs {
             return XattrPresence::Unknown;
         }
         for ino in 1..=count {
+            if ino.is_multiple_of(1024) && cx.checkpoint().is_err() {
+                return XattrPresence::Unknown;
+            }
             match self.read_inode(cx, InodeNumber(u64::from(ino))) {
                 Ok(inode) => {
                     if ffs_xattr::inode_has_any_xattr(&inode) {
@@ -518,6 +521,9 @@ impl OpenFs {
             return XattrPresence::Present;
         }
         if let Some(alloc_lock) = &self.btrfs_alloc_state {
+            if cx.checkpoint().is_err() {
+                return XattrPresence::Unknown;
+            }
             let Some(alloc) = alloc_lock.try_read_recursive() else {
                 return XattrPresence::Unknown;
             };
@@ -531,10 +537,22 @@ impl OpenFs {
                 item_type: u8::MAX,
                 offset: u64::MAX,
             };
+            // Bound item inspection and respect cancellation just like the
+            // on-disk DFS below so a huge writable fs_tree cannot stall mount.
+            const XATTR_SCAN_BTRFS_ITEM_LIMIT: usize = XATTR_SCAN_BTRFS_NODE_LIMIT * 64;
             let mut found = false;
+            let mut aborted = false;
+            let mut visited_items = 0_usize;
             if alloc
                 .fs_tree
                 .range_until(&min_key, &max_key, |key, _| {
+                    visited_items += 1;
+                    if visited_items > XATTR_SCAN_BTRFS_ITEM_LIMIT
+                        || (visited_items.is_multiple_of(1024) && cx.checkpoint().is_err())
+                    {
+                        aborted = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
                     if key.item_type == BTRFS_ITEM_XATTR_ITEM {
                         found = true;
                         std::ops::ControlFlow::Break(())
@@ -543,6 +561,7 @@ impl OpenFs {
                     }
                 })
                 .is_err()
+                || aborted
             {
                 return XattrPresence::Unknown;
             }
@@ -587,7 +606,10 @@ impl OpenFs {
                 }
                 BtrfsParsedNode::Internal { ptrs } => {
                     // Push in reverse so leftmost (lowest-objectid) leaves are
-                    // inspected first.
+                    // inspected first, while bounding pending stack growth.
+                    if stack.len().saturating_add(ptrs.len()) > XATTR_SCAN_BTRFS_NODE_LIMIT {
+                        return XattrPresence::Unknown;
+                    }
                     for ptr in ptrs.iter().rev() {
                         stack.push(ptr.blockptr);
                     }

@@ -1150,3 +1150,35 @@ fn btrfs_xattr_presence_sees_uncommitted_rw_and_replayed_tree_log_xattrs() {
         "read-only mount with replayed tree-log XATTR_ITEM must not report ProvenAbsent"
     );
 }
+
+#[test]
+fn btrfs_xattr_presence_respects_cancellation_on_ro_and_rw_mounts() {
+    let _measurement = isolate_counter_measurement();
+    let tmp = tempfile::TempDir::new().expect("temporary directory");
+    let cx = Cx::for_testing();
+    let Some(image) = seeded_image(&tmp.path().join("."), 8, "xattr-cancel.btrfs") else {
+        eprintln!("btrfs-progs unavailable; skipping xattr cancel test");
+        return;
+    };
+
+    let cancelled = Cx::for_testing();
+    cancelled.set_cancel_requested(true);
+
+    // Read-only mount: cancelled Cx must return Unknown rather than ProvenAbsent.
+    let device = ffs_block::FileByteDevice::open(&image).expect("open ro");
+    let mut fs =
+        OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default()).expect("open btrfs ro");
+    assert_eq!(
+        FsOps::xattr_presence(&fs, &cancelled),
+        ffs_core::vfs::XattrPresence::Unknown,
+        "cancelled read-only btrfs xattr scan must fail closed to Unknown"
+    );
+
+    // Writable mount (alloc.fs_tree path): cancelled Cx must also return Unknown.
+    fs.enable_writes(&cx).expect("enable writes");
+    assert_eq!(
+        FsOps::xattr_presence(&fs, &cancelled),
+        ffs_core::vfs::XattrPresence::Unknown,
+        "cancelled writable btrfs xattr scan must fail closed to Unknown"
+    );
+}
