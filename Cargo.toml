@@ -164,6 +164,12 @@ ffs-xattr = { path = "crates/ffs-xattr" }
 # EXT4_IOC_* parity tests exercise the real FrankenFS userspace handlers.
 fuser = { path = "vendor/fuser" }
 
+# Optimize asupersync in dev/test builds so its `simd-intrinsics` GF(256)
+# RaptorQ codec and async runtime driver execute near-release speed while all
+# FrankenFS workspace crates keep full debug assertions and opt-level = 0.
+[profile.dev.package.asupersync]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = true
