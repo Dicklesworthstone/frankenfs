@@ -15,6 +15,19 @@ fallocate -l 256M "$W/img-shipping.img"
 mkfs.btrfs -q "$W/img-shipping.img"
 sudo -n mount -o loop "$W/img-shipping.img" "$W/mnt-shipping"
 sudo -n chown "$(id -u):$(id -g)" "$W/mnt-shipping"
+# Pre-create both target files BEFORE mounting FrankenFS so the FUSE mount
+# performs ONLY pwrite+fsync (overwrite and size-extending) with NO creates.
+python3 - "$W/mnt-shipping" <<'PY'
+import os, sys
+mnt = sys.argv[1]
+with open(os.path.join(mnt, "pmjvd-existing.bin"), "wb") as f:
+    f.write(b"\x00" * 4096)
+    f.flush()
+    os.fsync(f.fileno())
+with open(os.path.join(mnt, "pmjvd-extend.bin"), "wb") as f:
+    f.flush()
+    os.fsync(f.fileno())
+PY
 sudo -n umount "$W/mnt-shipping"
 mkdir -p "$W/mnt-shipping"
 
@@ -27,17 +40,29 @@ for _ in $(seq 1 120); do mountpoint -q "$W/mnt-shipping" && break; sleep 0.5; d
 python3 - "$W/mnt-shipping" "$PAIRS" <<'PY'
 import os, sys
 mnt, pairs = sys.argv[1], int(sys.argv[2])
+# Overwrite existing file (no create, no size growth)
+fd1 = os.open(os.path.join(mnt, "pmjvd-existing.bin"), os.O_RDWR)
 for i in range(pairs):
-    p = os.path.join(mnt, f"pmjvd-{i:04d}.bin")
-    fd = os.open(p, os.O_CREAT | os.O_WRONLY, 0o644)
-    os.pwrite(fd, b"pmjvd" * 204, i * 1020)
-    os.fsync(fd)
-    os.close(fd)
-print(f"{pairs} pwrite+fsync ops done")
+    os.pwrite(fd1, bytes([i & 0xFF]) * 4096, 0)
+    os.fsync(fd1)
+os.close(fd1)
+# Size-extending pwrite on pre-created file (no create)
+fd2 = os.open(os.path.join(mnt, "pmjvd-extend.bin"), os.O_RDWR)
+for i in range(pairs):
+    os.pwrite(fd2, b"pmjvd" * 204, i * 1020)
+    os.fsync(fd2)
+os.close(fd2)
+print(f"{pairs} overwrite + {pairs} extending pwrite+fsync ops done (no creates)")
 PY
 
 fusermount3 -u "$W/mnt-shipping" 2>/dev/null
 for _ in $(seq 1 60); do mountpoint -q "$W/mnt-shipping" || break; sleep 0.5; done
 [ -n "$DAEMON" ] && wait "$DAEMON" 2>/dev/null
 echo "===== notify_send_counts (teardown) ====="
-grep -E "notify_send_counts" "$W/daemon-shipping.log" | tail -1
+LINE="$(grep -E "notify_send_counts" "$W/daemon-shipping.log" | tail -1)"
+echo "$LINE"
+CLEAN_LINE="$(printf '%s\n' "$LINE" | sed -E 's/\x1b\[[0-9;]*m//g')"
+grep -Eq '(^|[[:space:]])inode_sends=0([[:space:]]|$)' <<<"$CLEAN_LINE" || {
+    echo "FAIL: expected inode_sends=0 on pure pwrite+fsync"
+    exit 1
+}

@@ -10645,9 +10645,22 @@ fn proc_status_reports_exited(contents: &str) -> bool {
         })
 }
 
+fn proc_status_read_reports_exited(
+    read_result: std::io::Result<String>,
+    proc_dir_exists: impl FnOnce() -> bool,
+) -> bool {
+    match read_result {
+        Ok(contents) => proc_status_reports_exited(&contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => !proc_dir_exists(),
+    }
+}
+
 fn process_has_exited(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .map_or(true, |contents| proc_status_reports_exited(&contents))
+    proc_status_read_reports_exited(
+        std::fs::read_to_string(format!("/proc/{pid}/status")),
+        || Path::new(&format!("/proc/{pid}")).exists(),
+    )
 }
 
 fn umount_cmd(mountpoint: &Path, timeout_secs: u64, json: bool) -> Result<()> {
@@ -24407,5 +24420,32 @@ mod tests {
             "Name:\tffs-cli\nState:\tR (running)\nPid:\t1234\n"
         ));
         assert!(!proc_status_reports_exited("Name:\tffs-cli\nPid:\t1234\n"));
+    }
+
+    #[test]
+    fn proc_status_read_reports_exited_distinguishes_not_found_from_permission_denied() {
+        use super::proc_status_read_reports_exited;
+        use std::io::{Error, ErrorKind};
+
+        assert!(proc_status_read_reports_exited(
+            Err(Error::new(ErrorKind::NotFound, "gone")),
+            || true,
+        ));
+        assert!(!proc_status_read_reports_exited(
+            Err(Error::new(ErrorKind::PermissionDenied, "hidepid")),
+            || true,
+        ));
+        assert!(proc_status_read_reports_exited(
+            Err(Error::new(ErrorKind::PermissionDenied, "hidepid")),
+            || false,
+        ));
+        assert!(proc_status_read_reports_exited(
+            Ok("Name:\tffs-cli\nState:\tZ (zombie)\n".to_owned()),
+            || true,
+        ));
+        assert!(!proc_status_read_reports_exited(
+            Ok("Name:\tffs-cli\nState:\tS (sleeping)\n".to_owned()),
+            || false,
+        ));
     }
 }

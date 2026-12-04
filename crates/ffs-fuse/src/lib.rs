@@ -766,8 +766,16 @@ pub fn splice_enabled() -> bool {
 /// line reports what the mount actually did rather than what was requested.
 #[must_use]
 pub fn writeback_batch_enabled() -> bool {
-    std::env::var("FFS_FUSE_WRITEBACK_BATCH")
-        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on"))
+    resolve_writeback_batch(std::env::var("FFS_FUSE_WRITEBACK_BATCH").ok().as_deref())
+}
+
+/// Parse `FFS_FUSE_WRITEBACK_BATCH` (default OFF, case-insensitive).
+#[must_use]
+pub fn resolve_writeback_batch(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        let t = value.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+    })
 }
 
 /// Whether this process asks the kernel to handle `opendir` itself (bd-q0xnl).
@@ -888,36 +896,7 @@ pub fn zero_message_opendir_enabled() -> bool {
 /// ⭐ What is retired: "measured as a transport win while costing more than it
 /// saved" is no longer an open question — it is a `1.160389x` win that costs
 /// nothing on this row's cache. The blocker moved; it did not survive.
-/// Whether the daemon tells the kernel to drop an inode's cached ATTRIBUTES after a
-/// mutation (`FFS_FUSE_INODE_INVAL`, default ON — may only ever SUBTRACT).
 ///
-/// bd-avg6f: this was measured to cost `1.0` blocking crossing per create — our
-/// notify thread issues one `fuse_invalidate_attr` per create, the client's next
-/// path resolution revalidates the dentry, and that revalidation pays a GETATTR
-/// round trip. That is ~17% of the create phase's `6.02` blocking crossings.
-///
-/// It had NO knob. `FFS_FUSE_PARENT_INVAL` gates only the parent-directory caller
-/// (`franken_fuse.rs:213`); the seven mutation-path callers in this file reach
-/// `notify_inode_invalidation` ungated, which is why an A/B across all three
-/// existing invalidation knobs left create-phase `getattr` flat at
-/// 4,011 / 4,003 / 4,002 / 4,002 and could not price this at all.
-///
-/// ⚠ DEFAULT ON, and this knob exists to MEASURE, not to ship. The invalidation is
-/// what stops the kernel serving stale attributes after a mutation, and the
-/// staleness oracle written for the sibling knobs passes in every arm — it
-/// discriminates nothing, so it cannot license turning this off. Anything proposing
-/// to default it OFF needs an oracle that FAILS with it disabled, in the style of
-/// the guards verified in both directions elsewhere in this crate.
-#[must_use]
-pub fn inode_invalidation_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("FFS_FUSE_INODE_INVAL")
-            .is_ok_and(|raw| !matches!(raw.trim(), "0" | "false" | "off" | "no"))
-            || std::env::var("FFS_FUSE_INODE_INVAL").is_err()
-    })
-}
-
 /// Parse `FFS_FUSE_ZERO_MESSAGE_OPEN`. Unset means ON — see the knob's doc above.
 ///
 /// ⚠ CASE-INSENSITIVE SINCE 2026-09-01 (bd-ga4ug), and that is a FIX, not a
@@ -967,6 +946,59 @@ pub fn zero_message_open_measurement_enabled() -> bool {
     })
 }
 
+/// Parse `FFS_FUSE_INODE_INVAL` (default ON, case-insensitive).
+#[must_use]
+pub fn resolve_inode_invalidation(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return true;
+    };
+    let t = raw.trim();
+    !(t == "0"
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("no"))
+}
+
+/// Whether the daemon tells the kernel to drop an inode's cached ATTRIBUTES after a
+/// mutation (`FFS_FUSE_INODE_INVAL`, default ON — may only ever SUBTRACT).
+///
+/// bd-avg6f: this was measured to cost `1.0` blocking crossing per create — our
+/// notify thread issues one `fuse_invalidate_attr` per create, the client's next
+/// path resolution revalidates the dentry, and that revalidation pays a GETATTR
+/// round trip. That is ~17% of the create phase's `6.02` blocking crossings.
+///
+/// It had NO knob. `FFS_FUSE_PARENT_INVAL` gates only the parent-directory caller
+/// (`franken_fuse.rs:213`); the seven mutation-path callers in this file reach
+/// `notify_inode_invalidation` ungated, which is why an A/B across all three
+/// existing invalidation knobs left create-phase `getattr` flat at
+/// 4,011 / 4,003 / 4,002 / 4,002 and could not price this at all.
+///
+/// ⚠ DEFAULT ON, and this knob exists to MEASURE, not to ship. The invalidation is
+/// what stops the kernel serving stale attributes after a mutation, and the
+/// staleness oracle written for the sibling knobs passes in every arm — it
+/// discriminates nothing, so it cannot license turning this off. Anything proposing
+/// to default it OFF needs an oracle that FAILS with it disabled, in the style of
+/// the guards verified in both directions elsewhere in this crate.
+#[must_use]
+pub fn inode_invalidation_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        resolve_inode_invalidation(std::env::var("FFS_FUSE_INODE_INVAL").ok().as_deref())
+    })
+}
+
+/// Parse `FFS_FUSE_NO_FLUSH` (default OFF, case-insensitive).
+#[must_use]
+pub fn resolve_no_flush(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        let t = value.trim();
+        t == "1"
+            || t.eq_ignore_ascii_case("true")
+            || t.eq_ignore_ascii_case("on")
+            || t.eq_ignore_ascii_case("yes")
+    })
+}
+
 /// Answer FUSE `FLUSH` with `ENOSYS` so the kernel stops sending it
 /// (`FFS_FUSE_NO_FLUSH`, default OFF — an arm to measure).
 ///
@@ -993,10 +1025,7 @@ pub fn zero_message_open_measurement_enabled() -> bool {
 #[must_use]
 pub fn no_flush_measurement_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("FFS_FUSE_NO_FLUSH")
-            .is_ok_and(|raw| matches!(raw.trim(), "1" | "true" | "on" | "yes"))
-    })
+    *ON.get_or_init(|| resolve_no_flush(std::env::var("FFS_FUSE_NO_FLUSH").ok().as_deref()))
 }
 
 /// FUSE-over-io_uring transport configuration (bd-vbqc6).
@@ -5203,8 +5232,7 @@ impl WritebackBatch {
     /// Still default OFF: it changes when writes become durable, and nothing has
     /// measured it yet against the live kernel.
     fn from_env() -> Self {
-        let enabled = std::env::var("FFS_FUSE_WRITEBACK_BATCH")
-            .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on"));
+        let enabled = writeback_batch_enabled();
         let max_staged_writes = std::env::var("FFS_FUSE_WRITEBACK_MAX_WRITES")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
@@ -8080,19 +8108,14 @@ impl Filesystem for FrankenFuse {
         ) {
             Ok(written) => {
                 reply.written(written);
-                // Unconditional, unlike the kernel notification below: the new
-                // mtime makes relatime due again on the next READ.
-                self.inner.atime_fresh.forget(ino);
-                // bd-pmjvd: counted at exactly 1.000 enqueue per write, and it is the
-                // ONLY notification this workload produces (entry_sends=1,
-                // inode_sends=502 over 501 ops). Each one costs a futex wake plus a
-                // reverse-invalidation round trip, to tell the kernel to drop cached
-                // pages for data the kernel itself just handed us.
+                // Daemon-side `readahead`, `readdirplus_attr_memo`, and `atime_fresh`
+                // were already cleared inside `dispatch_write*` before replying so
+                // concurrent GETATTR/READ never observe pre-write cached state.
                 //
-                // Knob, default ON, so the A/B runs from one ELF. Default is NOT
-                // flipped here: whether the kernel's copy can ever diverge from ours
-                // after a write is a data-integrity question, not a perf one, and it
-                // needs a read-after-write correctness argument before it ships.
+                // bd-pmjvd / bd-pkioo: kernel-side post-write reverse invalidation
+                // is opt-in (default OFF via `FFS_FUSE_WRITE_INVAL`) because the
+                // written bytes traveled from the kernel's own page cache; enabling
+                // it costs 1.000 enqueue/write (futex wake + reverse-inval round trip).
                 if crate::write_inode_invalidation_enabled() {
                     self.notify_inode_invalidation(ino);
                 }
@@ -8211,6 +8234,8 @@ impl Filesystem for FrankenFuse {
             // separate the allocation from its owner.
             if matches!(result, Err(FfsError::NoSpace)) {
                 self.inner.ops.commit_request_scope(cx, scope)?;
+                self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
+                self.inner.atime_fresh.forget(ino);
             }
             result?;
             self.inner.ops.commit_request_scope(cx, scope)?;
@@ -12641,6 +12666,204 @@ mod tests {
         assert!(!resolve_write_invalidation(Some("false")));
         assert!(!resolve_write_invalidation(Some("no")));
         assert!(resolve_write_invalidation(Some("off")));
+    }
+
+    #[test]
+    fn inode_invalidation_no_flush_and_writeback_batch_knobs_are_case_insensitive() {
+        assert!(resolve_inode_invalidation(None));
+        for disabled in ["0", "false", "FALSE", "Off", "OFF", "no", "NO", " off "] {
+            assert!(
+                !resolve_inode_invalidation(Some(disabled)),
+                "FFS_FUSE_INODE_INVAL={disabled:?} must disable inode invalidation"
+            );
+        }
+        for enabled in ["1", "true", "TRUE", "on", "ON", "yes"] {
+            assert!(
+                resolve_inode_invalidation(Some(enabled)),
+                "FFS_FUSE_INODE_INVAL={enabled:?} must keep inode invalidation enabled"
+            );
+        }
+
+        assert!(!resolve_no_flush(None));
+        for enabled in ["1", "true", "TRUE", "on", "ON", "yes", "YES", " True "] {
+            assert!(
+                resolve_no_flush(Some(enabled)),
+                "FFS_FUSE_NO_FLUSH={enabled:?} must enable no-flush mode"
+            );
+        }
+        for disabled in ["0", "false", "FALSE", "off", "no", ""] {
+            assert!(
+                !resolve_no_flush(Some(disabled)),
+                "FFS_FUSE_NO_FLUSH={disabled:?} must keep no-flush mode disabled"
+            );
+        }
+
+        assert!(!resolve_writeback_batch(None));
+        for enabled in ["1", "true", "TRUE", "on", "ON", " On "] {
+            assert!(
+                resolve_writeback_batch(Some(enabled)),
+                "FFS_FUSE_WRITEBACK_BATCH={enabled:?} must enable writeback batching"
+            );
+        }
+        for disabled in ["0", "false", "FALSE", "off", "no", ""] {
+            assert!(
+                !resolve_writeback_batch(Some(disabled)),
+                "FFS_FUSE_WRITEBACK_BATCH={disabled:?} must keep writeback batching disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_write_invalidates_readdirplus_attr_memo_and_atime_fresh() {
+        struct WriteMemoFs;
+        impl FsOps for WriteMemoFs {
+            fn getattr(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                ino: InodeNumber,
+            ) -> ffs_error::Result<InodeAttr> {
+                let mut attr = make_test_attr(FfsFileType::RegularFile, 128);
+                attr.ino = ino;
+                Ok(attr)
+            }
+            fn lookup(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _parent: InodeNumber,
+                _name: &OsStr,
+            ) -> ffs_error::Result<InodeAttr> {
+                Err(FfsError::NotFound("unused".into()))
+            }
+            fn readdir(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+            ) -> ffs_error::Result<ReaddirPage> {
+                Ok(ReaddirPage::new(vec![]))
+            }
+            fn read(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+                _size: u32,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn readlink(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn write(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+                data: &[u8],
+            ) -> ffs_error::Result<u32> {
+                Ok(u32::try_from(data.len()).expect("test write fits u32"))
+            }
+            fn begin_writeback_batch_scope(&self, _cx: &Cx) -> ffs_error::Result<RequestScope> {
+                Ok(RequestScope::empty())
+            }
+        }
+
+        let ino = InodeNumber(77);
+        let mut stale = make_test_attr(FfsFileType::RegularFile, 128);
+        stale.ino = ino;
+
+        // Unbatched write path (FFS_FUSE_WRITE_INVAL default OFF).
+        let mut fuse = FrankenFuse::with_options(
+            Box::new(WriteMemoFs),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        Arc::get_mut(&mut fuse.inner)
+            .expect("unshared test adapter")
+            .readdirplus_attr_memo = ReaddirplusAttrMemo::with_slots(8, true);
+        fuse.inner.readdirplus_attr_memo.remember(ino, &stale);
+        fuse.inner.atime_fresh.mark(ino.0);
+
+        let written = fuse
+            .dispatch_write_with_intent(ino.0, 0, b"new-payload", WriteIntent::from_fuse(1, 0, 0))
+            .expect("unbatched write succeeds");
+        assert_eq!(written, 11);
+        assert!(
+            fuse.inner.readdirplus_attr_memo.take(ino).is_none(),
+            "unbatched write must evict stale readdirplus attr memo even when kernel write-inval is OFF"
+        );
+        assert!(
+            !fuse.inner.atime_fresh.is_fresh(ino.0),
+            "unbatched write must clear atime_fresh before returning"
+        );
+
+        // Batched writeback path must maintain the same local cache boundary.
+        Arc::get_mut(&mut fuse.inner)
+            .expect("unshared test adapter")
+            .writeback
+            .enabled = true;
+        fuse.inner.readdirplus_attr_memo.remember(ino, &stale);
+        fuse.inner.atime_fresh.mark(ino.0);
+
+        let batched = fuse
+            .dispatch_write_with_intent(ino.0, 11, b"more", WriteIntent::from_fuse(1, 0, 0))
+            .expect("batched write succeeds");
+        assert_eq!(batched, 4);
+        assert!(
+            fuse.inner.readdirplus_attr_memo.take(ino).is_none(),
+            "batched write must evict stale readdirplus attr memo"
+        );
+        assert!(
+            !fuse.inner.atime_fresh.is_fresh(ino.0),
+            "batched write must clear atime_fresh"
+        );
+    }
+
+    #[test]
+    fn notify_parent_invalidation_clears_local_caches_even_when_kernel_notify_suppressed() {
+        let mut fuse = FrankenFuse::with_options(
+            Box::new(MinimalTestFs),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        Arc::get_mut(&mut fuse.inner)
+            .expect("unshared test adapter")
+            .readdirplus_attr_memo = ReaddirplusAttrMemo::with_slots(8, true);
+
+        let parent = InodeNumber(42);
+        let mut stale_dir = make_test_attr(FfsFileType::Directory, 4096);
+        stale_dir.ino = parent;
+        fuse.inner
+            .readdirplus_attr_memo
+            .remember(parent, &stale_dir);
+        fuse.inner.atime_fresh.mark(parent.0);
+
+        // Simulate FFS_FUSE_PARENT_INVAL=0: kernel reverse-notify is suppressed,
+        // yet daemon-side attr/atime caches for the parent must still be cleared.
+        fuse.notify_parent_invalidation_with(parent.0, false);
+
+        assert!(
+            fuse.inner.readdirplus_attr_memo.take(parent).is_none(),
+            "suppressing kernel parent invalidation must still clear daemon-side readdirplus attr memo"
+        );
+        assert!(
+            !fuse.inner.atime_fresh.is_fresh(parent.0),
+            "suppressing kernel parent invalidation must still clear daemon-side atime_fresh"
+        );
     }
 
     #[test]

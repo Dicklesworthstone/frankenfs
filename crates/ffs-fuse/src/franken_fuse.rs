@@ -325,7 +325,16 @@ impl FrankenFuse {
     /// ATTR_TTL stale. That is a real semantic change, so the default is ON (shipping
     /// behaviour) and `FFS_FUSE_PARENT_INVAL=0` is the A/B switch.
     fn notify_parent_invalidation(&self, parent: u64) {
-        if !crate::parent_invalidation_enabled() {
+        self.notify_parent_invalidation_with(parent, crate::parent_invalidation_enabled());
+    }
+
+    pub(crate) fn notify_parent_invalidation_with(&self, parent: u64, kernel_inval_enabled: bool) {
+        if !kernel_inval_enabled {
+            // Keep daemon-side per-inode caches coherent even when kernel
+            // reverse-invalidation is suppressed, matching the boundary in
+            // `notify_inode_invalidation`.
+            self.inner.invalidate_readdirplus_attrs(InodeNumber(parent));
+            self.inner.atime_fresh.forget(parent);
             return;
         }
         self.notify_inode_invalidation(parent);
@@ -4314,6 +4323,8 @@ impl FrankenFuse {
                         .write(cx, scope, InodeNumber(ino), write_offset, data)?;
                 let seq = self.inner.ops.commit_request_scope(cx, scope)?;
                 self.inner.readahead.invalidate_inode(InodeNumber(ino));
+                self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
+                self.inner.atime_fresh.forget(ino);
                 Ok((bytes, seq))
             })
         }
@@ -4433,6 +4444,8 @@ impl FrankenFuse {
                     let full = pending.staged >= self.inner.writeback.max_staged_writes;
                     drop(slot);
                     self.inner.readahead.invalidate_inode(InodeNumber(ino));
+                    self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
+                    self.inner.atime_fresh.forget(ino);
                     // Bounded dirty state: a writer that never fsyncs must not
                     // pin an unbounded transaction.
                     if full {
