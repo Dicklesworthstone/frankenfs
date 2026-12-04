@@ -105021,7 +105021,7 @@ mod tests {
         image[sb_off..sb_off + 0x20].fill(0);
         image[sb_off..sb_off + 8].copy_from_slice(&sb_csum[..8]);
         let dev = TestDevice::from_vec(image);
-        let fs = OpenFs::from_devices(
+        let mut fs = OpenFs::from_devices(
             &cx,
             Box::new(dev.clone()),
             &OpenOptions::default(),
@@ -105030,6 +105030,8 @@ mod tests {
             Vec::new(),
         )
         .expect("open rw xxhash64 btrfs");
+        fs.enable_writes(&cx)
+            .expect("enable writes on xxhash64 btrfs");
         let mut s = RequestScope::empty();
         <OpenFs as FsOps>::set_fs_label(&fs, &cx, &mut s, b"xxh64_lbl")
             .expect("set_fs_label on xxhash64 btrfs must succeed");
