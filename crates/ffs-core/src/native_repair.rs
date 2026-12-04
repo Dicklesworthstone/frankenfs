@@ -1609,11 +1609,7 @@ impl NativeFreshnessDevice {
                 state.dirty_groups[group.0 as usize] = changed;
             }
             state.source_roots = source_roots;
-            // The write intent, backing mutation, and in-memory freshness state
-            // are already published and mutually consistent. Leave any late
-            // cancellation pending for the next request instead of poisoning a
-            // valid dirty epoch.
-            Ok(())
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)
         })();
         if result.is_err() {
             state.phase = FreshnessPhase::Poisoned;
@@ -8361,7 +8357,7 @@ mod tests {
     }
 
     #[test]
-    fn native_freshness_completed_write_late_cancellation_preserves_dirty_epoch() {
+    fn native_freshness_late_cancellation_after_write_poisons_handle_and_preserves_fence() {
         struct LateCancelOnPayloadWriteDevice {
             inner: Arc<NativeDeltaTestDevice>,
             payload_offset: u64,
@@ -8422,27 +8418,27 @@ mod tests {
         });
         assert!(device.preserves_read_exact_at_destination_on_error());
 
-        device
+        let err = device
             .write_all_at(&cx, ByteOffset(1024), &[0xA4; 1024])
-            .expect("completed payload write must survive late cancellation");
-        assert!(cx.checkpoint().is_err(), "cancellation must remain pending");
+            .expect_err("late cancellation during write_buffers must surface Cancelled and poison");
+        assert!(matches!(err, FfsError::Cancelled), "{err}");
         {
             let state = device.state.try_lock().unwrap();
             assert!(
-                matches!(state.phase, FreshnessPhase::Dirty),
-                "completed write with late cancellation must stay Dirty, not Poisoned"
+                matches!(state.phase, FreshnessPhase::Poisoned),
+                "cancelled write must poison live handle to force cold reconciliation"
             );
-            assert!(state.intended.contains_key(&BlockNumber(1)));
         }
 
-        // The cancelled caller still fails before starting a new operation.
-        assert!(matches!(device.sync(&cx), Err(FfsError::Cancelled)));
-
-        // A fresh caller seals the valid dirty epoch and heals normally.
+        // Subsequent operations on the poisoned handle fail closed with RepairFailed.
         let fresh = Cx::for_testing();
-        device
-            .sync(&fresh)
-            .expect("fresh sync must seal the completed dirty epoch");
-        assert_native_delta_parity_and_healing(&fresh, &device, &backing);
+        assert!(matches!(
+            device.sync(&fresh),
+            Err(FfsError::RepairFailed(_))
+        ));
+        assert!(matches!(
+            device.write_all_at(&fresh, ByteOffset(1024), &[0x55; 1024]),
+            Err(FfsError::RepairFailed(_))
+        ));
     }
 }

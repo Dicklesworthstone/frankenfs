@@ -105001,21 +105001,30 @@ mod tests {
         let mut image = build_btrfs_csum_image();
         let sb_off = BTRFS_SUPER_INFO_OFFSET;
         let sb_end = sb_off + BTRFS_SUPER_INFO_SIZE;
-        // Switch the fixture superblock to XXHASH64 (csum_type = 1) and stamp
-        // its initial checksum before opening writable.
+        let orig_sb =
+            BtrfsSuperblock::parse_superblock_region(&image[sb_off..sb_end]).expect("parse sb");
+        // Switch the fixture superblock AND all tree blocks to XXHASH64 (csum_type = 1).
+        for node_off in [
+            usize::try_from(orig_sb.root).unwrap(),
+            usize::try_from(orig_sb.chunk_root).unwrap(),
+            BTRFS_TEST_FS_TREE_LOGICAL,
+            0x16_000,
+            0x18_000,
+        ] {
+            let node_end = node_off + BTRFS_TEST_NODESIZE;
+            let node_csum = ffs_ondisk::btrfs_csum(1, &image[node_off + 0x20..node_end]).unwrap();
+            image[node_off..node_off + 0x20].fill(0);
+            image[node_off..node_off + 8].copy_from_slice(&node_csum[..8]);
+        }
         image[sb_off + 0xC4..sb_off + 0xC6].copy_from_slice(&1_u16.to_le_bytes());
         let sb_csum = ffs_ondisk::btrfs_csum(1, &image[sb_off + 0x20..sb_end]).unwrap();
         image[sb_off..sb_off + 0x20].fill(0);
         image[sb_off..sb_off + 8].copy_from_slice(&sb_csum[..8]);
         let dev = TestDevice::from_vec(image);
-        let opts = OpenOptions {
-            skip_validation: true,
-            ..OpenOptions::default()
-        };
         let fs = OpenFs::from_devices(
             &cx,
             Box::new(dev.clone()),
-            &opts,
+            &OpenOptions::default(),
             VolumeAccess::ReadWrite,
             None,
             Vec::new(),
