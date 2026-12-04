@@ -1892,9 +1892,10 @@ impl ExecutionGatedParityReport {
             .collect();
         // Readiness needs both halves, and neither is inferable from the other:
         // every declared capability row carrying exact executed evidence, and
-        // every canonical §22 gate passing with a nonempty selection.
-        let readiness_verified =
-            !rows.is_empty() && missing_evidence_rows.is_empty() && canonical_gates.all_passed();
+        // every canonical §22 gate (`gate1`..`gate7`) passing with a nonempty selection.
+        let readiness_verified = !rows.is_empty()
+            && missing_evidence_rows.is_empty()
+            && canonical_gates.all_canonical_gates_passed();
         Self {
             declared_contracts: ParityReport::current(),
             total_rows: rows.len(),

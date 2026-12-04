@@ -270,8 +270,12 @@ impl ExecutedEvidence {
             return None;
         }
         let exe = std::env::current_exe().ok()?;
+        let effective_args = match args {
+            ["-Z", "checksum-freshness", rest @ ..] => rest,
+            other => other,
+        };
         #[cfg(test)]
-        if let ["test", "-p", "ffs-harness", "--lib", rest @ ..] = args
+        if let ["test", "-p", "ffs-harness", "--lib", rest @ ..] = effective_args
             && !rest.is_empty()
         {
             let direct_args = rest
@@ -286,7 +290,7 @@ impl ExecutedEvidence {
             let file_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             if file_name.starts_with("ffs-harness")
                 && let ["run", "-p", "ffs-harness", "--", rest @ ..]
-                | ["run", "--quiet", "-p", "ffs-harness", "--", rest @ ..] = args
+                | ["run", "--quiet", "-p", "ffs-harness", "--", rest @ ..] = effective_args
                 && !rest.is_empty()
             {
                 return Some((exe, rest.to_vec()));
@@ -1604,5 +1608,31 @@ mod tests {
             dirty_source_sha256: "00".repeat(32),
         };
         assert!(!dirty.is_clean());
+    }
+
+    #[test]
+    fn direct_in_crate_process_matches_with_or_without_checksum_freshness_flag() {
+        let plain = ExecutedEvidence::direct_in_crate_process(
+            "cargo",
+            &["test", "-p", "ffs-harness", "--lib", "--", "--exact", "foo"],
+        )
+        .expect("plain cargo test args should resolve directly");
+        let with_flag = ExecutedEvidence::direct_in_crate_process(
+            "cargo",
+            &[
+                "-Z",
+                "checksum-freshness",
+                "test",
+                "-p",
+                "ffs-harness",
+                "--lib",
+                "--",
+                "--exact",
+                "foo",
+            ],
+        )
+        .expect("-Z checksum-freshness cargo test args should resolve directly");
+        assert_eq!(plain, with_flag);
+        assert_eq!(plain.1, ["--exact", "foo"]);
     }
 }

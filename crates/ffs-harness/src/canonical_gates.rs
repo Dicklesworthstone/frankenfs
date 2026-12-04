@@ -430,6 +430,19 @@ impl CanonicalGateReport {
             && self.not_implemented_gates().is_empty()
     }
 
+    /// True only when every canonical §22 gate (`gate1`..`gate7`) was executed
+    /// and passed. Unlike [`Self::all_passed`], a partial selection (e.g. only
+    /// `gate1`) is always `false` and cannot promote project readiness.
+    #[must_use]
+    pub fn all_canonical_gates_passed(&self) -> bool {
+        self.all_passed()
+            && CANONICAL_GATES.iter().all(|expected| {
+                self.gates.iter().any(|gate| {
+                    gate.gate_id == expected.id && gate.status == CanonicalGateStatus::Passed
+                })
+            })
+    }
+
     /// Fail-closed readiness gate. `NotImplemented` counts as not passed.
     pub fn require_all_passed(&self) -> Result<(), String> {
         if self.gates.is_empty() {
@@ -829,6 +842,26 @@ mod tests {
             report.gates[1].reason
         );
         assert!(!report.all_passed());
+        assert!(!report.all_canonical_gates_passed());
         assert!(report.require_all_passed().is_err());
+    }
+
+    #[test]
+    fn partial_gate_selection_never_satisfies_all_canonical_gates_passed() {
+        let single_pass = single_gate_report("gate1", &child_run("pass", CHILD_PROBE));
+        assert!(single_pass.all_passed());
+        assert!(
+            !single_pass.all_canonical_gates_passed(),
+            "passing only gate1 must not claim all canonical §22 gates passed"
+        );
+
+        let all_ids: BTreeSet<&'static str> = canonical_gate_ids().into_iter().collect();
+        let passing_run = child_run("pass", CHILD_PROBE);
+        let all_runs: Vec<TestRunEvidence> =
+            (0..all_ids.len()).map(|_| passing_run.clone()).collect();
+        let full_pass =
+            CanonicalGateReport::from_runs(&all_ids, &all_runs, SourceIdentity::capture().ok());
+        assert!(full_pass.all_passed());
+        assert!(full_pass.all_canonical_gates_passed());
     }
 }
