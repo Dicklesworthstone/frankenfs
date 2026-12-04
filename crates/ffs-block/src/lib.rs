@@ -106,7 +106,7 @@ pub fn block_on_park_timeout<F: std::future::Future>(
                 return Err(ParkTimeoutElapsed);
             }
             let remaining = duration.saturating_sub(elapsed);
-            std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(10)));
+            std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(100)));
         } else {
             let remaining = wall_deadline.map_or(std::time::Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(std::time::Instant::now())
@@ -114,7 +114,7 @@ pub fn block_on_park_timeout<F: std::future::Future>(
             if remaining.is_zero() {
                 return Err(ParkTimeoutElapsed);
             }
-            std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(50)));
+            std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(100)));
         }
     }
 }

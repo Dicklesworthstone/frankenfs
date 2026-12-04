@@ -173,6 +173,16 @@ impl DashboardSnapshot {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn from_open_fs(fs: &ffs::OpenFs, mount_point: &str, uptime_seconds: u64) -> Self {
+        Self::from_open_fs_with_commits(fs, mount_point, uptime_seconds).0
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    fn from_open_fs_with_commits(
+        fs: &ffs::OpenFs,
+        mount_point: &str,
+        uptime_seconds: u64,
+    ) -> (Self, u64) {
         let cache = fs.cache_telemetry();
         let mvcc = fs.mvcc_telemetry();
         let block_size = u64::from(fs.block_size());
@@ -187,38 +197,41 @@ impl DashboardSnapshot {
             0.0
         };
 
-        Self {
-            fs_type: fs.fs_type_label().to_owned(),
-            mount_point: mount_point.to_owned(),
-            uptime_seconds,
-            bytes_read_total,
-            bytes_written_total,
-            cache_hits: cache.hits,
-            cache_misses: cache.misses,
-            cache_evictions: cache.evictions,
-            cache_resident: cache.resident,
-            cache_capacity: cache.capacity,
-            cache_t1_len: cache.t1_len,
-            cache_t2_len: cache.t2_len,
-            mvcc_snapshot_seq: mvcc.snapshot_seq,
-            mvcc_active_snapshots: mvcc.active_snapshots,
-            mvcc_watermark: mvcc.watermark,
-            mvcc_version_count: mvcc.version_count,
-            mvcc_versioned_blocks: mvcc.versioned_blocks,
-            degradation_level: fs.degradation_level(),
-            cpu_pressure: None,
-            memory_pressure,
-            io_queue_depth: None,
-            degradation_events: Vec::new(),
-            scrub_blocks_scanned: 0,
-            scrub_blocks_corrupt: 0,
-            scrub_blocks_io_error: 0,
-            scrub_findings_count: 0,
-            repair_symbol_freshness_secs: None,
-            hit_rate_history: SparklineHistory::new(),
-            commit_rate_history: SparklineHistory::new(),
-            io_throughput_history: SparklineHistory::new(),
-        }
+        (
+            Self {
+                fs_type: fs.fs_type_label().to_owned(),
+                mount_point: mount_point.to_owned(),
+                uptime_seconds,
+                bytes_read_total,
+                bytes_written_total,
+                cache_hits: cache.hits,
+                cache_misses: cache.misses,
+                cache_evictions: cache.evictions,
+                cache_resident: cache.resident,
+                cache_capacity: cache.capacity,
+                cache_t1_len: cache.t1_len,
+                cache_t2_len: cache.t2_len,
+                mvcc_snapshot_seq: mvcc.snapshot_seq,
+                mvcc_active_snapshots: mvcc.active_snapshots,
+                mvcc_watermark: mvcc.watermark,
+                mvcc_version_count: mvcc.version_count,
+                mvcc_versioned_blocks: mvcc.versioned_blocks,
+                degradation_level: fs.degradation_level(),
+                cpu_pressure: None,
+                memory_pressure,
+                io_queue_depth: None,
+                degradation_events: Vec::new(),
+                scrub_blocks_scanned: 0,
+                scrub_blocks_corrupt: 0,
+                scrub_blocks_io_error: 0,
+                scrub_findings_count: 0,
+                repair_symbol_freshness_secs: None,
+                hit_rate_history: SparklineHistory::new(),
+                commit_rate_history: SparklineHistory::new(),
+                io_throughput_history: SparklineHistory::new(),
+            },
+            mvcc.commits_total,
+        )
     }
 
     /// Sample a truthful [`DashboardSnapshot`] from a unified six-format
@@ -461,7 +474,8 @@ impl LiveTelemetryCollector {
         scrub_report: Option<&ffs_repair::scrub::ScrubReport>,
         repair_metrics: Option<&ffs_repair::pipeline::RepairMetricsSnapshot>,
     ) -> DashboardSnapshot {
-        let mut snap = DashboardSnapshot::from_open_fs(fs, mount_point, uptime.as_secs());
+        let (mut snap, commits_total) =
+            DashboardSnapshot::from_open_fs_with_commits(fs, mount_point, uptime.as_secs());
         if let Some(bytes_read) = bytes_read_override {
             snap.bytes_read_total = bytes_read;
         }
@@ -476,8 +490,7 @@ impl LiveTelemetryCollector {
             snap = snap.with_repair_pipeline_metrics(metrics);
         }
 
-        let mvcc = fs.mvcc_telemetry();
-        self.record_sample(snap, mvcc.commits_total, uptime)
+        self.record_sample(snap, commits_total, uptime)
     }
 
     /// Sample telemetry from a unified six-format [`ffs::ReadOnlyFs`] handle.
