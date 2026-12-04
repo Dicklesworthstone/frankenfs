@@ -18,18 +18,18 @@ use super::{
     FSCRYPT_POLICY_V2_SIZE, FSCRYPT_POLICY_V2_VERSION, FfsError, FiemapExtent, FileType, FsFlavor,
     FsGeometry, FsOps, FsStat, FsxattrInfo, InodeAttr, InodeNumber, LINUX_PATH_MAX,
     LINUX_SYMLINK_TARGET_MAX, Mutex, OpenFs, OsStr, Path, QuotaInfo, ReaddirPage,
-    ReaddirValidation, RequestCommitMode, RequestOp, RequestScope, SeekWhence, SetAttrRequest,
-    TransactionBlockAdapter, XattrSetMode, btrfs_dev_info_enodev, btrfs_inode_flags_to_fsflags,
-    btrfs_inode_flags_to_xflags, btrfs_mutation_to_ffs, btrfs_ro_readdir_snapshot_enabled,
-    clear_readdir_snapshot, dir_entry_file_type, encode_btrfs_dev_info_args,
-    encode_btrfs_fs_info_args, encode_btrfs_ino_paths_container,
+    ReaddirValidation, RegisteredSnapshotBlockAdapter, RequestCommitMode, RequestOp, RequestScope,
+    SeekWhence, SetAttrRequest, TransactionBlockAdapter, XattrSetMode, btrfs_dev_info_enodev,
+    btrfs_inode_flags_to_fsflags, btrfs_inode_flags_to_xflags, btrfs_mutation_to_ffs,
+    btrfs_ro_readdir_snapshot_enabled, clear_readdir_snapshot, dir_entry_file_type,
+    encode_btrfs_dev_info_args, encode_btrfs_fs_info_args, encode_btrfs_ino_paths_container,
     encode_btrfs_supported_feature_flags, encode_btrfs_tree_search_results,
     encode_btrfs_tree_search_results_with_limit, ext4_flags_to_xflags, ext4_present_xattr_value,
     first_nul, fsflags_to_btrfs_inode_flags, generate_send_stream, info,
     parse_btrfs_tree_search_key_bytes, parse_extent_data, parse_root_item, parse_to_ffs_error,
-    read_btrfs_superblock_region, read_ext4_superblock_region, readdir_snapshot_serve,
-    readdir_snapshot_serve_unvalidated, readdir_snapshot_store, slice_readdir_snapshot,
-    systemtime_nanos, trace, warn, xflags_to_btrfs_inode_flags, xflags_to_ext4_flags,
+    read_btrfs_superblock_region, readdir_snapshot_serve, readdir_snapshot_serve_unvalidated,
+    readdir_snapshot_store, slice_readdir_snapshot, systemtime_nanos, trace, warn,
+    xflags_to_btrfs_inode_flags, xflags_to_ext4_flags,
 };
 use crate::vfs::XattrPresence;
 
@@ -2605,11 +2605,20 @@ impl FsOps for OpenFs {
         }
     }
 
-    fn get_quota_info(&self, cx: &Cx, _scope: &mut RequestScope) -> ffs_error::Result<QuotaInfo> {
+    fn get_quota_info(&self, cx: &Cx, scope: &mut RequestScope) -> ffs_error::Result<QuotaInfo> {
         match &self.flavor {
             FsFlavor::Ext4(_) => {
-                let sb_region = read_ext4_superblock_region(cx, self.dev.as_ref())?;
-                let sb = Ext4Superblock::parse_superblock_region(&sb_region)
+                let (sb_block, sb_off) = self.ext4_superblock_location();
+                let block_data = self.read_block_with_scope(cx, scope, sb_block)?;
+                let sb_end = sb_off.saturating_add(ffs_types::EXT4_SUPERBLOCK_SIZE);
+                let sb_region =
+                    block_data
+                        .get(sb_off..sb_end)
+                        .ok_or_else(|| FfsError::Corruption {
+                            block: sb_block.0,
+                            detail: "ext4 superblock region exceeds block size".into(),
+                        })?;
+                let sb = Ext4Superblock::parse_superblock_region(sb_region)
                     .map_err(|e| parse_to_ffs_error(&e))?;
                 let quota_inodes = sb.quota_inodes();
                 Ok(QuotaInfo {
@@ -2803,6 +2812,13 @@ impl FsOps for OpenFs {
                 } else {
                     block_dev.write_block(cx, sb_block, &block_data)?;
                 }
+                // Staging the superblock block in MVCC may carry pre-sync free
+                // counts from an older MVCC version of `sb_block`. Disarm the
+                // GDT/superblock persistence memo so the next durability
+                // boundary always re-stamps authoritative free totals after
+                // flushing `sb_block`.
+                self.ext4_gdt_persisted_fingerprint
+                    .store(0, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
             FsFlavor::Btrfs(_) => {
