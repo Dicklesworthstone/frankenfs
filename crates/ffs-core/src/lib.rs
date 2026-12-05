@@ -2537,6 +2537,21 @@ impl BtrfsCommitSnapshot {
     }
 }
 
+enum BtrfsNamespaceRollback {
+    Full(BtrfsCommitSnapshot),
+    /// Fast-path rollback for operations that mutate ONLY `alloc.fs_tree`,
+    /// `alloc.dir_index_counters`, `alloc.next_objectid`,
+    /// `alloc.btrfs_tree_log_has_deletions`, and up to 3 newly inserted entries
+    /// in `alloc.btrfs_logged_dir_keys`. Avoids O(N) deep-cloning of
+    /// `btrfs_logged_dir_keys`, `ExtentAllocator`, `written_tree_blocks`, and
+    /// four unmodified COW trees on every create/mkdir/batch-unlink.
+    FsTreeOnly {
+        tree_log_has_deletions: bool,
+        added_logged_dir_keys: [(u64, u8, u64); 3],
+        added_logged_dir_keys_len: u8,
+    },
+}
+
 /// Roll back the whole namespace operation if any constituent COW update fails.
 ///
 /// The allocation lock stays held until this guard is committed or dropped.
@@ -2546,7 +2561,7 @@ impl BtrfsCommitSnapshot {
 struct BtrfsNamespaceTransaction<'a> {
     fs: &'a OpenFs,
     alloc: &'a mut BtrfsAllocState,
-    snapshot: Option<(ffs_btrfs::CowCheckpoint, BtrfsCommitSnapshot)>,
+    snapshot: Option<(ffs_btrfs::CowCheckpoint, BtrfsNamespaceRollback)>,
     directory_indices: [(u64, Option<u64>); 2],
     next_objectid: u64,
     new_orphan: Option<u64>,
@@ -2566,7 +2581,7 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
         // acquiring the allocation lock. Only undo this operation's insertion.
         let new_orphan = victim.filter(|ino| !fs.btrfs_pending_orphans.lock().contains(ino));
         let fs_tree = alloc.fs_tree.checkpoint();
-        let snapshot = BtrfsCommitSnapshot::take(alloc, fs);
+        let snapshot = BtrfsNamespaceRollback::Full(BtrfsCommitSnapshot::take(alloc, fs));
         Self {
             fs,
             alloc,
@@ -2577,10 +2592,76 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
         }
     }
 
+    /// Begin a lightweight rollback guard for pure FS-tree namespace ops
+    /// (`btrfs_create`, `btrfs_mkdir`, batchable `btrfs_unlink_impl`) that
+    /// never mutate `extent_alloc`, `root_tree`, `csum_tree`, `chunk_tree`,
+    /// `dev_tree`, `written_tree_blocks`, `btrfs_logged_inodes`,
+    /// `btrfs_live_log_blocks`, `btrfs_grown_chunks`, or `btrfs_pending_orphans`.
+    fn begin_fs_tree_only(
+        fs: &'a OpenFs,
+        alloc: &'a mut BtrfsAllocState,
+        parents: [u64; 2],
+    ) -> Self {
+        let directory_indices =
+            parents.map(|parent| (parent, alloc.dir_index_counters.get(&parent).copied()));
+        let next_objectid = alloc.next_objectid;
+        let tree_log_has_deletions = alloc.btrfs_tree_log_has_deletions;
+        let fs_tree = alloc.fs_tree.checkpoint();
+        Self {
+            fs,
+            alloc,
+            snapshot: Some((
+                fs_tree,
+                BtrfsNamespaceRollback::FsTreeOnly {
+                    tree_log_has_deletions,
+                    added_logged_dir_keys: [(0, 0, 0); 3],
+                    added_logged_dir_keys_len: 0,
+                },
+            )),
+            directory_indices,
+            next_objectid,
+            new_orphan: None,
+        }
+    }
+
+    /// Insert the up-to-three parent-side directory keys into
+    /// `btrfs_logged_dir_keys`, recording any newly added keys for rollback if
+    /// this transaction is `FsTreeOnly`.
+    fn log_new_dir_entry_keys(
+        &mut self,
+        dir_item_key: BtrfsKey,
+        dir_index_key: BtrfsKey,
+        parent_key: BtrfsKey,
+    ) {
+        for key in [dir_item_key, dir_index_key, parent_key] {
+            let tuple = (key.objectid, key.item_type, key.offset);
+            let inserted = self.alloc.btrfs_logged_dir_keys.insert(tuple);
+            if inserted
+                && let Some((
+                    _,
+                    BtrfsNamespaceRollback::FsTreeOnly {
+                        added_logged_dir_keys,
+                        added_logged_dir_keys_len,
+                        ..
+                    },
+                )) = self.snapshot.as_mut()
+            {
+                let idx = usize::from(*added_logged_dir_keys_len);
+                debug_assert!(idx < added_logged_dir_keys.len());
+                if idx < added_logged_dir_keys.len() {
+                    added_logged_dir_keys[idx] = tuple;
+                    *added_logged_dir_keys_len += 1;
+                }
+            }
+        }
+    }
+
     fn commit(mut self) {
-        if let Some((_, snapshot)) = self.snapshot.take() {
+        if let Some((_, rollback)) = self.snapshot.take() {
             self.alloc.fs_tree.release_checkpoint();
-            snapshot.release(self.alloc);
+            if let BtrfsNamespaceRollback::Full(snapshot) = rollback {
+                snapshot.release(self.alloc);
+            }
         }
     }
 }
@@ -2601,11 +2682,23 @@ impl std::ops::DerefMut for BtrfsNamespaceTransaction<'_> {
 
 impl Drop for BtrfsNamespaceTransaction<'_> {
     fn drop(&mut self) {
-        let Some((fs_tree, snapshot)) = self.snapshot.take() else {
+        let Some((fs_tree, rollback)) = self.snapshot.take() else {
             return;
         };
         self.alloc.fs_tree.rollback_to(fs_tree);
-        snapshot.restore(self.alloc, self.fs);
+        match rollback {
+            BtrfsNamespaceRollback::Full(snapshot) => snapshot.restore(self.alloc, self.fs),
+            BtrfsNamespaceRollback::FsTreeOnly {
+                tree_log_has_deletions,
+                added_logged_dir_keys,
+                added_logged_dir_keys_len,
+            } => {
+                self.alloc.btrfs_tree_log_has_deletions = tree_log_has_deletions;
+                for &key in &added_logged_dir_keys[..usize::from(added_logged_dir_keys_len)] {
+                    self.alloc.btrfs_logged_dir_keys.remove(&key);
+                }
+            }
+        }
         for (parent, previous) in self.directory_indices {
             if let Some(index) = previous {
                 self.alloc.dir_index_counters.insert(parent, index);
@@ -32597,32 +32690,28 @@ impl OpenFs {
             u64::from(journal.next_seq().saturating_sub(1)),
             &hinted_blocks,
         )?;
-        // Phase 0 (data=ordered) — flush regular-file data blocks directly to
-        // home locations and sync BEFORE touching recovery flags or committing
-        // metadata to the JBD2 log.
-        if !ordered_data.is_empty() {
-            if let Err((start, e)) = Self::write_sorted_blocks_vectored(&direct, cx, ordered_data) {
-                warn!(
-                    target: "ffs::journal",
-                    block = start.0,
-                    error = %e,
-                    "flush_boundary_ordered_data_write_failed"
-                );
-                return Err(FfsError::Io(std::io::Error::other(format!(
-                    "ext4 ordered data write failed at block {}: {e}",
-                    start.0
-                ))));
-            }
-            if let Err(e) = self.dev.sync(cx) {
-                warn!(
-                    target: "ffs::journal",
-                    error = %e,
-                    "flush_boundary_ordered_data_sync_failed"
-                );
-                return Err(FfsError::Io(std::io::Error::other(format!(
-                    "ext4 ordered data sync failed before metadata journal commit: {e}"
-                ))));
-            }
+        // Phase 0 (data=ordered) — write regular-file data blocks directly to
+        // home locations BEFORE committing metadata to the JBD2 log. We do NOT
+        // issue a separate `self.dev.sync(cx)` here: when `txn` is `Some`,
+        // `Jbd2Writer::commit_transaction` issues the mandatory pre-commit-block
+        // `direct.sync(cx)?`, which durably flushes Phase-0 data writes,
+        // `needs_recovery=1`, `mark_log_live`, and the journal body in ONE
+        // barrier strictly before the JBD2 commit block is issued (matching
+        // Linux ext4 `data=ordered`). When `txn` is `None`, the ordered-data-only
+        // arm immediately issues `arm_final_seal` + `self.dev.sync(cx)?`.
+        if !ordered_data.is_empty()
+            && let Err((start, e)) = Self::write_sorted_blocks_vectored(&direct, cx, ordered_data)
+        {
+            warn!(
+                target: "ffs::journal",
+                block = start.0,
+                error = %e,
+                "flush_boundary_ordered_data_write_failed"
+            );
+            return Err(FfsError::Io(std::io::Error::other(format!(
+                "ext4 ordered data write failed at block {}: {e}",
+                start.0
+            ))));
         }
         let Some(txn) = txn else {
             durability_guard.arm_final_seal(cx)?;
@@ -50626,8 +50715,15 @@ impl OpenFs {
         let (dir_item_key, dir_item_collision) =
             Self::btrfs_create_dir_entry_check(&alloc, parent_oid, name)?;
 
-        let mut alloc =
-            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
+        let mut alloc = if dir_item_collision {
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None)
+        } else {
+            BtrfsNamespaceTransaction::begin_fs_tree_only(
+                self,
+                &mut alloc,
+                [parent_oid, parent_oid],
+            )
+        };
         let new_oid = self.btrfs_take_next_objectid(&mut alloc);
 
         // Create the INODE_ITEM.
@@ -50733,52 +50829,12 @@ impl OpenFs {
             // `btrfs_insert_dir_entry`; this batched path builds the keys inline,
             // so it has to record them itself or a tree-logged fsync of the new
             // file recovers it without a name.
-            Self::btrfs_log_new_dir_entry_keys(&mut alloc, dir_item_key, dir_index_key, parent_key);
+            alloc.log_new_dir_entry_keys(dir_item_key, dir_index_key, parent_key);
         }
 
         alloc.commit();
 
         Ok(self.btrfs_inode_to_attr(new_oid, &inode))
-    }
-
-    /// Record the parent-side namespace keys a fresh directory entry creates, so
-    /// a tree-logged fsync of the CHILD can carry the name that reaches it
-    /// (bd-jhuob).
-    ///
-    /// # Why this exists as a separate call rather than living in `btrfs_insert_dir_entry`
-    ///
-    /// It does live there — and that was the whole defect. `btrfs_insert_dir_entry`
-    /// records these keys, but `btrfs_create` and `btrfs_mkdir` only call it on the
-    /// RARE name-hash-collision path; the common case takes the bd-cowbatch
-    /// `insert_many_then_update` branch, which builds the same keys inline and
-    /// never reaches the helper. So the capture existed and the common path
-    /// bypassed it, leaving `btrfs_logged_dir_keys` empty for exactly the
-    /// operation that needs it most.
-    ///
-    /// # What that cost, measured
-    ///
-    /// A tree-logged `fsync` of a newly created file logged three items — the
-    /// child's own INODE_ITEM, INODE_REF and EXTENT_DATA — and none of the
-    /// parent's. After a crash the inode was recovered with NO NAME, so `lookup`
-    /// could not find it: an fsync that returned success lost its file. See
-    /// `crates/ffs-core/tests/btrfs_tree_log_crash_replay.rs`, which reproduces
-    /// it and whose `fsyncing_the_parent_directory_recovers_the_name_bd_jhuob`
-    /// isolates the cause to precisely these three keys.
-    ///
-    /// This is also what kernel btrfs does: it logs the new dentry's parent
-    /// directory entries so that `fsync(file)` alone is sufficient for a freshly
-    /// created file, rather than requiring the caller to fsync the directory too.
-    fn btrfs_log_new_dir_entry_keys(
-        alloc: &mut BtrfsAllocState,
-        dir_item_key: BtrfsKey,
-        dir_index_key: BtrfsKey,
-        parent_key: BtrfsKey,
-    ) {
-        for key in [dir_item_key, dir_index_key, parent_key] {
-            alloc
-                .btrfs_logged_dir_keys
-                .insert((key.objectid, key.item_type, key.offset));
-        }
     }
 
     /// Build the coalesced parent INODE_ITEM update for a batched fresh-entry
@@ -50835,14 +50891,21 @@ impl OpenFs {
         Self::validate_single_path_component(name)?;
 
         let mut alloc = alloc_mutex.write();
-        self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        let validated_parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
         // No parent nlink change for a btrfs subdirectory (bd-egyf6).
         // One DIR_ITEM descent serves preflight + EEXIST + collision (bd-btrcreate-dedup).
         let (dir_item_key, dir_item_collision) =
             Self::btrfs_create_dir_entry_check(&alloc, parent_oid, name)?;
 
-        let mut alloc =
-            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
+        let mut alloc = if dir_item_collision {
+            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None)
+        } else {
+            BtrfsNamespaceTransaction::begin_fs_tree_only(
+                self,
+                &mut alloc,
+                [parent_oid, parent_oid],
+            )
+        };
         let new_oid = self.btrfs_take_next_objectid(&mut alloc);
 
         let mut inode = BtrfsInodeItem {
@@ -50917,7 +50980,7 @@ impl OpenFs {
             let (parent_key, parent_bytes) = Self::btrfs_batch_parent_dir_update(
                 parent_oid,
                 name.len(),
-                self.btrfs_read_inode_from_tree(&alloc, parent_oid)?,
+                validated_parent_inode,
                 secs,
                 nanos,
             )?;
@@ -50932,8 +50995,8 @@ impl OpenFs {
                 .insert_many_then_update(&inserts, &parent_key, parent_bytes.as_slice())
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             // bd-jhuob: same bypass as `btrfs_create`'s batched branch — see the
-            // note there and on `btrfs_log_new_dir_entry_keys`.
-            Self::btrfs_log_new_dir_entry_keys(&mut alloc, dir_item_key, dir_index_key, parent_key);
+            // note there and on `BtrfsNamespaceTransaction::log_new_dir_entry_keys`.
+            alloc.log_new_dir_entry_keys(dir_item_key, dir_index_key, parent_key);
         }
         alloc.commit();
 
@@ -51592,7 +51655,7 @@ impl OpenFs {
         let (secs, nanos) = Self::btrfs_now_timestamp();
 
         let mut alloc = alloc_mutex.write();
-        self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        let validated_parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
 
         // Lookup the child entry in the parent directory.
         let child = Self::btrfs_lookup_dir_entry(&alloc, parent_oid, name)?;
@@ -51634,33 +51697,6 @@ impl OpenFs {
         if child_will_be_purged {
             Self::btrfs_validate_purgeable_items(&alloc, child_oid)?;
         }
-        // A later parent update or extent purge may still fail after the name
-        // disappears. Keep both unlink paths inside the same rollback boundary,
-        // including the log fallback flag and any newly published orphan.
-        let mut alloc = BtrfsNamespaceTransaction::begin(
-            self,
-            &mut alloc,
-            [parent_oid, parent_oid],
-            Some(child_oid),
-        );
-        // Both the batched and per-op unlink paths remove namespace keys. The
-        // current single-leaf log has no tombstone encoding, so make fsync take
-        // the pre-existing full-commit fallback before it allocates a log.
-        alloc.btrfs_tree_log_has_deletions = true;
-
-        // bd-cowbatch: when the whole delete reduces to exactly 4 clean key-removes
-        // + one parent INODE_ITEM update — a linked-once inode (nlink<=1) with NO
-        // other items (no extents/xattrs/extra refs) whose name does NOT hash-
-        // collide — batch the removes via remove_many + one coalesced parent update
-        // (i_size -= 2*name_len AND mtime/ctime, disjoint fields) instead of ~5
-        // separate path-COWs. CONSERVATIVE so there is NO false positive (=> no
-        // data-loss risk): a hash collision makes the stored DIR_ITEM bytes LONGER
-        // than this single entry, any extent/xattr/extra ref makes the child item
-        // count != 2, and a multi-link makes child_will_be_purged false — every
-        // such case falls back to the proven per-op path below. Byte-identical to it
-        // (same 4 keys removed, same final parent value; remove_many is byte-
-        // identical to sequential delete).
-
         // A pinned last link becomes an orphan, not a purge, which the batch
         // (it removes the INODE_ITEM) cannot express.
         let child_pinned =
@@ -51676,7 +51712,7 @@ impl OpenFs {
                 child_will_be_purged && !child_pinned,
             )?
         {
-            let mut parent_inode = self.btrfs_read_inode_from_tree(&alloc, parent_oid)?;
+            let mut parent_inode = validated_parent_inode;
             let size_delta = Self::btrfs_dir_entry_size_delta(name.len());
             parent_inode.size = i64::try_from(parent_inode.size)
                 .ok()
@@ -51698,15 +51734,41 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
+            let parent_bytes = parent_inode.to_bytes();
+            // Batchable unlink only mutates `alloc.fs_tree` and
+            // `btrfs_tree_log_has_deletions`, so use the lightweight FS-tree
+            // transaction instead of cloning `ExtentAllocator` and
+            // `btrfs_logged_dir_keys` on every delete.
+            let mut alloc = BtrfsNamespaceTransaction::begin_fs_tree_only(
+                self,
+                &mut alloc,
+                [parent_oid, parent_oid],
+            );
+            alloc.btrfs_tree_log_has_deletions = true;
             alloc
                 .fs_tree
                 .remove_many(&[dir_item_key, dir_index_key, ref_key, inode_key])
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             alloc
                 .fs_tree
-                .update(&parent_key, &parent_inode.to_bytes())
+                .update(&parent_key, &parent_bytes)
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.commit();
         } else {
+            // A later parent update or extent purge may still fail after the name
+            // disappears. Keep the per-op unlink path inside the full rollback
+            // boundary covering extent reclamation, csum tree, and pending orphans.
+            let mut alloc = BtrfsNamespaceTransaction::begin(
+                self,
+                &mut alloc,
+                [parent_oid, parent_oid],
+                Some(child_oid),
+            );
+            // The current single-leaf log has no tombstone encoding, so make
+            // fsync take the pre-existing full-commit fallback before it
+            // allocates a log.
+            alloc.btrfs_tree_log_has_deletions = true;
+
             // Remove DIR_ITEM and DIR_INDEX entries.
             self.btrfs_remove_dir_entry(&mut alloc, parent_oid, name, dir_index)?;
 
@@ -51723,8 +51785,8 @@ impl OpenFs {
             }
 
             self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
+            alloc.commit();
         }
-        alloc.commit();
 
         Ok(())
     }
@@ -94059,6 +94121,146 @@ mod tests {
                 sb_block,
                 group.inode_table_block,
             ));
+        }
+    }
+
+    #[test]
+    fn ext4_data_mode_ordered_coalesces_phase0_barrier() {
+        let cx = Cx::for_testing();
+        let Some((seed_fs, seed_dev, _tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        let image_bytes = seed_dev.snapshot_bytes();
+        drop(seed_fs);
+
+        let crash_dev = CrashDevice::from_vec(image_bytes);
+        let opts = OpenOptions {
+            ext4_data_mode: Some(Ext4DataMode::Ordered),
+            ..OpenOptions::default()
+        };
+        let mut fs =
+            OpenFs::from_device(&cx, Box::new(crash_dev.clone()), &opts).expect("open ordered");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert!(
+            fs.attach_ext4_internal_jbd2_writer(&cx)
+                .expect("attach jbd2")
+        );
+
+        let f = fs
+            .create(
+                &cx,
+                InodeNumber(2),
+                OsStr::new("ordered-barriers.bin"),
+                0o644,
+                0,
+                0,
+            )
+            .expect("create");
+        let payload = vec![0x5A_u8; 32 * 4096];
+        fs.write(&cx, f.ino, 0, &payload).expect("write 128 KiB");
+
+        let syncs_before = crash_dev.sync_count();
+        fs.flush_mvcc_to_device(&cx).expect("ordered flush");
+        let syncs_used = crash_dev.sync_count() - syncs_before;
+        // Coalesced Phase-0 + pre-commit barrier (1), commit-record sync (2),
+        // checkpoint sync (3), cleanup sync (4) — down from 5 barriers.
+        assert_eq!(
+            syncs_used, 4,
+            "data=ordered flush with metadata must coalesce Phase-0 into commit_transaction's barrier"
+        );
+    }
+
+    #[test]
+    fn btrfs_fs_tree_only_transaction_rollback_and_storm_parity() {
+        let cx = Cx::for_testing();
+        let Some((mut fs, dev, tmp, _image)) = open_writable_btrfs_mkfs(256) else {
+            return;
+        };
+        fs.enable_writes(&cx).expect("enable writes");
+        let root = InodeNumber(u64::from(BTRFS_FIRST_FREE_OBJECTID));
+
+        // Seed a pre-existing logged dir key and verify FsTreeOnly rollback
+        // removes ONLY newly-added keys and restores fs_tree, counters, and flags.
+        let seeded = fs
+            .create(&cx, root, OsStr::new("keep.txt"), 0o644, 0, 0)
+            .expect("seed file");
+        {
+            let alloc_mutex = fs.require_btrfs_alloc_state().expect("alloc");
+            let mut alloc = alloc_mutex.write();
+            let root_before = alloc.fs_tree.root();
+            let logged_before = alloc.btrfs_logged_dir_keys.clone();
+            let next_oid_before = alloc.next_objectid;
+            let del_before = alloc.btrfs_tree_log_has_deletions;
+            let dir_idx_before = alloc.dir_index_counters.get(&root.0).copied();
+            assert!(!logged_before.is_empty());
+
+            {
+                let mut tx = BtrfsNamespaceTransaction::begin_fs_tree_only(
+                    &fs,
+                    &mut alloc,
+                    [root.0, root.0],
+                );
+                tx.next_objectid = tx.next_objectid.saturating_add(7);
+                tx.btrfs_tree_log_has_deletions = true;
+                let _ = OpenFs::btrfs_consume_dir_index_seq(&mut tx, root.0).expect("seq");
+                let k1 = BtrfsKey {
+                    objectid: root.0,
+                    item_type: BTRFS_ITEM_DIR_ITEM,
+                    offset: 0xDEAD_BEEF,
+                };
+                let k2 = BtrfsKey {
+                    objectid: root.0,
+                    item_type: BTRFS_ITEM_DIR_INDEX,
+                    offset: 0xBEEF_CAFE,
+                };
+                let existing_parent = BtrfsKey {
+                    objectid: root.0,
+                    item_type: BTRFS_ITEM_INODE_ITEM,
+                    offset: 0,
+                };
+                tx.fs_tree.insert(k1, b"ephemeral").expect("insert");
+                tx.log_new_dir_entry_keys(k1, k2, existing_parent);
+                // Drop without commit -> full rollback!
+            }
+
+            assert_eq!(alloc.fs_tree.root(), root_before);
+            assert_eq!(alloc.btrfs_logged_dir_keys, logged_before);
+            assert_eq!(alloc.next_objectid, next_oid_before);
+            assert_eq!(alloc.btrfs_tree_log_has_deletions, del_before);
+            assert_eq!(
+                alloc.dir_index_counters.get(&root.0).copied(),
+                dir_idx_before
+            );
+        }
+
+        // Exercise a 64-file create -> fsyncdir -> unlink -> fsyncdir storm + mkdir
+        // through the FsTreeOnly fast path and verify keep.txt + btrfs check clean.
+        let storm_dir = fs
+            .mkdir(&cx, root, OsStr::new("storm"), 0o755, 0, 0)
+            .expect("mkdir storm");
+        for i in 0..64_usize {
+            let name = format!("f-{i:04}");
+            fs.create(&cx, storm_dir.ino, OsStr::new(&name), 0o644, 0, 0)
+                .expect("create storm file");
+        }
+        fs.fsyncdir(&cx, storm_dir.ino, 0, false)
+            .expect("fsyncdir after creates");
+        for i in 0..64_usize {
+            let name = format!("f-{i:04}");
+            fs.unlink(&cx, storm_dir.ino, OsStr::new(&name))
+                .expect("unlink storm file");
+        }
+        fs.fsyncdir(&cx, storm_dir.ino, 0, false)
+            .expect("fsyncdir after unlinks");
+
+        let keep = fs
+            .lookup(&cx, root, OsStr::new("keep.txt"))
+            .expect("keep.txt still present");
+        assert_eq!(keep.ino, seeded.ino);
+        let check_path = tmp.path().join("storm-fs-tree-only.btrfs");
+        std::fs::write(&check_path, dev.snapshot_bytes()).expect("write btrfs image");
+        if let Some((clean, out)) = run_btrfs_check(&check_path) {
+            assert!(clean, "btrfs check must pass after storm:\n{out}");
         }
     }
 
