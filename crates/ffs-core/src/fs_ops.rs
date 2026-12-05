@@ -1516,26 +1516,35 @@ impl FsOps for OpenFs {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
         self.reject_dir_entry_change(cx, scope, parent, false)?;
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        match &self.flavor {
-            FsFlavor::Ext4(_) => self
-                .ext4_create(
-                    cx,
-                    scope,
-                    Self::ext4_canonical_inode(parent),
-                    name.as_encoded_bytes(),
-                    mode,
-                    uid,
-                    gid,
-                )
-                .map(Self::ext4_present_attr),
-            FsFlavor::Btrfs(_) => {
-                let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
-                self.check_btrfs_mutation_allowed("create")?;
-                self.btrfs_create(cx, parent, name.as_encoded_bytes(), mode, uid, gid)
+        let gen_before = self.namespace_gen_now();
+        let result = {
+            let _namespace = self.begin_namespace_mutation();
+            clear_readdir_snapshot(&self.readdir_snapshot);
+            match &self.flavor {
+                FsFlavor::Ext4(_) => self
+                    .ext4_create(
+                        cx,
+                        scope,
+                        Self::ext4_canonical_inode(parent),
+                        name.as_encoded_bytes(),
+                        mode,
+                        uid,
+                        gid,
+                    )
+                    .map(Self::ext4_present_attr),
+                FsFlavor::Btrfs(_) => {
+                    let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
+                    self.check_btrfs_mutation_allowed("create")?;
+                    self.btrfs_create(cx, parent, name.as_encoded_bytes(), mode, uid, gid)
+                }
             }
+        };
+        if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+            // Keep the parent's negative-lookup name index hot across both FUSE
+            // (`FsOps`) and Rust library (`OpenFs`) create streams (bd-f8rd8).
+            self.note_dir_name_index_insert(cx, parent, name.as_encoded_bytes(), gen_before);
         }
+        result
     }
 
     fn touch_atime(
@@ -1596,27 +1605,34 @@ impl FsOps for OpenFs {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
         self.reject_dir_entry_change(cx, scope, parent, false)?;
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        match &self.flavor {
-            FsFlavor::Ext4(_) => self
-                .ext4_mknod(
-                    cx,
-                    scope,
-                    Self::ext4_canonical_inode(parent),
-                    name.as_encoded_bytes(),
-                    mode,
-                    rdev,
-                    uid,
-                    gid,
-                )
-                .map(Self::ext4_present_attr),
-            FsFlavor::Btrfs(_) => {
-                let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
-                self.check_btrfs_mutation_allowed("mknod")?;
-                self.btrfs_mknod(cx, parent, name.as_encoded_bytes(), mode, rdev, uid, gid)
+        let gen_before = self.namespace_gen_now();
+        let result = {
+            let _namespace = self.begin_namespace_mutation();
+            clear_readdir_snapshot(&self.readdir_snapshot);
+            match &self.flavor {
+                FsFlavor::Ext4(_) => self
+                    .ext4_mknod(
+                        cx,
+                        scope,
+                        Self::ext4_canonical_inode(parent),
+                        name.as_encoded_bytes(),
+                        mode,
+                        rdev,
+                        uid,
+                        gid,
+                    )
+                    .map(Self::ext4_present_attr),
+                FsFlavor::Btrfs(_) => {
+                    let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
+                    self.check_btrfs_mutation_allowed("mknod")?;
+                    self.btrfs_mknod(cx, parent, name.as_encoded_bytes(), mode, rdev, uid, gid)
+                }
             }
+        };
+        if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+            self.note_dir_name_index_insert(cx, parent, name.as_encoded_bytes(), gen_before);
         }
+        result
     }
 
     fn mkdir(
@@ -1632,26 +1648,33 @@ impl FsOps for OpenFs {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
         self.reject_dir_entry_change(cx, scope, parent, false)?;
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        match &self.flavor {
-            FsFlavor::Ext4(_) => self
-                .ext4_mkdir(
-                    cx,
-                    scope,
-                    Self::ext4_canonical_inode(parent),
-                    name.as_encoded_bytes(),
-                    mode,
-                    uid,
-                    gid,
-                )
-                .map(Self::ext4_present_attr),
-            FsFlavor::Btrfs(_) => {
-                let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, true)?;
-                self.check_btrfs_mutation_allowed("mkdir")?;
-                self.btrfs_mkdir(cx, parent, name.as_encoded_bytes(), mode, uid, gid)
+        let gen_before = self.namespace_gen_now();
+        let result = {
+            let _namespace = self.begin_namespace_mutation();
+            clear_readdir_snapshot(&self.readdir_snapshot);
+            match &self.flavor {
+                FsFlavor::Ext4(_) => self
+                    .ext4_mkdir(
+                        cx,
+                        scope,
+                        Self::ext4_canonical_inode(parent),
+                        name.as_encoded_bytes(),
+                        mode,
+                        uid,
+                        gid,
+                    )
+                    .map(Self::ext4_present_attr),
+                FsFlavor::Btrfs(_) => {
+                    let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, true)?;
+                    self.check_btrfs_mutation_allowed("mkdir")?;
+                    self.btrfs_mkdir(cx, parent, name.as_encoded_bytes(), mode, uid, gid)
+                }
             }
+        };
+        if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+            self.note_dir_name_index_insert(cx, parent, name.as_encoded_bytes(), gen_before);
         }
+        result
     }
 
     fn unlink(
@@ -1754,29 +1777,42 @@ impl FsOps for OpenFs {
         if !self.is_ext4() {
             self.reject_rename_dir_change(cx, scope, parent, new_parent, new_name)?;
         }
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        match &self.flavor {
-            FsFlavor::Ext4(_) => self.ext4_rename(
-                cx,
-                scope,
-                Self::ext4_canonical_inode(parent),
-                name.as_encoded_bytes(),
-                Self::ext4_canonical_inode(new_parent),
-                new_name.as_encoded_bytes(),
-                false,
-            ),
-            FsFlavor::Btrfs(_) => {
-                self.check_btrfs_mutation_allowed("rename")?;
-                self.btrfs_rename(
+        let gen_before = self.namespace_gen_now();
+        let result = {
+            let _namespace = self.begin_namespace_mutation();
+            clear_readdir_snapshot(&self.readdir_snapshot);
+            match &self.flavor {
+                FsFlavor::Ext4(_) => self.ext4_rename(
                     cx,
-                    parent,
+                    scope,
+                    Self::ext4_canonical_inode(parent),
                     name.as_encoded_bytes(),
-                    new_parent,
+                    Self::ext4_canonical_inode(new_parent),
                     new_name.as_encoded_bytes(),
-                )
+                    false,
+                ),
+                FsFlavor::Btrfs(_) => {
+                    self.check_btrfs_mutation_allowed("rename")?;
+                    self.btrfs_rename(
+                        cx,
+                        parent,
+                        name.as_encoded_bytes(),
+                        new_parent,
+                        new_name.as_encoded_bytes(),
+                    )
+                }
             }
+        };
+        if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+            // bd-xv5lz: rename adds `new_name` to `new_parent`.
+            self.note_dir_name_index_insert(
+                cx,
+                new_parent,
+                new_name.as_encoded_bytes(),
+                gen_before,
+            );
         }
+        result
     }
 
     fn rename2(
@@ -1919,17 +1955,29 @@ impl FsOps for OpenFs {
                 // The core checks target absence and all permission flags in
                 // the same transaction that publishes the rename. SDK callers
                 // do not hold FUSE's parent-inode locks across a preflight.
-                let _namespace = self.begin_namespace_mutation();
-                clear_readdir_snapshot(&self.readdir_snapshot);
-                return self.ext4_rename(
-                    cx,
-                    scope,
-                    Self::ext4_canonical_inode(parent),
-                    name.as_encoded_bytes(),
-                    Self::ext4_canonical_inode(new_parent),
-                    new_name.as_encoded_bytes(),
-                    true,
-                );
+                let gen_before = self.namespace_gen_now();
+                let result = {
+                    let _namespace = self.begin_namespace_mutation();
+                    clear_readdir_snapshot(&self.readdir_snapshot);
+                    self.ext4_rename(
+                        cx,
+                        scope,
+                        Self::ext4_canonical_inode(parent),
+                        name.as_encoded_bytes(),
+                        Self::ext4_canonical_inode(new_parent),
+                        new_name.as_encoded_bytes(),
+                        true,
+                    )
+                };
+                if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+                    self.note_dir_name_index_insert(
+                        cx,
+                        new_parent,
+                        new_name.as_encoded_bytes(),
+                        gen_before,
+                    );
+                }
+                return result;
             }
             // The caller (FUSE dispatcher) holds parent + new_parent inode
             // guards via FuseInodeLocks, so the lookup + rename below is
@@ -1950,6 +1998,7 @@ impl FsOps for OpenFs {
             // Both ext4 and btrfs resolve both entries and short-circuit
             // same-inode aliases before enforcing parent/child immutable and
             // append-only flags, matching Linux `vfs_rename`.
+            let _namespace = self.begin_namespace_mutation();
             clear_readdir_snapshot(&self.readdir_snapshot);
             return match &self.flavor {
                 FsFlavor::Ext4(_) => {
@@ -2003,23 +2052,35 @@ impl FsOps for OpenFs {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
         self.reject_dir_entry_change(cx, scope, new_parent, false)?;
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        match &self.flavor {
-            FsFlavor::Ext4(_) => self
-                .ext4_link(
-                    cx,
-                    scope,
-                    Self::ext4_canonical_inode(ino),
-                    Self::ext4_canonical_inode(new_parent),
-                    new_name.as_encoded_bytes(),
-                )
-                .map(Self::ext4_present_attr),
-            FsFlavor::Btrfs(_) => {
-                self.check_btrfs_mutation_allowed("link")?;
-                self.btrfs_link(cx, ino, new_parent, new_name.as_encoded_bytes())
+        let gen_before = self.namespace_gen_now();
+        let result = {
+            let _namespace = self.begin_namespace_mutation();
+            clear_readdir_snapshot(&self.readdir_snapshot);
+            match &self.flavor {
+                FsFlavor::Ext4(_) => self
+                    .ext4_link(
+                        cx,
+                        scope,
+                        Self::ext4_canonical_inode(ino),
+                        Self::ext4_canonical_inode(new_parent),
+                        new_name.as_encoded_bytes(),
+                    )
+                    .map(Self::ext4_present_attr),
+                FsFlavor::Btrfs(_) => {
+                    self.check_btrfs_mutation_allowed("link")?;
+                    self.btrfs_link(cx, ino, new_parent, new_name.as_encoded_bytes())
+                }
             }
+        };
+        if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+            self.note_dir_name_index_insert(
+                cx,
+                new_parent,
+                new_name.as_encoded_bytes(),
+                gen_before,
+            );
         }
+        result
     }
 
     fn symlink(
@@ -2048,25 +2109,32 @@ impl FsOps for OpenFs {
                 "symlink target must not contain NUL".into(),
             ));
         }
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        match &self.flavor {
-            FsFlavor::Ext4(_) => self
-                .ext4_symlink(
-                    cx,
-                    scope,
-                    Self::ext4_canonical_inode(parent),
-                    name.as_encoded_bytes(),
-                    target,
-                    uid,
-                    gid,
-                )
-                .map(Self::ext4_present_attr),
-            FsFlavor::Btrfs(_) => {
-                self.check_btrfs_mutation_allowed("symlink")?;
-                self.btrfs_symlink(cx, parent, name.as_encoded_bytes(), target, uid, gid)
+        let gen_before = self.namespace_gen_now();
+        let result = {
+            let _namespace = self.begin_namespace_mutation();
+            clear_readdir_snapshot(&self.readdir_snapshot);
+            match &self.flavor {
+                FsFlavor::Ext4(_) => self
+                    .ext4_symlink(
+                        cx,
+                        scope,
+                        Self::ext4_canonical_inode(parent),
+                        name.as_encoded_bytes(),
+                        target,
+                        uid,
+                        gid,
+                    )
+                    .map(Self::ext4_present_attr),
+                FsFlavor::Btrfs(_) => {
+                    self.check_btrfs_mutation_allowed("symlink")?;
+                    self.btrfs_symlink(cx, parent, name.as_encoded_bytes(), target, uid, gid)
+                }
             }
+        };
+        if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+            self.note_dir_name_index_insert(cx, parent, name.as_encoded_bytes(), gen_before);
         }
+        result
     }
 
     fn fallocate(

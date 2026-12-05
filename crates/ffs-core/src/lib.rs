@@ -2538,7 +2538,7 @@ impl BtrfsCommitSnapshot {
 }
 
 enum BtrfsNamespaceRollback {
-    Full(BtrfsCommitSnapshot),
+    Full(Box<BtrfsCommitSnapshot>),
     /// Fast-path rollback for operations that mutate ONLY `alloc.fs_tree`,
     /// `alloc.dir_index_counters`, `alloc.next_objectid`,
     /// `alloc.btrfs_tree_log_has_deletions`, and up to 3 newly inserted entries
@@ -2581,7 +2581,7 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
         // acquiring the allocation lock. Only undo this operation's insertion.
         let new_orphan = victim.filter(|ino| !fs.btrfs_pending_orphans.lock().contains(ino));
         let fs_tree = alloc.fs_tree.checkpoint();
-        let snapshot = BtrfsNamespaceRollback::Full(BtrfsCommitSnapshot::take(alloc, fs));
+        let snapshot = BtrfsNamespaceRollback::Full(Box::new(BtrfsCommitSnapshot::take(alloc, fs)));
         Self {
             fs,
             alloc,
@@ -26525,8 +26525,12 @@ impl OpenFs {
             .namespace_gen
             .load(std::sync::atomic::Ordering::Acquire);
         // This index describes the current namespace, not a fixed snapshot's
-        // older directory blocks (timestamps can also collide).
-        let index_keyable = dir_inode.number != 0 && !scope.uses_fixed_snapshot();
+        // older directory blocks (timestamps can also collide). Casefold
+        // directories match names via Unicode 12.1 case-folding rather than
+        // raw byte equality, so a raw-byte negative set would falsely report
+        // differently-cased existing entries absent.
+        let casefold = dir_inode.flags & ffs_types::EXT4_CASEFOLD_FL != 0;
+        let index_keyable = dir_inode.number != 0 && !scope.uses_fixed_snapshot() && !casefold;
         if index_keyable {
             let guard = self.dir_name_index_shard(dir_inode.number).lock();
             if let Some(idx) = guard.as_ref()
@@ -26601,7 +26605,6 @@ impl OpenFs {
         // not observable. The hot case this targets is a negative lookup (name
         // absent) on a large non-htree or htree-stale directory, where the serial
         // scan pays one device-read latency per block in sequence.
-        let casefold = dir_inode.flags & ffs_types::EXT4_CASEFOLD_FL != 0;
         let block_size = self.block_size();
         let scan_block = |phys: BlockNumber| -> Result<Option<Ext4DirEntry>, FfsError> {
             let block_data = self.read_ext4_file_data_block_with_scope(cx, scope, phys)?;
@@ -41299,7 +41302,7 @@ impl OpenFs {
                         end_result?;
                         return Ok(attr);
                     }
-                    Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
+                    Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => {}
                     Err(err) => return Err(err),
                 }
             }
@@ -43495,7 +43498,7 @@ impl OpenFs {
                 if pinned == 0 {
                     return Err(FfsError::NoSpace);
                 }
-                self.btrfs_full_transaction_commit(cx, "btrfs-enospc-unpin")?;
+                self.btrfs_full_transaction_commit_forced(cx, "btrfs-enospc-unpin")?;
                 op()
             }
             other => other,
@@ -47978,14 +47981,42 @@ impl OpenFs {
         cx: &Cx,
         operation_id: &str,
     ) -> ffs_error::Result<BtrfsWritebackStats> {
+        self.btrfs_full_transaction_commit_inner(cx, operation_id, true)
+    }
+
+    /// Force a full btrfs transaction commit even when no new mutations landed
+    /// (used by `btrfs-enospc-unpin` to rotate pinned freed data extents).
+    fn btrfs_full_transaction_commit_forced(
+        &self,
+        cx: &Cx,
+        operation_id: &str,
+    ) -> ffs_error::Result<BtrfsWritebackStats> {
+        self.btrfs_full_transaction_commit_inner(cx, operation_id, false)
+    }
+
+    fn btrfs_full_transaction_commit_inner(
+        &self,
+        cx: &Cx,
+        operation_id: &str,
+        allow_clean_noop: bool,
+    ) -> ffs_error::Result<BtrfsWritebackStats> {
         // Recursive semantic readers are supported. Hold this exclusion here,
         // including private/native callers, before sampling installed writes.
         let _view = self.btrfs_semantic_view_guard()?;
         let alloc_mutex = self.require_btrfs_alloc_state()?;
         let mut alloc = alloc_mutex.write();
-        let result = self.btrfs_commit_with_rollback_locked(cx, operation_id, &mut alloc);
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        let result = self.btrfs_commit_with_rollback_locked(
+            cx,
+            operation_id,
+            &mut alloc,
+            epoch,
+            allow_clean_noop,
+        );
         drop(alloc);
-        if result.is_ok() {
+        if let Ok(stats) = &result
+            && stats.fsync_barrier_issued
+        {
             self.evict_durable_mvcc_chains_quiesced();
         }
         result
@@ -48011,13 +48042,41 @@ impl OpenFs {
             }
         }
         let epoch = self.mutation_epoch.load(Ordering::Acquire);
-        let result = self.btrfs_commit_with_rollback_locked(cx, "pressure-commit", &mut alloc);
+        let result =
+            self.btrfs_commit_with_rollback_locked(cx, "pressure-commit", &mut alloc, epoch, true);
         drop(alloc);
-        result?;
-        self.evict_durable_mvcc_chains_quiesced();
-        self.committed_mutation_epoch
-            .fetch_max(epoch, Ordering::AcqRel);
-        Ok(true)
+        let stats = result?;
+        if stats.fsync_barrier_issued {
+            self.evict_durable_mvcc_chains_quiesced();
+        }
+        Ok(stats.fsync_barrier_issued)
+    }
+
+    /// True only when at least one full commit has already landed on this mount
+    /// AND every source of uncommitted btrfs data, metadata, tree-log, orphan,
+    /// chunk-growth, and MVCC state is clean at `epoch`.
+    ///
+    /// Note: `pinned_extent_count()` is deliberately NOT required to be zero:
+    /// `release_pinned_after_superblock_commit()` retains the currently live
+    /// superblock's root/extent tree blocks in `pinned` across commits.
+    /// `btrfs-enospc-unpin` bypasses this fast path via
+    /// [`Self::btrfs_full_transaction_commit_forced`] when it needs to rotate
+    /// pinned freed data extents.
+    fn btrfs_is_clean_for_commit_locked(&self, alloc: &BtrfsAllocState, epoch: u64) -> bool {
+        !alloc.written_tree_blocks.is_empty()
+            && !alloc.commit_refused
+            && !self.btrfs_commit_out_of_space.load(Ordering::Acquire)
+            && epoch == self.committed_mutation_epoch.load(Ordering::Acquire)
+            && self.btrfs_pending_dirty_bytes_locked(alloc) == 0
+            && !alloc.chunk_trees_dirty
+            && alloc.extra_subvol_trees.is_empty()
+            && alloc.btrfs_live_log_blocks.is_empty()
+            && alloc.btrfs_logged_inodes.is_empty()
+            && alloc.btrfs_logged_dir_keys.is_empty()
+            && !alloc.btrfs_tree_log_has_deletions
+            && !self.btrfs_tree_log_overlay_active.load(Ordering::Acquire)
+            && alloc.extent_alloc.delayed_ref_count() == 0
+            && self.mvcc_store.current_snapshot().high <= *self.mvcc_flushed_through.lock()
     }
 
     /// Caller holds semantic-read and allocator-write exclusion. This is also
@@ -48027,8 +48086,27 @@ impl OpenFs {
         cx: &Cx,
         operation_id: &str,
         alloc: &mut BtrfsAllocState,
+        epoch: u64,
+        allow_clean_noop: bool,
     ) -> ffs_error::Result<BtrfsWritebackStats> {
-        self.btrfs_reap_root_orphans_locked(cx, alloc)?;
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        self.reject_btrfs_unsupported_mutation()?;
+        let reaped_orphans = self.btrfs_reap_root_orphans_locked(cx, alloc)?;
+        if allow_clean_noop
+            && reaped_orphans == 0
+            && self.btrfs_is_clean_for_commit_locked(alloc, epoch)
+        {
+            debug!(
+                target: "ffs::btrfs::writeback",
+                operation_id,
+                generation = alloc.generation,
+                "btrfs_commit_clean_noop"
+            );
+            return Ok(BtrfsWritebackStats {
+                new_generation: alloc.generation,
+                ..BtrfsWritebackStats::default()
+            });
+        }
         let snapshot = BtrfsCommitSnapshot::take(alloc, self);
         // Not mutated by the commit, only written out: handed back intact if
         // it fails (they used to be dropped, losing new subvolumes).
@@ -48052,6 +48130,8 @@ impl OpenFs {
         // its old retry baseline can suppress a fresh healthy pressure budget.
         match &result {
             Ok(_) => {
+                self.committed_mutation_epoch
+                    .fetch_max(epoch, Ordering::AcqRel);
                 self.btrfs_commit_out_of_space
                     .store(false, Ordering::Release);
                 let mut retry = self.btrfs_pressure_retry.lock();
@@ -55510,40 +55590,29 @@ impl OpenFs {
         gid: u32,
     ) -> ffs_error::Result<InodeAttr> {
         let _gate = self.mutation_gate_guard_with_pressure(cx);
-        let gen_before = self.namespace_gen_now();
-        let result = self.handle_ext4_write_result(
+        self.handle_ext4_write_result(
             "create",
             self.with_latest_scope(|scope| {
                 <Self as FsOps>::create(self, cx, scope, parent, name, mode, uid, gid)
             }),
-        );
-        if result.is_ok() {
-            // bd-f8rd8: keep the parent's negative-lookup name index current so a
-            // create-heavy directory's existence checks stay O(1) instead of
-            // re-scanning the growing dir each create (O(N^2)). Done here, AFTER
-            // the commit, because the post-insert parent ctime/mtime/size — which
-            // the index validation is keyed on — is only visible once committed.
-            // Best-effort + validation-keyed: on any error or mismatch the index
-            // simply rebuilds on the next negative lookup (never a wrong answer).
-            self.note_dir_name_index_insert(cx, parent, name.as_encoded_bytes(), gen_before);
-        }
-        result
+        )
     }
 
     /// Incrementally add `name` to the parent directory's authoritative
     /// negative-lookup name index (see [`DirNameIndex`]), re-stamping its
     /// validation to the parent's just-committed state, so the slot stays
-    /// current across a create stream. A no-op unless the slot already holds
-    /// this parent's index (a different dir, or none yet → the next negative
-    /// lookup rebuilds). Read-only / non-ext4 / read failures are ignored.
+    /// current across a create stream on both FUSE (`FsOps`) and library paths.
+    /// A no-op unless the slot already holds this parent's pre-mutation index.
+    /// Read-only / non-ext4 / read failures are ignored.
     ///
     /// `gen_before` is [`Self::namespace_gen`] read before the caller's own
     /// mutation (bd-xv5lz). The re-stamp is sound only when that mutation was
-    /// the only one: it moved the counter by exactly 2 (start + end), and the
-    /// index was stamped just before it or while it ran. Anything else — a
-    /// concurrent mutation, or a mutation the index never saw (the rename-in
-    /// that used to be missing here) — drops the index instead.
-    fn note_dir_name_index_insert(
+    /// the only one: it moved the counter by exactly 2 (start + end), the
+    /// index was stamped just before it or while it ran, and no later mutation
+    /// started before the post-commit validation read completed. Anything else
+    /// drops this parent's stale slot without evicting unrelated directories
+    /// that hash to the same shard.
+    pub(crate) fn note_dir_name_index_insert(
         &self,
         cx: &Cx,
         parent: InodeNumber,
@@ -55558,6 +55627,27 @@ impl OpenFs {
             .load(std::sync::atomic::Ordering::Acquire);
         let sole_mutation = gen_after == gen_before.wrapping_add(2);
         let canonical = Self::ext4_canonical_inode(parent);
+        if canonical.0 == 0 {
+            return;
+        }
+        // Check the shard BEFORE reading the parent inode from MVCC/disk so
+        // mutations without a resident index (or concurrent parallel writers)
+        // pay zero extra snapshot/inode-parse overhead.
+        {
+            let mut guard = self.dir_name_index_shard(canonical.0).lock();
+            match guard.as_ref() {
+                Some(idx)
+                    if sole_mutation
+                        && idx.inode == canonical.0
+                        && (idx.ns_gen == gen_before
+                            || idx.ns_gen == gen_before.wrapping_add(1)) => {}
+                Some(idx) if idx.inode == canonical.0 => {
+                    *guard = None;
+                    return;
+                }
+                _ => return,
+            }
+        }
         // Metadata-only read: the index validation stamp needs only the parent's
         // ctime/mtime/size + number, never its xattrs, and this path never
         // re-serializes the parent — so skip the ibody copy+alloc a full parse
@@ -55567,7 +55657,15 @@ impl OpenFs {
         else {
             return;
         };
-        if parent_inode.number == 0 {
+        let parent_ino = parent_inode.number;
+        if parent_ino == 0 {
+            return;
+        }
+        if parent_inode.flags & ffs_types::EXT4_CASEFOLD_FL != 0 {
+            let mut guard = self.dir_name_index_shard(parent_ino).lock();
+            if matches!(guard.as_ref(), Some(idx) if idx.inode == parent_ino) {
+                *guard = None;
+            }
             return;
         }
         let validation = ReaddirValidation {
@@ -55575,11 +55673,14 @@ impl OpenFs {
             mtime: u64::from(parent_inode.mtime),
             size: parent_inode.size,
         };
-        let mut guard = self.dir_name_index_shard(parent_inode.number).lock();
+        let mut guard = self.dir_name_index_shard(parent_ino).lock();
+        let gen_final = self
+            .namespace_gen
+            .load(std::sync::atomic::Ordering::Acquire);
         match guard.as_mut() {
             Some(idx)
-                if sole_mutation
-                    && idx.inode == parent_inode.number
+                if gen_final == gen_after
+                    && idx.inode == parent_ino
                     && (idx.ns_gen == gen_before || idx.ns_gen == gen_before.wrapping_add(1)) =>
             {
                 // A read-only present snapshot owns every existing name. Move
@@ -55593,10 +55694,10 @@ impl OpenFs {
                 idx.validation = validation;
                 idx.ns_gen = gen_after;
             }
-            // No index for this dir yet, a stale/other-dir slot, or a mutation
-            // this index did not see: drop it so the next negative lookup
-            // rebuilds against the fresh state.
-            _ => *guard = None,
+            // A concurrent mutation raced in after the fast check: drop this
+            // directory's stale slot without evicting an unrelated sibling dir.
+            Some(idx) if idx.inode == parent_ino => *guard = None,
+            _ => {}
         }
     }
 
@@ -55737,19 +55838,12 @@ impl OpenFs {
         gid: u32,
     ) -> ffs_error::Result<InodeAttr> {
         let _gate = self.mutation_gate_guard_with_pressure(cx);
-        let gen_before = self.namespace_gen_now();
-        let result = self.handle_ext4_write_result(
+        self.handle_ext4_write_result(
             "mknod",
             self.with_latest_scope(|scope| {
                 <Self as FsOps>::mknod(self, cx, scope, parent, name, mode, rdev, uid, gid)
             }),
-        );
-        if result.is_ok() {
-            // bd-f8rd8: keep the parent's name index current across this add too,
-            // so a mixed create/mknod stream keeps O(1) existence checks.
-            self.note_dir_name_index_insert(cx, parent, name.as_encoded_bytes(), gen_before);
-        }
-        result
+        )
     }
 
     pub fn mkdir(
@@ -55762,20 +55856,12 @@ impl OpenFs {
         gid: u32,
     ) -> ffs_error::Result<InodeAttr> {
         let _gate = self.mutation_gate_guard_with_pressure(cx);
-        let gen_before = self.namespace_gen_now();
-        let result = self.handle_ext4_write_result(
+        self.handle_ext4_write_result(
             "mkdir",
             self.with_latest_scope(|scope| {
                 <Self as FsOps>::mkdir(self, cx, scope, parent, name, mode, uid, gid)
             }),
-        );
-        if result.is_ok() {
-            // bd-f8rd8: keep the parent's name index current so a mkdir-heavy (or
-            // mixed create+mkdir, e.g. tar-extract) directory keeps O(1)
-            // existence checks instead of rebuilding the index on every mkdir.
-            self.note_dir_name_index_insert(cx, parent, name.as_encoded_bytes(), gen_before);
-        }
-        result
+        )
     }
 
     pub fn unlink(&self, cx: &Cx, parent: InodeNumber, name: &OsStr) -> ffs_error::Result<()> {
@@ -55820,17 +55906,12 @@ impl OpenFs {
         new_name: &OsStr,
     ) -> ffs_error::Result<()> {
         let _gate = self.mutation_gate_guard_with_pressure(cx);
-        let gen_before = self.namespace_gen_now();
         self.handle_ext4_write_result(
             "rename",
             self.with_latest_scope(|scope| {
                 <Self as FsOps>::rename(self, cx, scope, parent, name, new_parent, new_name)
             }),
-        )?;
-        // bd-xv5lz: the rename ADDS `new_name` to `new_parent`, exactly like
-        // link. Without this a later create re-stamped the index without it.
-        self.note_dir_name_index_insert(cx, new_parent, new_name.as_encoded_bytes(), gen_before);
-        Ok(())
+        )
     }
 
     pub fn write(
@@ -56336,23 +56417,12 @@ impl OpenFs {
         new_name: &OsStr,
     ) -> ffs_error::Result<InodeAttr> {
         let _gate = self.mutation_gate_guard_with_pressure(cx);
-        let gen_before = self.namespace_gen_now();
-        let result = self.handle_ext4_write_result(
+        self.handle_ext4_write_result(
             "link",
             self.with_latest_scope(|scope| {
                 <Self as FsOps>::link(self, cx, scope, ino, new_parent, new_name)
             }),
-        );
-        if result.is_ok() {
-            // bd-f8rd8: the new hardlink adds `new_name` into `new_parent`.
-            self.note_dir_name_index_insert(
-                cx,
-                new_parent,
-                new_name.as_encoded_bytes(),
-                gen_before,
-            );
-        }
-        result
+        )
     }
 
     pub fn symlink(
@@ -56365,18 +56435,12 @@ impl OpenFs {
         gid: u32,
     ) -> ffs_error::Result<InodeAttr> {
         let _gate = self.mutation_gate_guard_with_pressure(cx);
-        let gen_before = self.namespace_gen_now();
-        let result = self.handle_ext4_write_result(
+        self.handle_ext4_write_result(
             "symlink",
             self.with_latest_scope(|scope| {
                 <Self as FsOps>::symlink(self, cx, scope, parent, name, target, uid, gid)
             }),
-        );
-        if result.is_ok() {
-            // bd-f8rd8: keep the parent's name index current across symlink adds.
-            self.note_dir_name_index_insert(cx, parent, name.as_encoded_bytes(), gen_before);
-        }
-        result
+        )
     }
 
     pub fn readlink(&self, cx: &Cx, ino: InodeNumber) -> ffs_error::Result<Vec<u8>> {
@@ -120242,6 +120306,302 @@ pub(crate) mod scrub;\n";
     }
 
     #[test]
+    fn fsops_namespace_mutations_maintain_dir_name_index_for_fuse() {
+        let Some(fs) = open_writable_ext4() else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let root = InodeNumber(2);
+
+        // Prime `dir_name_index` for root via a negative lookup (identical to
+        // FUSE's pre-create `FUSE_LOOKUP`).
+        assert!(matches!(
+            fs.lookup(&cx, root, OsStr::new("fuse_a")),
+            Err(FfsError::NotFound(_))
+        ));
+        let assert_hot_with = |label: &str, expected_name: &[u8]| {
+            let parent = fs.read_inode(&cx, root).unwrap();
+            let expected_validation = ReaddirValidation {
+                ctime: (u64::from(parent.ctime) << 32) | u64::from(parent.ctime_extra),
+                mtime: u64::from(parent.mtime),
+                size: parent.size,
+            };
+            let ns_gen = fs.namespace_gen_now();
+            let guard = fs.dir_name_index_shard(root.0).lock();
+            let idx = guard
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: dir_name_index must stay resident"));
+            assert_eq!(idx.inode, root.0, "{label}: wrong inode");
+            assert_eq!(idx.ns_gen, ns_gen, "{label}: ns_gen must stay current");
+            assert!(
+                idx.validation == expected_validation,
+                "{label}: validation must match committed parent"
+            );
+            assert!(
+                idx.names.contains(expected_name),
+                "{label}: index must contain inserted name"
+            );
+        };
+
+        // 1. FUSE-style `begin_request_scope` -> `FsOps::create_open` ->
+        // `commit_request_scope` -> `end_request_scope`.
+        let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Create)
+            .expect("begin create scope");
+        let (created_attr, _, _) = <OpenFs as FsOps>::create_open(
+            &fs,
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("fuse_a"),
+            0o644,
+            0,
+            0,
+            libc::O_RDWR,
+        )
+        .expect("FsOps::create_open");
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).expect("commit create");
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Create, scope)
+            .expect("end create");
+        assert_hot_with("FsOps::create_open", b"fuse_a");
+
+        // 2. FsOps::mkdir, mknod, symlink, link, rename, rename2(RENAME_NOREPLACE).
+        let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Mkdir).unwrap();
+        <OpenFs as FsOps>::mkdir(
+            &fs,
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("fuse_dir"),
+            0o755,
+            0,
+            0,
+        )
+        .unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Mkdir, scope).unwrap();
+        assert_hot_with("FsOps::mkdir", b"fuse_dir");
+
+        let mut scope =
+            <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Create).unwrap();
+        <OpenFs as FsOps>::mknod(
+            &fs,
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("fuse_fifo"),
+            0o010_644,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Create, scope).unwrap();
+        assert_hot_with("FsOps::mknod", b"fuse_fifo");
+
+        let mut scope =
+            <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Symlink).unwrap();
+        <OpenFs as FsOps>::symlink(
+            &fs,
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("fuse_sym"),
+            Path::new("fuse_a"),
+            0,
+            0,
+        )
+        .unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Symlink, scope).unwrap();
+        assert_hot_with("FsOps::symlink", b"fuse_sym");
+
+        let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Link).unwrap();
+        <OpenFs as FsOps>::link(
+            &fs,
+            &cx,
+            &mut scope,
+            created_attr.ino,
+            root,
+            OsStr::new("fuse_link"),
+        )
+        .unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Link, scope).unwrap();
+        assert_hot_with("FsOps::link", b"fuse_link");
+
+        let mut scope =
+            <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Rename).unwrap();
+        <OpenFs as FsOps>::rename(
+            &fs,
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("fuse_link"),
+            root,
+            OsStr::new("fuse_renamed"),
+        )
+        .unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Rename, scope).unwrap();
+        assert_hot_with("FsOps::rename", b"fuse_renamed");
+
+        let mut scope =
+            <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Rename).unwrap();
+        <OpenFs as FsOps>::rename2(
+            &fs,
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("fuse_renamed"),
+            root,
+            OsStr::new("fuse_noreplace"),
+            libc::RENAME_NOREPLACE,
+        )
+        .unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Rename, scope).unwrap();
+        assert_hot_with("FsOps::rename2(RENAME_NOREPLACE)", b"fuse_noreplace");
+
+        // 3. RENAME_EXCHANGE must bump `namespace_gen` so concurrent creates
+        // cannot mistake an overlapping exchange for a sole mutation.
+        let gen_before_exchange = fs.namespace_gen_now();
+        let mut scope =
+            <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Rename).unwrap();
+        <OpenFs as FsOps>::rename2(
+            &fs,
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("fuse_a"),
+            root,
+            OsStr::new("fuse_noreplace"),
+            libc::RENAME_EXCHANGE,
+        )
+        .unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Rename, scope).unwrap();
+        assert_eq!(fs.namespace_gen_now(), gen_before_exchange.wrapping_add(2));
+
+        // 4. A composite/deferred scope must NOT re-stamp `dir_name_index`
+        // before `commit_request_scope`.
+        assert!(matches!(
+            fs.lookup(&cx, root, OsStr::new("fuse_deferred")),
+            Err(FfsError::NotFound(_))
+        ));
+        let gen_before_deferred = fs.namespace_gen_now();
+        let mut scope =
+            <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Create).unwrap();
+        scope.mark_composite();
+        <OpenFs as FsOps>::create(
+            &fs,
+            &cx,
+            &mut scope,
+            root,
+            OsStr::new("fuse_deferred"),
+            0o644,
+            0,
+            0,
+        )
+        .unwrap();
+        {
+            let guard = fs.dir_name_index_shard(root.0).lock();
+            assert_eq!(
+                guard.as_ref().map(|idx| idx.ns_gen),
+                Some(gen_before_deferred),
+                "deferred scope must not advance dir_name_index before commit"
+            );
+        }
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Create, scope).unwrap();
+
+        // 5. Mutating a directory whose shard holds a DIFFERENT directory's
+        // index must not evict that sibling directory.
+        let sibling_ino = root.0 + (DIR_NAME_INDEX_SHARDS as u64);
+        let sibling_gen = fs.namespace_gen_now();
+        *fs.dir_name_index_shard(sibling_ino).lock() = Some(DirNameIndex {
+            inode: sibling_ino,
+            validation: ReaddirValidation {
+                ctime: 1,
+                mtime: 1,
+                size: 4096,
+            },
+            ns_gen: sibling_gen,
+            names: rustc_hash::FxHashSet::default(),
+            present: None,
+        });
+        fs.create(&cx, root, OsStr::new("fuse_other_shard_test"), 0o644, 0, 0)
+            .unwrap();
+        assert_eq!(
+            fs.dir_name_index_shard(sibling_ino)
+                .lock()
+                .as_ref()
+                .map(|idx| idx.inode),
+            Some(sibling_ino),
+            "unrelated directory sharing a shard must not be evicted"
+        );
+    }
+
+    #[test]
+    fn casefold_directory_bypasses_raw_byte_dir_name_index() {
+        let Some(fs) = open_writable_ext4() else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let root = InodeNumber(2);
+
+        let dir = fs
+            .mkdir(&cx, root, OsStr::new("cf_dir"), 0o755, 0, 0)
+            .expect("mkdir cf_dir");
+        let dir_ino = dir.ino;
+
+        // Prime the shard before enabling EXT4_CASEFOLD_FL, then enable the
+        // flag on the empty directory (mirroring `chattr +F`).
+        assert!(matches!(
+            fs.lookup(&cx, dir_ino, OsStr::new("pre_cf_absent")),
+            Err(FfsError::NotFound(_))
+        ));
+        assert_eq!(
+            fs.dir_name_index_shard(dir_ino.0)
+                .lock()
+                .as_ref()
+                .map(|idx| idx.inode),
+            Some(dir_ino.0)
+        );
+        {
+            let mut inode = fs.read_inode(&cx, dir_ino).expect("read dir inode");
+            inode.flags |= ffs_types::EXT4_CASEFOLD_FL;
+            fs.persist_ext4_inode_for_testing(&cx, dir_ino, &inode)
+                .expect("set casefold flag");
+        }
+
+        // Creating a mixed-case entry must evict any stale pre-casefold slot.
+        let created = fs
+            .create(&cx, dir_ino, OsStr::new("MixedCase"), 0o644, 0, 0)
+            .expect("create MixedCase");
+        assert!(
+            fs.dir_name_index_shard(dir_ino.0).lock().is_none(),
+            "casefold create must not keep a raw-byte dir_name_index"
+        );
+
+        // A negative lookup in the casefold directory must NOT populate the
+        // raw-byte index, and a differently-cased lookup must still find
+        // the existing file.
+        assert!(matches!(
+            fs.lookup(&cx, dir_ino, OsStr::new("definitely_absent")),
+            Err(FfsError::NotFound(_))
+        ));
+        assert!(
+            fs.dir_name_index_shard(dir_ino.0).lock().is_none(),
+            "casefold negative lookup must not populate raw-byte dir_name_index"
+        );
+        let folded = fs
+            .lookup(&cx, dir_ino, OsStr::new("mixedcase"))
+            .expect("case-folded lookup must find MixedCase after negative lookup");
+        assert_eq!(folded.ino, created.ino);
+    }
+
+    #[test]
     fn read_block_with_empty_scope_matches_current_adapter_view() {
         let image = build_ext4_image_with_state(EXT4_VALID_FS);
         let dev = TestDevice::from_vec(image);
@@ -132063,6 +132423,114 @@ pub(crate) mod scrub;\n";
             assert!(
                 ok,
                 "btrfs check must accept a tick-committed image:\n{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn btrfs_consecutive_fsyncdir_skips_redundant_commits_and_preserves_durability() {
+        let Some((seed_fs, seed_dev, _tmp, image)) = open_writable_btrfs_mkfs(256) else {
+            eprintln!("SKIP: btrfs-progs unavailable");
+            return;
+        };
+        drop(seed_fs);
+        let cx = Cx::for_testing();
+        let device = CrashDevice::from_vec(seed_dev.snapshot_bytes());
+        let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &OpenOptions::default())
+            .expect("open btrfs");
+        fs.enable_writes(&cx).expect("enable writes");
+        fs.set_btrfs_dirty_bytes_threshold(0);
+
+        let root = InodeNumber(u64::from(BTRFS_FIRST_FREE_OBJECTID));
+        let mut worker_dirs = Vec::with_capacity(8);
+        for w in 0..8 {
+            let dir = fs
+                .mkdir(&cx, root, OsStr::new(&format!("worker-{w}")), 0o755, 0, 0)
+                .expect("mkdir worker");
+            fs.create(&cx, dir.ino, OsStr::new("f0"), 0o644, 0, 0)
+                .expect("create f0");
+            worker_dirs.push(dir.ino);
+        }
+
+        // First fsyncdir commits all 8 workers' dirty creates (2 barriers).
+        let gen_before = fs.require_btrfs_alloc_state().unwrap().read().generation;
+        let syncs_before = device.sync_count();
+        fs.fsyncdir(&cx, worker_dirs[0], 0, false)
+            .expect("first fsyncdir");
+        let first_barriers = device.sync_count() - syncs_before;
+        let gen_after_first = fs.require_btrfs_alloc_state().unwrap().read().generation;
+        assert_eq!(first_barriers, 2, "first full commit must issue 2 barriers");
+        assert_eq!(gen_after_first, gen_before + 1);
+        assert!(
+            !fs.periodic_commit(&cx).expect("periodic after fsyncdir"),
+            "periodic_commit must see epoch already committed by fsyncdir"
+        );
+
+        // Next 7 consecutive clean fsyncdir calls (matching parallel-metadata-write)
+        // must be clean no-ops: zero extra barriers and zero generation bumps.
+        let syncs_after_first = device.sync_count();
+        for &dir_ino in &worker_dirs[1..] {
+            fs.fsyncdir(&cx, dir_ino, 0, false).expect("clean fsyncdir");
+        }
+        assert_eq!(
+            device.sync_count(),
+            syncs_after_first,
+            "clean consecutive fsyncdir calls must issue 0 extra device barriers"
+        );
+        assert_eq!(
+            fs.require_btrfs_alloc_state().unwrap().read().generation,
+            gen_after_first,
+            "clean consecutive fsyncdir calls must not bump generation"
+        );
+
+        // Cancelled Cx must still fail closed even when the filesystem is clean.
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        assert!(matches!(
+            fs.fsyncdir(&cancelled, worker_dirs[0], 0, false),
+            Err(FfsError::Cancelled)
+        ));
+
+        // A new mutation after the clean no-ops MUST trigger a real commit again.
+        fs.create(&cx, worker_dirs[3], OsStr::new("f1"), 0o644, 0, 0)
+            .expect("create f1");
+        fs.fsyncdir(&cx, worker_dirs[3], 0, false)
+            .expect("post-mutation fsyncdir");
+        assert_eq!(
+            device.sync_count() - syncs_after_first,
+            2,
+            "dirty fsyncdir after clean no-ops must commit with 2 barriers"
+        );
+        assert_eq!(
+            fs.require_btrfs_alloc_state().unwrap().read().generation,
+            gen_after_first + 1
+        );
+
+        let durable = device.durable_bytes();
+        let reopened = OpenFs::from_device(
+            &cx,
+            Box::new(TestDevice::from_vec(durable.clone())),
+            &OpenOptions::default(),
+        )
+        .expect("reopen durable image");
+        for w in 0..8 {
+            let dir = reopened
+                .lookup(&cx, root, OsStr::new(&format!("worker-{w}")))
+                .expect("worker dir durable");
+            reopened
+                .lookup(&cx, dir.ino, OsStr::new("f0"))
+                .expect("f0 durable");
+            if w == 3 {
+                reopened
+                    .lookup(&cx, dir.ino, OsStr::new("f1"))
+                    .expect("f1 durable");
+            }
+        }
+        std::fs::write(&image, durable).expect("write image");
+        if let Some((ok, output)) = run_btrfs_check(&image) {
+            assert!(
+                ok,
+                "btrfs check must pass after clean fsyncdir no-ops:\n{output}"
             );
         }
     }

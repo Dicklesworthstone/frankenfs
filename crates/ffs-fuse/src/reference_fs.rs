@@ -1970,7 +1970,8 @@ impl Filesystem for NullFuseFs {
             reply.error(libc::EROFS);
             return;
         }
-        match self.inner.tree.write().unlink_child(parent, name) {
+        let result = self.inner.tree.write().unlink_child(parent, name);
+        match result {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
         }
@@ -1981,7 +1982,8 @@ impl Filesystem for NullFuseFs {
             reply.error(libc::EROFS);
             return;
         }
-        match self.inner.tree.write().rmdir_child(parent, name) {
+        let result = self.inner.tree.write().rmdir_child(parent, name);
+        match result {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
         }
@@ -2103,12 +2105,12 @@ impl Filesystem for NullFuseFs {
             reply.error(libc::EINVAL);
             return;
         }
-        match self
+        let result = self
             .inner
             .tree
             .write()
-            .rename_child(parent, name, newparent, newname)
-        {
+            .rename_child(parent, name, newparent, newname);
+        match result {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
         }
@@ -2715,8 +2717,8 @@ mod tests {
 
         let mut tree = MemTree::from_backing_dir(tmp.path()).expect("seed tree");
         let root_nlink_initial = tree.nodes[&FUSE_ROOT_ID].attr.nlink;
-        let dir_a_ino = tree.nodes[&FUSE_ROOT_ID].children[OsStr::new("dir_a")];
-        let dir_b_ino = tree.nodes[&FUSE_ROOT_ID].children[OsStr::new("dir_b")];
+        let source_dir_ino = tree.nodes[&FUSE_ROOT_ID].children[OsStr::new("dir_a")];
+        let dest_dir_ino = tree.nodes[&FUSE_ROOT_ID].children[OsStr::new("dir_b")];
         let dir_empty_ino = tree.nodes[&FUSE_ROOT_ID].children[OsStr::new("dir_empty")];
 
         // unlink on a directory must fail with EISDIR and preserve the entry.
@@ -2766,33 +2768,33 @@ mod tests {
         );
 
         // Moving dir_empty into dir_b updates parent/newparent nlinks.
-        let dir_b_nlink_before = tree.nodes[&dir_b_ino].attr.nlink;
+        let dest_nlink_before = tree.nodes[&dest_dir_ino].attr.nlink;
         tree.rename_child(
             FUSE_ROOT_ID,
             OsStr::new("dir_empty"),
-            dir_b_ino,
+            dest_dir_ino,
             OsStr::new("moved"),
         )
         .expect("move dir_empty into dir_b");
         assert_eq!(tree.nodes[&FUSE_ROOT_ID].attr.nlink, root_nlink_initial - 1);
-        assert_eq!(tree.nodes[&dir_b_ino].attr.nlink, dir_b_nlink_before + 1);
-        assert_eq!(tree.nodes[&dir_empty_ino].parent, dir_b_ino);
+        assert_eq!(tree.nodes[&dest_dir_ino].attr.nlink, dest_nlink_before + 1);
+        assert_eq!(tree.nodes[&dir_empty_ino].parent, dest_dir_ino);
 
         // Replacing an empty directory with another directory evicts the replaced dir node.
-        let dir_b_nlink_before_replace = tree.nodes[&dir_b_ino].attr.nlink;
+        let dest_nlink_before_replace = tree.nodes[&dest_dir_ino].attr.nlink;
         tree.rename_child(
             FUSE_ROOT_ID,
             OsStr::new("dir_a"),
-            dir_b_ino,
+            dest_dir_ino,
             OsStr::new("moved"),
         )
         .expect("replace empty dir with dir_a");
         assert!(!tree.nodes.contains_key(&dir_empty_ino));
-        assert_eq!(tree.nodes[&dir_a_ino].parent, dir_b_ino);
+        assert_eq!(tree.nodes[&source_dir_ino].parent, dest_dir_ino);
         // Replaced empty dir in dir_b -> dir_b nlink unchanged; root lost dir_a -> root nlink - 1.
         assert_eq!(
-            tree.nodes[&dir_b_ino].attr.nlink,
-            dir_b_nlink_before_replace
+            tree.nodes[&dest_dir_ino].attr.nlink,
+            dest_nlink_before_replace
         );
         assert_eq!(tree.nodes[&FUSE_ROOT_ID].attr.nlink, root_nlink_initial - 2);
 
@@ -2801,7 +2803,7 @@ mod tests {
             tree.rename_child(
                 FUSE_ROOT_ID,
                 OsStr::new("dir_b"),
-                dir_a_ino,
+                source_dir_ino,
                 OsStr::new("cycle")
             ),
             Err(libc::EINVAL)
