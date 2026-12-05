@@ -740,26 +740,63 @@ struct Config {
     output: Option<PathBuf>,
 }
 
-/// The second candidate configuration of a same-window A/B (bd-3tqgc).
+/// Pure-transport FUSE reference arm (`bd-risyk`) mounted on `CandidateBA`/`CandidateBB`
+/// from the SAME ELF to separate `/dev/fuse` + vendored `fuser` transport cost from
+/// FrankenFS engine cost in the same 6-arm Williams-square invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReferenceArm {
+    Passthrough,
+    Null,
+}
+
+impl ReferenceArm {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::Null => "null",
+        }
+    }
+
+    const fn cli_subcommand(self) -> &'static str {
+        match self {
+            Self::Passthrough => "mount-passthrough",
+            Self::Null => "mount-null",
+        }
+    }
+}
+
+fn parse_reference_arm(value: &str) -> Result<ReferenceArm> {
+    match value {
+        "passthrough" => Ok(ReferenceArm::Passthrough),
+        "null" => Ok(ReferenceArm::Null),
+        other => bail!("unsupported --reference-arm {other}; expected passthrough|null"),
+    }
+}
+
+/// The second candidate configuration of a same-window A/B (bd-3tqgc) or a
+/// pure-transport FUSE reference arm (`bd-risyk`).
 ///
-/// It is deliberately expressed as a set of environment overrides rather than a
-/// second binary: the whole point of the estimator is that both arms execute
-/// ONE ELF, so the only admissible difference is a runtime knob the daemon
-/// resolves and reports back.
+/// Both arms execute ONE ELF, differing only by recorded runtime knobs or
+/// self-reported `reference_backend` (`frankenfs` vs `passthrough`/`null`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct CandidateComparison {
     /// Extra environment applied only to the candidate-B daemons.
     env: Vec<(String, String)>,
+    /// Optional pure-transport FUSE reference arm (`bd-risyk`).
+    reference_arm: Option<ReferenceArm>,
+    /// True if `--candidate-aa` was explicitly requested (conflicts with `--reference-arm`).
+    explicit_aa: bool,
 }
 
 impl CandidateComparison {
     /// Whether the two candidate configurations are meant to differ at all.
     ///
-    /// Empty means the run is the estimator's own A/A null control: four FUSE
-    /// arms with identical configuration, where the candidate-vs-candidate
-    /// ratio must come out at 1.0 or the instrument is not trustworthy.
+    /// Empty env + no reference arm means the run is the estimator's own A/A
+    /// null control: four FUSE arms with identical configuration, where the
+    /// candidate-vs-candidate ratio must come out at 1.0 or the instrument is
+    /// not trustworthy.
     fn configurations_differ(&self) -> bool {
-        !self.env.is_empty()
+        !self.env.is_empty() || self.reference_arm.is_some()
     }
 
     fn env_json(&self) -> Value {
@@ -787,6 +824,12 @@ impl Config {
 
     const fn compares_candidates(&self) -> bool {
         self.candidate_comparison.is_some()
+    }
+
+    fn reference_arm(&self) -> Option<ReferenceArm> {
+        self.candidate_comparison
+            .as_ref()
+            .and_then(|comparison| comparison.reference_arm)
     }
 
     /// Whether the two candidate configurations are meant to differ.
@@ -1415,6 +1458,10 @@ struct MountedArm {
     /// explicit because `fusermount3 -u` knows nothing about it, and a leaked loop
     /// device pins the image file and silently breaks the NEXT run's fixture.
     loop_device: Option<String>,
+    /// Private kernel backing mount owned by a `passthrough` reference FUSE arm
+    /// (`bd-risyk`). Unmounted AFTER the FUSE daemon exits so the kernel mount
+    /// is never busy at teardown.
+    backing_mount: Option<Box<Self>>,
 }
 
 #[derive(Debug)]
@@ -1499,6 +1546,9 @@ impl MountedArm {
             self.mountpoint.display()
         );
         self.unregister_live();
+        if let Some(mut backing) = self.backing_mount.take() {
+            backing.unmount()?;
+        }
         Ok(())
     }
 
@@ -1783,6 +1833,9 @@ is a transport it pays and we otherwise do not (bd-w2u82)\n\
                                           start with FFS_)\n\
            --candidate-aa                 Same six-arm shape with IDENTICAL candidate\n\
                                           configurations: the estimator's own A/A null control\n\
+           --reference-arm passthrough|null  Mount a pure-transport FUSE reference arm on\n\
+                                          CandidateB from the same ELF for 3-way decomposition\n\
+                                          (FFS/kernel, reference/kernel, FFS/reference; bd-risyk)\n\
            --allow-non-pgo-candidate      Explicitly allow a non-PGO candidate and record it as
                                           non-production; the default PGO gate is unchanged\n\
            --operations N                 Workload operations per observation (default 2000)\n\
@@ -1970,6 +2023,10 @@ fn validate_builder_provenance(config: &Config) -> Result<()> {
 /// Candidate-vs-candidate env keys must name runtime knobs (not ambient process
 /// environment) and each key may be given only once.
 fn validate_candidate_comparison(comparison: &CandidateComparison) -> Result<()> {
+    ensure!(
+        !(comparison.explicit_aa && comparison.reference_arm.is_some()),
+        "--reference-arm conflicts with --candidate-aa (A/A null control requires identical arms)"
+    );
     let mut keys = BTreeSet::new();
     for (key, _) in &comparison.env {
         ensure!(
@@ -2259,7 +2316,16 @@ fn apply_config_flag(
         "--candidate-aa" => {
             config
                 .candidate_comparison
-                .get_or_insert_with(CandidateComparison::default);
+                .get_or_insert_with(CandidateComparison::default)
+                .explicit_aa = true;
+        }
+        "--reference-arm" => {
+            let value = parse_value::<String>(args, index, "--reference-arm")?;
+            let arm = parse_reference_arm(&value)?;
+            config
+                .candidate_comparison
+                .get_or_insert_with(CandidateComparison::default)
+                .reference_arm = Some(arm);
         }
         "--allow-non-pgo-candidate" => {
             config.allow_non_pgo_candidate = true;
@@ -3476,6 +3542,7 @@ fn mount_kernel(
         kind: MountedArmKind::Kernel,
         // `mount -o loop` attaches and `umount` detaches this one implicitly.
         loop_device: None,
+        backing_mount: None,
     };
     mounted.register_live();
     assert_common_mount_options(&mounted.mount_info, arm.label(), read_write)?;
@@ -3692,18 +3759,45 @@ fn whoami_uid() -> String {
         )
 }
 
+/// Resolve the `FFS_AUTO_UNMOUNT` value for a FUSE arm (`bd-jlkk8`).
+///
+/// Classic FUSE arms keep `FFS_AUTO_UNMOUNT=0` because the harness unmounts its
+/// own arms, while FUSE-over-`io_uring` requires `auto_unmount=1` (otherwise
+/// Linux rejects the mount with `EINVAL`). Uses `.rfind` so last-assignment-wins
+/// semantics match POSIX / Rust `Command::env`.
+fn auto_unmount_for_candidate_env(candidate_env: &[(String, String)]) -> &'static str {
+    let wants_io_uring = candidate_env
+        .iter()
+        .rfind(|(key, _)| key == "FFS_FUSE_IO_URING")
+        .is_some_and(|(_, value)| ffs_fuse::io_uring_config::enabled_from_value(Some(value)));
+    if wants_io_uring { "1" } else { "0" }
+}
+
+struct FuseMountSpec<'a> {
+    kind: FilesystemKind,
+    expected_identity: &'a FfsBinaryIdentity,
+    arm: Arm,
+    image: &'a Path,
+    mountpoint: &'a Path,
+    fuse_cpus: &'a [usize],
+}
+
 // Keep the lifecycle linear: every identity check must remain visibly between
 // daemon spawn and the cleanup guard that owns it.
 #[allow(clippy::too_many_lines)]
 fn mount_fuse(
     config: &Config,
-    expected_identity: &FfsBinaryIdentity,
-    arm: Arm,
-    image: &Path,
-    mountpoint: &Path,
-    fuse_cpus: &[usize],
+    spec: &FuseMountSpec<'_>,
     interrupted: &AtomicBool,
 ) -> Result<MountedArm> {
+    let FuseMountSpec {
+        kind,
+        expected_identity,
+        arm,
+        image,
+        mountpoint,
+        fuse_cpus,
+    } = *spec;
     fs::create_dir(mountpoint)
         .with_context(|| format!("create FUSE mountpoint {}", mountpoint.display()))?;
     let canonical_mountpoint = fs::canonicalize(mountpoint)
@@ -3711,11 +3805,16 @@ fn mount_fuse(
     let canonical_image = fs::canonicalize(image)
         .with_context(|| format!("canonicalize image {}", image.display()))?;
 
-    // bd-w2u82: optionally put this arm behind a loop device so it crosses the
-    // same block layer the kernel arm always does. Attached BEFORE the daemon
-    // starts and recorded on the MountedArm so teardown can detach it — a leaked
-    // loop device pins the image file and silently breaks the next run's fixture.
-    let fuse_loop_device: Option<String> = if config.fuse_transport_loop {
+    let reference_arm = matches!(arm, Arm::CandidateBA | Arm::CandidateBB)
+        .then(|| config.reference_arm())
+        .flatten();
+
+    // bd-w2u82: optionally put a FrankenFS arm behind a loop device so it
+    // crosses the same block layer the kernel arm always does. Reference arms
+    // (`passthrough` / `null`) mount a private kernel backing/seed mount
+    // instead, so they never attach a second loop device directly here.
+    let fuse_loop_device: Option<String> = if reference_arm.is_none() && config.fuse_transport_loop
+    {
         let attach = Command::new("sudo")
             .args(["-n", "losetup", "--find", "--show"])
             .arg(&canonical_image)
@@ -3744,9 +3843,57 @@ fn mount_fuse(
     } else {
         None
     };
-    let daemon_image: &Path = fuse_loop_device
-        .as_deref()
-        .map_or(canonical_image.as_path(), Path::new);
+
+    // bd-risyk: prepare the backing host directory for pure-transport reference
+    // arms. `passthrough` owns a live private kernel mount of `image` for the
+    // lifetime of the arm; `null` mounts a temporary read-only kernel seed
+    // mount that is unmounted immediately after `wait_for_mount` confirms the
+    // in-memory tree is seeded and serving.
+    let (mut backing_mount, mut temp_seed_mount, daemon_source): (
+        Option<MountedArm>,
+        Option<MountedArm>,
+        PathBuf,
+    ) = match reference_arm {
+        None => (
+            None,
+            None,
+            fuse_loop_device
+                .as_deref()
+                .map_or_else(|| canonical_image.clone(), PathBuf::from),
+        ),
+        Some(ReferenceArm::Passthrough) => {
+            let backing_dir = mountpoint.with_extension("backing");
+            let backing = mount_kernel(
+                kind,
+                arm,
+                &canonical_image,
+                &backing_dir,
+                config.workload.is_mutating(),
+                interrupted,
+            )
+            .with_context(|| {
+                format!(
+                    "mount private kernel backing directory for {} passthrough arm",
+                    arm.label()
+                )
+            })?;
+            let source = backing.mountpoint.clone();
+            (Some(backing), None, source)
+        }
+        Some(ReferenceArm::Null) => {
+            let seed_dir = mountpoint.with_extension("seed");
+            let seed = mount_kernel(kind, arm, &canonical_image, &seed_dir, false, interrupted)
+                .with_context(|| {
+                    format!(
+                        "mount temporary read-only kernel seed directory for {} null arm",
+                        arm.label()
+                    )
+                })?;
+            let source = seed.mountpoint.clone();
+            (None, Some(seed), source)
+        }
+    };
+
     let stdout_log = mountpoint.with_extension("stdout.log");
     let stderr_log = mountpoint.with_extension("stderr.log");
     let stdout = OpenOptions::new()
@@ -3765,32 +3912,13 @@ fn mount_fuse(
         .collect::<Vec<_>>()
         .join(",");
     let candidate_env = config.arm_env(arm).to_vec();
-    // bd-jlkk8: FUSE-over-io_uring refuses to mount with EINVAL unless auto_unmount
-    // is enabled. Measured as a clean 2x2 on one ELF with every other flag matched
-    // to what this function spawns:
-    //   uring=0 auto_unmount=1 READY   uring=0 auto_unmount=0 READY
-    //   uring=1 auto_unmount=1 READY   uring=1 auto_unmount=0 EINVAL
-    // and it is auto_unmount specifically, not the allow_other it pulls in
-    // (uring=1, auto_unmount=0, allow_other=1 still fails).
-    //
-    // This function otherwise pins FFS_AUTO_UNMOUNT=0 because the harness unmounts
-    // its own arms, and that `.env` call sits AFTER the candidate_env loop below,
-    // so it silently overrode any --candidate-b-env attempt to turn it back on.
-    // The result was 16/16 runs failing at "wait for fuse_candidate_b_a FUSE mount"
-    // with the daemon cheerfully reporting io_uring=true: the request reached it,
-    // the mount could never succeed.
-    //
-    // Only io_uring arms are affected; every classic arm keeps auto_unmount=0 and
-    // is byte-identical to before, so no banked row changes meaning.
-    let wants_io_uring = candidate_env.iter().any(|(key, value)| {
-        key == "FFS_FUSE_IO_URING" && ffs_fuse::io_uring_config::enabled_from_value(Some(value))
-    });
-    let auto_unmount = if wants_io_uring { "1" } else { "0" };
+    let auto_unmount = auto_unmount_for_candidate_env(&candidate_env);
+    let subcommand = reference_arm.map_or("mount", ReferenceArm::cli_subcommand);
     let mut command = Command::new("taskset");
     command
         .args(["-c", &cpu_list])
         .arg(&config.ffs_cli)
-        .arg("mount");
+        .arg(subcommand);
     apply_fuse_dispatch_workers(&mut command, config.fuse_workers);
     for (key, value) in &candidate_env {
         command.env(key, value);
@@ -3803,7 +3931,7 @@ fn mount_fuse(
         .arg(config.btrfs_verify_data_on_read.to_string());
     let mut child = command
         .arg("--no-background-scrub")
-        .arg(daemon_image)
+        .arg(&daemon_source)
         .arg(mountpoint)
         .env("FFS_AUTO_UNMOUNT", auto_unmount)
         .env("FFS_MOUNT_BENCH_EVIDENCE", "1")
@@ -3812,10 +3940,24 @@ fn mount_fuse(
         .stderr(Stdio::from(stderr))
         .spawn()
         .with_context(|| format!("spawn FrankenFS FUSE arm {}", arm.label()))?;
-    let info = wait_for_mount(mountpoint, Some(&mut child), interrupted).with_context(|| {
-        let log = fs::read_to_string(&stderr_log).unwrap_or_default();
-        format!("wait for {} FUSE mount; stderr={log}", arm.label())
-    })?;
+    let wait_res = wait_for_mount(mountpoint, Some(&mut child), interrupted);
+    // Always tear down the temporary `null` seed mount right after readiness
+    // (or failure) so zero extra kernel/loop mounts remain during timed runs.
+    let seed_unmount = temp_seed_mount.as_mut().map(MountedArm::unmount);
+    let info = match wait_res {
+        Ok(info) => info,
+        Err(err) => {
+            if let Some(mut backing) = backing_mount.take() {
+                let _ = backing.unmount();
+            }
+            let log = fs::read_to_string(&stderr_log).unwrap_or_default();
+            return Err(err)
+                .with_context(|| format!("wait for {} FUSE mount; stderr={log}", arm.label()));
+        }
+    };
+    if let Some(res) = seed_unmount {
+        res.with_context(|| format!("unmount temporary null seed for {}", arm.label()))?;
+    }
     let mut mounted = MountedArm {
         arm,
         mountpoint: canonical_mountpoint,
@@ -3832,6 +3974,7 @@ fn mount_fuse(
             candidate_env,
         },
         loop_device: fuse_loop_device,
+        backing_mount: backing_mount.map(Box::new),
     };
     mounted.register_live();
     assert_common_mount_options(
@@ -8160,13 +8303,17 @@ fn fs_report(
         )?);
     }
     for &arm in candidate_arms {
+        let mountpoint = mount_fs_dir.join(arm.label());
         mounts.push(mount_fuse(
             config,
-            expected_identity,
-            arm,
-            &images[&arm],
-            &mount_fs_dir.join(arm.label()),
-            &placement.fuse_cpus,
+            &FuseMountSpec {
+                kind,
+                expected_identity,
+                arm,
+                image: &images[&arm],
+                mountpoint: &mountpoint,
+                fuse_cpus: &placement.fuse_cpus,
+            },
             interrupted,
         )?);
     }
@@ -8402,6 +8549,30 @@ fn fs_report(
             Ok(bootstrap_median_ci(
                 &paired_group_log_ratios(&samples, CANDIDATE_B_ARMS, CANDIDATE_A_ARMS)?,
                 0x4341_4E44_425F_4142,
+            ))
+        })
+        .transpose()?;
+    // bd-risyk: when CandidateB is a pure-transport FUSE reference arm
+    // (`passthrough` or `null`), compute the paired three-way decomposition in
+    // the exact same window:
+    //   - `fuse_over_kernel`       = FrankenFS / Kernel
+    //   - `reference_over_kernel`  = Reference / Kernel  (measured FUSE floor)
+    //   - `ffs_over_reference`     = FrankenFS / Reference (engine overhead)
+    let reference_over_kernel = config
+        .reference_arm()
+        .map(|_| -> Result<BootstrapMedianCi> {
+            Ok(bootstrap_median_ci(
+                &paired_group_log_ratios(&samples, CANDIDATE_B_ARMS, KERNEL_ARMS)?,
+                0x5245_465F_4B45_524E,
+            ))
+        })
+        .transpose()?;
+    let ffs_over_reference = config
+        .reference_arm()
+        .map(|_| -> Result<BootstrapMedianCi> {
+            Ok(bootstrap_median_ci(
+                &paired_group_log_ratios(&samples, CANDIDATE_A_ARMS, CANDIDATE_B_ARMS)?,
+                0x4646_535F_5245_4631,
             ))
         })
         .transpose()?;
@@ -8792,6 +8963,44 @@ fn fs_report(
             candidate_verdict,
             BOOTSTRAP_RESAMPLES,
         );
+        if let (Some(ref_arm), Some(ref_over_kern), Some(ffs_over_ref)) = (
+            config.reference_arm(),
+            reference_over_kernel,
+            ffs_over_reference,
+        ) {
+            let reference_median_wall_ns = median(
+                CANDIDATE_B_ARMS
+                    .into_iter()
+                    .flat_map(|arm| samples.values[&arm].iter().copied())
+                    .map(|value| value as f64)
+                    .collect(),
+            );
+            let ref_over_kern_clear =
+                admitted && clears_twice_null_margin(ref_over_kern, kernel_null, candidate_b);
+            let ffs_over_ref_clear =
+                admitted && clears_twice_null_margin(ffs_over_ref, fuse_null, candidate_b);
+            println!(
+                "mounted_kernel_three_way,filesystem={},workload={},reference_arm={},pairs={},crossover_blocks={},schedule=six_arm_williams_square,same_window=true,one_elf=true,ffs_over_kernel_median={:.6},ffs_over_kernel_ci_low={:.6},ffs_over_kernel_ci_high={:.6},reference_over_kernel_median={:.6},reference_over_kernel_ci_low={:.6},reference_over_kernel_ci_high={:.6},ffs_over_reference_median={:.6},ffs_over_reference_ci_low={:.6},ffs_over_reference_ci_high={:.6},kernel_median_wall_ns={kernel_median_wall_ns:.0},reference_median_wall_ns={reference_median_wall_ns:.0},ffs_median_wall_ns={fuse_median_wall_ns:.0},reference_over_kernel_claim_clear={},ffs_over_reference_claim_clear={},admitted={},verdict={}",
+                kind.label(),
+                config.workload.label(),
+                ref_arm.label(),
+                config.pairs,
+                config.pairs / ESTIMATOR_BLOCK_ROUNDS,
+                fuse_over_kernel.median,
+                fuse_over_kernel.low,
+                fuse_over_kernel.high,
+                ref_over_kern.median,
+                ref_over_kern.low,
+                ref_over_kern.high,
+                ffs_over_ref.median,
+                ffs_over_ref.low,
+                ffs_over_ref.high,
+                ref_over_kern_clear,
+                ffs_over_ref_clear,
+                admitted,
+                verdict,
+            );
+        }
     }
     println!(
         "mounted_kernel_throughput,filesystem={},workload={},requested_client_threads={},actual_observed_worker_threads={},operations_per_observation={},kernel_median_wall_ns={kernel_median_wall_ns:.0},fuse_median_wall_ns={fuse_median_wall_ns:.0},kernel_operations_per_second={kernel_operations_per_second:.3},fuse_operations_per_second={fuse_operations_per_second:.3},diagnostic_only=true",
@@ -9342,6 +9551,51 @@ fuse_null_median={:.6},inflation_suspected={},gate_input=false",
         }),
         _ => json!("not_applicable"),
     };
+    let three_way_decomposition_json = match (
+        config.reference_arm(),
+        reference_over_kernel,
+        ffs_over_reference,
+        candidate_b_null,
+    ) {
+        (Some(ref_arm), Some(ref_over_kern), Some(ffs_over_ref), Some(ref_null)) => {
+            let reference_median_wall_ns = median(
+                CANDIDATE_B_ARMS
+                    .into_iter()
+                    .flat_map(|arm| samples.values[&arm].iter().copied())
+                    .map(|value| value as f64)
+                    .collect(),
+            );
+            json!({
+                "reference_arm": ref_arm.label(),
+                "schedule": "six_arm_williams_square",
+                "same_window": true,
+                "one_elf": true,
+                "kernel_median_wall_ns": kernel_median_wall_ns,
+                "reference_median_wall_ns": reference_median_wall_ns,
+                "ffs_median_wall_ns": fuse_median_wall_ns,
+                "ffs_over_kernel": {
+                    "median": fuse_over_kernel.median,
+                    "ci_low": fuse_over_kernel.low,
+                    "ci_high": fuse_over_kernel.high,
+                },
+                "reference_over_kernel": {
+                    "median": ref_over_kern.median,
+                    "ci_low": ref_over_kern.low,
+                    "ci_high": ref_over_kern.high,
+                    "claim_clear": admitted && clears_twice_null_margin(ref_over_kern, kernel_null, ref_null),
+                },
+                "ffs_over_reference": {
+                    "median": ffs_over_ref.median,
+                    "ci_low": ffs_over_ref.low,
+                    "ci_high": ffs_over_ref.high,
+                    "claim_clear": admitted && clears_twice_null_margin(ffs_over_ref, fuse_null, ref_null),
+                },
+                "admitted": admitted,
+                "verdict": verdict.to_ascii_lowercase(),
+            })
+        }
+        _ => json!("not_applicable"),
+    };
     let cpu_frequency_policy_json = cpu_frequency_policy_json(&host.cpu_frequency_policy);
 
     // bd-cpu-mhz: observed clocks, not just the policy. On a powersave host a quiet
@@ -9593,6 +9847,7 @@ fuse_null_median={:.6},inflation_suspected={},gate_input=false",
         "fuse_aa": fuse_aa_json,
         "fuse_candidate_b_aa": candidate_b_aa_json,
         "candidate_comparison": candidate_comparison_json,
+        "three_way_decomposition": three_way_decomposition_json,
         "fuse_over_kernel": competitive_json,
         "maximum_null_ratio": config.maximum_null_ratio,
         "balanced_square_null_bound": if config.placement_scope == PlacementScope::BalancedSquare {
@@ -12896,6 +13151,7 @@ mod tests {
                 super_options: BTreeSet::new(),
             },
             loop_device: None,
+            backing_mount: None,
             kind: MountedArmKind::Fuse {
                 child,
                 stdout_log: PathBuf::from("/nonexistent/stdout.log"),
@@ -14473,5 +14729,106 @@ mod tests {
             fuse_mount_for_test(Arm::CandidateBB, UNREPORTED_RUNTIME_KNOBS),
         ];
         assert!(candidate_knob_divergence(&mounts, true).is_err());
+    }
+
+    #[test]
+    fn parse_reference_arm_flag_enables_six_arm_three_way_comparison_bd_risyk() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_cli = temp.path().join("ffs-cli");
+        fs::write(&fake_cli, b"stub").expect("write stub ffs-cli");
+        let base = vec![
+            "--ffs-cli".to_owned(),
+            fake_cli.display().to_string(),
+            "--harness-builder".to_owned(),
+            "test-worker".to_owned(),
+            "--candidate-builder".to_owned(),
+            "test-worker".to_owned(),
+        ];
+
+        for (flag_val, expected) in [
+            ("passthrough", ReferenceArm::Passthrough),
+            ("null", ReferenceArm::Null),
+        ] {
+            let mut args = base.clone();
+            args.extend(["--reference-arm".to_owned(), flag_val.to_owned()]);
+            let config = parse_config_args(&args)
+                .expect("parse --reference-arm")
+                .expect("normal invocation");
+            assert!(config.compares_candidates());
+            assert!(config.candidate_configurations_differ());
+            assert_eq!(config.reference_arm(), Some(expected));
+            assert_eq!(config.pairs, 36);
+            assert_eq!(measured_arms(config.compares_candidates()).len(), 6);
+        }
+
+        let mut conflict = base.clone();
+        conflict.extend([
+            "--candidate-aa".to_owned(),
+            "--reference-arm".to_owned(),
+            "passthrough".to_owned(),
+        ]);
+        let err = parse_config_args(&conflict)
+            .expect_err("--candidate-aa must conflict with --reference-arm");
+        assert!(err.to_string().contains("conflicts with --candidate-aa"));
+
+        let mut invalid = base;
+        invalid.extend(["--reference-arm".to_owned(), "bogus".to_owned()]);
+        assert!(parse_config_args(&invalid).is_err());
+    }
+
+    #[test]
+    fn auto_unmount_for_candidate_env_respects_last_io_uring_override_bd_jlkk8() {
+        assert_eq!(auto_unmount_for_candidate_env(&[]), "0");
+        assert_eq!(
+            auto_unmount_for_candidate_env(&[("FFS_FUSE_IO_URING".to_owned(), "1".to_owned())]),
+            "1"
+        );
+        assert_eq!(
+            auto_unmount_for_candidate_env(&[("FFS_FUSE_IO_URING".to_owned(), "0".to_owned())]),
+            "0"
+        );
+        // Last assignment wins (matching POSIX/Rust Command::env semantics).
+        assert_eq!(
+            auto_unmount_for_candidate_env(&[
+                ("FFS_FUSE_IO_URING".to_owned(), "1".to_owned()),
+                ("FFS_FUSE_IO_URING".to_owned(), "0".to_owned()),
+            ]),
+            "0"
+        );
+        assert_eq!(
+            auto_unmount_for_candidate_env(&[
+                ("FFS_FUSE_IO_URING".to_owned(), "0".to_owned()),
+                ("FFS_FUSE_IO_URING".to_owned(), "true".to_owned()),
+            ]),
+            "1"
+        );
+    }
+
+    #[test]
+    fn three_way_paired_log_ratios_decompose_ffs_over_kernel_identically_bd_risyk() {
+        // Kernel = 10, Reference (passthrough/null) = 30 (3x over kernel),
+        // FrankenFS = 60 (6x over kernel, 2x over reference).
+        let samples = candidate_samples([[60, 60, 60, 60]; 2], [[30, 30, 30, 30]; 2]);
+        let ffs_over_kernel =
+            bootstrap_median_ci(&competitive_log_ratios(&samples).expect("ffs/kernel"), 1);
+        let ref_over_kernel = bootstrap_median_ci(
+            &paired_group_log_ratios(&samples, CANDIDATE_B_ARMS, KERNEL_ARMS).expect("ref/kernel"),
+            2,
+        );
+        let ffs_over_ref = bootstrap_median_ci(
+            &paired_group_log_ratios(&samples, CANDIDATE_A_ARMS, CANDIDATE_B_ARMS)
+                .expect("ffs/ref"),
+            3,
+        );
+        assert!((ffs_over_kernel.median - 6.0).abs() < 1e-9);
+        assert!((ref_over_kernel.median - 3.0).abs() < 1e-9);
+        assert!((ffs_over_ref.median - 2.0).abs() < 1e-9);
+        assert!(
+            ref_over_kernel
+                .median
+                .mul_add(-ffs_over_ref.median, ffs_over_kernel.median)
+                .abs()
+                < 1e-9
+        );
     }
 }

@@ -11,6 +11,11 @@ pub mod crossings;
 #[cfg(all(test, target_os = "linux"))]
 mod directory_cookie_tests;
 pub mod per_core;
+pub mod reference_fs;
+
+pub use reference_fs::{
+    NullFuseFs, PassthroughFs, mount_reference_null, mount_reference_passthrough,
+};
 
 use asupersync::Cx;
 #[cfg(test)]

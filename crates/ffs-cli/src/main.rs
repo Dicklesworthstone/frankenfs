@@ -1602,6 +1602,46 @@ enum Command {
         #[arg(long = "mvcc-evidence-ledger", value_name = "PATH")]
         mvcc_evidence_ledger: Option<PathBuf>,
     },
+    /// Mount a pure safe-Rust FUSE passthrough reference arm over a host directory (`bd-risyk`).
+    #[command(hide = true)]
+    MountPassthrough {
+        /// Backing host directory served through FUSE.
+        backing_dir: PathBuf,
+        /// Mountpoint directory.
+        mountpoint: PathBuf,
+        /// Allow other users to access the mount.
+        #[arg(long)]
+        allow_other: bool,
+        /// Mount read-write (default is read-only).
+        #[arg(long)]
+        rw: bool,
+        /// Accepted for CLI flag parity with `mount`; no background scrub runs.
+        #[arg(long = "no-background-scrub")]
+        no_background_scrub: bool,
+        /// Accepted for CLI flag parity with `mount`; recorded on the knob line.
+        #[arg(long = "btrfs-verify-data-on-read", default_value_t = true, action = clap::ArgAction::Set)]
+        btrfs_verify_data_on_read: bool,
+    },
+    /// Mount a pure in-memory FUSE null reference arm seeded from a host directory (`bd-risyk`).
+    #[command(hide = true)]
+    MountNull {
+        /// Backing host directory used once to seed the in-memory tree before serving.
+        backing_dir: PathBuf,
+        /// Mountpoint directory.
+        mountpoint: PathBuf,
+        /// Allow other users to access the mount.
+        #[arg(long)]
+        allow_other: bool,
+        /// Mount read-write (default is read-only).
+        #[arg(long)]
+        rw: bool,
+        /// Accepted for CLI flag parity with `mount`; no background scrub runs.
+        #[arg(long = "no-background-scrub")]
+        no_background_scrub: bool,
+        /// Accepted for CLI flag parity with `mount`; recorded on the knob line.
+        #[arg(long = "btrfs-verify-data-on-read", default_value_t = true, action = clap::ArgAction::Set)]
+        btrfs_verify_data_on_read: bool,
+    },
     /// Cleanly unmount an active FrankenFS FUSE mountpoint and wait for final flush.
     Umount {
         /// Path to the active FUSE mountpoint directory.
@@ -1920,6 +1960,8 @@ impl Command {
             Self::NativeEncode { .. } => "native-encode",
             Self::NativeRecover { .. } => "native-recover",
             Self::Mount { .. } => "mount",
+            Self::MountPassthrough { .. } => "mount-passthrough",
+            Self::MountNull { .. } => "mount-null",
             Self::Umount { .. } => "umount",
             Self::Scrub { .. } => "scrub",
             Self::Parity { .. } => "parity",
@@ -3172,6 +3214,36 @@ fn execute_command(
                 Ok(())
             }
         }
+        Command::MountPassthrough {
+            backing_dir,
+            mountpoint,
+            allow_other,
+            rw,
+            no_background_scrub: _,
+            btrfs_verify_data_on_read,
+        } => mount_reference_cmd(
+            ReferenceMountKind::Passthrough,
+            &backing_dir,
+            &mountpoint,
+            allow_other,
+            rw,
+            btrfs_verify_data_on_read,
+        ),
+        Command::MountNull {
+            backing_dir,
+            mountpoint,
+            allow_other,
+            rw,
+            no_background_scrub: _,
+            btrfs_verify_data_on_read,
+        } => mount_reference_cmd(
+            ReferenceMountKind::Null,
+            &backing_dir,
+            &mountpoint,
+            allow_other,
+            rw,
+            btrfs_verify_data_on_read,
+        ),
         Command::Umount {
             mountpoint,
             timeout_secs,
@@ -9587,6 +9659,97 @@ fn wait_for_image_writer_to_exit(image_path: &Path) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReferenceMountKind {
+    Passthrough,
+    Null,
+}
+
+impl ReferenceMountKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::Null => "null",
+        }
+    }
+}
+
+fn mount_reference_cmd(
+    kind: ReferenceMountKind,
+    backing_dir: &Path,
+    mountpoint: &Path,
+    allow_other: bool,
+    read_write: bool,
+    btrfs_verify_data_on_read: bool,
+) -> Result<()> {
+    let bench_evidence = env_bool("FFS_MOUNT_BENCH_EVIDENCE", false)?;
+    let auto_unmount = env_bool("FFS_AUTO_UNMOUNT", true)?;
+    let worker_threads = fuse_dispatch_workers_from_env()?;
+    if bench_evidence {
+        let sha = elf_self_sha256().context("self-hash executing mounted benchmark ELF")?;
+        eprintln!("mount_bench_evidence,binary_sha256={sha}");
+        eprintln!(
+            "mount_build_profile,pgo_profile_sha256={}",
+            env!("FFS_PGO_PROFILE_SHA256")
+        );
+        eprintln!(
+            "mount_candidate_knobs,count_memoized_requests={},fuse_dispatch_workers={},capability_memo={},capability_memo_slots={},capability_memo_bitmap={},io_uring={},io_uring_queue_depth={},io_uring_payload_bytes={},splice={},receive_spin={},receive_spin_adaptive={},spin_pause={},readdirplus_attr_memo={},readdirplus_batch_attrs={},readdirplus_inode_order={},btrfs_readdir_prefetch={},writeback_batch=false,btrfs_floor_memo_slots={},ext4_file_data_extent_cache_bytes={},entry_inval={},mvcc_flush_reserve={},mvcc_flush_borrow={},btrfs_commit_fst_early={},mvcc_flush_buf_reuse={},mvcc_flush_vectored={},jemalloc_dirty_decay_ms={},fuse_no_flush={},fuse_create_inval={},parent_inval={},btrfs_verify_data_on_read={},btrfs_grow_chunks={},inode_inval={},ext4_data_mode=none,reference_backend={}",
+            ffs_fuse::count_memoized_requests_enabled(),
+            worker_threads,
+            ffs_fuse::capability_memo_enabled(),
+            ffs_fuse::capability_memo_slots(),
+            ffs_fuse::capability_memo_bitmap(),
+            ffs_fuse::io_uring_enabled(),
+            ffs_fuse::io_uring_queue_depth(),
+            ffs_fuse::io_uring_payload_bytes(),
+            ffs_fuse::splice_enabled(),
+            ffs_fuse::receive_spin(),
+            ffs_fuse::receive_spin_adaptive(),
+            ffs_fuse::spin_pause(),
+            ffs_fuse::readdirplus_attr_memo_enabled(),
+            ffs_fuse::readdirplus_batch_attrs_enabled(),
+            ffs_fuse::readdirplus_inode_order_enabled(),
+            ffs_core::btrfs_readdir_prefetch_enabled(),
+            ffs_core::btrfs_floor_memo_slots_effective(),
+            ffs_core::ext4_file_data_extent_cache_bytes(),
+            ffs_fuse::entry_invalidation_enabled(),
+            ffs_mvcc::flush_run_reserve_enabled(),
+            ffs_mvcc::flush_borrow_enabled(),
+            ffs_core::btrfs_commit_fst_early(),
+            ffs_mvcc::flush_buf_reuse_enabled(),
+            ffs_mvcc::flush_vectored_enabled(),
+            DIRTY_DECAY_MS_IN_FORCE.load(std::sync::atomic::Ordering::Relaxed),
+            ffs_fuse::no_flush_enabled_for_mount(!read_write, false),
+            ffs_fuse::create_entry_invalidation_enabled(),
+            ffs_fuse::parent_invalidation_enabled(),
+            btrfs_verify_data_on_read,
+            ffs_core::btrfs_grow_chunks_from_env_public(),
+            ffs_fuse::inode_invalidation_enabled(),
+            kind.label(),
+        );
+    }
+    let opts = MountOptions {
+        read_only: !read_write,
+        allow_other,
+        auto_unmount,
+        worker_threads,
+        ..MountOptions::default()
+    };
+    match kind {
+        ReferenceMountKind::Passthrough => {
+            ffs_fuse::mount_reference_passthrough(backing_dir, mountpoint, &opts)
+        }
+        ReferenceMountKind::Null => ffs_fuse::mount_reference_null(backing_dir, mountpoint, &opts),
+    }
+    .with_context(|| {
+        format!(
+            "reference {} FUSE mount failed at {}",
+            kind.label(),
+            mountpoint.display()
+        )
+    })
+}
+
 fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) -> Result<()> {
     // Declared before mount/session/worker guards so its device reference is
     // released only after each runtime has unmounted and drained its workers.
@@ -9753,7 +9916,7 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
         // `fuse_no_flush`) attest the true effective runtime state rather than
         // merely echoing the requested environment variable (bd-087wt).
         eprintln!(
-            "mount_candidate_knobs,count_memoized_requests={},fuse_dispatch_workers={},capability_memo={},capability_memo_slots={},capability_memo_bitmap={},io_uring={},io_uring_queue_depth={},io_uring_payload_bytes={},splice={},receive_spin={},receive_spin_adaptive={},spin_pause={},readdirplus_attr_memo={},readdirplus_batch_attrs={},readdirplus_inode_order={},btrfs_readdir_prefetch={},writeback_batch={},btrfs_floor_memo_slots={},ext4_file_data_extent_cache_bytes={},entry_inval={},mvcc_flush_reserve={},mvcc_flush_borrow={},btrfs_commit_fst_early={},mvcc_flush_buf_reuse={},mvcc_flush_vectored={},jemalloc_dirty_decay_ms={},fuse_no_flush={},fuse_create_inval={},parent_inval={},btrfs_verify_data_on_read={},btrfs_grow_chunks={},inode_inval={},ext4_data_mode={}",
+            "mount_candidate_knobs,count_memoized_requests={},fuse_dispatch_workers={},capability_memo={},capability_memo_slots={},capability_memo_bitmap={},io_uring={},io_uring_queue_depth={},io_uring_payload_bytes={},splice={},receive_spin={},receive_spin_adaptive={},spin_pause={},readdirplus_attr_memo={},readdirplus_batch_attrs={},readdirplus_inode_order={},btrfs_readdir_prefetch={},writeback_batch={},btrfs_floor_memo_slots={},ext4_file_data_extent_cache_bytes={},entry_inval={},mvcc_flush_reserve={},mvcc_flush_borrow={},btrfs_commit_fst_early={},mvcc_flush_buf_reuse={},mvcc_flush_vectored={},jemalloc_dirty_decay_ms={},fuse_no_flush={},fuse_create_inval={},parent_inval={},btrfs_verify_data_on_read={},btrfs_grow_chunks={},inode_inval={},ext4_data_mode={},reference_backend=frankenfs",
             ffs_fuse::count_memoized_requests_enabled(),
             fuse_dispatch_workers_from_env()?,
             ffs_fuse::capability_memo_enabled(),

@@ -1228,14 +1228,17 @@ dependencies = [
  "ffs-types",
  "fuser",
  "libc",
+ "nix 0.29.0",
  "parking_lot",
  "proptest",
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "xattr",
 ]
 
 [[package]]
