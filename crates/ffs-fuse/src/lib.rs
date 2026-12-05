@@ -1320,6 +1320,12 @@ fn posix_acl_capability_from_env() -> u64 {
     posix_acl_capability_from_value(std::env::var("FFS_FUSE_POSIX_ACL").ok().as_deref())
 }
 
+/// Whether `FUSE_POSIX_ACL` is enabled via `FFS_FUSE_POSIX_ACL` (default `true`).
+#[must_use]
+pub fn posix_acl_enabled() -> bool {
+    posix_acl_capability_from_env() != 0
+}
+
 /// Pure half of [`posix_acl_capability_from_env`], split out so the parsing is
 /// testable without mutating process-global environment state — which races
 /// under the parallel test harness and is `unsafe` from edition 2024 onward.

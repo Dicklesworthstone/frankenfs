@@ -37,7 +37,7 @@ use crate::{
     build_owner_only_fallback_options, capability_shortcircuit_evidence,
     capability_shortcircuit_from_env, crossings, emit_capability_shortcircuit_evidence,
     emit_crossing_evidence, emit_xattr_suppression_evidence, fuse_worker_queue_limits,
-    no_flush_enabled_for_mount, readdirplus_capabilities_from_env,
+    no_flush_enabled_for_mount, posix_acl_capability_from_env, readdirplus_capabilities_from_env,
     should_retry_owner_only_without_auto_unmount, splice_enabled, validate_mount_options,
     validate_mountpoint, xattr_suppression_allowed, xattr_suppression_evidence, xattr_switch_errno,
     xattr_switch_setting_from_value, xattr_unsupported_from_env,
@@ -176,6 +176,11 @@ fn negotiate_reference_init(
     {
         warn!("reference FUSE mount: kernel declined FUSE_WRITEBACK_CACHE");
         return Err(libc::ENOSYS);
+    }
+    let posix_acl = posix_acl_capability_from_env();
+    if posix_acl != 0 && config.add_capabilities(posix_acl).is_ok() {
+        let _ = config.add_capabilities(fuse_consts::FUSE_DONT_MASK);
+        let _ = config.add_capabilities(fuse_consts::FUSE_SETXATTR_EXT);
     }
     let _ = config.add_capabilities(fuse_consts::FUSE_EXPORT_SUPPORT);
     if zero_message_open_measurement_enabled()
