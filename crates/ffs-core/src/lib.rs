@@ -2099,6 +2099,7 @@ struct StagedGroupDirAlloc<'a> {
     group: GroupNumber,
     stats: &'a mut GroupStats,
     needs_full: bool,
+    had_block_frees: bool,
 }
 
 #[cfg(feature = "bhh0i_sharded_alloc")]
@@ -2239,7 +2240,9 @@ impl DirAllocBackend for StagedGroupDirAlloc<'_> {
             count,
             &self.source.persist_ctx,
             &reserved,
-        )
+        )?;
+        self.had_block_frees = true;
+        Ok(())
     }
 }
 
@@ -11136,12 +11139,17 @@ impl OpenFs {
             } else {
                 Vec::new()
             };
-            let commit_seq =
-                match RequestScope::with_transaction(txn).commit_if_write(&self.mvcc_store) {
-                    Ok(seq) => seq,
-                    Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
-                    Err(error) => return Err(error),
-                };
+            let had_block_frees = working
+                .groups
+                .iter()
+                .zip(&alloc.groups)
+                .any(|(after, before)| after.free_blocks > before.free_blocks);
+            let commit_seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
+            {
+                Ok(seq) => seq,
+                Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
+                Err(error) => return Err(error),
+            };
             #[cfg(feature = "bhh0i_sharded_alloc")]
             if let Some((sharded, plan)) = sharded.zip(publication) {
                 let sharded_moved = plan.moves_sharded_counts();
@@ -29509,6 +29517,9 @@ impl OpenFs {
         scope.ext4_accounting_active = false;
         for (idx, (before, after)) in before.iter().zip(&private.groups).enumerate() {
             let delta = i64::from(after.free_blocks) - i64::from(before.free_blocks);
+            if delta > 0 {
+                scope.ext4_had_block_frees = true;
+            }
             if delta != 0 {
                 let pending = scope.ext4_block_deltas.entry(idx).or_default();
                 *pending = pending
@@ -29626,6 +29637,20 @@ impl OpenFs {
         Ok(())
     }
 
+    /// Commit a standalone ext4 [`ffs_mvcc::Transaction`] (used by birth,
+    /// orphan finalization, and shrink paths that bypass [`RequestScope`]
+    /// staging) while recording metadata writes and block frees in
+    /// `ext4_ordered_tracker` when `Ext4DataMode::Ordered` is active.
+    fn commit_ext4_txn_with_ordered_tracking(
+        &self,
+        txn: ffs_mvcc::Transaction,
+        had_block_frees: bool,
+    ) -> Result<CommitSeq, FfsError> {
+        let mut scope = RequestScope::with_transaction(txn);
+        scope.ext4_had_block_frees = had_block_frees;
+        self.commit_scope_tx_with_ordered_tracking(&mut scope)
+    }
+
     /// Commit `scope.tx` and, when `Ext4DataMode::Ordered` is active on ext4,
     /// record regular-file data blocks vs metadata blocks and any block frees
     /// under the exact committed `CommitSeq`.
@@ -29635,10 +29660,12 @@ impl OpenFs {
     ) -> Result<CommitSeq, FfsError> {
         if self.ext4_data_mode != Ext4DataMode::Ordered || !self.is_ext4() {
             scope.ext4_ordered_data_blocks.clear();
+            scope.ext4_had_block_frees = false;
             return scope.commit_if_write(&self.mvcc_store);
         }
         let ordered_data = std::mem::take(&mut scope.ext4_ordered_data_blocks);
-        let had_block_frees = scope.ext4_block_deltas.values().any(|&delta| delta > 0);
+        let had_block_frees = std::mem::take(&mut scope.ext4_had_block_frees)
+            || scope.ext4_block_deltas.values().any(|&delta| delta > 0);
         let meta_blocks: Vec<BlockNumber> = scope.tx.as_ref().map_or_else(Vec::new, |tx| {
             if ordered_data.is_empty() {
                 tx.write_set().keys().copied().collect()
@@ -29816,6 +29843,7 @@ impl OpenFs {
         }
         scope.ext4_block_deltas.clear();
         scope.ext4_initialized_bitmaps.clear();
+        scope.ext4_had_block_frees = false;
         scope.ext4_staged.clear();
         result
     }
@@ -33382,8 +33410,10 @@ impl OpenFs {
                         cx, &tx_dev, &geo, &working, alloc.ino, &mut inode, csum_seed,
                     )?;
                     cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-                    let commit_seq =
-                        RequestScope::with_transaction(txn).commit_if_write(&self.mvcc_store)?;
+                    let commit_seq = self.commit_ext4_txn_with_ordered_tracking(
+                        txn,
+                        working.free_blocks > stats.free_blocks,
+                    )?;
                     Ok(Some((alloc.ino, inode, commit_seq)))
                 })();
                 match result {
@@ -34079,12 +34109,17 @@ impl OpenFs {
             } else {
                 Vec::new()
             };
-            let commit_seq =
-                match RequestScope::with_transaction(txn).commit_if_write(&self.mvcc_store) {
-                    Ok(seq) => seq,
-                    Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
-                    Err(error) => return Err(error),
-                };
+            let had_block_frees = working
+                .groups
+                .iter()
+                .zip(&alloc.groups)
+                .any(|(after, before)| after.free_blocks > before.free_blocks);
+            let commit_seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
+            {
+                Ok(seq) => seq,
+                Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
+                Err(error) => return Err(error),
+            };
             #[cfg(feature = "bhh0i_sharded_alloc")]
             if let Some((sharded, plan)) = sharded.zip(publication) {
                 let sharded_moved = plan.moves_sharded_counts();
@@ -34272,7 +34307,7 @@ impl OpenFs {
                     let mut working = stats.clone();
                     let (mut txn, snapshot_dev) =
                         RegisteredSnapshotBlockAdapter::begin(&base, &self.mvcc_store);
-                    let result = {
+                    let (result, backend_freed_blocks) = {
                         let dev = TransactionBlockAdapter {
                             base: &snapshot_dev,
                             tx: Mutex::new(&mut txn),
@@ -34282,11 +34317,16 @@ impl OpenFs {
                             group,
                             stats: &mut working,
                             needs_full: false,
+                            had_block_frees: false,
                         };
-                        match self.ext4_stage_group_birth(cx, &dev, &mut backend, &spec) {
-                            Err(FfsError::NoSpace) if backend.needs_full => return Ok(Some(None)),
-                            other => other,
-                        }
+                        let staged =
+                            match self.ext4_stage_group_birth(cx, &dev, &mut backend, &spec) {
+                                Err(FfsError::NoSpace) if backend.needs_full => {
+                                    return Ok(Some(None));
+                                }
+                                other => other,
+                            };
+                        (staged, backend.had_block_frees)
                     };
                     let (ino, inode) = match result {
                         Ok(Some(created)) => created,
@@ -34301,8 +34341,9 @@ impl OpenFs {
                     } else {
                         Vec::new()
                     };
-                    let seq = match RequestScope::with_transaction(txn)
-                        .commit_if_write(&self.mvcc_store)
+                    let had_block_frees =
+                        backend_freed_blocks || working.free_blocks > stats.free_blocks;
+                    let seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
                     {
                         Ok(seq) => seq,
                         Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
@@ -37357,12 +37398,17 @@ impl OpenFs {
             } else {
                 Vec::new()
             };
-            let commit_seq =
-                match RequestScope::with_transaction(txn).commit_if_write(&self.mvcc_store) {
-                    Ok(seq) => seq,
-                    Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
-                    Err(error) => return Err(error),
-                };
+            let had_block_frees = working
+                .groups
+                .iter()
+                .zip(&alloc.groups)
+                .any(|(after, before)| after.free_blocks > before.free_blocks);
+            let commit_seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
+            {
+                Ok(seq) => seq,
+                Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
+                Err(error) => return Err(error),
+            };
             alloc.groups = working.groups;
             retirement.publish();
             if let Some(head) = new_head {
@@ -39108,9 +39154,10 @@ impl OpenFs {
         })
     }
 
-    /// Conservative geometric check preventing any superblock, primary GDT,
-    /// block/inode bitmap, or inode-table block from ever being tagged as a
-    /// `data=ordered` regular-file payload block, even on a corrupted image.
+    /// Conservative geometric check preventing any superblock, primary GDT
+    /// (including reserved GDT blocks), block/inode bitmap, or inode-table
+    /// block from ever being tagged as a `data=ordered` regular-file payload
+    /// block, even under `flex_bg` or on a corrupted image.
     fn is_ext4_group_metadata_block(
         geo: &ffs_alloc::FsGeometry,
         groups: &[ffs_alloc::GroupStats],
@@ -39120,23 +39167,32 @@ impl OpenFs {
         if block == sb_block || block.0 <= u64::from(geo.first_data_block) {
             return true;
         }
-        let bpg = u64::from(geo.blocks_per_group).max(1);
+        let bs = u64::from(geo.block_size).max(1);
+        let desc_size = u64::from(geo.desc_size).max(32);
+        let gdt_blocks = u64::from(geo.group_count)
+            .max(u64::try_from(groups.len()).unwrap_or(u64::MAX))
+            .saturating_mul(desc_size)
+            .div_ceil(bs);
+        let gdt_end = sb_block
+            .0
+            .saturating_add(1)
+            .saturating_add(gdt_blocks)
+            .saturating_add(u64::from(geo.reserved_gdt_blocks));
+        if block.0 > sb_block.0 && block.0 < gdt_end {
+            return true;
+        }
         let inode_tbl_blocks = u64::from(geo.inodes_per_group)
             .saturating_mul(u64::from(geo.inode_size))
-            .div_ceil(u64::from(geo.block_size).max(1));
-        let matches_group = |group: &ffs_alloc::GroupStats| {
+            .div_ceil(bs);
+        // Scan every group descriptor so `flex_bg` layouts (where group 0 or a
+        // flex leader holds bitmaps/inode tables belonging to other groups) are
+        // unconditionally guarded.
+        groups.iter().any(|group| {
             block == group.block_bitmap_block
                 || block == group.inode_bitmap_block
                 || (block.0 >= group.inode_table_block.0
                     && block.0 < group.inode_table_block.0.saturating_add(inode_tbl_blocks))
-        };
-        let gidx = usize::try_from(block.0.saturating_sub(u64::from(geo.first_data_block)) / bpg)
-            .unwrap_or(usize::MAX);
-        if groups.get(gidx).is_some_and(matches_group) {
-            return true;
-        }
-        // Under flex_bg, group 0 may host metadata blocks for nearby groups.
-        gidx != 0 && groups.first().is_some_and(matches_group)
+        })
     }
 
     /// Stage one write using the caller's allocator exclusion and transaction.
@@ -41135,6 +41191,19 @@ impl OpenFs {
         attrs: &SetAttrRequest,
     ) -> ffs_error::Result<InodeAttr> {
         let alloc_mutex = self.require_alloc_state()?;
+        if scope.tx.is_none() {
+            let mut local_scope =
+                <Self as FsOps>::begin_request_scope(self, cx, RequestOp::Setattr)?;
+            let result = self.ext4_setattr(cx, &mut local_scope, ino, attrs);
+            let final_result = match result {
+                Ok(attr) => {
+                    <Self as FsOps>::commit_request_scope(self, cx, &mut local_scope).map(|_| attr)
+                }
+                Err(err) => Err(err),
+            };
+            let _ = <Self as FsOps>::end_request_scope(self, cx, RequestOp::Setattr, local_scope);
+            return final_result;
+        }
         let block_dev = self.block_device_adapter();
         let (tstamp_secs, tstamp_nanos) = Self::now_timestamp();
 
@@ -42159,12 +42228,17 @@ impl OpenFs {
             } else {
                 Vec::new()
             };
-            let commit_seq =
-                match RequestScope::with_transaction(txn).commit_if_write(&self.mvcc_store) {
-                    Ok(seq) => seq,
-                    Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
-                    Err(error) => return Err(error),
-                };
+            let had_block_frees = working
+                .groups
+                .iter()
+                .zip(&alloc.groups)
+                .any(|(after, before)| after.free_blocks > before.free_blocks);
+            let commit_seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
+            {
+                Ok(seq) => seq,
+                Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
+                Err(error) => return Err(error),
+            };
             alloc.groups = working.groups;
             if inode.size < old_inode.size {
                 // A successful shrink can recycle either data or mapping
@@ -93881,6 +93955,94 @@ mod tests {
             );
             assert!(tracker.data_blocks.is_empty());
             assert!(tracker.must_journal_blocks.is_empty());
+        }
+    }
+
+    /// Regression test: standalone ext4 `setattr` truncate-shrink (which commits
+    /// outside `RequestScope` staging) MUST update `last_block_free_seq` so
+    /// `data=ordered` falls back to full journaling in the same epoch, and
+    /// `is_ext4_group_metadata_block` MUST guard both primary GDT blocks and
+    /// `flex_bg` metadata blocks belonging to other groups.
+    #[test]
+    fn ext4_data_mode_ordered_truncate_shrink_and_flex_bg_metadata_guard() {
+        let cx = Cx::for_testing();
+        let Some((base_fs, dev, _tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        drop(base_fs);
+        let opts = OpenOptions {
+            ext4_data_mode: Some(Ext4DataMode::Ordered),
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).expect("open ordered");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert!(
+            fs.attach_ext4_internal_jbd2_writer(&cx)
+                .expect("attach jbd2")
+        );
+
+        let a = fs
+            .create(&cx, InodeNumber(2), OsStr::new("trunc.bin"), 0o644, 0, 0)
+            .expect("create trunc.bin");
+        fs.write(&cx, a.ino, 0, &[0x33_u8; 16 * 4096])
+            .expect("write 64 KiB");
+        fs.flush_mvcc_to_device(&cx).expect("flush baseline");
+
+        // Truncate trunc.bin down to 0 bytes via standalone setattr commit path.
+        let req = crate::vfs::SetAttrRequest {
+            size: Some(0),
+            ..Default::default()
+        };
+        fs.setattr(&cx, a.ino, &req).expect("truncate to 0");
+        {
+            let flushed = *fs.mvcc_flushed_through.lock();
+            let tracker = fs.ext4_ordered_tracker.lock();
+            assert!(
+                tracker.last_block_free_seq > flushed,
+                "standalone setattr truncate-shrink must record last_block_free_seq ({:?}) > flushed ({:?})",
+                tracker.last_block_free_seq,
+                flushed
+            );
+            assert!(
+                !tracker.must_journal_blocks.is_empty(),
+                "standalone setattr truncate-shrink must record metadata blocks in tracker"
+            );
+        }
+        fs.flush_mvcc_to_device(&cx)
+            .expect("post-truncate fallback flush succeeds cleanly");
+
+        // Verify `is_ext4_group_metadata_block` catches primary GDT + flex_bg group 1
+        // metadata blocks physically residing inside group 0.
+        let alloc = fs.require_alloc_state().expect("alloc").read();
+        let sb_block = fs.ext4_superblock_location().0;
+        assert!(
+            OpenFs::is_ext4_group_metadata_block(
+                &alloc.geo,
+                &alloc.groups,
+                sb_block,
+                BlockNumber(sb_block.0 + 1),
+            ),
+            "primary GDT block right after superblock must be guarded"
+        );
+        for group in &alloc.groups {
+            assert!(OpenFs::is_ext4_group_metadata_block(
+                &alloc.geo,
+                &alloc.groups,
+                sb_block,
+                group.block_bitmap_block,
+            ));
+            assert!(OpenFs::is_ext4_group_metadata_block(
+                &alloc.geo,
+                &alloc.groups,
+                sb_block,
+                group.inode_bitmap_block,
+            ));
+            assert!(OpenFs::is_ext4_group_metadata_block(
+                &alloc.geo,
+                &alloc.groups,
+                sb_block,
+                group.inode_table_block,
+            ));
         }
     }
 

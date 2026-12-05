@@ -696,6 +696,10 @@ pub struct RequestScope {
     /// so pure overwrites do not take the allocator write lock unnecessarily.
     #[serde(skip)]
     pub(crate) ext4_ordered_data_blocks: Vec<ffs_types::BlockNumber>,
+    /// True if any block-free operation executed inside this scope, even if a
+    /// subsequent allocation in the same group netted `ext4_block_deltas <= 0`.
+    #[serde(skip)]
+    pub(crate) ext4_had_block_frees: bool,
     /// Nested mapping helpers already operate on the outer private allocator.
     #[serde(skip)]
     pub(crate) ext4_accounting_active: bool,

@@ -133,18 +133,32 @@ fn injected_stale_open_bead_claim_is_detected() -> Result<(), String> {
     let root = workspace_root()?;
     let fixture_jsonl = concat!(
         "{\"id\":\"bd-9rutw\",\"status\":\"closed\"}\n",
-        "{\"id\":\"bd-mf9z9\",\"status\":\"open\"}\n",
+        "{\"id\":\"bd-open-fixture\",\"status\":\"open\"}\n",
     );
-    let synthetic = "Follow-on items remain open under `bd-9rutw`, `bd-mf9z9`, and `bd-uzt72`.\n";
-    for (label, issues_jsonl) in std::iter::once(("fixture", fixture_jsonl.to_owned())).chain(
-        read_issues_jsonl(&root)?
-            .into_iter()
-            .map(|live| ("live_beads_jsonl", live)),
-    ) {
+    let mut cases: Vec<(&str, String, String)> = vec![(
+        "fixture",
+        fixture_jsonl.to_owned(),
+        "bd-open-fixture".to_owned(),
+    )];
+    if let Some(live) = read_issues_jsonl(&root)? {
+        let live_open_id = live
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|value| {
+                let status = value.get("status")?.as_str()?;
+                let id = value.get("id")?.as_str()?;
+                (status == "open" && id.starts_with("bd-")).then(|| id.to_owned())
+            })
+            .ok_or_else(|| "live .beads/issues.jsonl has no open bd-* issue".to_owned())?;
+        cases.push(("live_beads_jsonl", live, live_open_id));
+    }
+    for (label, issues_jsonl, open_id) in cases {
+        let synthetic =
+            format!("Follow-on items remain open under `bd-9rutw`, `{open_id}`, and `bd-uzt72`.\n");
         let errors = ffs_harness::docs_status_drift::find_stale_open_bead_claims(
             &issues_jsonl,
             "README.md",
-            synthetic,
+            &synthetic,
         );
         let saw_closed = errors
             .iter()
@@ -152,7 +166,7 @@ fn injected_stale_open_bead_claim_is_detected() -> Result<(), String> {
         let saw_missing = errors
             .iter()
             .any(|err| err.contains("bd-uzt72") && err.contains("status=missing"));
-        let flagged_open = errors.iter().any(|err| err.contains("bd-mf9z9"));
+        let flagged_open = errors.iter().any(|err| err.contains(&open_id));
         if !saw_closed || !saw_missing || flagged_open {
             return Err(format!(
                 "[{label}] injected stale/missing open-bead claims mismatch: {errors:?}"

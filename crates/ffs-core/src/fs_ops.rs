@@ -5478,6 +5478,7 @@ impl FsOps for OpenFs {
             ext4_initialized_bitmaps: std::collections::BTreeSet::new(),
             ext4_staged: crate::vfs::Ext4StagedScopeState::default(),
             ext4_ordered_data_blocks: Vec::new(),
+            ext4_had_block_frees: false,
             ext4_accounting_active: false,
         })
     }

@@ -8,6 +8,7 @@
 //! `NEGATIVE_ENTRY_TTL`), worker pool / serial pinning, splice, receive-spin,
 //! and `io_uring` transport as FrankenFS from the same ELF.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
@@ -250,6 +251,35 @@ fn time_or_now_to_system_time(t: TimeOrNow) -> SystemTime {
         TimeOrNow::SpecificTime(st) => st,
         TimeOrNow::Now => SystemTime::now(),
     }
+}
+
+fn time_or_now_to_timespec(t: Option<TimeOrNow>) -> nix::sys::time::TimeSpec {
+    match t {
+        None => nix::sys::time::TimeSpec::UTIME_OMIT,
+        Some(TimeOrNow::Now) => nix::sys::time::TimeSpec::UTIME_NOW,
+        Some(TimeOrNow::SpecificTime(st)) => match st.duration_since(UNIX_EPOCH) {
+            Ok(dur) => nix::sys::time::TimeSpec::new(
+                i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+                i64::from(dur.subsec_nanos()),
+            ),
+            Err(err) => {
+                let dur = err.duration();
+                let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
+                let nanos = i64::from(dur.subsec_nanos());
+                if nanos == 0 {
+                    nix::sys::time::TimeSpec::new(-secs, 0)
+                } else {
+                    nix::sys::time::TimeSpec::new(-secs - 1, 1_000_000_000 - nanos)
+                }
+            }
+        },
+    }
+}
+
+thread_local! {
+    /// Per-thread scratch buffer reused by `PassthroughFs::read` so repeated
+    /// 256 KiB reads do not pay fresh heap allocation + zero-fill per request.
+    static PASSTHROUGH_READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 // ── PassthroughFs ───────────────────────────────────────────────────────────
@@ -662,18 +692,17 @@ impl Filesystem for PassthroughFs {
             reply.error(io_err_to_errno(&err));
             return;
         }
-        if (atime.is_some() || mtime.is_some())
-            && let Ok(file) = OpenOptions::new().write(true).open(&path)
-        {
-            let mut times = std::fs::FileTimes::new();
-            if let Some(a) = atime {
-                times = times.set_accessed(time_or_now_to_system_time(a));
-            }
-            if let Some(m) = mtime {
-                times = times.set_modified(time_or_now_to_system_time(m));
-            }
-            if let Err(err) = file.set_times(times) {
-                reply.error(io_err_to_errno(&err));
+        if atime.is_some() || mtime.is_some() {
+            let atime_ts = time_or_now_to_timespec(atime);
+            let mtime_ts = time_or_now_to_timespec(mtime);
+            if let Err(errno) = nix::sys::stat::utimensat(
+                None,
+                &path,
+                &atime_ts,
+                &mtime_ts,
+                nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+            ) {
+                reply.error(errno as i32);
                 return;
             }
         }
@@ -1012,11 +1041,22 @@ impl Filesystem for PassthroughFs {
                 return;
             }
         };
-        let mut buf = vec![0_u8; usize::try_from(size).unwrap_or(usize::MAX)];
-        match file.read_at(&mut buf, off) {
-            Ok(n) => reply.data(&buf[..n]),
-            Err(err) => reply.error(io_err_to_errno(&err)),
-        }
+        let req_len = usize::try_from(size).unwrap_or(usize::MAX);
+        PASSTHROUGH_READ_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < req_len {
+                buf.resize(req_len, 0);
+            }
+            match file.read_at(&mut buf[..req_len], off) {
+                Ok(n) => reply.data(&buf[..n]),
+                Err(err) => reply.error(io_err_to_errno(&err)),
+            }
+            // Keep thread-local scratch bounded if an unusually huge read occurred.
+            if buf.capacity() > 2 * 1024 * 1024 {
+                buf.clear();
+                buf.shrink_to(256 * 1024);
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
