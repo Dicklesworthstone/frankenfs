@@ -171,7 +171,11 @@ runs are recorded above precisely so this cannot recur for them.
   Re-measured 2026-08-08 on the corrected fixture (`bd-plkzd`); the superseded row read
   26.157 ms / 217.782 ms for `8.322812x`. Note which arm moved: ours improved `1.4%` while
   the incumbent slowed `6.2%`, so most of the `8.32x → 7.75x` change is the kernel's, not
-  ours, and none of it is attributable to the fixture alone (`bd-pb85e`).
+  ours (`bd-pb85e` closed 2026-12-05 via same-window, same-ELF `hz4` `baked`-vs-`seeded`
+  attribution on ext4: kernel `+20.43%` slower on `seeded` vs `baked`, FrankenFS `-5.54%`
+  faster; and on the same `d46bc26a9` non-PGO `x86-64-v3` ELF at canonical 32,768 entries,
+  `run_1796469477`, `external_load=clear` `2.16%`, A/A nulls `1.0031 / 1.0035`, `admitted=true`,
+  btrfs measured kernel `38.811 ms` vs FrankenFS `39.983 ms` = **`1.0299x`** `[1.0269, 1.0325]`).
   **⚡ 2026-08-16 — THIS ROW MOVES (AzureBay).** Sizing the capability memo to the
   directory takes it from **`6.990007x`** `[6.988474, 7.026868]` to **`3.359246x`**
   `[3.314229, 3.399607]`, **both `admitted=true` with both A/A nulls clear**, one ELF

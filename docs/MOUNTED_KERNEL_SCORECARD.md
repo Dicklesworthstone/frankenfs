@@ -313,12 +313,22 @@ under the perf umbrella, and it is explicitly NOT claimed here.
   subsequent stat pass across the inode table, where a linear directory returns creation
   order — which is also inode-allocation order — and therefore walks it sequentially. On that
   reading the old fixture flattered the *incumbent*, which is what inflated our published
-  loss. **`bd-plkzd`'s predicted direction is confirmed**: it said the defect inflates the
-  ext4 ratio and therefore *understates* the btrfs/ext4 ratio-of-ratios, and on the corrected
-  fixtures that quantity moves `1.675x → 1.887x`. Only its intermediate phrasing ("inflates
-  the ext4 arm") is imprecise — **both** arms were faster on the unindexed fixture; the
-  kernel arm was just disproportionately so, which shrank the denominator. Attribution still
-  needs a same-window A/B of the two fixture constructions on one ELF: `bd-pb85e`.
+  loss. **`bd-plkzd`'s predicted direction is confirmed — and directly attributed on one ELF
+  (`bd-pb85e`, 2026-12-05, bare-metal `hz4`, `d46bc26a9`, ELF `bbbf2185…`, 20,000 entries,
+  32 pairs × 3 repeats, `balanced-square`, both A/A nulls clear `< 1.015`, both
+  `external_load=clear`, 8/8 `e2fsck` & parity clean)**: `baked` (`mke2fs -d` linear,
+  `run_1796469299`, `BLOCKED_UNFAIR_FIXTURE`) read kernel `22.705 ms` vs FrankenFS
+  `27.928 ms` (`1.2301x`), while back-to-back `seeded` (real kernel htree,
+  `run_1796469412`, `HONEST_WIN`) read kernel `27.343 ms` (**`+20.43%` slower**) vs
+  FrankenFS `26.380 ms` (**`-5.54%` faster**, `0.9643x` `[0.9622, 0.9712]`). Thus
+  `bd-plkzd`'s intermediate phrasing ("inflates the ext4 arm") was backwards for the
+  incumbent: the unindexed fixture made the *kernel* arm 20.4% faster (sequential
+  inode-table scan) while making FrankenFS 5.5% slower, inflating the old loss ratio.
+  In the same quiet window on the same ELF at canonical 32,768 entries (`--image-size-mib 512`,
+  `run_1796469477`, `external_load=clear` `2.16%`, A/A nulls `1.0040 / 1.0036`, `admitted=true`),
+  `seeded` ext4 measured kernel `45.999 ms` vs FrankenFS `45.047 ms` (**`0.9797x`**
+  `[0.9789, 0.9829]`, `HONEST_WIN`, non-PGO `x86-64-v3`; headline banked table retains
+  the PGO row until re-banked on a PGO release build).
 - **Small-file create/delete storm: we lose.** Creating and deleting 2,000 files with
   two directory fsyncs takes us about 2.75 times as long as ext4.
 - **Multi-file parallel read: we TIE.** Re-measured 2026-08-08 on the corrected fixture and
