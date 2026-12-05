@@ -14843,7 +14843,7 @@ impl OpenFs {
             .as_ref()
             .map_or_else(Vec::new, |tx| tx.write_set().keys().copied().collect());
         let mut view = self.btrfs_raw_publication_guard(scope.pending_write_count());
-        let commit_seq = scope.commit_if_write(&self.mvcc_store)?;
+        let commit_seq = self.commit_scope_tx_with_ordered_tracking(scope)?;
         if let Some(stale) = view.as_mut() {
             **stale = true;
             self.file_data_extent_cache.clear();
@@ -41192,17 +41192,32 @@ impl OpenFs {
     ) -> ffs_error::Result<InodeAttr> {
         let alloc_mutex = self.require_alloc_state()?;
         if scope.tx.is_none() {
-            let mut local_scope =
-                <Self as FsOps>::begin_request_scope(self, cx, RequestOp::Setattr)?;
-            let result = self.ext4_setattr(cx, &mut local_scope, ino, attrs);
-            let final_result = match result {
-                Ok(attr) => {
-                    <Self as FsOps>::commit_request_scope(self, cx, &mut local_scope).map(|_| attr)
+            const MAX_ATTEMPTS: usize = 16;
+            for attempt in 1..=MAX_ATTEMPTS {
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+                let mut local_scope =
+                    <Self as FsOps>::begin_request_scope(self, cx, RequestOp::Setattr)?;
+                let result = self.ext4_setattr(cx, &mut local_scope, ino, attrs);
+                let commit_result = match result {
+                    Ok(attr) => <Self as FsOps>::commit_request_scope(self, cx, &mut local_scope)
+                        .map(|_| attr),
+                    Err(err) => Err(err),
+                };
+                let end_result =
+                    <Self as FsOps>::end_request_scope(self, cx, RequestOp::Setattr, local_scope);
+                match commit_result {
+                    Ok(attr) => {
+                        end_result?;
+                        return Ok(attr);
+                    }
+                    Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
+                    Err(err) => return Err(err),
                 }
-                Err(err) => Err(err),
-            };
-            let _ = <Self as FsOps>::end_request_scope(self, cx, RequestOp::Setattr, local_scope);
-            return final_result;
+            }
+            return Err(FfsError::MvccConflict {
+                txn: ffs_types::TxnId(0),
+                block: BlockNumber(0),
+            });
         }
         let block_dev = self.block_device_adapter();
         let (tstamp_secs, tstamp_nanos) = Self::now_timestamp();
@@ -42228,11 +42243,12 @@ impl OpenFs {
             } else {
                 Vec::new()
             };
-            let had_block_frees = working
-                .groups
-                .iter()
-                .zip(&alloc.groups)
-                .any(|(after, before)| after.free_blocks > before.free_blocks);
+            let had_block_frees = (old_inode.file_acl != 0 && old_inode.file_acl != inode.file_acl)
+                || working
+                    .groups
+                    .iter()
+                    .zip(&alloc.groups)
+                    .any(|(after, before)| after.free_blocks > before.free_blocks);
             let commit_seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
             {
                 Ok(seq) => seq,
