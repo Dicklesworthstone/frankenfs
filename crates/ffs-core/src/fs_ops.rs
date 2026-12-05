@@ -1750,13 +1750,22 @@ impl FsOps for OpenFs {
         _scope: &mut RequestScope,
         ino: InodeNumber,
     ) -> ffs_error::Result<bool> {
-        let _mutation = self.mutation_gate_guard_with_pressure(cx);
-        let _view = self.btrfs_semantic_view_guard()?;
+        // Validate semantic-view freshness up front, then drop the guard before
+        // entering the per-branch mutation gates so lock ordering stays strictly
+        // `mutation_gate` -> `btrfs_semantic_view` -> `btrfs_alloc_state`.
+        {
+            let _view = self.btrfs_semantic_view_guard()?;
+        }
         match &self.flavor {
             FsFlavor::Ext4(_) => self.ext4_finalize_unlinked_inode_impl(cx, ino),
             FsFlavor::Btrfs(_) => {
+                // Reclaim pending inode orphans before deferred root orphans so
+                // a concurrent finalizer clears its `btrfs_pending_orphans` slot
+                // before contending on `btrfs_alloc_state` and ordinary no-op
+                // `FUSE_FORGET` calls avoid taking the global write lock or
+                // bumping `mutation_epoch`.
+                let inode = self.btrfs_finalize_unlinked_inode(cx, ino)?;
                 let roots = self.btrfs_reap_root_orphans(cx)?;
-                let inode = self.btrfs_finalize_unlinked_inode(ino)?;
                 Ok(roots != 0 || inode)
             }
         }

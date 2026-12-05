@@ -4039,23 +4039,37 @@ impl InMemoryCowBtrfsTree {
         }
     }
 
+    /// Look up an item by exact key, returning a borrowed slice without allocating.
+    ///
+    /// # Errors
+    /// Returns [`BtrfsMutationError::MissingNode`] or [`BtrfsMutationError::BrokenInvariant`]
+    /// if the tree's internal node references are corrupt.
+    pub fn get_slice(&self, key: &BtrfsKey) -> Result<Option<&[u8]>, BtrfsMutationError> {
+        let mut id = self.root;
+        loop {
+            match self.node_ref(id)? {
+                BtrfsCowNode::Leaf { items } => {
+                    return Ok(items
+                        .binary_search_by(|item| key_cmp(&item.key, key))
+                        .ok()
+                        .map(|idx| items[idx].data.as_ref()));
+                }
+                BtrfsCowNode::Internal { keys, children } => {
+                    let idx = keys.partition_point(|k| key_cmp(k, key) != Ordering::Greater);
+                    id = *children
+                        .get(idx)
+                        .ok_or(BtrfsMutationError::BrokenInvariant(
+                            "internal child index out of range",
+                        ))?;
+                }
+            }
+        }
+    }
+
     /// Look up an item by exact key, returning its data if found.
     #[must_use]
     pub fn get(&self, key: &BtrfsKey) -> Option<Vec<u8>> {
-        self.search(self.root, key).ok()
-    }
-
-    fn search(&self, node_id: u64, key: &BtrfsKey) -> Result<Vec<u8>, BtrfsMutationError> {
-        match self.node_ref(node_id)? {
-            BtrfsCowNode::Leaf { items } => items
-                .binary_search_by(|item| key_cmp(&item.key, key))
-                .map(|idx| items[idx].data.to_vec())
-                .map_err(|_| BtrfsMutationError::KeyNotFound),
-            BtrfsCowNode::Internal { keys, children } => {
-                let idx = keys.partition_point(|k| key_cmp(k, key) != Ordering::Greater);
-                self.search(children[idx], key)
-            }
-        }
+        self.get_slice(key).ok().flatten().map(<[u8]>::to_vec)
     }
 
     /// Snapshot a node by block number.
@@ -4688,22 +4702,28 @@ impl InMemoryCowBtrfsTree {
             };
         }
 
-        let update_result = match self.insert_into(
-            current_root,
-            BtrfsTreeItem {
-                key: *update_key,
-                data: update_item.into(),
-            },
-            true,
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                self.rollback_mutation();
-                return Err(err);
-            }
+        let update_entry = BtrfsTreeItem {
+            key: *update_key,
+            data: update_item.into(),
         };
-        let new_root = match self.root_from_insert_result(current_root, update_result) {
-            Ok(root) => root,
+        let new_root = match self.try_insert_inplace(current_root, &update_entry, true) {
+            Ok(true) => current_root,
+            Ok(false) => {
+                let update_result = match self.insert_into(current_root, update_entry, true) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        self.rollback_mutation();
+                        return Err(err);
+                    }
+                };
+                match self.root_from_insert_result(current_root, update_result) {
+                    Ok(root) => root,
+                    Err(err) => {
+                        self.rollback_mutation();
+                        return Err(err);
+                    }
+                }
+            }
             Err(err) => {
                 self.rollback_mutation();
                 return Err(err);
@@ -4743,10 +4763,6 @@ impl InMemoryCowBtrfsTree {
         if removals.is_empty() {
             return self.insert_many_then_update(inserts, update_key, update_item);
         }
-        if inserts.is_empty() {
-            self.remove_many(removals)?;
-            return <Self as BtrfsBTree>::update(self, update_key, update_item);
-        }
 
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
         debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
@@ -4757,7 +4773,9 @@ impl InMemoryCowBtrfsTree {
             self.rollback_mutation();
             return Err(err);
         }
-        if let Err(err) = self.apply_staged_inserts(&mut current_root, inserts) {
+        if !inserts.is_empty()
+            && let Err(err) = self.apply_staged_inserts(&mut current_root, inserts)
+        {
             self.rollback_mutation();
             return Err(err);
         }
@@ -4831,14 +4849,14 @@ impl InMemoryCowBtrfsTree {
             }
             Err(err) => return Err(err),
         }
-        let update_result = self.insert_into(
-            current_root,
-            BtrfsTreeItem {
-                key: *update_key,
-                data: update_item.into(),
-            },
-            true,
-        )?;
+        let update_entry = BtrfsTreeItem {
+            key: *update_key,
+            data: update_item.into(),
+        };
+        if self.try_insert_inplace(current_root, &update_entry, true)? {
+            return Ok(current_root);
+        }
+        let update_result = self.insert_into(current_root, update_entry, true)?;
         self.root_from_insert_result(current_root, update_result)
     }
 
@@ -14470,6 +14488,135 @@ mod tests {
         seq.validate_invariants().expect("seq invariants");
         fused.validate_invariants().expect("fused invariants");
         assert_eq!(full_range(&fused), full_range(&seq));
+    }
+
+    #[test]
+    fn get_slice_and_inplace_staged_parent_update_preserve_atomicity() {
+        fn mk(objectid: u64, item_type: u8, offset: u64) -> BtrfsKey {
+            BtrfsKey {
+                objectid,
+                item_type,
+                offset,
+            }
+        }
+        fn payload(tag: u64) -> Vec<u8> {
+            let mut out = vec![0_u8; 24];
+            out[..8].copy_from_slice(&tag.to_le_bytes());
+            out[8..16].copy_from_slice(&(tag ^ 0x55aa_55aa_55aa_55aa).to_le_bytes());
+            out
+        }
+
+        let mut tree = InMemoryCowBtrfsTree::new(16).expect("tree");
+        let mut seq = InMemoryCowBtrfsTree::new(16).expect("seq tree");
+        let empty_key = mk(256, BTRFS_ITEM_INODE_ITEM, 0);
+        assert_eq!(tree.get_slice(&empty_key).expect("empty get_slice"), None);
+
+        // Seed enough items to create a multi-level tree (height >= 2).
+        for i in 0..400_u64 {
+            let key = mk(1000 + i * 4, BTRFS_ITEM_INODE_ITEM, 0);
+            let val = payload(i);
+            tree.insert(key, &val).expect("seed");
+            seq.insert(key, &val).expect("seq seed");
+        }
+        assert!(tree.height().expect("height") >= 2);
+        for i in [0_u64, 17, 199, 399] {
+            let key = mk(1000 + i * 4, BTRFS_ITEM_INODE_ITEM, 0);
+            assert_eq!(
+                tree.get_slice(&key).expect("get_slice"),
+                Some(payload(i).as_slice())
+            );
+            assert_eq!(tree.get(&key), Some(payload(i)));
+        }
+        assert_eq!(
+            tree.get_slice(&mk(999_999, BTRFS_ITEM_INODE_ITEM, 0))
+                .expect("absent"),
+            None
+        );
+
+        // Verify `insert_many_then_update` updates the parent INODE_ITEM in-place
+        // inside the leaf already staged by the sibling DIR_ITEM/DIR_INDEX inserts.
+        let parent_key = mk(1000 + 200 * 4, BTRFS_ITEM_INODE_ITEM, 0);
+        let dir_item_key = mk(1000 + 200 * 4, BTRFS_ITEM_DIR_ITEM, 10);
+        let dir_index_key = mk(1000 + 200 * 4, BTRFS_ITEM_DIR_INDEX, 20);
+        let height = tree.height().expect("height") as u64;
+        tree.reset_pending_allocated_node_count();
+        let dir_item_val = payload(7001);
+        let dir_index_val = payload(7002);
+        let updated_parent_val = payload(7003);
+        tree.insert_many_then_update(
+            &[
+                (dir_item_key, dir_item_val.as_slice()),
+                (dir_index_key, dir_index_val.as_slice()),
+            ],
+            &parent_key,
+            &updated_parent_val,
+        )
+        .expect("insert_many_then_update");
+        assert_eq!(
+            tree.pending_allocated_node_count(),
+            height,
+            "updating parent inside the already-staged leaf must not clone the path a second time"
+        );
+        seq.insert(dir_item_key, &dir_item_val)
+            .expect("seq dir_item");
+        seq.insert(dir_index_key, &dir_index_val)
+            .expect("seq dir_index");
+        seq.update(&parent_key, &updated_parent_val)
+            .expect("seq update");
+        tree.validate_invariants().expect("tree invariants");
+        assert_eq!(
+            tree.get_slice(&parent_key).expect("parent"),
+            Some(updated_parent_val.as_slice())
+        );
+
+        // Verify empty-inserts `remove_many_then_insert_many_then_update` (the
+        // batchable unlink shape) updates parent in place, matches sequential,
+        // and rolls back ALL removals atomically if `update_key` is absent.
+        let before_failed_unlink = tree
+            .range(&mk(0, 0, 0), &mk(u64::MAX, u8::MAX, u64::MAX))
+            .expect("before range");
+        let missing_parent = mk(777_777, BTRFS_ITEM_INODE_ITEM, 0);
+        let err = tree
+            .remove_many_then_insert_many_then_update(
+                &[dir_item_key, dir_index_key],
+                &[],
+                &missing_parent,
+                &updated_parent_val,
+            )
+            .expect_err("missing update_key must fail");
+        assert!(matches!(err, BtrfsMutationError::KeyNotFound));
+        assert_eq!(
+            tree.range(&mk(0, 0, 0), &mk(u64::MAX, u8::MAX, u64::MAX))
+                .expect("after failed unlink range"),
+            before_failed_unlink,
+            "failed update must roll back earlier removals atomically"
+        );
+
+        tree.reset_pending_allocated_node_count();
+        let post_unlink_parent = payload(7004);
+        tree.remove_many_then_insert_many_then_update(
+            &[dir_item_key, dir_index_key],
+            &[],
+            &parent_key,
+            &post_unlink_parent,
+        )
+        .expect("unlink batch");
+        assert_eq!(
+            tree.pending_allocated_node_count(),
+            height,
+            "unlink parent update inside the already-staged leaf must not clone the path a second time"
+        );
+        seq.delete(&dir_item_key).expect("seq del dir_item");
+        seq.delete(&dir_index_key).expect("seq del dir_index");
+        seq.update(&parent_key, &post_unlink_parent)
+            .expect("seq post-unlink update");
+        tree.validate_invariants().expect("post-unlink invariants");
+        assert_eq!(
+            tree.range(&mk(0, 0, 0), &mk(u64::MAX, u8::MAX, u64::MAX))
+                .expect("tree range"),
+            seq.range(&mk(0, 0, 0), &mk(u64::MAX, u8::MAX, u64::MAX))
+                .expect("seq range"),
+        );
     }
 
     // bd-cowbatch timing proxy (run explicitly: `cargo test -p ffs-btrfs --

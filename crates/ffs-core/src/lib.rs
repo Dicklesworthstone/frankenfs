@@ -3592,6 +3592,11 @@ pub struct OpenFs {
     /// reach the device, so recovery and journal replay do not publish stale
     /// post-write reads.
     ext4_base_block_cache: ShardedCache<BlockNumber, BlockBuf>,
+    /// Fast-path flag: true while `root_tree` may still contain a deferred
+    /// subvolume `ORPHAN_ITEM` awaiting last-reader retirement. Keeps ordinary
+    /// `FUSE_FORGET` / `finalize_unlinked_inode` calls lock-free when no
+    /// destroyed subvolume is pending.
+    btrfs_has_root_orphans: AtomicBool,
     /// Mutable btrfs allocation state (COW FS tree, extent allocator).
     ///
     /// Protected by a Mutex since write operations need exclusive access.
@@ -4222,15 +4227,28 @@ struct MutationGateState {
 pub(crate) struct MutationGateGuard<'a> {
     fs: &'a OpenFs,
     pressure_cx: Option<&'a Cx>,
+    bump_epoch: bool,
+}
+
+impl MutationGateGuard<'_> {
+    /// Suppress the `mutation_epoch` advance and pressure-commit check when a
+    /// gated fast-path check exits without mutating anything (e.g. a no-op
+    /// `FUSE_FORGET` / `finalize_unlinked_inode`).
+    fn skip_epoch_bump(&mut self) {
+        self.bump_epoch = false;
+    }
 }
 
 impl Drop for MutationGateGuard<'_> {
     fn drop(&mut self) {
-        // Publish after the guarded mutations, including partial-error paths,
-        // before a waiting durability boundary can capture their final state.
-        self.fs.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        if self.bump_epoch {
+            // Publish after the guarded mutations, including partial-error paths,
+            // before a waiting durability boundary can capture their final state.
+            self.fs.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         self.fs.leave_mutation_gate();
-        if MUTATION_GATE_DEPTH.get() == 0
+        if self.bump_epoch
+            && MUTATION_GATE_DEPTH.get() == 0
             && let Some(cx) = self.pressure_cx
         {
             self.fs.commit_on_dirty_pressure(cx);
@@ -9355,6 +9373,7 @@ impl OpenFs {
             ext4_inode_xattr_cache: ShardedCache::new(),
             ext4_xattr_cache_gates: (0..FFS_CACHE_SHARDS).map(|_| RwLock::new(())).collect(),
             ext4_base_block_cache: ShardedCache::new(),
+            btrfs_has_root_orphans: AtomicBool::new(false),
             btrfs_alloc_state: None,
             extent_cache: ffs_extent::ExtentCache::new(),
             ext4_write_extent_snapshot: Mutex::new(None),
@@ -18691,12 +18710,12 @@ impl OpenFs {
             offset: subvol_id,
         };
         if let Some(alloc_mutex) = self.btrfs_alloc_state.as_ref() {
-            return Ok(!alloc_mutex
+            return Ok(alloc_mutex
                 .read()
                 .root_tree
-                .range(&key, &key)
+                .get_slice(&key)
                 .map_err(|error| btrfs_mutation_to_ffs(&error))?
-                .is_empty());
+                .is_some());
         }
         let upper = subvol_id.checked_add(1).map_or(
             BtrfsKey {
@@ -37417,7 +37436,7 @@ impl OpenFs {
         // frees storage and re-links the orphan list: a durability boundary
         // must see all of it or none (a captured head naming an inode whose
         // blocks the same capture freed is a double free at next mount).
-        let _gate = self.mutation_gate_guard();
+        let mut gate = self.mutation_gate_guard_with_pressure(cx);
         let csum_seed = self
             .ext4_superblock()
             .map(ffs_ondisk::Ext4Superblock::csum_seed)
@@ -37428,6 +37447,7 @@ impl OpenFs {
         // could miss an orphan that is about to be published. Keep that pending
         // entry until reclamation commits so failures remain retryable.
         if !self.ext4_pending_orphans.lock().contains(&ino.0) {
+            gate.skip_epoch_bump();
             return Ok(false);
         }
         // A forced read-only transition must still prevent actual reclamation,
@@ -47601,6 +47621,7 @@ impl OpenFs {
             .map_err(|error| btrfs_mutation_to_ffs(&error))?;
         let mut nested = self.btrfs_nested.lock();
         let mut reclaimed = 0;
+        let mut remaining_deferred = false;
         for (marker, payload) in markers {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
             let root_id = marker.offset;
@@ -47647,6 +47668,7 @@ impl OpenFs {
                 });
             }
             if self.btrfs_root_has_readers(&nested, root_id) {
+                remaining_deferred = true;
                 continue;
             }
             let uuid_update = self.btrfs_prepare_uuid_removal(cx, alloc, root_id)?;
@@ -47678,14 +47700,26 @@ impl OpenFs {
             Self::btrfs_stage_uuid_removal(alloc, uuid_update);
             reclaimed += 1;
         }
+        self.btrfs_has_root_orphans
+            .store(remaining_deferred, Ordering::Release);
         Ok(reclaimed)
     }
 
     fn btrfs_reap_root_orphans(&self, cx: &Cx) -> Result<usize, FfsError> {
+        if !self.btrfs_has_root_orphans.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let mut gate = self.mutation_gate_guard_with_pressure(cx);
+        let _view = self.btrfs_semantic_view_guard()?;
         let Some(alloc_mutex) = self.btrfs_alloc_state.as_ref() else {
+            gate.skip_epoch_bump();
             return Ok(0);
         };
-        self.btrfs_reap_root_orphans_locked(cx, &mut alloc_mutex.write())
+        let reclaimed = self.btrfs_reap_root_orphans_locked(cx, &mut alloc_mutex.write())?;
+        if reclaimed == 0 {
+            gate.skip_epoch_bump();
+        }
+        Ok(reclaimed)
     }
 
     /// Unlink a subvolume and publish either its complete retirement or its
@@ -47872,7 +47906,9 @@ impl OpenFs {
         cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         transaction.commit();
         nested.unlinked_roots.insert(root_id);
-        if !deferred {
+        if deferred {
+            self.btrfs_has_root_orphans.store(true, Ordering::Release);
+        } else {
             Self::btrfs_publish_root_retirement(&mut alloc, &mut nested, root_id);
         }
         Self::btrfs_stage_uuid_removal(&mut alloc, uuid_update);
@@ -50296,16 +50332,12 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        let inode_items = alloc
+        let inode_data = alloc
             .fs_tree
-            .range(&inode_key, &inode_key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        let inode_data = inode_items
-            .first()
-            .ok_or_else(|| FfsError::NotFound(format!("inode {canonical}")))?
-            .1
-            .clone();
-        let mut inode = parse_inode_item(&inode_data).map_err(|e| parse_to_ffs_error(&e))?;
+            .get_slice(&inode_key)
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?
+            .ok_or_else(|| FfsError::NotFound(format!("inode {canonical}")))?;
+        let mut inode = parse_inode_item(inode_data).map_err(|e| parse_to_ffs_error(&e))?;
 
         let file_type = Self::btrfs_mode_to_file_type(inode.mode);
         if file_type == FileType::Directory {
@@ -50717,11 +50749,11 @@ impl OpenFs {
                 POSIX_ACL_DEFAULT_XATTR.as_bytes(),
             )),
         };
-        let items = alloc
+        let Some(payload) = alloc
             .fs_tree
-            .range(&default_key, &default_key)
-            .map_err(|error| btrfs_mutation_to_ffs(&error))?;
-        let Some((_, payload)) = items.first() else {
+            .get_slice(&default_key)
+            .map_err(|error| btrfs_mutation_to_ffs(&error))?
+        else {
             return Ok(());
         };
         let Some(default) = find_xattr_item_value(payload, POSIX_ACL_DEFAULT_XATTR.as_bytes())
@@ -51441,12 +51473,9 @@ impl OpenFs {
                 .ok_or_else(|| {
                 FfsError::Format("source ROOT_ITEM missing — cannot snapshot".into())
             })?;
-            if data.len() < 263 {
-                return Err(FfsError::Format("source ROOT_ITEM too short".into()));
-            }
-            let mut u = [0_u8; 16];
-            u.copy_from_slice(&data[247..263]);
-            u
+            ffs_btrfs::parse_staged_root_item(&data)
+                .map_err(|e| parse_to_ffs_error(&e))?
+                .uuid
         };
 
         // Copy the source fs-tree's items into the snapshot's fs-tree (a
@@ -51647,33 +51676,19 @@ impl OpenFs {
         Ok(self.btrfs_inode_to_attr(new_oid, &inode))
     }
 
-    /// Probe whether an unlink reduces to exactly four clean key-removes plus
-    /// one coalesced parent INODE_ITEM update (bd-cowbatch): a linked-once
-    /// inode with NO other items whose name does not hash-collide. Returns the
-    /// keys to remove when batchable, else `None` — every doubtful case falls
-    /// back to the proven per-op path. No side effects.
-    fn btrfs_unlink_batchable_keys(
+    /// Inspect a child inode for unlink/rmdir in ONE `fs_tree.range` scan:
+    /// validates `INODE_ITEM` existence, immutable/append-only flags, directory
+    /// emptiness, classic/extended `INODE_REF` index, `nlink` underflow, and
+    /// purgeable `EXTENT_DATA` parseability, and reports whether the child is a
+    /// simple two-item `(INODE_ITEM, classic INODE_REF)` inode eligible for the
+    /// batched COW removal path.
+    fn btrfs_inspect_unlink_child(
         alloc: &BtrfsAllocState,
         parent_oid: u64,
         child_oid: u64,
-        child: &BtrfsDirItem,
         name: &[u8],
-        dir_index: u64,
-        child_will_be_purged: bool,
-    ) -> ffs_error::Result<Option<[BtrfsKey; 4]>> {
-        let dir_item_key = BtrfsKey {
-            objectid: parent_oid,
-            item_type: BTRFS_ITEM_DIR_ITEM,
-            offset: u64::from(ffs_btrfs::btrfs_name_hash(name)),
-        };
-        let single_dir_item_len = child
-            .try_to_bytes()
-            .map_err(|e| parse_to_ffs_error(&e))?
-            .len();
-        let dir_items = alloc
-            .fs_tree
-            .range(&dir_item_key, &dir_item_key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        expect_dir: bool,
+    ) -> ffs_error::Result<(BtrfsInodeItem, u64, bool)> {
         let child_lo = BtrfsKey {
             objectid: child_oid,
             item_type: 0,
@@ -51693,27 +51708,74 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        let ref_key = BtrfsKey {
+        let victim_data = child_items
+            .iter()
+            .find_map(|(k, data)| (*k == inode_key).then_some(data.as_slice()))
+            .ok_or_else(|| FfsError::NotFound(format!("btrfs inode {child_oid}")))?;
+        let victim_inode = parse_inode_item(victim_data).map_err(|e| parse_to_ffs_error(&e))?;
+
+        // Immutable and append-only files/dirs cannot be deleted: the kernel's
+        // may_delete returns EPERM, before the dir-empty (ENOTEMPTY) check
+        // (matches ext4's delete path; bd-rmgwc). Checked before any mutation.
+        if victim_inode.flags & (BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND) != 0 {
+            return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
+        }
+
+        // If removing a directory, verify it's empty (no DIR_INDEX entries).
+        if expect_dir
+            && child_items
+                .iter()
+                .any(|(k, _)| k.item_type == BTRFS_ITEM_DIR_INDEX)
+        {
+            return Err(FfsError::NotEmpty);
+        }
+
+        // Resolve the INODE_REF / INODE_EXTREF back-pointer from the single
+        // range scan, preserving duplicate classic+extref corruption detection.
+        let classic_key = BtrfsKey {
             objectid: child_oid,
             item_type: BTRFS_ITEM_INODE_REF,
             offset: parent_oid,
         };
-        let dir_index_key = BtrfsKey {
-            objectid: parent_oid,
-            item_type: BTRFS_ITEM_DIR_INDEX,
-            offset: dir_index,
-        };
-        let batchable = child_will_be_purged
-            && dir_items.len() == 1
-            && dir_items[0].1.len() == single_dir_item_len
-            && child_items.len() == 2
-            && child_items
-                .iter()
-                .any(|(k, _)| k.item_type == BTRFS_ITEM_INODE_ITEM && k.offset == 0)
-            && child_items
-                .iter()
-                .any(|(k, _)| k.item_type == BTRFS_ITEM_INODE_REF && k.offset == parent_oid);
-        Ok(batchable.then_some([dir_item_key, dir_index_key, ref_key, inode_key]))
+        let extref_key = Self::btrfs_inode_extref_key(child_oid, parent_oid, name);
+        let mut found_ref = None;
+        for key in [classic_key, extref_key] {
+            if let Some((_, payload)) = child_items.iter().find(|(k, _)| *k == key) {
+                for entry in Self::btrfs_parse_inode_backrefs(&key, payload)? {
+                    if entry.parent_oid == parent_oid
+                        && entry.name == name
+                        && found_ref.replace((key, entry.index)).is_some()
+                    {
+                        return Err(FfsError::Corruption {
+                            block: 0,
+                            detail: format!(
+                                "duplicate classic and extended inode reference for child {child_oid}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        let (_, dir_index) =
+            found_ref.ok_or_else(|| Self::btrfs_missing_inode_ref(child_oid, parent_oid, name))?;
+
+        // btrfs directories have nlink == 1 (not 2 + subdirs), so removing the
+        // sole link drops a dir as well as a file by -1; the parent's nlink does
+        // not change for a removed subdirectory (bd-egyf6).
+        let _ = Self::btrfs_checked_nlink_delta(victim_inode.nlink, child_oid, -1)?;
+
+        if victim_inode.nlink <= 1 {
+            for (k, data) in &child_items {
+                if k.item_type == BTRFS_ITEM_EXTENT_DATA {
+                    let _ = parse_extent_data(data).map_err(|e| parse_to_ffs_error(&e))?;
+                }
+            }
+        }
+
+        let is_simple_two_item = child_items.len() == 2
+            && child_items.iter().any(|(k, _)| *k == inode_key)
+            && child_items.iter().any(|(k, _)| *k == classic_key);
+        Ok((victim_inode, dir_index, is_simple_two_item))
     }
 
     /// Unlink a file or directory from a btrfs filesystem.
@@ -51734,8 +51796,10 @@ impl OpenFs {
         let mut alloc = alloc_mutex.write();
         let validated_parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
 
-        // Lookup the child entry in the parent directory.
-        let child = Self::btrfs_lookup_dir_entry(&alloc, parent_oid, name)?;
+        // Lookup the child entry in the parent directory once, recording
+        // whether it is the sole entry at its DIR_ITEM hash bucket.
+        let (dir_item_key, child, is_sole_dir_item) =
+            Self::btrfs_lookup_dir_entry_with_sole_flag(&alloc, parent_oid, name)?;
         Self::btrfs_refuse_subvol_link(&child)?;
         let child_oid = child.child_objectid;
 
@@ -51747,48 +51811,29 @@ impl OpenFs {
             return Err(FfsError::IsDirectory);
         }
 
-        // Immutable and append-only files/dirs cannot be deleted: the kernel's
-        // may_delete returns EPERM, before the dir-empty (ENOTEMPTY) check
-        // (matches ext4's delete path; bd-rmgwc). Checked before any mutation.
-        let victim_inode = self.btrfs_read_inode_from_tree(&alloc, child_oid)?;
-        if victim_inode.flags & (BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND) != 0 {
-            return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
-        }
-
-        // If removing a directory, verify it's empty.
-        if expect_dir && !self.btrfs_dir_is_empty(&alloc, child_oid)? {
-            return Err(FfsError::NotEmpty);
-        }
-
-        let dir_index = Self::btrfs_require_inode_ref_index(&alloc, child_oid, parent_oid, name)?;
-        // btrfs directories have nlink == 1 (not 2 + subdirs), so removing the
-        // sole link drops a dir as well as a file by -1; the parent's nlink does
-        // not change for a removed subdirectory (bd-egyf6).
-        self.btrfs_validate_nlink_adjustment(&alloc, child_oid, -1)?;
-
-        // `victim_inode` was read above before any mutation to enforce the
-        // immutable/append-only rule. The validated -1 adjustment below is the
-        // only link-count mutation here, so it also determines whether the
-        // final link is being removed.
+        let (victim_inode, dir_index, is_simple_two_item) =
+            Self::btrfs_inspect_unlink_child(&alloc, parent_oid, child_oid, name, expect_dir)?;
         let child_will_be_purged = victim_inode.nlink <= 1;
-        if child_will_be_purged {
-            Self::btrfs_validate_purgeable_items(&alloc, child_oid)?;
-        }
         // A pinned last link becomes an orphan, not a purge, which the batch
         // (it removes the INODE_ITEM) cannot express.
         let child_pinned =
             child_will_be_purged && self.ext4_open_handle_count(InodeNumber(child_oid)) > 0;
-        if let Some([dir_item_key, dir_index_key, ref_key, inode_key]) =
-            Self::btrfs_unlink_batchable_keys(
-                &alloc,
-                parent_oid,
-                child_oid,
-                &child,
-                name,
-                dir_index,
-                child_will_be_purged && !child_pinned,
-            )?
-        {
+        if child_will_be_purged && !child_pinned && is_sole_dir_item && is_simple_two_item {
+            let inode_key = BtrfsKey {
+                objectid: child_oid,
+                item_type: BTRFS_ITEM_INODE_ITEM,
+                offset: 0,
+            };
+            let ref_key = BtrfsKey {
+                objectid: child_oid,
+                item_type: BTRFS_ITEM_INODE_REF,
+                offset: parent_oid,
+            };
+            let dir_index_key = BtrfsKey {
+                objectid: parent_oid,
+                item_type: BTRFS_ITEM_DIR_INDEX,
+                offset: dir_index,
+            };
             let mut parent_inode = validated_parent_inode;
             let size_delta = Self::btrfs_dir_entry_size_delta(name.len());
             parent_inode.size = i64::try_from(parent_inode.size)
@@ -51814,8 +51859,8 @@ impl OpenFs {
             let parent_bytes = parent_inode.to_bytes();
             // Batchable unlink only mutates `alloc.fs_tree` and
             // `btrfs_tree_log_has_deletions`, so use the lightweight FS-tree
-            // transaction instead of cloning `ExtentAllocator` and
-            // `btrfs_logged_dir_keys` on every delete.
+            // transaction and a single COW remove+update pass (updating the
+            // parent INODE_ITEM in-place inside its already-staged leaf).
             let mut alloc = BtrfsNamespaceTransaction::begin_fs_tree_only(
                 self,
                 &mut alloc,
@@ -51824,11 +51869,12 @@ impl OpenFs {
             alloc.btrfs_tree_log_has_deletions = true;
             alloc
                 .fs_tree
-                .remove_many(&[dir_item_key, dir_index_key, ref_key, inode_key])
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-            alloc
-                .fs_tree
-                .update(&parent_key, &parent_bytes)
+                .remove_many_then_insert_many_then_update(
+                    &[dir_item_key, dir_index_key, ref_key, inode_key],
+                    &[],
+                    &parent_key,
+                    &parent_bytes,
+                )
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             alloc.commit();
         } else {
@@ -53840,11 +53886,9 @@ impl OpenFs {
         };
         let existing_payload = alloc
             .fs_tree
-            .range(&key, &key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .first()
-            .map(|(_, payload)| payload.clone());
-        let payload = Self::btrfs_merge_xattr_item(existing_payload.as_deref(), name, value)?;
+            .get_slice(&key)
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        let payload = Self::btrfs_merge_xattr_item(existing_payload, name, value)?;
 
         alloc
             .fs_tree
@@ -53901,16 +53945,15 @@ impl OpenFs {
         };
         let Some(existing_payload) = alloc
             .fs_tree
-            .range(&key, &key)
+            .get_slice(&key)
             .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .first()
-            .map(|(_, payload)| payload.clone())
         else {
             drop(alloc);
             return Ok(false);
         };
+        let removed = Self::btrfs_remove_xattr_item(existing_payload, name)?;
 
-        let result = match Self::btrfs_remove_xattr_item(&existing_payload, name)? {
+        let result = match removed {
             None => Ok(false),
             Some(payload) if payload.is_empty() => match alloc.fs_tree.delete(&key) {
                 Ok(_) => {
@@ -53969,15 +54012,11 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        let items = alloc
+        let data = alloc
             .fs_tree
-            .range(&key, &key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        let data = items
-            .first()
-            .ok_or_else(|| FfsError::NotFound(format!("btrfs inode {objectid}")))?
-            .1
-            .as_slice();
+            .get_slice(&key)
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?
+            .ok_or_else(|| FfsError::NotFound(format!("btrfs inode {objectid}")))?;
         parse_inode_item(data).map_err(|e| parse_to_ffs_error(&e))
     }
 
@@ -54314,12 +54353,12 @@ impl OpenFs {
             item_type: BTRFS_ITEM_DIR_ITEM,
             offset: u64::from(ffs_btrfs::btrfs_name_hash(name)),
         };
-        let existing_dir_items = alloc
+        let existing = alloc
             .fs_tree
-            .range(&dir_item_key, &dir_item_key)
+            .get_slice(&dir_item_key)
             .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        let dir_item_collision = !existing_dir_items.is_empty();
-        for (_, payload) in &existing_dir_items {
+        let dir_item_collision = existing.is_some();
+        if let Some(payload) = existing {
             let entries = Self::btrfs_parse_dir_items(
                 payload,
                 "malformed btrfs DIR_ITEM payload during create",
@@ -54332,32 +54371,42 @@ impl OpenFs {
         Ok((dir_item_key, dir_item_collision))
     }
 
-    fn btrfs_lookup_dir_entry(
+    fn btrfs_lookup_dir_entry_with_sole_flag(
         alloc: &BtrfsAllocState,
         parent_oid: u64,
         name: &[u8],
-    ) -> ffs_error::Result<BtrfsDirItem> {
+    ) -> ffs_error::Result<(BtrfsKey, BtrfsDirItem, bool)> {
         let key = BtrfsKey {
             objectid: parent_oid,
             item_type: BTRFS_ITEM_DIR_ITEM,
             offset: u64::from(ffs_btrfs::btrfs_name_hash(name)),
         };
-        let items = alloc
+        if let Some(data) = alloc
             .fs_tree
-            .range(&key, &key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        for (_, data) in items {
+            .get_slice(&key)
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?
+        {
             let entries = Self::btrfs_parse_dir_items(
-                &data,
+                data,
                 "malformed btrfs DIR_ITEM payload during lookup",
             )?;
-            if let Some(e) = entries.into_iter().find(|e| e.name == name) {
-                return Ok(e);
+            let is_sole_entry = entries.len() == 1;
+            if let Some(entry) = entries.into_iter().find(|e| e.name == name) {
+                return Ok((key, entry, is_sole_entry));
             }
         }
         Err(FfsError::NotFound(
             String::from_utf8_lossy(name).into_owned(),
         ))
+    }
+
+    fn btrfs_lookup_dir_entry(
+        alloc: &BtrfsAllocState,
+        parent_oid: u64,
+        name: &[u8],
+    ) -> ffs_error::Result<BtrfsDirItem> {
+        Self::btrfs_lookup_dir_entry_with_sole_flag(alloc, parent_oid, name)
+            .map(|(_, entry, _)| entry)
     }
 
     fn btrfs_parse_dir_items(
@@ -54809,16 +54858,19 @@ impl OpenFs {
     /// Reclaim a btrfs inode this mount orphaned, at the transport's last
     /// reference. `Ok(false)` when `ino` is not one of ours or regained a link.
     /// Failure preserves the native orphan marker, ownership and retry queue.
-    fn btrfs_finalize_unlinked_inode(&self, ino: InodeNumber) -> ffs_error::Result<bool> {
+    fn btrfs_finalize_unlinked_inode(&self, cx: &Cx, ino: InodeNumber) -> ffs_error::Result<bool> {
         if !self.btrfs_pending_orphans.lock().contains(&ino.0) {
             return Ok(false);
         }
-        let _gate = self.mutation_gate_guard();
+        let mut gate = self.mutation_gate_guard_with_pressure(cx);
+        let _view = self.btrfs_semantic_view_guard()?;
         let alloc_mutex = self.require_btrfs_alloc_state()?;
         if !self.btrfs_pending_orphans.lock().remove(&ino.0) {
+            gate.skip_epoch_bump();
             return Ok(false);
         }
         let mut alloc = alloc_mutex.write();
+        let mut mutated = false;
         let result = (|| {
             let inode = self.btrfs_read_inode_from_tree(&alloc, ino.0)?;
             let orphan_key = Self::btrfs_orphan_item_key(ino.0);
@@ -54826,7 +54878,13 @@ impl OpenFs {
             // rolled back while we waited for the allocation lock. A restored
             // linked inode needs no reclamation. An unlinked inode still
             // strictly requires its marker, including on retries.
-            if inode.nlink != 0 && alloc.fs_tree.get(&orphan_key).is_none() {
+            if inode.nlink != 0
+                && alloc
+                    .fs_tree
+                    .get_slice(&orphan_key)
+                    .map_err(|e| btrfs_mutation_to_ffs(&e))?
+                    .is_none()
+            {
                 return Ok(false);
             }
             let mut alloc =
@@ -54840,10 +54898,12 @@ impl OpenFs {
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             if inode.nlink != 0 {
                 alloc.commit();
+                mutated = true;
                 return Ok(false);
             }
             self.btrfs_purge_inode(&mut alloc, ino.0)?;
             alloc.commit();
+            mutated = true;
             Ok(true)
         })();
         if result.is_err() {
@@ -54851,6 +54911,8 @@ impl OpenFs {
             // Restore only our retry entry while still holding the allocation
             // lock, so a concurrent relink cannot race this publication.
             self.btrfs_pending_orphans.lock().insert(ino.0);
+        } else if !mutated {
+            gate.skip_epoch_bump();
         }
         drop(alloc);
         result
@@ -54862,7 +54924,7 @@ impl OpenFs {
         let pending: Vec<u64> = self.btrfs_pending_orphans.lock().iter().copied().collect();
         let mut reclaimed = self.btrfs_reap_root_orphans(cx)?;
         for objectid in pending {
-            if self.btrfs_finalize_unlinked_inode(InodeNumber(objectid))? {
+            if self.btrfs_finalize_unlinked_inode(cx, InodeNumber(objectid))? {
                 reclaimed += 1;
             }
         }
@@ -55066,14 +55128,14 @@ impl OpenFs {
         alloc: &BtrfsAllocState,
         key: &BtrfsKey,
     ) -> ffs_error::Result<Vec<BtrfsInodeBackref>> {
-        let items = alloc
+        alloc
             .fs_tree
-            .range(key, key)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        items.first().map_or_else(
-            || Ok(Vec::new()),
-            |(_, payload)| Self::btrfs_parse_inode_backrefs(key, payload),
-        )
+            .get_slice(key)
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?
+            .map_or_else(
+                || Ok(Vec::new()),
+                |payload| Self::btrfs_parse_inode_backrefs(key, payload),
+            )
     }
 
     fn btrfs_find_inode_ref(
@@ -55756,6 +55818,7 @@ impl OpenFs {
         MutationGateGuard {
             fs: self,
             pressure_cx: None,
+            bump_epoch: true,
         }
     }
 
@@ -55769,6 +55832,7 @@ impl OpenFs {
         MutationGateGuard {
             fs: self,
             pressure_cx: Some(cx),
+            bump_epoch: true,
         }
     }
 
@@ -55883,7 +55947,6 @@ impl OpenFs {
         cx: &Cx,
         ino: InodeNumber,
     ) -> ffs_error::Result<bool> {
-        let _gate = self.mutation_gate_guard_with_pressure(cx);
         self.with_latest_scope(|scope| {
             <Self as FsOps>::finalize_unlinked_inode(self, cx, scope, ino)
         })
@@ -128742,7 +128805,11 @@ pub(crate) mod scrub;\n";
 
     #[test]
     fn btrfs_snap_destroy_pending_roots_roll_back_on_extent_failure() {
-        let (fs, cx) = open_writable_btrfs();
+        let Some((fs, _dev, _tmp, _image)) = open_writable_btrfs_mkfs(128) else {
+            oracle_unavailable("btrfs image formatter");
+            return;
+        };
+        let cx = Cx::for_testing();
         fs.set_btrfs_dirty_bytes_threshold(0);
         let parent = InodeNumber(1);
         let source = fs
@@ -132466,10 +132533,22 @@ pub(crate) mod scrub;\n";
             "periodic_commit must see epoch already committed by fsyncdir"
         );
 
-        // Next 7 consecutive clean fsyncdir calls (matching parallel-metadata-write)
+        // Next 7 consecutive clean fsyncdir calls (matching parallel-metadata-write),
+        // even with interleaved no-op FUSE_FORGET / finalize_unlinked_inode calls,
         // must be clean no-ops: zero extra barriers and zero generation bumps.
         let syncs_after_first = device.sync_count();
+        let epoch_after_first = fs.mutation_epoch.load(Ordering::Acquire);
         for &dir_ino in &worker_dirs[1..] {
+            assert!(
+                !fs.finalize_unlinked_inode_public(&cx, dir_ino)
+                    .expect("no-op finalize_unlinked_inode"),
+                "no-op finalize_unlinked_inode must return false"
+            );
+            assert_eq!(
+                fs.mutation_epoch.load(Ordering::Acquire),
+                epoch_after_first,
+                "no-op finalize_unlinked_inode must not bump mutation_epoch"
+            );
             fs.fsyncdir(&cx, dir_ino, 0, false).expect("clean fsyncdir");
         }
         assert_eq!(
@@ -151995,7 +152074,12 @@ pub(crate) mod scrub;\n";
         );
         assert!(model.fs.btrfs_pending_orphans.lock().contains(&source.0));
         model.fs.install_open_handle_oracle(Arc::new(|_| 0));
-        assert!(model.fs.btrfs_finalize_unlinked_inode(source).unwrap());
+        assert!(
+            model
+                .fs
+                .btrfs_finalize_unlinked_inode(&model.cx, source)
+                .unwrap()
+        );
         assert!(matches!(
             model.fs.getattr(&model.cx, source),
             Err(FfsError::NotFound(_))
