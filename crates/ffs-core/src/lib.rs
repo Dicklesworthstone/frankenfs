@@ -2563,7 +2563,7 @@ struct BtrfsNamespaceTransaction<'a> {
     alloc: &'a mut BtrfsAllocState,
     snapshot: Option<(ffs_btrfs::CowCheckpoint, BtrfsNamespaceRollback)>,
     directory_indices: [(u64, Option<u64>); 2],
-    next_objectid: u64,
+    saved_next_objectid: u64,
     new_orphan: Option<u64>,
 }
 
@@ -2576,7 +2576,7 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
     ) -> Self {
         let directory_indices =
             parents.map(|parent| (parent, alloc.dir_index_counters.get(&parent).copied()));
-        let next_objectid = alloc.next_objectid;
+        let saved_next_objectid = alloc.next_objectid;
         // Final-reference cleanup can remove unrelated pending orphans before
         // acquiring the allocation lock. Only undo this operation's insertion.
         let new_orphan = victim.filter(|ino| !fs.btrfs_pending_orphans.lock().contains(ino));
@@ -2587,7 +2587,7 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
             alloc,
             snapshot: Some((fs_tree, snapshot)),
             directory_indices,
-            next_objectid,
+            saved_next_objectid,
             new_orphan,
         }
     }
@@ -2604,7 +2604,7 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
     ) -> Self {
         let directory_indices =
             parents.map(|parent| (parent, alloc.dir_index_counters.get(&parent).copied()));
-        let next_objectid = alloc.next_objectid;
+        let saved_next_objectid = alloc.next_objectid;
         let tree_log_has_deletions = alloc.btrfs_tree_log_has_deletions;
         let fs_tree = alloc.fs_tree.checkpoint();
         Self {
@@ -2619,7 +2619,7 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
                 },
             )),
             directory_indices,
-            next_objectid,
+            saved_next_objectid,
             new_orphan: None,
         }
     }
@@ -2706,7 +2706,7 @@ impl Drop for BtrfsNamespaceTransaction<'_> {
                 self.alloc.dir_index_counters.remove(&parent);
             }
         }
-        self.alloc.next_objectid = self.next_objectid;
+        self.alloc.next_objectid = self.saved_next_objectid;
         if let Some(ino) = self.new_orphan {
             self.fs.btrfs_pending_orphans.lock().remove(&ino);
         }
@@ -41303,10 +41303,7 @@ impl OpenFs {
                     Err(err) => return Err(err),
                 }
             }
-            return Err(FfsError::MvccConflict {
-                txn: ffs_types::TxnId(0),
-                block: BlockNumber(0),
-            });
+            unreachable!("the final setattr attempt returns its result")
         }
         let block_dev = self.block_device_adapter();
         let (tstamp_secs, tstamp_nanos) = Self::now_timestamp();
@@ -94187,7 +94184,7 @@ mod tests {
         {
             let alloc_mutex = fs.require_btrfs_alloc_state().expect("alloc");
             let mut alloc = alloc_mutex.write();
-            let root_before = alloc.fs_tree.root();
+            let root_before = alloc.fs_tree.root_block();
             let logged_before = alloc.btrfs_logged_dir_keys.clone();
             let next_oid_before = alloc.next_objectid;
             let del_before = alloc.btrfs_tree_log_has_deletions;
@@ -94223,7 +94220,7 @@ mod tests {
                 // Drop without commit -> full rollback!
             }
 
-            assert_eq!(alloc.fs_tree.root(), root_before);
+            assert_eq!(alloc.fs_tree.root_block(), root_before);
             assert_eq!(alloc.btrfs_logged_dir_keys, logged_before);
             assert_eq!(alloc.next_objectid, next_oid_before);
             assert_eq!(alloc.btrfs_tree_log_has_deletions, del_before);
