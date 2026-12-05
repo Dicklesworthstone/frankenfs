@@ -1588,6 +1588,162 @@ impl MemTree {
         }
         Ok(())
     }
+
+    fn unlink_child(&mut self, parent: u64, name: &OsStr) -> Result<(), i32> {
+        let child_ino = {
+            let p = self.nodes.get(&parent).ok_or(libc::ENOENT)?;
+            if p.attr.kind != FileType::Directory {
+                return Err(libc::ENOTDIR);
+            }
+            *p.children.get(name).ok_or(libc::ENOENT)?
+        };
+        if self
+            .nodes
+            .get(&child_ino)
+            .is_some_and(|child| child.attr.kind == FileType::Directory)
+        {
+            return Err(libc::EISDIR);
+        }
+        let now = SystemTime::now();
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.children.remove(name);
+            p.attr.mtime = now;
+            p.attr.ctime = now;
+        }
+        let remove_node = self.nodes.get_mut(&child_ino).is_some_and(|n| {
+            n.attr.nlink = n.attr.nlink.saturating_sub(1);
+            n.attr.ctime = now;
+            n.attr.nlink == 0
+        });
+        if remove_node {
+            self.nodes.remove(&child_ino);
+        }
+        Ok(())
+    }
+
+    fn rmdir_child(&mut self, parent: u64, name: &OsStr) -> Result<(), i32> {
+        let child_ino = {
+            let p = self.nodes.get(&parent).ok_or(libc::ENOENT)?;
+            if p.attr.kind != FileType::Directory {
+                return Err(libc::ENOTDIR);
+            }
+            *p.children.get(name).ok_or(libc::ENOENT)?
+        };
+        if let Some(child) = self.nodes.get(&child_ino) {
+            if child.attr.kind != FileType::Directory {
+                return Err(libc::ENOTDIR);
+            }
+            if !child.children.is_empty() {
+                return Err(libc::ENOTEMPTY);
+            }
+        }
+        let now = SystemTime::now();
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.children.remove(name);
+            p.attr.nlink = p.attr.nlink.saturating_sub(1);
+            p.attr.mtime = now;
+            p.attr.ctime = now;
+        }
+        self.nodes.remove(&child_ino);
+        Ok(())
+    }
+
+    fn rename_child(
+        &mut self,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+    ) -> Result<(), i32> {
+        let src_ino = {
+            let p = self.nodes.get(&parent).ok_or(libc::ENOENT)?;
+            if p.attr.kind != FileType::Directory {
+                return Err(libc::ENOTDIR);
+            }
+            *p.children.get(name).ok_or(libc::ENOENT)?
+        };
+        let dest_ino = {
+            let np = self.nodes.get(&newparent).ok_or(libc::ENOENT)?;
+            if np.attr.kind != FileType::Directory {
+                return Err(libc::ENOTDIR);
+            }
+            np.children.get(newname).copied()
+        };
+        if (parent == newparent && name == newname) || dest_ino == Some(src_ino) {
+            return Ok(());
+        }
+        let src_is_dir = self
+            .nodes
+            .get(&src_ino)
+            .is_some_and(|n| n.attr.kind == FileType::Directory);
+        if src_is_dir {
+            let mut cursor = newparent;
+            loop {
+                if cursor == src_ino {
+                    return Err(libc::EINVAL);
+                }
+                let Some(next) = self.nodes.get(&cursor).map(|n| n.parent) else {
+                    break;
+                };
+                if next == cursor {
+                    break;
+                }
+                cursor = next;
+            }
+        }
+        let mut dest_is_dir = false;
+        if let Some(old_ino) = dest_ino
+            && old_ino != src_ino
+            && let Some(dest) = self.nodes.get(&old_ino)
+        {
+            dest_is_dir = dest.attr.kind == FileType::Directory;
+            if src_is_dir && !dest_is_dir {
+                return Err(libc::ENOTDIR);
+            }
+            if !src_is_dir && dest_is_dir {
+                return Err(libc::EISDIR);
+            }
+            if dest_is_dir && !dest.children.is_empty() {
+                return Err(libc::ENOTEMPTY);
+            }
+        }
+        let now = SystemTime::now();
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.children.remove(name);
+            if src_is_dir {
+                p.attr.nlink = p.attr.nlink.saturating_sub(1);
+            }
+            p.attr.mtime = now;
+            p.attr.ctime = now;
+        }
+        let replaced = self.nodes.get_mut(&newparent).and_then(|p| {
+            if src_is_dir && !dest_is_dir {
+                p.attr.nlink = p.attr.nlink.saturating_add(1);
+            }
+            p.attr.mtime = now;
+            p.attr.ctime = now;
+            p.children.insert(newname.to_os_string(), src_ino)
+        });
+        if let Some(node) = self.nodes.get_mut(&src_ino) {
+            node.parent = newparent;
+            node.attr.ctime = now;
+        }
+        if let Some(old_ino) = replaced.filter(|&r| r != src_ino) {
+            if dest_is_dir {
+                self.nodes.remove(&old_ino);
+            } else {
+                let drop_old = self.nodes.get_mut(&old_ino).is_some_and(|n| {
+                    n.attr.nlink = n.attr.nlink.saturating_sub(1);
+                    n.attr.ctime = now;
+                    n.attr.nlink == 0
+                });
+                if drop_old {
+                    self.nodes.remove(&old_ino);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn read_path_xattrs(path: &Path) -> BTreeMap<OsString, Vec<u8>> {
@@ -1814,26 +1970,10 @@ impl Filesystem for NullFuseFs {
             reply.error(libc::EROFS);
             return;
         }
-        let mut tree = self.inner.tree.write();
-        let child_ino = {
-            let Some(p) = tree.nodes.get_mut(&parent) else {
-                reply.error(libc::ENOENT);
-                return;
-            };
-            let Some(ino) = p.children.remove(name) else {
-                reply.error(libc::ENOENT);
-                return;
-            };
-            ino
-        };
-        let remove_node = tree.nodes.get_mut(&child_ino).is_some_and(|n| {
-            n.attr.nlink = n.attr.nlink.saturating_sub(1);
-            n.attr.nlink == 0
-        });
-        if remove_node {
-            tree.nodes.remove(&child_ino);
+        match self.inner.tree.write().unlink_child(parent, name) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
         }
-        reply.ok();
     }
 
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -1841,23 +1981,10 @@ impl Filesystem for NullFuseFs {
             reply.error(libc::EROFS);
             return;
         }
-        let mut tree = self.inner.tree.write();
-        let Some(&child_ino) = tree.nodes.get(&parent).and_then(|p| p.children.get(name)) else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        if let Some(child) = tree.nodes.get(&child_ino)
-            && !child.children.is_empty()
-        {
-            reply.error(libc::ENOTEMPTY);
-            return;
+        match self.inner.tree.write().rmdir_child(parent, name) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
         }
-        if let Some(p) = tree.nodes.get_mut(&parent) {
-            p.children.remove(name);
-            p.attr.nlink = p.attr.nlink.saturating_sub(1);
-        }
-        tree.nodes.remove(&child_ino);
-        reply.ok();
     }
 
     fn symlink(
@@ -1976,36 +2103,15 @@ impl Filesystem for NullFuseFs {
             reply.error(libc::EINVAL);
             return;
         }
-        let mut tree = self.inner.tree.write();
-        if !tree.nodes.contains_key(&newparent) {
-            reply.error(libc::ENOENT);
-            return;
+        match self
+            .inner
+            .tree
+            .write()
+            .rename_child(parent, name, newparent, newname)
+        {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
         }
-        let Some(ino) = tree
-            .nodes
-            .get_mut(&parent)
-            .and_then(|p| p.children.remove(name))
-        else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        let replaced = tree
-            .nodes
-            .get_mut(&newparent)
-            .and_then(|p| p.children.insert(newname.to_os_string(), ino));
-        if let Some(node) = tree.nodes.get_mut(&ino) {
-            node.parent = newparent;
-        }
-        if let Some(old_ino) = replaced.filter(|&r| r != ino) {
-            let drop_old = tree.nodes.get_mut(&old_ino).is_some_and(|n| {
-                n.attr.nlink = n.attr.nlink.saturating_sub(1);
-                n.attr.nlink == 0
-            });
-            if drop_old {
-                tree.nodes.remove(&old_ino);
-            }
-        }
-        reply.ok();
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
@@ -2593,5 +2699,112 @@ mod tests {
         assert!(table.forget(ino1, 1), "refcount 1->0 evicts inode");
         assert!(table.path(ino1).is_none());
         assert!(!table.forget(FUSE_ROOT_ID, 99), "root inode never evicted");
+    }
+
+    #[test]
+    fn null_fuse_tree_enforces_posix_unlink_rmdir_and_rename_rules() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir_a = tmp.path().join("dir_a");
+        let dir_b = tmp.path().join("dir_b");
+        let dir_empty = tmp.path().join("dir_empty");
+        std::fs::create_dir(&dir_a).expect("dir_a");
+        std::fs::create_dir(&dir_b).expect("dir_b");
+        std::fs::create_dir(&dir_empty).expect("dir_empty");
+        std::fs::write(dir_a.join("inside.txt"), b"x").expect("inside.txt");
+        std::fs::write(tmp.path().join("top.txt"), b"y").expect("top.txt");
+
+        let mut tree = MemTree::from_backing_dir(tmp.path()).expect("seed tree");
+        let root_nlink_initial = tree.nodes[&FUSE_ROOT_ID].attr.nlink;
+        let dir_a_ino = tree.nodes[&FUSE_ROOT_ID].children[OsStr::new("dir_a")];
+        let dir_b_ino = tree.nodes[&FUSE_ROOT_ID].children[OsStr::new("dir_b")];
+        let dir_empty_ino = tree.nodes[&FUSE_ROOT_ID].children[OsStr::new("dir_empty")];
+
+        // unlink on a directory must fail with EISDIR and preserve the entry.
+        assert_eq!(
+            tree.unlink_child(FUSE_ROOT_ID, OsStr::new("dir_empty")),
+            Err(libc::EISDIR)
+        );
+        assert!(tree.nodes.contains_key(&dir_empty_ino));
+
+        // rmdir on a regular file must fail with ENOTDIR; rmdir on non-empty dir fails ENOTEMPTY.
+        assert_eq!(
+            tree.rmdir_child(FUSE_ROOT_ID, OsStr::new("top.txt")),
+            Err(libc::ENOTDIR)
+        );
+        assert_eq!(
+            tree.rmdir_child(FUSE_ROOT_ID, OsStr::new("dir_a")),
+            Err(libc::ENOTEMPTY)
+        );
+
+        // rename type mismatches and replacing non-empty dir must return POSIX errors.
+        assert_eq!(
+            tree.rename_child(
+                FUSE_ROOT_ID,
+                OsStr::new("top.txt"),
+                FUSE_ROOT_ID,
+                OsStr::new("dir_empty")
+            ),
+            Err(libc::EISDIR)
+        );
+        assert_eq!(
+            tree.rename_child(
+                FUSE_ROOT_ID,
+                OsStr::new("dir_empty"),
+                FUSE_ROOT_ID,
+                OsStr::new("top.txt")
+            ),
+            Err(libc::ENOTDIR)
+        );
+        assert_eq!(
+            tree.rename_child(
+                FUSE_ROOT_ID,
+                OsStr::new("dir_empty"),
+                FUSE_ROOT_ID,
+                OsStr::new("dir_a")
+            ),
+            Err(libc::ENOTEMPTY)
+        );
+
+        // Moving dir_empty into dir_b updates parent/newparent nlinks.
+        let dir_b_nlink_before = tree.nodes[&dir_b_ino].attr.nlink;
+        tree.rename_child(
+            FUSE_ROOT_ID,
+            OsStr::new("dir_empty"),
+            dir_b_ino,
+            OsStr::new("moved"),
+        )
+        .expect("move dir_empty into dir_b");
+        assert_eq!(tree.nodes[&FUSE_ROOT_ID].attr.nlink, root_nlink_initial - 1);
+        assert_eq!(tree.nodes[&dir_b_ino].attr.nlink, dir_b_nlink_before + 1);
+        assert_eq!(tree.nodes[&dir_empty_ino].parent, dir_b_ino);
+
+        // Replacing an empty directory with another directory evicts the replaced dir node.
+        let dir_b_nlink_before_replace = tree.nodes[&dir_b_ino].attr.nlink;
+        tree.rename_child(
+            FUSE_ROOT_ID,
+            OsStr::new("dir_a"),
+            dir_b_ino,
+            OsStr::new("moved"),
+        )
+        .expect("replace empty dir with dir_a");
+        assert!(!tree.nodes.contains_key(&dir_empty_ino));
+        assert_eq!(tree.nodes[&dir_a_ino].parent, dir_b_ino);
+        // Replaced empty dir in dir_b -> dir_b nlink unchanged; root lost dir_a -> root nlink - 1.
+        assert_eq!(
+            tree.nodes[&dir_b_ino].attr.nlink,
+            dir_b_nlink_before_replace
+        );
+        assert_eq!(tree.nodes[&FUSE_ROOT_ID].attr.nlink, root_nlink_initial - 2);
+
+        // Moving a directory inside itself or a descendant must fail with EINVAL.
+        assert_eq!(
+            tree.rename_child(
+                FUSE_ROOT_ID,
+                OsStr::new("dir_b"),
+                dir_a_ino,
+                OsStr::new("cycle")
+            ),
+            Err(libc::EINVAL)
+        );
     }
 }
