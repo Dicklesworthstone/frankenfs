@@ -662,6 +662,9 @@ pub struct ShardedMvccStore {
     aborted_transactions: AtomicU64,
     /// Total number of SSI conflicts observed since store creation.
     ssi_conflicts: AtomicU64,
+    /// Lock-free saturating total of committed block writes installed across
+    /// all shards (kept away from the read-hot `any_version_installed` line).
+    total_committed_block_writes: AtomicU64,
     shard_count: usize,
     // NOTE: `shard_mask` shares a cache line with the per-commit-written
     // next_txn/next_commit/publication_gate (report_hot_field_cache_line_layout),
@@ -826,6 +829,7 @@ impl ShardedMvccStore {
             has_evidence_sink: AtomicBool::new(false),
             aborted_transactions: AtomicU64::new(0),
             ssi_conflicts: AtomicU64::new(0),
+            total_committed_block_writes: AtomicU64::new(0),
             flush_run_buf: Mutex::new(Vec::new()),
         }
     }
@@ -2213,6 +2217,7 @@ impl ShardedMvccStore {
             txn_id: txn.id(),
             dedup_enabled: self.compression_policy.dedup_identical,
         };
+        let mut installed_writes = 0_u64;
         for (block, staged) in txn.into_staged_writes() {
             let shard_idx = self.shard_index(block);
             let Some(shard) = shard_guards
@@ -2230,6 +2235,14 @@ impl ShardedMvccStore {
                 Some(&staged.merge_proof),
                 staged.base.as_deref(),
                 install_ctx,
+            );
+            installed_writes = installed_writes.saturating_add(1);
+        }
+        if installed_writes > 0 {
+            let _ = self.total_committed_block_writes.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |current| Some(current.saturating_add(installed_writes)),
             );
         }
         // A version now exists; enable the version-aware read path. Set before
@@ -2321,6 +2334,7 @@ impl ShardedMvccStore {
         let read_set = txn.read_set().clone();
         let write_keys: BTreeSet<BlockNumber> = txn.write_set().keys().copied().collect();
 
+        let mut installed_writes = 0_u64;
         for (block, staged) in txn.into_staged_writes() {
             let shard_idx = self.shard_index(block);
             let Some(shard) = shard_guards
@@ -2338,6 +2352,14 @@ impl ShardedMvccStore {
                 Some(&staged.merge_proof),
                 staged.base.as_deref(),
                 install_ctx,
+            );
+            installed_writes = installed_writes.saturating_add(1);
+        }
+        if installed_writes > 0 {
+            let _ = self.total_committed_block_writes.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |current| Some(current.saturating_add(installed_writes)),
             );
         }
         // Monotonic flag; relaxed-load guard skips the redundant Release store
@@ -2526,6 +2548,34 @@ impl ShardedMvccStore {
     #[must_use]
     pub fn block_count_versioned(&self) -> usize {
         self.shards.iter().map(|s| s.read().versions.len()).sum()
+    }
+
+    /// Lock-free O(1) mirror of [`Self::committed_block_writes`] updated once
+    /// per commit, avoiding acquiring all shard read locks on per-op pressure checks.
+    #[must_use]
+    pub fn committed_block_writes_fast(&self) -> u64 {
+        self.total_committed_block_writes.load(Ordering::Acquire)
+    }
+
+    /// Count distinct blocks with a committed version newer than `flushed_through`.
+    ///
+    /// Deduplicates repeated overwrites to the same hot metadata blocks by
+    /// `BlockNumber`, matching what a journaled durability boundary writes.
+    #[must_use]
+    pub fn count_dirty_blocks_since(&self, flushed_through: CommitSeq) -> u64 {
+        let mut count = 0_u64;
+        for shard in &self.shards {
+            let guard = shard.read();
+            for versions in guard.versions.values() {
+                if versions
+                    .last()
+                    .is_some_and(|newest| newest.commit_seq > flushed_through)
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
     }
 
     /// Blocks installed by successful commits since store creation, including
@@ -3207,6 +3257,44 @@ mod tests {
         store.commit(txn).expect("two installs in one shard");
         assert_eq!(store.shards[0].read().committed_block_writes, u64::MAX);
         assert_eq!(store.committed_block_writes(), u64::MAX);
+    }
+
+    #[test]
+    fn committed_block_writes_fast_and_dirty_block_count_dedup_overwrites() {
+        let store = make_store(8);
+        assert_eq!(store.committed_block_writes_fast(), 0);
+        assert_eq!(store.count_dirty_blocks_since(CommitSeq(0)), 0);
+
+        let mut last_seq = CommitSeq(0);
+        for round in 0..10_u8 {
+            let mut txn = store.begin();
+            for blk in [1_u64, 5, 13] {
+                txn.stage_write(BlockNumber(blk), vec![round; 64]);
+            }
+            last_seq = store.commit(txn).expect("commit overwrite round");
+        }
+        assert_eq!(store.committed_block_writes(), 30);
+        assert_eq!(store.committed_block_writes_fast(), 30);
+        assert_eq!(
+            store.count_dirty_blocks_since(CommitSeq(0)),
+            3,
+            "10 overwrites of 3 blocks must count as 3 unique dirty blocks"
+        );
+        assert_eq!(store.count_dirty_blocks_since(last_seq), 0);
+
+        // Aborted commit must not bump committed_block_writes_fast.
+        let mut aborted = store.begin();
+        aborted.stage_write(BlockNumber(99), vec![0xAA; 64]);
+        store.abort(aborted, TxnAbortReason::UserAbort, None);
+        assert_eq!(store.committed_block_writes_fast(), 30);
+        assert_eq!(store.count_dirty_blocks_since(last_seq), 0);
+
+        // One more commit to a single block bumps fast writes by 1 and dirty blocks since last_seq to 1.
+        let mut txn = store.begin();
+        txn.stage_write(BlockNumber(5), vec![0xEE; 64]);
+        store.commit(txn).expect("single block commit");
+        assert_eq!(store.committed_block_writes_fast(), 31);
+        assert_eq!(store.count_dirty_blocks_since(last_seq), 1);
     }
 
     #[test]

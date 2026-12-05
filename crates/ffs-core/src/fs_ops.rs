@@ -1515,7 +1515,6 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<InodeAttr> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
-        self.reject_dir_entry_change(cx, scope, parent, false)?;
         let gen_before = self.namespace_gen_now();
         let result = {
             let _namespace = self.begin_namespace_mutation();
@@ -1533,7 +1532,6 @@ impl FsOps for OpenFs {
                     )
                     .map(Self::ext4_present_attr),
                 FsFlavor::Btrfs(_) => {
-                    let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
                     self.check_btrfs_mutation_allowed("create")?;
                     self.btrfs_create(cx, parent, name.as_encoded_bytes(), mode, uid, gid)
                 }
@@ -1604,7 +1602,6 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<InodeAttr> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
-        self.reject_dir_entry_change(cx, scope, parent, false)?;
         let gen_before = self.namespace_gen_now();
         let result = {
             let _namespace = self.begin_namespace_mutation();
@@ -1623,7 +1620,6 @@ impl FsOps for OpenFs {
                     )
                     .map(Self::ext4_present_attr),
                 FsFlavor::Btrfs(_) => {
-                    let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
                     self.check_btrfs_mutation_allowed("mknod")?;
                     self.btrfs_mknod(cx, parent, name.as_encoded_bytes(), mode, rdev, uid, gid)
                 }
@@ -1647,7 +1643,6 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<InodeAttr> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
-        self.reject_dir_entry_change(cx, scope, parent, false)?;
         let gen_before = self.namespace_gen_now();
         let result = {
             let _namespace = self.begin_namespace_mutation();
@@ -1665,7 +1660,6 @@ impl FsOps for OpenFs {
                     )
                     .map(Self::ext4_present_attr),
                 FsFlavor::Btrfs(_) => {
-                    let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, true)?;
                     self.check_btrfs_mutation_allowed("mkdir")?;
                     self.btrfs_mkdir(cx, parent, name.as_encoded_bytes(), mode, uid, gid)
                 }
@@ -1686,7 +1680,6 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<()> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
-        self.reject_dir_entry_change(cx, scope, parent, true)?;
         let _namespace = self.begin_namespace_mutation();
         clear_readdir_snapshot(&self.readdir_snapshot);
         match &self.flavor {
@@ -1713,7 +1706,6 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<()> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
-        self.reject_dir_entry_change(cx, scope, parent, true)?;
         let _namespace = self.begin_namespace_mutation();
         clear_readdir_snapshot(&self.readdir_snapshot);
         match &self.flavor {
@@ -2104,8 +2096,6 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<InodeAttr> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
-        self.reject_dir_entry_change(cx, scope, parent, false)?;
-        let (_, gid) = self.setgid_dir_owner(cx, scope, parent, 0, gid, false)?;
         let target_bytes = target.as_os_str().as_encoded_bytes();
         let target_len = target_bytes.len();
         let target_len_exceeds_max =

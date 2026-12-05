@@ -3449,11 +3449,17 @@ pub struct OpenFs {
     /// Coalesce ENOSPC pressure retries by additional work. Always acquire
     /// after the allocator when both locks are needed; never hold across I/O.
     btrfs_pressure_retry: Mutex<BtrfsPressureRetry>,
-    /// Journal-pressure commit threshold in committed MVCC block writes
+    /// Journal-pressure commit threshold in unique dirty blocks
     /// (bd-1o6tq); 0 while no JBD2 writer is attached.
     jbd2_pressure_limit: std::sync::atomic::AtomicU64,
     /// Store `committed_block_writes` covered by the last journaled boundary.
     jbd2_block_writes_at_boundary: std::sync::atomic::AtomicU64,
+    /// Next `committed_block_writes` count at which `ext4_commit_on_journal_pressure`
+    /// must recount unique dirty blocks since `mvcc_flushed_through_seq`.
+    /// Advanced monotonically by `limit - unique_dirty` so repeated overwrites
+    /// to hot metadata blocks stay O(1) lock-free and never trigger spurious
+    /// JBD2 journal flushes while unique dirty blocks stay below `limit`.
+    jbd2_pressure_next_check: std::sync::atomic::AtomicU64,
     /// Lock-free mirror of `mvcc_flushed_through` for journal-pressure and
     /// ordered-mode eligibility checks without contending on the boundary mutex.
     mvcc_flushed_through_seq: std::sync::atomic::AtomicU64,
@@ -9343,6 +9349,7 @@ impl OpenFs {
             btrfs_pressure_retry: Mutex::new(BtrfsPressureRetry::default()),
             jbd2_pressure_limit: std::sync::atomic::AtomicU64::new(0),
             jbd2_block_writes_at_boundary: std::sync::atomic::AtomicU64::new(0),
+            jbd2_pressure_next_check: std::sync::atomic::AtomicU64::new(0),
             mvcc_flushed_through_seq: std::sync::atomic::AtomicU64::new(0),
             ext4_data_mode: options
                 .ext4_data_mode
@@ -14395,10 +14402,13 @@ impl OpenFs {
         // crosses the limit (a 1 MiB FUSE write is ~260 blocks) plus
         // descriptor, group-descriptor and superblock blocks.
         let limit = (writer.free_blocks() / 2).saturating_sub(64).max(1);
+        let baseline_writes = self.mvcc_store.committed_block_writes_fast();
         self.jbd2_pressure_limit
             .store(limit, std::sync::atomic::Ordering::Release);
-        self.jbd2_block_writes_at_boundary.store(
-            self.mvcc_store.committed_block_writes(),
+        self.jbd2_block_writes_at_boundary
+            .store(baseline_writes, std::sync::atomic::Ordering::Release);
+        self.jbd2_pressure_next_check.store(
+            baseline_writes.saturating_add(limit),
             std::sync::atomic::Ordering::Release,
         );
         self.jbd2_writer = Some(Mutex::new(writer));
@@ -14495,42 +14505,45 @@ impl OpenFs {
         if limit == 0 {
             return;
         }
-        let written = self.mvcc_store.committed_block_writes();
-        let pending = if self.ext4_data_mode == Ext4DataMode::Ordered {
+        let written = self.mvcc_store.committed_block_writes_fast();
+        let cap = self
+            .mvcc_resident_block_cap
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (journal_pressure, resident_pressure) = if self.ext4_data_mode == Ext4DataMode::Ordered
+        {
             let flushed_seq = CommitSeq(
                 self.mvcc_flushed_through_seq
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            let tracker = self.ext4_ordered_tracker.lock();
-            if tracker.last_block_free_seq > flushed_seq {
-                // Epoch had block frees -> falls back to full journaling.
-                written.saturating_sub(
-                    self.jbd2_block_writes_at_boundary
-                        .load(std::sync::atomic::Ordering::Acquire),
-                )
-            } else {
-                // Only metadata blocks will enter the JBD2 journal in `data=ordered`.
-                u64::try_from(tracker.must_journal_blocks.len()).unwrap_or(u64::MAX)
-            }
+            let ordered_meta_pending = {
+                let tracker = self.ext4_ordered_tracker.lock();
+                if tracker.last_block_free_seq > flushed_seq {
+                    // Epoch had block frees -> falls back to full journaling.
+                    None
+                } else {
+                    // Only metadata blocks will enter the JBD2 journal in `data=ordered`.
+                    Some(u64::try_from(tracker.must_journal_blocks.len()).unwrap_or(u64::MAX))
+                }
+            };
+            let jp = ordered_meta_pending.map_or_else(
+                || self.ext4_full_journal_pressure_exceeded(written, limit),
+                |meta_blocks| meta_blocks >= limit,
+            );
+            let rp = cap != usize::MAX && self.mvcc_store.tracked_block_count() >= cap;
+            (jp, rp)
         } else {
-            written.saturating_sub(
-                self.jbd2_block_writes_at_boundary
-                    .load(std::sync::atomic::Ordering::Acquire),
+            (
+                self.ext4_full_journal_pressure_exceeded(written, limit),
+                false,
             )
         };
-        let cap = self
-            .mvcc_resident_block_cap
-            .load(std::sync::atomic::Ordering::Acquire);
-        let resident_pressure = self.ext4_data_mode == Ext4DataMode::Ordered
-            && cap != usize::MAX
-            && self.mvcc_store.tracked_block_count() >= cap;
-        if pending < limit && !resident_pressure {
+        if !journal_pressure && !resident_pressure {
             return;
         }
         match self.flush_mvcc_to_device(cx) {
             Ok(flushed) => info!(
                 target: "ffs::journal",
-                pending_block_writes = pending,
+                committed_block_writes = written,
                 limit,
                 resident_pressure,
                 flushed_blocks = flushed,
@@ -14538,13 +14551,41 @@ impl OpenFs {
             ),
             Err(error) => warn!(
                 target: "ffs::journal",
-                pending_block_writes = pending,
+                committed_block_writes = written,
                 limit,
                 resident_pressure,
                 %error,
                 "journal_pressure_commit_failed"
             ),
         }
+    }
+
+    fn ext4_full_journal_pressure_exceeded(&self, written: u64, limit: u64) -> bool {
+        let next_check = self
+            .jbd2_pressure_next_check
+            .load(std::sync::atomic::Ordering::Acquire);
+        if written < next_check && written != u64::MAX {
+            return false;
+        }
+        let flushed_seq = CommitSeq(
+            self.mvcc_flushed_through_seq
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        let unique_dirty = self.mvcc_store.count_dirty_blocks_since(flushed_seq);
+        if unique_dirty < limit {
+            if written != u64::MAX {
+                // Sound lower bound: each subsequent block write can add at
+                // most one new unique dirty block, so unique_dirty cannot reach
+                // `limit` before `written + (limit - unique_dirty)`.
+                let headroom = limit.saturating_sub(unique_dirty);
+                self.jbd2_pressure_next_check.fetch_max(
+                    written.saturating_add(headroom),
+                    std::sync::atomic::Ordering::AcqRel,
+                );
+            }
+            return false;
+        }
+        true
     }
 
     /// Configure btrfs's conservative pending-data/COW-allocation budget.
@@ -14564,7 +14605,7 @@ impl OpenFs {
     }
 
     fn btrfs_pending_dirty_bytes_locked(&self, alloc: &BtrfsAllocState) -> u64 {
-        let written = self.mvcc_store.committed_block_writes();
+        let written = self.mvcc_store.committed_block_writes_fast();
         let covered = self.btrfs_block_writes_at_boundary.load(Ordering::Acquire);
         // Saturation must stay conservatively dirty, including when the last
         // acknowledged counter also reached MAX; subtraction would hide writes.
@@ -14597,7 +14638,7 @@ impl OpenFs {
         if has_failed_baseline || limit != DEFAULT_BTRFS_DIRTY_BYTES_THRESHOLD {
             return self.btrfs_pending_dirty_bytes_locked(alloc);
         }
-        let written = self.mvcc_store.committed_block_writes();
+        let written = self.mvcc_store.committed_block_writes_fast();
         let covered = self.btrfs_block_writes_at_boundary.load(Ordering::Acquire);
         let data_bytes = if written == u64::MAX {
             u64::MAX
@@ -14670,7 +14711,12 @@ impl OpenFs {
         meta_free.saturating_add(self.btrfs_growable_metadata_bytes_locked(alloc)) <= reserve
     }
 
-    fn btrfs_effective_dirty_bytes_limit_locked(&self, alloc: &BtrfsAllocState, limit: u64) -> u64 {
+    fn btrfs_effective_dirty_bytes_limit_locked(
+        &self,
+        alloc: &BtrfsAllocState,
+        limit: u64,
+        pending_hint: Option<u64>,
+    ) -> u64 {
         const TIGHT_META_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
         if limit != DEFAULT_BTRFS_DIRTY_BYTES_THRESHOLD
             || self.btrfs_commit_out_of_space.load(Ordering::Acquire)
@@ -14691,14 +14737,24 @@ impl OpenFs {
         if meta_free >= TIGHT_META_WINDOW_BYTES {
             return limit;
         }
+        let reserve = Self::btrfs_global_metadata_reserve_bytes_locked(alloc);
+        let floor = u64::from(alloc.nodesize).saturating_mul(4);
+        // Sound lower bound BEFORE scanning `chunk_tree`: `meta_growable >= 0`,
+        // so `headroom >= meta_free` and `effective_limit >= lower_bound`.
+        // When `pending_bytes` is strictly below this bound, skip parsing the
+        // entire chunk tree on every metadata mutation.
+        let lower_bound = limit.min((meta_free.saturating_sub(reserve) / 2).max(floor));
+        if let Some(pending_bytes) = pending_hint
+            && pending_bytes < lower_bound
+        {
+            return lower_bound;
+        }
         let meta_growable = self.btrfs_growable_metadata_bytes_locked(alloc);
         let headroom = meta_free.saturating_add(meta_growable);
         if headroom >= TIGHT_META_WINDOW_BYTES {
             return limit;
         }
-        let reserve = Self::btrfs_global_metadata_reserve_bytes_locked(alloc);
         let avail_above_rsv = headroom.saturating_sub(reserve);
-        let floor = u64::from(alloc.nodesize).saturating_mul(4);
         limit.min((avail_above_rsv / 2).max(floor))
     }
 
@@ -14731,10 +14787,14 @@ impl OpenFs {
         }
         let (pending_bytes, effective_limit) = {
             let alloc = alloc_mutex.read();
-            (
-                self.btrfs_pressure_dirty_bytes_locked(&alloc, limit, has_failed_baseline),
-                self.btrfs_effective_dirty_bytes_limit_locked(&alloc, limit),
-            )
+            let pending =
+                self.btrfs_pressure_dirty_bytes_locked(&alloc, limit, has_failed_baseline);
+            let effective = self.btrfs_effective_dirty_bytes_limit_locked(
+                &alloc,
+                limit,
+                (!out_of_space && !space_refused).then_some(pending),
+            );
+            (pending, effective)
         };
         if pending_bytes < effective_limit && !out_of_space && !(space_refused && pending_bytes > 0)
         {
@@ -15453,6 +15513,13 @@ impl OpenFs {
             .store(0, Ordering::Release);
         self.jbd2_block_writes_at_boundary
             .fetch_max(writes_before, Ordering::AcqRel);
+        let pressure_limit = self.jbd2_pressure_limit.load(Ordering::Acquire);
+        if pressure_limit > 0 {
+            self.jbd2_pressure_next_check.fetch_max(
+                writes_before.saturating_add(pressure_limit),
+                Ordering::AcqRel,
+            );
+        }
         if boundary.is_some() {
             self.evict_durable_mvcc_chains(durable_through);
         }
@@ -32566,6 +32633,15 @@ impl OpenFs {
         }
         self.jbd2_block_writes_at_boundary
             .fetch_max(writes_before, std::sync::atomic::Ordering::AcqRel);
+        let pressure_limit = self
+            .jbd2_pressure_limit
+            .load(std::sync::atomic::Ordering::Acquire);
+        if pressure_limit > 0 {
+            self.jbd2_pressure_next_check.fetch_max(
+                writes_before.saturating_add(pressure_limit),
+                std::sync::atomic::Ordering::AcqRel,
+            );
+        }
         Ok(Some((flushed, durable_through)))
     }
 
@@ -34303,15 +34379,10 @@ impl OpenFs {
             .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
         let csum_seed = sb.csum_seed();
 
-        // Determine parent's group for locality hint (including subdirectories
-        // staged earlier in this same RequestScope).
-        let parent_inode = self.read_inode_with_scope(cx, scope, parent)?;
-        if !parent_inode.is_dir() {
-            return Err(FfsError::NotDirectory);
-        }
-
         // The selected group's lock spans the complete publication. A private
         // attempt needing another group falls through after releasing its guards.
+        // `ext4_birth_parent` validates parent existence, directory-ness,
+        // immutable flag, and setgid inside the transaction's exact view.
         #[cfg(feature = "bhh0i_sharded_alloc")]
         if let Some(attr) = self.try_ext4_sharded_birth_with_scope(
             cx,
@@ -34823,11 +34894,6 @@ impl OpenFs {
             .ext4_superblock()
             .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
         let csum_seed = sb.csum_seed();
-
-        let parent_inode = self.read_inode_with_scope(cx, scope, parent)?;
-        if !parent_inode.is_dir() {
-            return Err(FfsError::NotDirectory);
-        }
 
         #[cfg(feature = "bhh0i_sharded_alloc")]
         if let Some(attr) = self.try_ext4_sharded_birth_with_scope(
@@ -37068,6 +37134,12 @@ impl OpenFs {
         parent_inode.number = parent.0;
         if !parent_inode.is_dir() {
             return Err(FfsError::NotDirectory);
+        }
+        if parent_inode.flags & (ffs_types::EXT4_IMMUTABLE_FL | ffs_types::EXT4_APPEND_FL) != 0 {
+            return Err(FfsError::RequestRejected {
+                errno: libc::EPERM,
+                detail: "directory flags forbid this entry change".into(),
+            });
         }
         let (extents, mut removed_ino) = if Self::ext4_inode_uses_inline_data(&parent_inode) {
             let removed = self.ext4_remove_inline_dir_entry(cx, tx_dev, &mut parent_inode, name)?;
@@ -48062,7 +48134,7 @@ impl OpenFs {
         let _view = self.btrfs_semantic_view_guard()?;
         let alloc_mutex = self.require_btrfs_alloc_state()?;
         let mut alloc = alloc_mutex.write();
-        let effective_limit = self.btrfs_effective_dirty_bytes_limit_locked(&alloc, limit);
+        let effective_limit = self.btrfs_effective_dirty_bytes_limit_locked(&alloc, limit, None);
         {
             let mut retry = self.btrfs_pressure_retry.lock();
             let pending = self.btrfs_pressure_dirty_bytes_locked(
@@ -50791,6 +50863,27 @@ impl OpenFs {
         Ok(())
     }
 
+    /// Enforce immutable/append-only directory guards directly from an already-read
+    /// btrfs parent inode (eliminating extra `alloc_mutex.read()` + B-tree lookups
+    /// and closing the pre-lock TOCTOU window).
+    fn btrfs_reject_dir_entry_change(
+        parent_inode: &BtrfsInodeItem,
+        removes_entry: bool,
+    ) -> ffs_error::Result<()> {
+        let forbidden = if removes_entry {
+            BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND
+        } else {
+            BTRFS_INODE_IMMUTABLE
+        };
+        if parent_inode.flags & forbidden != 0 {
+            return Err(FfsError::RequestRejected {
+                errno: libc::EPERM,
+                detail: "directory flags forbid this entry change".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Create a regular file in a btrfs directory.
     fn btrfs_create(
         &self,
@@ -50810,9 +50903,15 @@ impl OpenFs {
 
         let mut alloc = alloc_mutex.write();
         // The validation read is also the parent inode needed by the common
-        // batch path below. Reusing it avoids a second identical fs-tree lookup
-        // while all parallel creators wait on this allocation-state lock.
+        // batch path below. Reusing it avoids extra fs-tree lookups and lock
+        // acquisitions while parallel creators contend on this lock.
         let validated_parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        Self::btrfs_reject_dir_entry_change(&validated_parent_inode, false)?;
+        let gid = if validated_parent_inode.mode & 0o2000 != 0 {
+            validated_parent_inode.gid
+        } else {
+            gid
+        };
 
         // ONE descent to the parent's DIR_ITEM leaf at hash(name) serves all three
         // checks the create path needs: corruption preflight (the payload parses),
@@ -51001,6 +51100,12 @@ impl OpenFs {
 
         let mut alloc = alloc_mutex.write();
         let validated_parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        Self::btrfs_reject_dir_entry_change(&validated_parent_inode, false)?;
+        let (mode, gid) = if validated_parent_inode.mode & 0o2000 != 0 {
+            (mode | 0o2000, validated_parent_inode.gid)
+        } else {
+            (mode, gid)
+        };
         // No parent nlink change for a btrfs subdirectory (bd-egyf6).
         // One DIR_ITEM descent serves preflight + EEXIST + collision (bd-btrcreate-dedup).
         let (dir_item_key, dir_item_collision) =
@@ -51619,7 +51724,13 @@ impl OpenFs {
         }
 
         let mut alloc = alloc_mutex.write();
-        self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        let validated_parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        Self::btrfs_reject_dir_entry_change(&validated_parent_inode, false)?;
+        let gid = if validated_parent_inode.mode & 0o2000 != 0 {
+            validated_parent_inode.gid
+        } else {
+            gid
+        };
         // One DIR_ITEM descent serves preflight + EEXIST + collision (bd-btrcreate-dedup).
         // One DIR_ITEM descent serves preflight + EEXIST (mknod always uses the
         // per-op insert path, so the collision flag is unused here) (bd-btrcreate-dedup).
@@ -51795,6 +51906,7 @@ impl OpenFs {
 
         let mut alloc = alloc_mutex.write();
         let validated_parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        Self::btrfs_reject_dir_entry_change(&validated_parent_inode, true)?;
 
         // Lookup the child entry in the parent directory once, recording
         // whether it is the sole entry at its DIR_ITEM hash bucket.
@@ -52802,7 +52914,13 @@ impl OpenFs {
         Self::validate_single_path_component(name)?;
 
         let mut alloc = alloc_mutex.write();
-        self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        let validated_parent_inode = self.btrfs_require_directory_inode(&alloc, parent_oid)?;
+        Self::btrfs_reject_dir_entry_change(&validated_parent_inode, false)?;
+        let gid = if validated_parent_inode.mode & 0o2000 != 0 {
+            validated_parent_inode.gid
+        } else {
+            gid
+        };
         // One DIR_ITEM descent serves preflight + EEXIST (symlink always uses the
         // per-op insert path, so the collision flag is unused here) (bd-btrcreate-dedup).
         Self::btrfs_create_dir_entry_check(&alloc, parent_oid, name)?;
@@ -94543,6 +94661,83 @@ mod tests {
                 clean,
                 "e2fsck -fn must accept an image written through the JBD2 \
                  boundary:\n{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn ext4_journal_pressure_deduplicates_overwrites_and_flushes_on_unique_blocks() {
+        let Some((mut fs, dev, tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let segments = ext4_journal_segments_for_test(&fs, &cx)
+            .expect("64 MiB ext4 fixture must have a journal");
+        let writer = {
+            let direct = fs.direct_block_device_adapter();
+            ffs_journal::Jbd2Writer::open_segmented(&cx, &direct, segments, 1)
+                .expect("open journal writer")
+        };
+        fs.attach_jbd2_writer(writer);
+
+        // Set a small pressure limit (64 unique blocks) so repeated creates and
+        // unlinks exceed `limit` by >10x in cumulative `committed_block_writes`
+        // while keeping actual unique dirty blocks well below `limit`.
+        let limit = 64_u64;
+        let writes_start = fs.mvcc_store.committed_block_writes_fast();
+        fs.jbd2_pressure_limit.store(limit, Ordering::Release);
+        fs.jbd2_pressure_next_check
+            .store(writes_start.saturating_add(limit), Ordering::Release);
+        let flushed_start = fs.mvcc_flushed_through_seq.load(Ordering::Acquire);
+
+        let root = InodeNumber(2);
+        let dir = fs
+            .mkdir(&cx, root, OsStr::new("storm"), 0o755, 0, 0)
+            .expect("mkdir storm");
+        for i in 0..150_u32 {
+            let name = format!("f_{i:04}");
+            fs.create(&cx, dir.ino, OsStr::new(&name), 0o644, 0, 0)
+                .expect("create");
+            fs.unlink(&cx, dir.ino, OsStr::new(&name)).expect("unlink");
+        }
+        let writes_after_storm = fs.mvcc_store.committed_block_writes_fast();
+        assert!(
+            writes_after_storm.saturating_sub(writes_start) >= limit * 10,
+            "create/unlink storm must generate >= 10x cumulative block writes (got {})",
+            writes_after_storm.saturating_sub(writes_start)
+        );
+        assert_eq!(
+            fs.mvcc_flushed_through_seq.load(Ordering::Acquire),
+            flushed_start,
+            "repeated overwrites to <64 unique blocks must NOT trigger spurious JBD2 flushes"
+        );
+        assert!(
+            fs.jbd2_pressure_next_check.load(Ordering::Acquire) > writes_after_storm,
+            "next_check must advance conservatively past repeated overwrites"
+        );
+
+        // Negative/boundary case: dirtying >= `limit` DISTINCT blocks MUST still
+        // trigger an automatic JBD2 pressure flush before overflowing the log.
+        let bulk = fs
+            .create(&cx, dir.ino, OsStr::new("bulk.bin"), 0o644, 0, 0)
+            .expect("create bulk");
+        let chunk = vec![0x5A_u8; 4096];
+        for blk in 0..72_u64 {
+            fs.write(&cx, bulk.ino, blk * 4096, &chunk)
+                .expect("write distinct block");
+        }
+        assert!(
+            fs.mvcc_flushed_through_seq.load(Ordering::Acquire) > flushed_start,
+            "exceeding `limit` unique dirty blocks must trigger a real JBD2 pressure flush"
+        );
+
+        fs.flush_mvcc_to_device(&cx).expect("final flush");
+        let path = tmp.path().join("pressure_dedup.ext4");
+        std::fs::write(&path, dev.snapshot_bytes()).expect("write image");
+        if let Some((clean, output)) = run_e2fsck(&path) {
+            assert!(
+                clean,
+                "e2fsck -fn must pass after pressure flush:\n{output}"
             );
         }
     }

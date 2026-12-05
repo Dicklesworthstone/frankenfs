@@ -546,6 +546,23 @@ impl FsMvccStore {
         }
     }
 
+    /// Lock-free O(1) mirror of [`Self::committed_block_writes`] for per-op
+    /// pressure checks (avoids acquiring all 64 shard read locks on every write).
+    pub(super) fn committed_block_writes_fast(&self) -> u64 {
+        match self {
+            Self::Single { lock, .. } => lock.read().committed_block_writes(),
+            Self::Sharded { store, .. } => store.committed_block_writes_fast(),
+        }
+    }
+
+    /// Count distinct blocks with a committed version newer than `flushed_through`.
+    pub(super) fn count_dirty_blocks_since(&self, flushed_through: CommitSeq) -> u64 {
+        match self {
+            Self::Single { lock, .. } => lock.read().count_dirty_blocks_since(flushed_through),
+            Self::Sharded { store, .. } => store.count_dirty_blocks_since(flushed_through),
+        }
+    }
+
     /// Blocks with a resident version (O(1) single store, O(shards) sharded).
     pub(super) fn tracked_block_count(&self) -> usize {
         match self {

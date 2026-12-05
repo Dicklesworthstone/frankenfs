@@ -347,6 +347,21 @@ impl MvccStore {
         self.committed_block_writes
     }
 
+    /// Count distinct blocks with a committed version newer than `flushed_through`.
+    #[must_use]
+    pub fn count_dirty_blocks_since(&self, flushed_through: CommitSeq) -> u64 {
+        let mut count = 0_u64;
+        for versions in self.versions.values() {
+            if versions
+                .last()
+                .is_some_and(|newest| newest.commit_seq > flushed_through)
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
     /// Monotonic transaction outcome counters since store creation.
     #[must_use]
     pub fn transaction_outcome_stats(&self) -> TransactionOutcomeStats {
