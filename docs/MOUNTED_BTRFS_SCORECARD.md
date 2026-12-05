@@ -757,3 +757,31 @@ comparison in both the old and new rows. It is *not* immune to window drift: all
 were separate invocations minutes apart, the ext4 pair spread `2.73%` and the btrfs pair
 `1.36%`, which is where the `1.837`–`1.913` bounds come from. The excess clears that band
 comfortably; `1.675x` does not fall inside it.
+
+## Three-Way FUSE Transport vs Engine Decomposition (2026-12-04, `bd-risyk`)
+
+Measured on bare-metal `hz4` (Dual AMD EPYC 7282, Linux `7.0.0-44-generic`, `0.00%` steal, SATA SSD
+`/dev/sda4`) on ONE current `x86-64-v3` ELF (`cfd6fcefce32439125bb1d32fac4189eff1bb19ddd8febad1313ff8206d8004a`,
+driver `ed47f1e9ce3247528bfd25010b98045c64067bc6cf0a77725aec06f59837c82a`, built on `vmi1152480`)
+inside the same 6-arm Williams-square invocations as the ext4 twin table in
+[`docs/MOUNTED_KERNEL_SCORECARD.md`](MOUNTED_KERNEL_SCORECARD.md#three-way-fuse-transport-vs-engine-decomposition-2026-12-04-bd-risyk).
+Every run passed 6/6 tree parity and post-unmount `btrfs check --readonly`.
+
+| Workload (shape) | Reference arm | Kernel median | Ref median | FFS median | FFS ÷ Kernel (95% CI) | Ref ÷ Kernel (transport) | FFS ÷ Ref (engine) | A/A null spreads (K / F / Ref) | Gate & load status |
+| --- | --- | ---: | ---: | ---: | --- | --- | --- | --- | --- |
+| **warm-stat** (2k, 36p, `same-llc`) | `null` | `3.888 ms` | `3.962 ms` | `3.949 ms` | **`1.0154x`** `[1.0138, 1.0192]` | **`1.0185x`** `[1.0174, 1.0203]` | **`0.9969x`** `[0.9942, 0.9994]` (`CANDIDATE_NEUTRAL`) | `1.0053 / 1.0020 / 1.0042` | **ADMITTED**, `ext_load=clear` (`0.006`), `run_1796438949` |
+| **warm-stat** (2k, 36p, `same-llc`) | `passthrough` | `3.898 ms` | `3.975 ms` | `3.968 ms` | `1.0179x` `[1.0146, 1.0219]` | `1.0211x` `[1.0189, 1.0242]` | `0.9967x` `[0.9830, 0.9992]` | `1.0054 / 1.0067 / 1.0744` | `BLOCKED_NULL` (Ref outlier), `ext_load=clear` (`0.021`), `run_1796438777` (corroborated `1.0201 / 1.0213 / 0.9982`, nulls `1.0083–1.0107` clear in `run_1796435800` `CONTENDED`) |
+| **parallel-read-8t** (256×256 KiB, 24p, `host-wide`) | `passthrough` | `3.783 ms` | `5.177 ms` | `4.380 ms` | **`1.1621x`** `[1.1472, 1.1659]` | **`1.3665x`** `[1.3553, 1.3734]` | **`0.8469x`** `[0.8458, 0.8531]` (**15.3% faster**) | `1.0201 / 1.0208 / 1.0216` | **ADMITTED**, `ext_load=clear` (`0.000`), `run_1796439150` |
+| **parallel-read-8t** (256×256 KiB, 24p, `host-wide`) | `null` | — | — | — | — | — | — | — | Host-wide quiet preflight timed out (`300s`) under co-tenant RCH load on `hz4`; unmeasured |
+| **readdir-stat-8t** (2k, 24p, `host-wide`) | `passthrough` | `3.059 ms` | `12.501 ms` | `3.835 ms` | `1.2458x` `[1.1958, 1.2581]` | `4.0559x` `[3.9362, 4.1389]` | `0.3064x` `[0.2971, 0.3116]` | `1.0917 / 1.0676 / 1.0315` | `BLOCKED_NULL`, `ext_load=clear` (`0.000`), `run_1796436184` |
+| **readdir-stat-8t** (2k, 36p, `host-wide`) | `null` | `3.081 ms` | `3.545 ms` | `3.795 ms` | `1.2380x` `[1.2136, 1.2584]` | `1.1694x` `[1.1218, 1.2064]` | `1.0601x` `[1.0263, 1.0942]` | `1.0443 / 1.0348 / 1.1142` | `BLOCKED_NULL`, `CONTENDED` (`0.087`), `run_1796436412` |
+| **create-delete-storm** (2k, 12p, `same-llc`) | `passthrough` | `168.816 ms` | `331.713 ms` | `537.042 ms` | `3.1905x` `[3.1679, 3.2041]` | `1.9594x` `[1.9466, 1.9766]` | `1.6283x` `[1.6027, 1.6460]` | `1.0099 / 1.0117 / 1.0051` | Nulls CLEAR (`admitted=true`), `CONTENDED` (`0.174`), `run_1796437464` |
+| **create-delete-storm** (2k, 12p, `same-llc`) | `null` | `169.508 ms` | `161.960 ms` | `538.521 ms` | `3.1738x` `[2.0531, 3.1744]` | `0.9378x` `[0.4899, 0.9646]` | `3.3844x` `[3.2909, 4.1906]` | `2.0408 / 1.0953 / 1.0274` | `BLOCKED_NULL`, `CONTENDED` (`0.234`), `run_1796437907` |
+| **fsync-journal-commit** (8×4 KiB, 24p, `same-llc`, file vs loop) | `passthrough` | `33.581 ms` | `34.537 ms` | `24.931 ms` | `0.7259x` `[0.5978, 0.8373]` | `1.0249x` `[0.8640, 1.0618]` | `0.7060x` `[0.6789, 0.8062]` | `1.5135 / 1.2918 / 1.0427` | `BLOCKED_NULL` (SATA SSD), `CONTENDED` (`0.099`), `run_1796438237` |
+| **fsync-journal-commit** (8×4 KiB, 24p, `same-llc`, file vs loop) | `null` | `33.505 ms` | `0.241 ms` | `23.976 ms` | `0.6575x` `[0.6394, 0.7092]` | `0.0071x` `[0.0066, 0.0073]` | `95.65x` `[90.53, 101.12]` | `1.2021 / 1.1907 / 1.0694` | `BLOCKED_NULL` (SATA SSD), `ext_load=clear` (`0.000`), `run_1796438423` |
+
+- **Key btrfs takeaways:**
+  - On admitted `btrfs warm-stat` (`hz4`, no audit rules, `/` owned by `uid=1000`), FrankenFS ties `NullFuseFs` at **`0.9969x` (`CANDIDATE_NEUTRAL`)** and sits `1.0154x` vs kernel btrfs.
+  - On admitted `btrfs parallel-read-8t`, FrankenFS (`4.380 ms`, `1.1621x` vs kernel) is **15.3% faster than `PassthroughFs` (`0.8469x`, `5.177 ms`)**.
+  - On `btrfs create-delete-storm`, the three arms decompose additively: `NullFuseFs` (`162.0 ms`) + kernel btrfs (`169.5 ms`) = `331.5 ms` ≈ `PassthroughFs` (`331.7 ms`, `1.96x` vs kernel), while FrankenFS (`537.0 ms`, `3.19x` vs kernel) adds **`1.63x` (`+205 ms`)** engine overhead over passthrough.
+  - **Symmetric-loop `bd-w2u82` update (`run_1796435392`, `hz4`, `ext_load=clear`, 96p × 8 ops, `--fuse-transport loop`):** `kernel = 33.57 ms`, `FrankenFS = 39.14 ms`, **`1.1644x [1.1221, 1.2053]`** (down from pre-Wave-7B `1.4919x`; `BLOCKED_NULL` due to `hz4` SATA SSD variance `mean_device_io_fraction = 0.706`, kernel spread `1.137`, fuse spread `1.051`, 4/4 parity and `btrfs check` clean). `bd-w2u82` remains open pending a quiet bare-metal NVMe run clearing `1.025x`.

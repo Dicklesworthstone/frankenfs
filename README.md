@@ -1135,6 +1135,44 @@ graph or saturated diagnostic ledger never becomes a clean audit. See the
 [physical-copy audit profile](docs/ZFS_REDUNDANCY_SCRUB.md)
 for precise coverage, counters and qualification requirements.
 
+## Mounted performance and three-way FUSE transport floor
+
+FrankenFS benchmarks mounted ext4 and btrfs against the live Linux kernel in the same
+invocation using balanced crossovers, A/A null controls (`<= 1.025×` spread), and during-run
+external-load gating. Every admissible same-transport mounted row currently loses to the
+in-kernel filesystem; see [`docs/MOUNTED_KERNEL_SCORECARD.md`](docs/MOUNTED_KERNEL_SCORECARD.md)
+and [`docs/MOUNTED_BTRFS_SCORECARD.md`](docs/MOUNTED_BTRFS_SCORECARD.md) for full tables,
+absolute arm medians, and withdrawn/blocked rows.
+
+To measure how much of the gap is inherent `/dev/fuse` + vendored `fuser` transport versus
+FrankenFS's own engine, the comparator includes pure safe-Rust `--reference-arm passthrough`
+and `--reference-arm null` (zero backing syscalls, seeded in RAM) arms built into the exact
+same `ffs-cli` ELF (`2026-12-04`, bare-metal `hz4`, Linux `7.0.0-44-generic`, ELF `cfd6fcef…`):
+
+- **Read-only metadata & read paths are transport-dominated (FrankenFS matches or beats
+  passthrough FUSE):**
+  - `ext4 warm-stat` (**ADMITTED**, `ext_load=clear`): `FrankenFS ÷ kernel = 6.81–6.89×`,
+    `Null-FUSE ÷ kernel = 6.84×`, **`FrankenFS ÷ Null-FUSE = 1.0074×`** (+0.74% engine cost);
+    against `Passthrough-FUSE` (`7.95×` vs kernel), **`FrankenFS ÷ Passthrough = 0.8582×`**
+    (14.2% faster). On Linux 7.0 without audit rules, a same-ELF admitted A/B toggling
+    `FFS_FUSE_POSIX_ACL=0` (with `xattr_suppression=refused`) cuts `ext4 warm-stat` **6.30×**
+    (`0.1588×`, `25.63 ms → 4.07 ms` vs `3.71 ms` kernel), proving the gap is the kernel's
+    uncached `system.posix_acl_access` `getxattr` on `uid=0` root `/`.
+  - `btrfs warm-stat` (**ADMITTED**, `ext_load=clear`): `FrankenFS ÷ kernel = 1.0154×`,
+    `Null-FUSE ÷ kernel = 1.0185×`, **`FrankenFS ÷ Null-FUSE = 0.9969×`** (`CANDIDATE_NEUTRAL`).
+  - `ext4 readdir-stat-8t` (**ADMITTED**, `ext_load=clear`): `FrankenFS ÷ kernel = 3.45×`,
+    `Passthrough ÷ kernel = 7.99×`, **`FrankenFS ÷ Passthrough = 0.4329×`** (2.31× faster).
+  - `btrfs parallel-read-8t` (**ADMITTED**, `ext_load=clear`): `FrankenFS ÷ kernel = 1.16×`,
+    `Passthrough ÷ kernel = 1.37×`, **`FrankenFS ÷ Passthrough = 0.8469×`** (15.3% faster).
+- **Mutating namespace work carries real engine overhead (diagnostic `BLOCKED_NULL` /
+  `CONTENDED`, not admitted):** on `create-delete-storm`, FrankenFS sits `1.72×` slower than
+  `Passthrough` on ext4 (`596.9 ms` vs `346.0 ms`; `Null-FUSE` `199.2 ms`, kernel `83.6 ms`)
+  and `1.63×` slower on btrfs (`537.0 ms` vs `331.7 ms`; `Null-FUSE` `162.0 ms`, kernel
+  `168.8 ms`).
+- **Durability boundaries (`fsync-journal-commit`, diagnostic `BLOCKED_NULL` on SATA SSD):**
+  `Null-FUSE` finishes in `0.205–0.241 ms` (`<1%` of wall time vs `30.7–45.5 ms` kernel),
+  proving ~99% of `fsync` latency is storage/durability rather than FUSE transport.
+
 ## Build and explore
 
 Use the checked-in Rust toolchain and the platform/dependency instructions in the

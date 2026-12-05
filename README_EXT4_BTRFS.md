@@ -2028,9 +2028,34 @@ FrankenFS tracks these edges lazily inside the commit path in `ffs-mvcc` and abo
 
 ## Performance Characteristics
 
-FrankenFS publishes benchmarks under `crates/*/benches/` (criterion-based) and
-dated baselines under `benchmarks/`. The historical numbers below were collected
-on commodity Linux hardware.
+FrankenFS publishes benchmarks under `crates/*/benches/` (criterion-based), live-kernel
+mounted scorecards under [`docs/MOUNTED_KERNEL_SCORECARD.md`](docs/MOUNTED_KERNEL_SCORECARD.md)
+and [`docs/MOUNTED_BTRFS_SCORECARD.md`](docs/MOUNTED_BTRFS_SCORECARD.md), and dated baselines
+under `benchmarks/`.
+
+### Three-way FUSE transport vs engine decomposition (2026-12-04)
+
+Using the comparator's pure safe-Rust `--reference-arm passthrough` and `--reference-arm null`
+arms compiled into the same `ffs-cli` ELF (`cfd6fcef…`, `x86-64-v3`, bare-metal `hz4`, Linux
+`7.0.0-44-generic`), the FUSE transport floor is now directly measured alongside live kernel
+ext4/btrfs in the same 6-arm Williams-square invocation:
+
+- **Admitted (`ext_load=clear`, all A/A nulls `<= 1.025×`):**
+  - `ext4 warm-stat`: `FrankenFS ÷ kernel = 6.81–6.89×`, `Null-FUSE ÷ kernel = 6.84×`,
+    **`FrankenFS ÷ Null-FUSE = 1.0074×`** (+0.74% engine overhead),
+    **`FrankenFS ÷ Passthrough = 0.8582×`** (14.2% faster than passthrough). Same-ELF
+    `FFS_FUSE_POSIX_ACL=0` A/B (`xattr_suppression=refused`) drops `ext4 warm-stat` **6.30×**
+    (`0.1588×`, `25.63 ms → 4.07 ms` vs `3.71 ms` kernel).
+  - `btrfs warm-stat`: `FrankenFS ÷ kernel = 1.0154×`, `Null-FUSE ÷ kernel = 1.0185×`,
+    **`FrankenFS ÷ Null-FUSE = 0.9969×`** (`CANDIDATE_NEUTRAL`).
+  - `ext4 readdir-stat-8t`: `FrankenFS ÷ kernel = 3.45×`, `Passthrough ÷ kernel = 7.99×`,
+    **`FrankenFS ÷ Passthrough = 0.4329×`** (2.31× faster).
+  - `btrfs parallel-read-8t`: `FrankenFS ÷ kernel = 1.16×`, `Passthrough ÷ kernel = 1.37×`,
+    **`FrankenFS ÷ Passthrough = 0.8469×`** (15.3% faster).
+- **Diagnostic (`BLOCKED_NULL` / `CONTENDED`, not admitted):** `create-delete-storm` shows real
+  engine overhead above transport (`1.72×` vs `Passthrough` on ext4, `1.63×` on btrfs), while
+  `fsync-journal-commit` shows `<1%` FUSE transport (`0.205–0.241 ms` on `Null-FUSE` vs
+  `30.7–45.5 ms` kernel). See both mounted scorecards for every arm median, CI, and gate status.
 
 ### Historical performance evidence (`v0.2.0` campaign)
 

@@ -494,6 +494,53 @@ comparison it was taken for. Unlike the other five it also ran with every CPU on
   count, durability shape, mount options, warm-cache regime, host, and ISA. Do not
   generalize any of them to other working sets, thread counts, or hardware.
 
+## Three-Way FUSE Transport vs Engine Decomposition (2026-12-04, `bd-risyk`)
+
+To turn the "FUSE transport floor" claim from inference into a same-invocation measurement,
+`ffs-mounted-kernel-bench` gained `--reference-arm passthrough|null` (`381912c48`, `e7e39bcfa`),
+mounting two pure safe-Rust reference FUSE daemons (`PassthroughFs` over a private kernel backing
+mount, and `NullFuseFs` seeded once into RAM with zero backing syscalls during timed execution)
+from the **exact same `ffs-cli` ELF** inside a 6-arm Williams-square crossover (`kernel_a/b`,
+`fuse_a/b` = FrankenFS, `fuse_candidate_b_a/b` = reference arm) under matched mount options,
+`ATTR_TTL=60s`, `FUSE_SPLICE_*`, `FUSE_NO_OPEN_SUPPORT`, `FUSE_NO_OPENDIR_SUPPORT`,
+`FUSE_HANDLE_KILLPRIV_V2`, and `FUSE_POSIX_ACL`.
+
+**Provenance (one current build across every row below):**
+- **Host:** `hz4` (bare-metal Dual AMD EPYC 7282, 32C/64T, 251 GiB RAM, `0.00%` steal, SATA SSD `/dev/sda4`, Linux `7.0.0-44-generic`, non-root `ubuntu` uid=1000, no audit rules loaded).
+- **Candidate ELF:** `cfd6fcefce32439125bb1d32fac4189eff1bb19ddd8febad1313ff8206d8004a` (`x86-64-v3`, `authorized_non_pgo`, built on `vmi1152480`, self-hashed in process).
+- **Driver ELF:** `ed47f1e9ce3247528bfd25010b98045c64067bc6cf0a77725aec06f59837c82a` (`x86-64-v3`, built on `vmi1152480`).
+- **Artifacts preserved on `hz4`:** `/data/tmp/waveg-artifacts/run_*/mounted-kernel-report.json`. All 6/6 parity checks and post-unmount `e2fsck`/`btrfs check` passed on every run.
+
+### Ext4 three-way matrix (same invocation, one ELF `cfd6fcef…`)
+
+| Workload (shape) | Reference arm | Kernel median | Ref median | FFS median | FFS ÷ Kernel (95% CI) | Ref ÷ Kernel (transport) | FFS ÷ Ref (engine) | A/A null spreads (K / F / Ref) | Gate & load status |
+| --- | --- | ---: | ---: | ---: | --- | --- | --- | --- | --- |
+| **warm-stat** (2k, 36p, `same-llc`) | `passthrough` | `3.731 ms` | `29.715 ms` | `25.503 ms` | **`6.8071x`** `[6.7975, 6.8530]` | **`7.9458x`** `[7.9201, 7.9834]` | **`0.8582x`** `[0.8562, 0.8605]` (**14.2% faster**) | `1.0083 / 1.0036 / 1.0041` | **ADMITTED**, `ext_load=clear` (`0.021`), `run_1796438777` |
+| **warm-stat** (2k, 36p, `same-llc`) | `null` | `3.691 ms` | `25.226 ms` | `25.412 ms` | **`6.8912x`** `[6.8772, 6.8950]` | **`6.8418x`** `[6.8234, 6.8492]` | **`1.0074x`** `[1.0067, 1.0079]` (**+0.74% engine**) | `1.0034 / 1.0024 / 1.0023` | **ADMITTED**, `ext_load=clear` (`0.006`), `run_1796438949` |
+| **readdir-stat-8t** (2k, 24p, `host-wide`) | `passthrough` | `3.243 ms` | `25.824 ms` | `11.191 ms` | **`3.4453x`** `[3.4360, 3.4818]` | **`7.9870x`** `[7.9455, 8.0319]` | **`0.4329x`** `[0.4287, 0.4357]` (**2.31× faster**) | `1.0153 / 1.0083 / 1.0155` | **ADMITTED**, `ext_load=clear` (`0.000`), `run_1796436184` |
+| **readdir-stat-8t** (2k, 36p, `host-wide`) | `null` | `3.160 ms` | `10.694 ms` | `11.387 ms` | `3.5376x` `[3.4996, 3.6220]` | `3.3299x` `[3.3116, 3.4051]` | `1.0601x` `[1.0385, 1.0679]` | `1.0514 / 1.0212 / 1.0340` | `BLOCKED_NULL`, `CONTENDED` (`0.087`, consec 7), `run_1796436412` |
+| **parallel-read-8t** (256×256 KiB, 24p, `host-wide`) | `passthrough` | `3.646 ms` | `4.679 ms` | `3.681 ms` | `0.9968x` `[0.9654, 1.0072]` | `1.2651x` `[1.2420, 1.3243]` | `0.7847x` `[0.7497, 0.7919]` | `1.0693 / 1.0138 / 1.1119` | `BLOCKED_NULL` (K/Ref spreads), `ext_load=clear` (`0.000`), `run_1796439150` |
+| **parallel-read-8t** (256×256 KiB, 24p, `host-wide`) | `null` | — | — | — | — | — | — | — | Host-wide quiet preflight timed out (`300s`) under co-tenant RCH load on `hz4`; unmeasured |
+| **create-delete-storm** (2k, 12p, `same-llc`) | `passthrough` | `83.556 ms` | `346.045 ms` | `596.932 ms` | `7.2729x` `[7.0142, 9.1959]` | `4.0671x` `[3.2528, 4.2251]` | `1.7246x` `[1.7214, 2.8271]` | `1.1274 / 1.8819 / 1.0266` | `BLOCKED_NULL`, `CONTENDED` (`0.174`), `run_1796437464` |
+| **create-delete-storm** (2k, 12p, `same-llc`) | `null` | `87.968 ms` | `199.234 ms` | `600.801 ms` | `6.8421x` `[6.8079, 7.2350]` | `2.2151x` `[1.3608, 2.2970]` | `3.0735x` `[2.9787, 5.3167]` | `2.0018 / 1.1567 / 1.0339` | `BLOCKED_NULL`, `CONTENDED` (`0.234`), `run_1796437907` |
+| **fsync-journal-commit** (8×4 KiB, 24p, `same-llc`, JBD2) | `passthrough` | `30.679 ms` | `30.746 ms` | `32.833 ms` | `1.1272x` `[1.0590, 1.2374]` | `1.1519x` `[0.9586, 1.5783]` | `0.9755x` `[0.7589, 1.1448]` | `1.1732 / 1.4589 / 2.0170` | `BLOCKED_NULL` (SATA SSD), `CONTENDED` (`0.099`), `run_1796438237` |
+| **fsync-journal-commit** (8×4 KiB, 24p, `same-llc`, JBD2) | `null` | `45.450 ms` | `0.205 ms` | `33.147 ms` | `0.8781x` `[0.4822, 1.0422]` | `0.0020x` `[0.0004, 0.0077]` | `375.38x` `[135.62, 1467.7]` | `1.4107 / 1.6366 / 1.0456` | `BLOCKED_NULL` (SATA SSD), `ext_load=clear` (`0.000`), `run_1796438423` |
+
+*Blocked/contended rows above are reported transparently as directional decomposition diagnostics and are **not** admitted competitive claims; only rows marked **ADMITTED** with `ext_load=clear` clear the full admission contract (`1.025x` A/A nulls and during-run external load).*
+
+### What the three-way decomposition proves
+
+1. **Read-only metadata rows are 94%–99% pure FUSE transport — FrankenFS already matches or beats a pure-Rust passthrough FUSE daemon.**
+   - On admitted `ext4 warm-stat`: `NullFuseFs` (zero backing syscalls) is `6.8418x` slower than kernel ext4 (`25.226 ms` vs `3.691 ms`), and FrankenFS is `6.8912x` (`25.412 ms`) — our entire ext4 engine adds **+0.74%** (`1.0074x`, ~93 ns/stat) on top of an empty in-memory FUSE daemon. Against `PassthroughFs` over kernel ext4 (`29.715 ms`, `7.9458x`), FrankenFS is **14.2% faster (`0.8582x`, admitted)** because our capability/xattr fast path avoids a backing `lgetxattr` syscall.
+   - On admitted `ext4 readdir-stat-8t`: FrankenFS (`11.191 ms`, `3.4453x`) is **2.31× faster than `PassthroughFs` (`0.4329x`, `25.824 ms`)**, and within `+6.0%` of `NullFuseFs` (`10.694 ms`, diagnostic `BLOCKED_NULL`).
+   - **Linux 7.0 `FUSE_POSIX_ACL` causal proof (`run_1796439749`, ADMITTED, `exit=0`, `ext_load=clear`, same ELF `cfd6fcef…`):** On `hz4` (no audit rules), live `RUST_LOG=ffs::fuse::xattr_probe=trace` proved `security_capability=0` and `system_posix_acl_access=232,016` (1.000/stat) on ext4 vs `0` on btrfs, because `mke2fs` leaves ext4 `/` owned by `uid=0` (`0755`) and Linux `generic_permission()` issues an uncached `getxattr(ino=1, "system.posix_acl_access")` on every non-owner path traversal when `FUSE_POSIX_ACL` is negotiated. A same-invocation 6-arm A/B toggling `FFS_FUSE_POSIX_ACL=0` (with `xattr_suppression=refused`) reduced `ext4 warm-stat` from `25.625 ms` to `4.069 ms` vs `3.706 ms` kernel: **`candidate_b_over_candidate_a = 0.158844x [0.158234, 0.159501]` (6.30× faster, nulls `1.0017 / 1.0036 / 1.0055`)**.
+2. **Mutating namespace work (`create-delete-storm`) splits into both transport AND real engine cost.**
+   - On `ext4` (diagnostic `BLOCKED_NULL`): `NullFuseFs` takes `199.2 ms` (`2.22x` vs kernel `88.0 ms`), `PassthroughFs` takes `346.0 ms` (`4.07x`), and FrankenFS takes `596.9–600.8 ms` (`6.84–7.27x` vs kernel, **`1.72x` vs `PassthroughFs`**). That `~251 ms` excess over `PassthroughFs` is genuine filesystem engine overhead (`bd-3giz2`).
+3. **Disk-sync durability (`fsync-journal-commit`) is ~99% storage/durability, <1% FUSE transport.**
+   - `NullFuseFs` (no disk I/O) completes 8 × 4 KiB write+fsync in **`0.205 ms`** (`0.0020x` of kernel's `45.45 ms`, i.e. 0.62% of FrankenFS's `33.15 ms`), while `PassthroughFs` sits at `30.75 ms` (`1.15x` vs kernel) and FrankenFS (with JBD2 attached) sits at `32.83–33.15 ms` (`0.98x` vs `PassthroughFs`; note kernel arm is loop-mounted while FrankenFS is file-backed, `bd-w2u82`).
+
+See the btrfs twin table in [`docs/MOUNTED_BTRFS_SCORECARD.md`](MOUNTED_BTRFS_SCORECARD.md#three-way-fuse-transport-vs-engine-decomposition-2026-12-04-bd-risyk).
+
 ## Retry predicate
 
 Re-measure only with every timed thread — driver included — bound to one CPU, at least
