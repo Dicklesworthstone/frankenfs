@@ -13219,6 +13219,7 @@ mod tests {
         #[derive(Default)]
         struct BatchSpyState {
             events: Vec<String>,
+            in_batch: bool,
             current_batch_writes: usize,
             committed_batches: Vec<usize>,
             commit_seq: u64,
@@ -13256,8 +13257,8 @@ mod tests {
                 _scope: &mut RequestScope,
                 _ino: InodeNumber,
                 _offset: u64,
-            ) -> ffs_error::Result<Vec<ffs_core::vfs::DirEntry>> {
-                Ok(vec![])
+            ) -> ffs_error::Result<ReaddirPage> {
+                Ok(ReaddirPage::new(vec![]))
             }
             fn read(
                 &self,
@@ -13285,6 +13286,8 @@ mod tests {
             }
             fn begin_writeback_batch_scope(&self, _cx: &Cx) -> ffs_error::Result<RequestScope> {
                 let mut state = self.state.lock().unwrap();
+                state.in_batch = true;
+                state.current_batch_writes = 0;
                 state.events.push("begin_batch".to_owned());
                 Ok(RequestScope::empty())
             }
@@ -13297,7 +13300,9 @@ mod tests {
                 data: &[u8],
             ) -> ffs_error::Result<u32> {
                 let mut state = self.state.lock().unwrap();
-                state.current_batch_writes += 1;
+                if state.in_batch {
+                    state.current_batch_writes += 1;
+                }
                 state.events.push(format!("write:{}:{}", ino.0, data.len()));
                 Ok(u32::try_from(data.len()).expect("test write fits u32"))
             }
@@ -13307,6 +13312,7 @@ mod tests {
                 _scope: RequestScope,
             ) -> ffs_error::Result<CommitSeq> {
                 let mut state = self.state.lock().unwrap();
+                state.in_batch = false;
                 let count = state.current_batch_writes;
                 state.current_batch_writes = 0;
                 state.committed_batches.push(count);
@@ -13514,8 +13520,8 @@ mod tests {
                 _scope: &mut RequestScope,
                 _ino: InodeNumber,
                 _offset: u64,
-            ) -> ffs_error::Result<Vec<ffs_core::vfs::DirEntry>> {
-                Ok(vec![])
+            ) -> ffs_error::Result<ReaddirPage> {
+                Ok(ReaddirPage::new(vec![]))
             }
             fn read(
                 &self,

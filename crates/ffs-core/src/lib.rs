@@ -32184,7 +32184,7 @@ impl OpenFs {
     /// writes (`pwritev`, batched at `IOV_MAX` in `FileByteDevice`) rather than
     /// issuing one scalar `pwrite` per block.
     fn write_sorted_blocks_vectored(
-        direct: &ByteDeviceBlockAdapter<'_>,
+        direct: &impl BlockDevice,
         cx: &Cx,
         writes: &BTreeMap<BlockNumber, Vec<u8>>,
     ) -> Result<(), (BlockNumber, FfsError)> {
@@ -161995,9 +161995,66 @@ mod overlay_byte_device_fast_path_tests {
 
     #[test]
     fn byte_device_adapters_advertise_contiguous_writes_for_jbd2_and_mvcc() {
-        let mem = MemByteDevice::new(64 * 1024);
+        struct RecordingWriteDevice {
+            bytes: Mutex<Vec<u8>>,
+            vectored_calls: Mutex<Vec<(u64, usize)>>,
+        }
+
+        impl ByteDevice for RecordingWriteDevice {
+            fn len_bytes(&self) -> u64 {
+                u64::try_from(self.bytes.lock().len()).expect("len fits u64")
+            }
+
+            fn read_exact_at(
+                &self,
+                _cx: &Cx,
+                offset: ByteOffset,
+                buf: &mut [u8],
+            ) -> Result<(), FfsError> {
+                let start = usize::try_from(offset.0).expect("offset fits usize");
+                buf.copy_from_slice(&self.bytes.lock()[start..start + buf.len()]);
+                Ok(())
+            }
+
+            fn write_all_at(
+                &self,
+                _cx: &Cx,
+                offset: ByteOffset,
+                buf: &[u8],
+            ) -> Result<(), FfsError> {
+                let start = usize::try_from(offset.0).expect("offset fits usize");
+                self.bytes.lock()[start..start + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+
+            fn write_vectored_all_at(
+                &self,
+                _cx: &Cx,
+                offset: ByteOffset,
+                bufs: &[&[u8]],
+            ) -> Result<(), FfsError> {
+                let total: usize = bufs.iter().map(|b| b.len()).sum();
+                self.vectored_calls.lock().push((offset.0, total));
+                let mut cursor = usize::try_from(offset.0).expect("offset fits usize");
+                let mut guard = self.bytes.lock();
+                for buf in bufs {
+                    guard[cursor..cursor + buf.len()].copy_from_slice(buf);
+                    cursor += buf.len();
+                }
+                Ok(())
+            }
+
+            fn sync(&self, _cx: &Cx) -> Result<(), FfsError> {
+                Ok(())
+            }
+        }
+
+        let dev = RecordingWriteDevice {
+            bytes: Mutex::new(vec![0_u8; 64 * 1024]),
+            vectored_calls: Mutex::new(Vec::new()),
+        };
         let direct = ByteDeviceBlockAdapter {
-            dev: &mem,
+            dev: &dev,
             block_size: 4096,
         };
         assert!(
@@ -162006,7 +162063,7 @@ mod overlay_byte_device_fast_path_tests {
         );
         let cached = CachedByteDeviceBlockAdapter {
             base: ByteDeviceBlockAdapter {
-                dev: &mem,
+                dev: &dev,
                 block_size: 4096,
             },
             cache: None,
@@ -162016,5 +162073,26 @@ mod overlay_byte_device_fast_path_tests {
             cached.supports_contiguous_writes(),
             "CachedByteDeviceBlockAdapter must forward supports_contiguous_writes from ByteDeviceBlockAdapter"
         );
+
+        let cx = Cx::for_testing();
+        let mut writes = BTreeMap::new();
+        writes.insert(BlockNumber(2), vec![0x22_u8; 4096]);
+        writes.insert(BlockNumber(3), vec![0x33_u8; 4096]);
+        writes.insert(BlockNumber(4), vec![0x44_u8; 4096]);
+        writes.insert(BlockNumber(8), vec![0x88_u8; 4096]);
+        writes.insert(BlockNumber(9), vec![0x99_u8; 4096]);
+        OpenFs::write_sorted_blocks_vectored(&direct, &cx, &writes)
+            .expect("coalesced checkpoint write succeeds");
+        assert_eq!(
+            *dev.vectored_calls.lock(),
+            vec![(2 * 4096, 3 * 4096), (8 * 4096, 2 * 4096)],
+            "contiguous runs [2,3,4] and [8,9] must coalesce into exactly two vectored writes"
+        );
+        let raw = dev.bytes.lock();
+        assert!(raw[2 * 4096..3 * 4096].iter().all(|&b| b == 0x22));
+        assert!(raw[3 * 4096..4 * 4096].iter().all(|&b| b == 0x33));
+        assert!(raw[4 * 4096..5 * 4096].iter().all(|&b| b == 0x44));
+        assert!(raw[8 * 4096..9 * 4096].iter().all(|&b| b == 0x88));
+        assert!(raw[9 * 4096..10 * 4096].iter().all(|&b| b == 0x99));
     }
 }
