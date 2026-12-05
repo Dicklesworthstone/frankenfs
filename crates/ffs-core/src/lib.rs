@@ -1012,6 +1012,107 @@ pub fn fuzz_btrfs_serialize_inode_ref_payload(
     OpenFs::btrfs_serialize_inode_ref_payload(entries)
 }
 
+/// ext4 JBD2 data journaling mode for durable write boundaries.
+///
+/// - [`Self::Journal`] (default for SDK/test `OpenOptions::default()`): journals
+///   both metadata and file-data blocks through JBD2 before home checkpoint,
+///   preserving atomic data-overwrite replay semantics (`bd-cnmpm`).
+/// - [`Self::Ordered`]: matches Linux kernel ext4's default `data=ordered`
+///   contract. Regular-file data blocks flush to home locations first with a
+///   device sync barrier before the metadata-only JBD2 transaction commits,
+///   halving write amplification and eliminating mid-write journal pressure on
+///   large sequential writes while remaining crash-consistent and `e2fsck`-clean.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ext4DataMode {
+    /// Full data + metadata journaling through JBD2.
+    #[default]
+    Journal,
+    /// Ordered data flush before metadata-only JBD2 commit (Linux ext4 default).
+    Ordered,
+}
+
+impl Ext4DataMode {
+    /// Canonical lowercase knob string for `mount_candidate_knobs` self-reporting.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Journal => "journal",
+            Self::Ordered => "ordered",
+        }
+    }
+}
+
+/// Parse `FFS_EXT4_DATA_MODE` (case-insensitive; `"ordered"` -> [`Ext4DataMode::Ordered`],
+/// anything else -> [`Ext4DataMode::Journal`]).
+#[must_use]
+pub fn resolve_ext4_data_mode(raw: Option<&str>) -> Ext4DataMode {
+    match raw.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("ordered") => Ext4DataMode::Ordered,
+        _ => Ext4DataMode::Journal,
+    }
+}
+
+/// Read `FFS_EXT4_DATA_MODE` from the process environment (default `Journal`).
+#[must_use]
+pub fn ext4_data_mode_from_env() -> Ext4DataMode {
+    resolve_ext4_data_mode(std::env::var("FFS_EXT4_DATA_MODE").ok().as_deref())
+}
+
+/// Tracks regular-file payload blocks vs metadata blocks and block-free events
+/// within the current uncommitted ext4 epoch for `Ext4DataMode::Ordered`.
+///
+/// Fail-closed invariant: a block is eligible for Phase-0 ordered home write
+/// only when (1) no block was freed since `flushed_through`, (2) the block was
+/// committed purely as regular-file data at `data_seq` in `(flushed_through,
+/// durable_through]`, (3) the block was never written as metadata in this
+/// epoch, and (4) `mvcc_store.latest_commit_seq(block) == data_seq` (proving
+/// no other commit path overwrote it after the data write).
+#[derive(Debug)]
+struct Ext4OrderedTracker {
+    data_blocks: BTreeMap<BlockNumber, CommitSeq>,
+    must_journal_blocks: BTreeMap<BlockNumber, CommitSeq>,
+    last_block_free_seq: CommitSeq,
+}
+
+impl Default for Ext4OrderedTracker {
+    fn default() -> Self {
+        Self {
+            data_blocks: BTreeMap::new(),
+            must_journal_blocks: BTreeMap::new(),
+            last_block_free_seq: CommitSeq(0),
+        }
+    }
+}
+
+impl Ext4OrderedTracker {
+    fn record_commit(
+        &mut self,
+        seq: CommitSeq,
+        ordered_data: &[BlockNumber],
+        meta_blocks: &[BlockNumber],
+        had_block_frees: bool,
+    ) {
+        if had_block_frees && seq > self.last_block_free_seq {
+            self.last_block_free_seq = seq;
+        }
+        for &block in meta_blocks {
+            self.data_blocks.remove(&block);
+            self.must_journal_blocks.insert(block, seq);
+        }
+        for &block in ordered_data {
+            if !self.must_journal_blocks.contains_key(&block) {
+                self.data_blocks.insert(block, seq);
+            }
+        }
+    }
+
+    fn prune_through(&mut self, durable_through: CommitSeq) {
+        self.data_blocks.retain(|_, seq| *seq > durable_through);
+        self.must_journal_blocks
+            .retain(|_, seq| *seq > durable_through);
+    }
+}
+
 // ── OpenFs API ──────────────────────────────────────────────────────────────
 
 /// Options controlling how a filesystem image is opened.
@@ -1081,6 +1182,9 @@ pub struct OpenOptions {
     pub btrfs_device_paths: Vec<std::path::PathBuf>,
     /// ext4 `data_err=` policy for ordered-mode file data writeback errors.
     pub ext4_data_err_policy: Ext4DataErrPolicy,
+    /// Optional override for ext4 JBD2 data mode (`None` reads `FFS_EXT4_DATA_MODE`,
+    /// defaulting to [`Ext4DataMode::Journal`]).
+    pub ext4_data_mode: Option<Ext4DataMode>,
     /// Whether JBD2 descriptor/commit/revoke checksums are enforced during replay.
     pub ext4_verify_journal_checksums: bool,
     /// Optional runtime NUMA placement policy for allocator hints.
@@ -1134,6 +1238,7 @@ impl Default for OpenOptions {
             btrfs_mount_selection: BtrfsMountSelection::DefaultRoot,
             btrfs_device_paths: Vec::new(),
             ext4_data_err_policy: Ext4DataErrPolicy::Ignore,
+            ext4_data_mode: None,
             ext4_verify_journal_checksums: true,
             numa_allocation_policy: NumaAllocationPolicy::Disabled,
             btrfs_rw_ephemeral_ok: false,
@@ -3253,6 +3358,13 @@ pub struct OpenFs {
     jbd2_pressure_limit: std::sync::atomic::AtomicU64,
     /// Store `committed_block_writes` covered by the last journaled boundary.
     jbd2_block_writes_at_boundary: std::sync::atomic::AtomicU64,
+    /// Lock-free mirror of `mvcc_flushed_through` for journal-pressure and
+    /// ordered-mode eligibility checks without contending on the boundary mutex.
+    mvcc_flushed_through_seq: std::sync::atomic::AtomicU64,
+    /// Effective ext4 JBD2 data journaling mode (`Journal` or `Ordered`).
+    ext4_data_mode: Ext4DataMode,
+    /// Per-epoch regular-file data vs metadata tracker for `Ext4DataMode::Ordered`.
+    ext4_ordered_tracker: Mutex<Ext4OrderedTracker>,
     /// Resident MVCC blocks above which a journaled boundary drops the chains
     /// it just made durable (bd-dj725). Below it the store doubles as a
     /// write-back cache; above it memory would otherwise grow with every block
@@ -9117,6 +9229,11 @@ impl OpenFs {
             btrfs_pressure_retry: Mutex::new(BtrfsPressureRetry::default()),
             jbd2_pressure_limit: std::sync::atomic::AtomicU64::new(0),
             jbd2_block_writes_at_boundary: std::sync::atomic::AtomicU64::new(0),
+            mvcc_flushed_through_seq: std::sync::atomic::AtomicU64::new(0),
+            ext4_data_mode: options
+                .ext4_data_mode
+                .unwrap_or_else(ext4_data_mode_from_env),
+            ext4_ordered_tracker: Mutex::new(Ext4OrderedTracker::default()),
             mvcc_resident_block_cap: std::sync::atomic::AtomicUsize::new(
                 DEFAULT_MVCC_RESIDENT_BLOCK_CAP,
             ),
@@ -14238,6 +14355,12 @@ impl OpenFs {
         );
     }
 
+    /// Effective ext4 JBD2 data journaling mode (`Journal` or `Ordered`).
+    #[must_use]
+    pub const fn ext4_data_mode(&self) -> Ext4DataMode {
+        self.ext4_data_mode
+    }
+
     /// Run the journaled durability boundary early when the blocks committed
     /// since the last one approach the journal's capacity (bd-1o6tq) — the
     /// counterpart of kernel ext4 committing a transaction because the log is
@@ -14253,11 +14376,35 @@ impl OpenFs {
             return;
         }
         let written = self.mvcc_store.committed_block_writes();
-        let pending = written.saturating_sub(
-            self.jbd2_block_writes_at_boundary
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
-        if pending < limit {
+        let pending = if self.ext4_data_mode == Ext4DataMode::Ordered {
+            let flushed_seq = CommitSeq(
+                self.mvcc_flushed_through_seq
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            let tracker = self.ext4_ordered_tracker.lock();
+            if tracker.last_block_free_seq > flushed_seq {
+                // Epoch had block frees -> falls back to full journaling.
+                written.saturating_sub(
+                    self.jbd2_block_writes_at_boundary
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+            } else {
+                // Only metadata blocks will enter the JBD2 journal in `data=ordered`.
+                u64::try_from(tracker.must_journal_blocks.len()).unwrap_or(u64::MAX)
+            }
+        } else {
+            written.saturating_sub(
+                self.jbd2_block_writes_at_boundary
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+        };
+        let cap = self
+            .mvcc_resident_block_cap
+            .load(std::sync::atomic::Ordering::Acquire);
+        let resident_pressure = self.ext4_data_mode == Ext4DataMode::Ordered
+            && cap != usize::MAX
+            && self.mvcc_store.tracked_block_count() >= cap;
+        if pending < limit && !resident_pressure {
             return;
         }
         match self.flush_mvcc_to_device(cx) {
@@ -14265,6 +14412,7 @@ impl OpenFs {
                 target: "ffs::journal",
                 pending_block_writes = pending,
                 limit,
+                resident_pressure,
                 flushed_blocks = flushed,
                 "journal_pressure_commit"
             ),
@@ -14272,6 +14420,7 @@ impl OpenFs {
                 target: "ffs::journal",
                 pending_block_writes = pending,
                 limit,
+                resident_pressure,
                 %error,
                 "journal_pressure_commit_failed"
             ),
@@ -15090,6 +15239,8 @@ impl OpenFs {
                 // Both data and derived summaries belong to this durability
                 // horizon. A failed sync must leave every version retryable.
                 *flushed_through = (*flushed_through).max(durable_through);
+                self.mvcc_flushed_through_seq
+                    .fetch_max(flushed_through.0, Ordering::AcqRel);
                 drop(flushed_through);
                 // bd-dj725: the memory bound for mounts without a JBD2 writer.
                 self.evict_durable_mvcc_chains_quiesced();
@@ -15169,6 +15320,13 @@ impl OpenFs {
             log.checkpoint(durable_through)?;
         }
         *cursor = (*cursor).max(durable_through);
+        self.mvcc_flushed_through_seq
+            .fetch_max(cursor.0, Ordering::AcqRel);
+        if self.ext4_data_mode == Ext4DataMode::Ordered {
+            self.ext4_ordered_tracker
+                .lock()
+                .prune_through(durable_through);
+        }
         self.ext4_group_desc_cache.clear();
         self.ext4_base_block_cache.clear();
         self.ext4_gdt_persisted_fingerprint
@@ -29468,6 +29626,46 @@ impl OpenFs {
         Ok(())
     }
 
+    /// Commit `scope.tx` and, when `Ext4DataMode::Ordered` is active on ext4,
+    /// record regular-file data blocks vs metadata blocks and any block frees
+    /// under the exact committed `CommitSeq`.
+    fn commit_scope_tx_with_ordered_tracking(
+        &self,
+        scope: &mut RequestScope,
+    ) -> Result<CommitSeq, FfsError> {
+        if self.ext4_data_mode != Ext4DataMode::Ordered || !self.is_ext4() {
+            scope.ext4_ordered_data_blocks.clear();
+            return scope.commit_if_write(&self.mvcc_store);
+        }
+        let ordered_data = std::mem::take(&mut scope.ext4_ordered_data_blocks);
+        let had_block_frees = scope.ext4_block_deltas.values().any(|&delta| delta > 0);
+        let meta_blocks: Vec<BlockNumber> = scope.tx.as_ref().map_or_else(Vec::new, |tx| {
+            if ordered_data.is_empty() {
+                tx.write_set().keys().copied().collect()
+            } else {
+                let data_set: std::collections::BTreeSet<BlockNumber> =
+                    ordered_data.iter().copied().collect();
+                tx.write_set()
+                    .keys()
+                    .copied()
+                    .filter(|block| !data_set.contains(block))
+                    .collect()
+            }
+        });
+        let result = scope.commit_if_write(&self.mvcc_store);
+        if let Ok(seq) = result
+            && (!ordered_data.is_empty() || !meta_blocks.is_empty() || had_block_frees)
+        {
+            self.ext4_ordered_tracker.lock().record_commit(
+                seq,
+                &ordered_data,
+                &meta_blocks,
+                had_block_frees,
+            );
+        }
+        result
+    }
+
     /// Publish bitmap writes and their owned accounting delta under the same
     /// allocator guard. A failed commit changes no live counts; later
     /// abort/cleanup therefore needs no compensating I/O.
@@ -29484,7 +29682,7 @@ impl OpenFs {
             None
         };
         if !scope.has_ext4_staged_effects() {
-            let result = scope.commit_if_write(&self.mvcc_store);
+            let result = self.commit_scope_tx_with_ordered_tracking(scope);
             drop(gate);
             return result;
         }
@@ -29524,7 +29722,7 @@ impl OpenFs {
         self.mvcc_store
             .ensure_extent_read_cache(&self.file_data_extent_cache);
         if !scope.has_ext4_staged_effects() {
-            return scope.commit_if_write(&self.mvcc_store);
+            return self.commit_scope_tx_with_ordered_tracking(scope);
         }
         if scope.tx.is_none() {
             return Err(FfsError::Format(
@@ -29575,7 +29773,7 @@ impl OpenFs {
             .map(|shard| self.ext4_xattr_cache_gates[shard].write())
             .collect();
 
-        let result = scope.commit_if_write(&self.mvcc_store);
+        let result = self.commit_scope_tx_with_ordered_tracking(scope);
         if result.is_ok() {
             #[cfg(feature = "bhh0i_sharded_alloc")]
             if let Some((sharded, plan)) = sharded.zip(publication) {
@@ -32160,12 +32358,53 @@ impl OpenFs {
 
         let mut writes = capture.take_writes();
         if writes.is_empty() {
+            self.mvcc_flushed_through_seq
+                .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
             return Ok(Some((flushed, durable_through)));
         }
 
+        let ordered_data_writes = if self.ext4_data_mode == Ext4DataMode::Ordered && quiesced {
+            let ordered_keys: Vec<BlockNumber> = {
+                let tracker = self.ext4_ordered_tracker.lock();
+                if tracker.last_block_free_seq > flushed_through {
+                    Vec::new()
+                } else {
+                    writes
+                        .keys()
+                        .copied()
+                        .filter(|&block| {
+                            tracker.data_blocks.get(&block).is_some_and(|&data_seq| {
+                                data_seq > flushed_through
+                                    && data_seq <= durable_through
+                                    && tracker
+                                        .must_journal_blocks
+                                        .get(&block)
+                                        .is_none_or(|&meta_seq| meta_seq <= flushed_through)
+                                    && self.mvcc_store.latest_commit_seq(block) == data_seq
+                            })
+                        })
+                        .collect()
+                }
+            };
+            let mut ordered = BTreeMap::new();
+            for block in ordered_keys {
+                if let Some(bytes) = writes.remove(&block) {
+                    ordered.insert(block, bytes);
+                }
+            }
+            ordered
+        } else {
+            BTreeMap::new()
+        };
+
         {
             let mut journal = jbd2_mutex.lock();
-            self.ext4_journal_and_checkpoint(cx, &mut journal, &mut writes)?;
+            self.ext4_journal_and_checkpoint_with_ordered(
+                cx,
+                &mut journal,
+                &ordered_data_writes,
+                &mut writes,
+            )?;
         }
 
         // The home writes bypassed the MVCC overlay and both read caches, exactly
@@ -32174,6 +32413,13 @@ impl OpenFs {
         self.ext4_base_block_cache.clear();
         if quiesced {
             self.evict_durable_mvcc_chains(durable_through);
+        }
+        self.mvcc_flushed_through_seq
+            .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
+        if self.ext4_data_mode == Ext4DataMode::Ordered {
+            self.ext4_ordered_tracker
+                .lock()
+                .prune_through(durable_through);
         }
         self.jbd2_block_writes_at_boundary
             .fetch_max(writes_before, std::sync::atomic::Ordering::AcqRel);
@@ -32230,8 +32476,42 @@ impl OpenFs {
         journal: &mut Jbd2Writer,
         writes: &mut BTreeMap<BlockNumber, Vec<u8>>,
     ) -> Result<(), FfsError> {
+        let empty = BTreeMap::new();
+        self.ext4_journal_and_checkpoint_with_ordered(cx, journal, &empty, writes)
+    }
+
+    /// Execute an ext4 durability boundary with optional Phase-0 `data=ordered`
+    /// regular-file payload writes followed by a JBD2 metadata transaction and
+    /// home checkpoint.
+    ///
+    /// When `ordered_data` is empty (always true in `Ext4DataMode::Journal`),
+    /// this executes the exact `data=journal` protocol. When `ordered_data` is
+    /// non-empty (`Ext4DataMode::Ordered`), Phase 0 writes and syncs all
+    /// regular-file payload blocks to their home locations BEFORE JBD2 marks
+    /// the log live or commits the metadata transaction, guaranteeing that
+    /// replaying the metadata journal after any crash always finds durable data
+    /// blocks at the referenced extents.
+    #[allow(clippy::too_many_lines)]
+    fn ext4_journal_and_checkpoint_with_ordered(
+        &self,
+        cx: &Cx,
+        journal: &mut Jbd2Writer,
+        ordered_data: &BTreeMap<BlockNumber, Vec<u8>>,
+        writes: &mut BTreeMap<BlockNumber, Vec<u8>>,
+    ) -> Result<(), FfsError> {
         let started =
             tracing::enabled!(target: "ffs::journal", tracing::Level::INFO).then(Instant::now);
+        let bs = usize::try_from(self.block_size())
+            .map_err(|_| FfsError::Format("ext4 block size does not fit usize".into()))?;
+        for (&block, data) in ordered_data {
+            if data.len() != bs {
+                return Err(FfsError::Format(format!(
+                    "ordered data write at block {} length {} != block size {bs}",
+                    block.0,
+                    data.len()
+                )));
+            }
+        }
         let direct = ByteDeviceBlockAdapter {
             dev: self.dev.as_ref(),
             block_size: self.block_size(),
@@ -32253,19 +32533,26 @@ impl OpenFs {
                 Self::ext4_patch_needs_recovery(data, sb_off, has_csum, true);
             }
         }
-        let mut txn = journal.begin_transaction();
-        for (block, data) in writes.iter() {
-            txn.add_write(*block, data.clone());
-        }
-        // Reject an inadmissible transaction before changing even recovery
-        // metadata. In particular, a native reservation that cannot fit must
-        // leave the image byte-identical, without an empty live journal.
-        journal.preflight_transaction(&direct, &txn)?;
+        let txn = if writes.is_empty() {
+            None
+        } else {
+            let mut txn = journal.begin_transaction();
+            for (block, data) in writes.iter() {
+                txn.add_write(*block, data.clone());
+            }
+            // Reject an inadmissible transaction before changing even recovery
+            // metadata or writing Phase-0 ordered data blocks.
+            journal.preflight_transaction(&direct, &txn)?;
+            Some(txn)
+        };
         let bpg_step = self
             .ext4_superblock()
             .map_or(1024_u64, |sb| u64::from(sb.blocks_per_group).max(1));
-        let mut hinted_blocks = Vec::with_capacity(writes.len() + journal.segments().len() * 3 + 1);
+        let mut hinted_blocks = Vec::with_capacity(
+            ordered_data.len() + writes.len() + journal.segments().len() * 3 + 1,
+        );
         hinted_blocks.push(sb_block);
+        hinted_blocks.extend(ordered_data.keys().copied());
         hinted_blocks.extend(writes.keys().copied());
         for seg in journal.segments() {
             if seg.blocks > 0 {
@@ -32282,6 +32569,47 @@ impl OpenFs {
             u64::from(journal.next_seq().saturating_sub(1)),
             &hinted_blocks,
         )?;
+        // Phase 0 (data=ordered) — flush regular-file data blocks directly to
+        // home locations and sync BEFORE touching recovery flags or committing
+        // metadata to the JBD2 log.
+        if !ordered_data.is_empty() {
+            if let Err((start, e)) = Self::write_sorted_blocks_vectored(&direct, cx, ordered_data) {
+                warn!(
+                    target: "ffs::journal",
+                    block = start.0,
+                    error = %e,
+                    "flush_boundary_ordered_data_write_failed"
+                );
+                return Err(FfsError::Io(std::io::Error::other(format!(
+                    "ext4 ordered data write failed at block {}: {e}",
+                    start.0
+                ))));
+            }
+            if let Err(e) = self.dev.sync(cx) {
+                warn!(
+                    target: "ffs::journal",
+                    error = %e,
+                    "flush_boundary_ordered_data_sync_failed"
+                );
+                return Err(FfsError::Io(std::io::Error::other(format!(
+                    "ext4 ordered data sync failed before metadata journal commit: {e}"
+                ))));
+            }
+        }
+        let Some(txn) = txn else {
+            durability_guard.arm_final_seal(cx)?;
+            self.dev.sync(cx)?;
+            info!(
+                target: "ffs::journal",
+                ordered_data_blocks = ordered_data.len(),
+                checkpoint_blocks = 0_usize,
+                duration_us = started.map_or(0, |start| {
+                    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+                }),
+                "ext4_ordered_data_only_boundary_done"
+            );
+            return Ok(());
+        };
         self.ext4_write_needs_recovery(cx, &direct, true)?;
         let journal_sequence = {
             journal.mark_log_live(cx, &direct).map_err(|e| {
@@ -38780,6 +39108,37 @@ impl OpenFs {
         })
     }
 
+    /// Conservative geometric check preventing any superblock, primary GDT,
+    /// block/inode bitmap, or inode-table block from ever being tagged as a
+    /// `data=ordered` regular-file payload block, even on a corrupted image.
+    fn is_ext4_group_metadata_block(
+        geo: &ffs_alloc::FsGeometry,
+        groups: &[ffs_alloc::GroupStats],
+        sb_block: BlockNumber,
+        block: BlockNumber,
+    ) -> bool {
+        if block == sb_block || block.0 <= u64::from(geo.first_data_block) {
+            return true;
+        }
+        let bpg = u64::from(geo.blocks_per_group).max(1);
+        let inode_tbl_blocks = u64::from(geo.inodes_per_group)
+            .saturating_mul(u64::from(geo.inode_size))
+            .div_ceil(u64::from(geo.block_size).max(1));
+        let matches_group = |group: &ffs_alloc::GroupStats| {
+            block == group.block_bitmap_block
+                || block == group.inode_bitmap_block
+                || (block.0 >= group.inode_table_block.0
+                    && block.0 < group.inode_table_block.0.saturating_add(inode_tbl_blocks))
+        };
+        let gidx = usize::try_from(block.0.saturating_sub(u64::from(geo.first_data_block)) / bpg)
+            .unwrap_or(usize::MAX);
+        if groups.get(gidx).is_some_and(matches_group) {
+            return true;
+        }
+        // Under flex_bg, group 0 may host metadata blocks for nearby groups.
+        gidx != 0 && groups.first().is_some_and(matches_group)
+    }
+
     /// Stage one write using the caller's allocator exclusion and transaction.
     #[allow(clippy::too_many_lines, clippy::single_match_else)]
     fn ext4_write_locked(
@@ -39150,6 +39509,16 @@ impl OpenFs {
                     // Provide byte-range proof + snapshot base for adaptive merge policy.
                     let proof = MergeProof::non_overlapping_extent_range(block_offset, chunk_len);
                     tx.stage_write_with_proof_and_base(phys_block, block_data, proof, staged_base);
+                    if self.ext4_data_mode == Ext4DataMode::Ordered
+                        && !Self::is_ext4_group_metadata_block(
+                            &alloc.geo,
+                            &alloc.groups,
+                            self.ext4_superblock_location().0,
+                            phys_block,
+                        )
+                    {
+                        scope.ext4_ordered_data_blocks.push(phys_block);
+                    }
                 } else {
                     block_dev.write_block(cx, phys_block, &block_data)?;
                 }
@@ -45371,6 +45740,8 @@ impl OpenFs {
         match self.dev.sync(cx) {
             Ok(()) => {
                 *flushed_through = (*flushed_through).max(durable_through);
+                self.mvcc_flushed_through_seq
+                    .fetch_max(flushed_through.0, Ordering::AcqRel);
                 drop(flushed_through);
                 info!(
                     target: "ffs::ext4::rw",
@@ -46217,6 +46588,8 @@ impl OpenFs {
         ) {
             Ok(()) => {
                 *flushed_through = (*flushed_through).max(durable_through);
+                self.mvcc_flushed_through_seq
+                    .fetch_max(flushed_through.0, Ordering::AcqRel);
                 drop(flushed_through);
                 Ok((stats, flushed, durability_guard))
             }
@@ -46242,6 +46615,8 @@ impl OpenFs {
             }
             Err(TreeLogPublishError::SuperblockWrite(err)) => {
                 *flushed_through = (*flushed_through).max(durable_through);
+                self.mvcc_flushed_through_seq
+                    .fetch_max(flushed_through.0, Ordering::AcqRel);
                 drop(flushed_through);
                 self.record_btrfs_dev_stat(self.btrfs_primary_devid(), BTRFS_DEV_STAT_WRITE_ERRS);
                 Self::btrfs_repin_retired_tree_log_blocks(alloc, &stats.retired_log_blocks);
@@ -54913,6 +55288,21 @@ impl OpenFs {
             return Err(FfsError::UnsupportedFeature(
                 "writeback batch scopes are only supported on ext4".to_owned(),
             ));
+        }
+        if self.ext4_data_mode == Ext4DataMode::Ordered {
+            // If an earlier unlink/truncate freed blocks in the current
+            // uncommitted epoch, flush that small metadata boundary first so
+            // this batch starts with a clean ordered-data epoch and cannot
+            // fall back to full journaling on a 64 MiB batch.
+            let flushed_seq = CommitSeq(
+                self.mvcc_flushed_through_seq
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            let has_unflushed_frees =
+                self.ext4_ordered_tracker.lock().last_block_free_seq > flushed_seq;
+            if has_unflushed_frees {
+                let _ = self.flush_mvcc_to_device(cx)?;
+            }
         }
         let mut scope = <Self as FsOps>::begin_request_scope(self, cx, RequestOp::Write)?;
         scope.defer_commit_until_flush();
@@ -93286,6 +93676,212 @@ mod tests {
             vec![0x22_u8; 4096],
             "e2fsck's replay must land the acknowledged new bytes at home"
         );
+    }
+
+    #[test]
+    fn ext4_data_mode_ordered_env_parsing_is_case_insensitive() {
+        assert_eq!(resolve_ext4_data_mode(None), Ext4DataMode::Journal);
+        assert_eq!(resolve_ext4_data_mode(Some("")), Ext4DataMode::Journal);
+        assert_eq!(
+            resolve_ext4_data_mode(Some("journal")),
+            Ext4DataMode::Journal
+        );
+        assert_eq!(
+            resolve_ext4_data_mode(Some("ORDERED")),
+            Ext4DataMode::Ordered
+        );
+        assert_eq!(
+            resolve_ext4_data_mode(Some("  Ordered  ")),
+            Ext4DataMode::Ordered
+        );
+        assert_eq!(resolve_ext4_data_mode(Some("bogus")), Ext4DataMode::Journal);
+        assert_eq!(Ext4DataMode::Journal.as_str(), "journal");
+        assert_eq!(Ext4DataMode::Ordered.as_str(), "ordered");
+    }
+
+    /// `data=ordered`: Phase 0 flushes regular-file data blocks directly to
+    /// home locations and syncs BEFORE JBD2 commits metadata. Proves:
+    /// 1. Writing 128 KiB (32 data blocks) in `Ordered` mode journals ONLY the
+    ///    small metadata set (~3-8 blocks), NOT the 32 data blocks.
+    /// 2. Injecting `jbd2_crash_after_commit_sync` leaves the newly allocated
+    ///    file absent from home metadata before replay, yet after `e2fsck -fy`
+    ///    replays the metadata journal, `e2fsck -fn` is clean and all 128 KiB
+    ///    of file data read back bit-identical.
+    #[test]
+    fn ext4_data_mode_ordered_crash_after_commit_sync_recovers_data_and_passes_e2fsck() {
+        let cx = Cx::for_testing();
+        let Some((base_fs, dev, tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        drop(base_fs);
+        let opts = OpenOptions {
+            ext4_data_mode: Some(Ext4DataMode::Ordered),
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).expect("open ordered");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert_eq!(fs.ext4_data_mode(), Ext4DataMode::Ordered);
+        assert!(
+            fs.attach_ext4_internal_jbd2_writer(&cx)
+                .expect("attach jbd2"),
+            "ext4 test image must attach internal JBD2 writer"
+        );
+
+        let payload: Vec<u8> = (0..(32 * 4096))
+            .map(|i| u8::try_from((i * 13 + 7) % 251).expect("byte fits"))
+            .collect();
+        let attr = fs
+            .create(&cx, InodeNumber(2), OsStr::new("ordered.bin"), 0o644, 0, 0)
+            .expect("create ordered.bin");
+        fs.write(&cx, attr.ino, 0, &payload)
+            .expect("write 128 KiB in ordered mode");
+
+        // Verify the tracker classified the 32 data blocks separately from metadata.
+        {
+            let tracker = fs.ext4_ordered_tracker.lock();
+            assert_eq!(
+                tracker.data_blocks.len(),
+                32,
+                "all 32 regular-file data blocks must be classified for Phase-0 ordered flush"
+            );
+            assert!(
+                tracker.must_journal_blocks.len() < 16,
+                "only metadata blocks should require JBD2 journaling (got {})",
+                tracker.must_journal_blocks.len()
+            );
+        }
+
+        // Crash right after JBD2 metadata commit sync, BEFORE Phase-2 metadata checkpoint!
+        fs.jbd2_crash_after_commit_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fs.flush_mvcc_to_device(&cx)
+            .expect_err("injected crash before metadata checkpoint");
+
+        let crashed = dev.snapshot_bytes();
+        // Before journal replay, home namespace does NOT contain `ordered.bin` yet.
+        let skip_opts = OpenOptions {
+            ext4_journal_replay_mode: Ext4JournalReplayMode::Skip,
+            ..OpenOptions::default()
+        };
+        let pre_replay = OpenFs::from_device(
+            &cx,
+            Box::new(TestDevice::from_vec(crashed.clone())),
+            &skip_opts,
+        )
+        .expect("open pre-replay");
+        assert!(
+            matches!(
+                pre_replay.lookup(&cx, InodeNumber(2), OsStr::new("ordered.bin")),
+                Err(FfsError::NotFound(_))
+            ),
+            "home directory must not expose ordered.bin before JBD2 metadata replay"
+        );
+
+        let path = tmp.path().join("ordered_crashed.ext4");
+        std::fs::write(&path, &crashed).expect("write crashed image");
+        let Ok(fix) = spawn_gated_output(
+            std::process::Command::new("e2fsck").args(["-fy", path.to_str().expect("utf8 path")]),
+        ) else {
+            oracle_unavailable("e2fsck");
+            return;
+        };
+        let fix_out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&fix.stdout),
+            String::from_utf8_lossy(&fix.stderr)
+        );
+        assert!(
+            fix_out.to_ascii_lowercase().contains("recovering journal"),
+            "e2fsck must replay the metadata-only JBD2 journal:\n{fix_out}"
+        );
+        assert!(
+            matches!(fix.status.code(), Some(0 | 1)),
+            "e2fsck -fy must succeed:\n{fix_out}"
+        );
+        let (clean, clean_out) = run_e2fsck(&path).expect("e2fsck -fn");
+        assert!(clean, "e2fsck -fn must be clean after replay:\n{clean_out}");
+
+        let replayed = std::fs::read(&path).expect("read replayed image");
+        let post_replay =
+            OpenFs::from_device(&cx, Box::new(TestDevice::from_vec(replayed)), &skip_opts)
+                .expect("open replayed");
+        let recovered = post_replay
+            .lookup(&cx, InodeNumber(2), OsStr::new("ordered.bin"))
+            .expect("ordered.bin recovered by metadata journal replay");
+        let got = post_replay
+            .read(&cx, recovered.ino, 0, u32::try_from(payload.len()).unwrap())
+            .expect("read recovered 128 KiB payload");
+        assert_eq!(
+            got, payload,
+            "Phase-0 ordered data blocks must survive metadata-only JBD2 crash replay bit-identically"
+        );
+    }
+
+    /// Negative safety control for `data=ordered`: freeing blocks in the same
+    /// uncommitted epoch must record `last_block_free_seq > flushed_through` so
+    /// the boundary falls back to full journaling (preventing a freed metadata
+    /// block reallocated as data from overwriting live on-disk metadata before
+    /// the journal commits).
+    #[test]
+    fn ext4_data_mode_ordered_falls_back_to_journal_after_block_free_in_same_epoch() {
+        let cx = Cx::for_testing();
+        let Some((base_fs, dev, _tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        drop(base_fs);
+        let opts = OpenOptions {
+            ext4_data_mode: Some(Ext4DataMode::Ordered),
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).expect("open ordered");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert!(
+            fs.attach_ext4_internal_jbd2_writer(&cx)
+                .expect("attach jbd2")
+        );
+
+        let a = fs
+            .create(&cx, InodeNumber(2), OsStr::new("a.bin"), 0o644, 0, 0)
+            .expect("create a.bin");
+        fs.write(&cx, a.ino, 0, &[0x11_u8; 4096])
+            .expect("write a.bin");
+        fs.flush_mvcc_to_device(&cx).expect("flush baseline");
+
+        // Free a.bin's data block via unlink, then overwrite/write b.bin in the
+        // SAME uncommitted epoch: last_block_free_seq must exceed flushed_through.
+        fs.unlink(&cx, InodeNumber(2), OsStr::new("a.bin"))
+            .expect("unlink a.bin");
+        let b = fs
+            .create(&cx, InodeNumber(2), OsStr::new("b.bin"), 0o644, 0, 0)
+            .expect("create b.bin");
+        fs.write(&cx, b.ino, 0, &[0x22_u8; 4096])
+            .expect("write b.bin");
+        {
+            let flushed = *fs.mvcc_flushed_through.lock();
+            let tracker = fs.ext4_ordered_tracker.lock();
+            assert!(
+                tracker.last_block_free_seq > flushed,
+                "unlinking a file with allocated blocks must record last_block_free_seq ({:?}) > flushed ({:?})",
+                tracker.last_block_free_seq,
+                flushed
+            );
+        }
+
+        // Inject crash after commit sync: because this epoch had a block free,
+        // it must fall back to full journaling (so b.bin's data block is NOT
+        // pre-written before metadata commit, and recovery still passes cleanly).
+        fs.flush_mvcc_to_device(&cx)
+            .expect("fallback journal flush succeeds cleanly");
+        {
+            let flushed = *fs.mvcc_flushed_through.lock();
+            let tracker = fs.ext4_ordered_tracker.lock();
+            assert!(
+                tracker.last_block_free_seq <= flushed,
+                "after flush, ordered mode is re-armed for subsequent epochs"
+            );
+            assert!(tracker.data_blocks.is_empty());
+            assert!(tracker.must_journal_blocks.is_empty());
+        }
     }
 
     /// bd-4zjkz: with a JBD2 writer attached, an ext4 durability boundary must

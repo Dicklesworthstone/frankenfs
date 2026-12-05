@@ -5477,6 +5477,7 @@ impl FsOps for OpenFs {
             ext4_block_deltas: std::collections::BTreeMap::new(),
             ext4_initialized_bitmaps: std::collections::BTreeSet::new(),
             ext4_staged: crate::vfs::Ext4StagedScopeState::default(),
+            ext4_ordered_data_blocks: Vec::new(),
             ext4_accounting_active: false,
         })
     }
@@ -5569,13 +5570,28 @@ impl FsOps for OpenFs {
         if !self.is_ext4() {
             return None;
         }
+        let bs = usize::try_from(self.block_size()).unwrap_or(4096).max(512);
+        if self.ext4_data_mode == crate::Ext4DataMode::Ordered {
+            // In `data=ordered`, regular-file data blocks flush to home before
+            // the metadata-only JBD2 commit rather than consuming journal
+            // blocks. Bound a single batch by half the resident MVCC cap
+            // (default 64 MiB) so a 64 x 1 MiB bulk write stays in one scope
+            // while remaining bounded below memory pressure.
+            let cap = self
+                .mvcc_resident_block_cap
+                .load(std::sync::atomic::Ordering::Acquire);
+            if cap == usize::MAX {
+                return None;
+            }
+            let safe_blocks = (cap / 2).max(1);
+            return Some(safe_blocks.saturating_mul(bs));
+        }
         let limit_blocks = self
             .jbd2_pressure_limit
             .load(std::sync::atomic::Ordering::Acquire);
         if limit_blocks == 0 {
             return None;
         }
-        let bs = usize::try_from(self.block_size()).unwrap_or(4096).max(512);
         // Leave 12.5% headroom below `jbd2_pressure_limit` for metadata,
         // descriptor, and unaligned partial-block amplification so even two
         // back-to-back batches cannot overflow the JBD2 journal.

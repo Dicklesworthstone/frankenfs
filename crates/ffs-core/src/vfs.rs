@@ -691,6 +691,11 @@ pub struct RequestScope {
     /// Additional ext4 allocator/orphan/cache mutations staged in this scope.
     #[serde(skip)]
     pub(crate) ext4_staged: Ext4StagedScopeState,
+    /// Regular-file payload data blocks staged by `ext4_write_locked` when
+    /// `Ext4DataMode::Ordered` is active. Kept outside `has_ext4_staged_effects`
+    /// so pure overwrites do not take the allocator write lock unnecessarily.
+    #[serde(skip)]
+    pub(crate) ext4_ordered_data_blocks: Vec<ffs_types::BlockNumber>,
     /// Nested mapping helpers already operate on the outer private allocator.
     #[serde(skip)]
     pub(crate) ext4_accounting_active: bool,
