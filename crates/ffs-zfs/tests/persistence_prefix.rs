@@ -11644,7 +11644,10 @@ fn dsl_rollback_refuses_log_tails_unlinked_roots_and_unknown_ownership() {
         .reap_unlinked_file(&cx, &dataset, identity)
         .into_result()
         .unwrap();
-    assert!(engine.pending_unlinks(&cx, &dataset).unwrap().is_empty());
+    assert_eq!(
+        engine.pending_unlinks(&cx, &dataset).unwrap(),
+        [] as [ZfsUnlinkedObject; 0]
+    );
     assert_native_write_refused(&mut engine, &devices, libc::EBUSY, |writer| {
         writer.rollback_dataset(&cx, &dataset, b"queued")
     });
@@ -11888,8 +11891,8 @@ fn dsl_bookmarks_use_native_guid_txg_time_order_for_rollback_history() {
     }
     for bookmark in engine.list_bookmarks(&cx, &dataset).unwrap() {
         assert_eq!(
-            (bookmark.guid, bookmark.creation_txg, bookmark.creation_time),
-            (expected[0], expected[1], expected[2])
+            [bookmark.guid, bookmark.creation_txg, bookmark.creation_time],
+            expected
         );
     }
     engine
