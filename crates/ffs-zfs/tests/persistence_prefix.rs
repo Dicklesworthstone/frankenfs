@@ -101,6 +101,7 @@ enum RollbackContainerAlias {
     Physical,
     RetainedData,
     RetainedMosRoot,
+    PoolSyncRoot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2650,7 +2651,8 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
                 match profile {
                     RollbackContainerAlias::Direct => {}
                     RollbackContainerAlias::RetainedData
-                    | RollbackContainerAlias::RetainedMosRoot => {
+                    | RollbackContainerAlias::RetainedMosRoot
+                    | RollbackContainerAlias::PoolSyncRoot => {
                         if profile == RollbackContainerAlias::RetainedData {
                             // Empty bpobj data is not read, but freeing its DVA
                             // would destroy the unrelated root dataset.
@@ -2732,7 +2734,18 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
                     order,
                 ),
             );
-            (21, SNAP_TXG, vec![(b"before".as_slice(), 21_u64)], 23)
+            let head_deadlist =
+                if spec.rollback_container_alias == Some(RollbackContainerAlias::PoolSyncRoot) {
+                    7
+                } else {
+                    23
+                };
+            (
+                21,
+                SNAP_TXG,
+                vec![(b"before".as_slice(), 21_u64)],
+                head_deadlist,
+            )
         }
         DeadlistMode::NativeDeadlist => {
             let snap_bonus = encode_dsl_dataset_bonus(
@@ -12554,6 +12567,7 @@ fn dsl_rollback_preserves_exclusive_deadlist_containers_and_refuses_aliases() {
         RollbackContainerAlias::Physical,
         RollbackContainerAlias::RetainedData,
         RollbackContainerAlias::RetainedMosRoot,
+        RollbackContainerAlias::PoolSyncRoot,
     ] {
         let (mut engine, devices) = file_range_fixture(
             &cx,

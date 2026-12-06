@@ -594,8 +594,9 @@ truncation update mtime and ctime, including changes through a named stream;
 namespace changes update the affected directory times. Explicit `setattr`
 atime/mtime values are preserved while ctime records when the change happened,
 even when the requested values equal the previous values. Empty writes to
-ordinary DATA streams preserve timestamps. File timestamp copies and enabled USN events publish through the
-same native log transaction as the mutation. Full-volume deletion updates the
+ordinary DATA streams preserve timestamps. File timestamp copies and enabled
+USN events publish through the same native log transaction as the mutation.
+Full-volume deletion updates the
 parent times without allocating another directory-index cluster.
 
 Named streams on an existing ordinary file use `file:stream` or
@@ -868,7 +869,8 @@ restores snapshot-sharing accounting, and preserves checkpoint-protected blocks.
 Encrypted datasets require their loaded keys to validate the private ZPL state.
 
 This command uses the explicitly admitted offline writer. ZVOLs, pending unlinked
-objects, nonempty ZIL headers, extended bookmark/deadlist ownership forms and
+objects, asynchronous destruction or pool-free queues, nonempty ZIL headers,
+extended bookmark/deadlist ownership forms and
 embedded-data rollback remain outside its admitted profile. Unsupported or
 inconsistent state is rejected before backing writes.
 

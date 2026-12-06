@@ -2891,7 +2891,7 @@ fn validate_rollback_container_ownership(
         }
         if matches!(
             row.name.as_slice(),
-            b"free_bpobj" | b"com.delphix:obsolete_bpobj"
+            b"sync_bplist" | b"free_bpobj" | b"com.delphix:obsolete_bpobj"
         ) {
             let mut retained = BTreeSet::new();
             rollback_deadlist_containers(
@@ -2922,9 +2922,7 @@ fn validate_rollback_container_ownership(
                         0
                     };
                     if pending != 0 || freed != 0 {
-                        return Err(unsupported(
-                            "rollback requires drained pool free and obsolete bpobj payloads",
-                        ));
+                        return Err(unsupported("rollback requires drained pool bpobj payloads"));
                     }
                 }
             }
