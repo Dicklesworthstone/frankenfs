@@ -1133,6 +1133,11 @@ fn btrfs_xattr_presence_sees_uncommitted_rw_and_replayed_tree_log_xattrs() {
             ffs_core::vfs::XattrPresence::Present,
             "writable mount must detect uncommitted XATTR_ITEM in alloc.fs_tree"
         );
+        assert_eq!(
+            FsOps::posix_acl_presence(&fs, &cx),
+            ffs_core::vfs::XattrPresence::ProvenAbsent,
+            "user.* xattr alone must still report POSIX ACLs ProvenAbsent"
+        );
         // Persist via ephemeral tree log only (no full commit -> on-disk fs tree
         // still lacks the xattr; only the tree log carries it across reopen).
         fs.fsync(&cx, first, 0, false)
@@ -1140,7 +1145,8 @@ fn btrfs_xattr_presence_sees_uncommitted_rw_and_replayed_tree_log_xattrs() {
     }
 
     // Reopen read-only: tree-log replay populates btrfs_tree_log_items while the
-    // committed fs tree has no xattrs; xattr_presence must still report Present.
+    // committed fs tree has no xattrs; xattr_presence must still report Present,
+    // while posix_acl_presence stays ProvenAbsent because only user.* exists.
     let device = ffs_block::FileByteDevice::open(&image).expect("reopen ro");
     let fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default())
         .expect("reopen btrfs ro with tree log");
@@ -1148,6 +1154,65 @@ fn btrfs_xattr_presence_sees_uncommitted_rw_and_replayed_tree_log_xattrs() {
         FsOps::xattr_presence(&fs, &cx),
         ffs_core::vfs::XattrPresence::Present,
         "read-only mount with replayed tree-log XATTR_ITEM must not report ProvenAbsent"
+    );
+    assert_eq!(
+        FsOps::posix_acl_presence(&fs, &cx),
+        ffs_core::vfs::XattrPresence::ProvenAbsent,
+        "read-only mount with only user.* tree-log xattr must still report POSIX ACLs ProvenAbsent"
+    );
+    drop(fs);
+
+    // Now persist an extended POSIX access ACL and verify both writable and
+    // reopened read-only mounts report posix_acl_presence == Present.
+    {
+        let device = ffs_block::FileByteDevice::open(&image).expect("open rw for acl");
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut fs =
+            OpenFs::from_device(&cx, Box::new(device), &options).expect("open btrfs for acl");
+        fs.enable_writes(&cx).expect("enable writes");
+        let first = fs
+            .lookup(&cx, BTRFS_ROOT_DIR, OsStr::new("f000000"))
+            .expect("lookup f000000")
+            .ino;
+        let mut acl = Vec::with_capacity(4 + 5 * 8);
+        acl.extend_from_slice(&2_u32.to_le_bytes());
+        for (tag, perm, id) in [
+            (0x01_u16, 6_u16, u32::MAX),
+            (0x02_u16, 4_u16, 1000_u32),
+            (0x04_u16, 4_u16, u32::MAX),
+            (0x10_u16, 4_u16, u32::MAX),
+            (0x20_u16, 0_u16, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        fs.setxattr(
+            &cx,
+            first,
+            "system.posix_acl_access",
+            &acl,
+            ffs_core::XattrSetMode::Set,
+        )
+        .expect("set POSIX ACL in writable tree");
+        assert_eq!(
+            FsOps::posix_acl_presence(&fs, &cx),
+            ffs_core::vfs::XattrPresence::Present,
+            "writable mount must detect uncommitted POSIX ACL in alloc.fs_tree"
+        );
+        fs.fsync(&cx, first, 0, false)
+            .expect("tree-log fsync of POSIX ACL");
+    }
+    let device = ffs_block::FileByteDevice::open(&image).expect("reopen ro with acl");
+    let fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default())
+        .expect("reopen btrfs ro with acl tree log");
+    assert_eq!(
+        FsOps::posix_acl_presence(&fs, &cx),
+        ffs_core::vfs::XattrPresence::Present,
+        "read-only mount with replayed POSIX ACL must report Present"
     );
 }
 
@@ -1173,6 +1238,11 @@ fn btrfs_xattr_presence_respects_cancellation_on_ro_and_rw_mounts() {
         ffs_core::vfs::XattrPresence::Unknown,
         "cancelled read-only btrfs xattr scan must fail closed to Unknown"
     );
+    assert_eq!(
+        FsOps::posix_acl_presence(&fs, &cancelled),
+        ffs_core::vfs::XattrPresence::Unknown,
+        "cancelled read-only btrfs posix_acl scan must fail closed to Unknown"
+    );
 
     // Writable mount (alloc.fs_tree path): cancelled Cx must also return Unknown.
     fs.enable_writes(&cx).expect("enable writes");
@@ -1180,5 +1250,10 @@ fn btrfs_xattr_presence_respects_cancellation_on_ro_and_rw_mounts() {
         FsOps::xattr_presence(&fs, &cancelled),
         ffs_core::vfs::XattrPresence::Unknown,
         "cancelled writable btrfs xattr scan must fail closed to Unknown"
+    );
+    assert_eq!(
+        FsOps::posix_acl_presence(&fs, &cancelled),
+        ffs_core::vfs::XattrPresence::Unknown,
+        "cancelled writable btrfs posix_acl scan must fail closed to Unknown"
     );
 }

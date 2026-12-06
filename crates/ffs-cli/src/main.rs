@@ -10007,14 +10007,15 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
             open_fs.ext4_data_mode().as_str(),
             // FUSE_POSIX_ACL capability negotiation state (matches FrankenFuse::init:
             // enabled on writable mounts and read-only mounts with present/unknown
-            // xattrs, omitted automatically on read-only proven-xattr-absent mounts
-            // unless explicitly overridden via FFS_FUSE_POSIX_ACL).
+            // POSIX ACLs, omitted automatically on read-only proven-POSIX-ACL-absent
+            // mounts unless explicitly overridden via FFS_FUSE_POSIX_ACL).
             ffs_fuse::posix_acl_enabled_for_mount(
                 ffs_core::vfs::FsOps::supports_posix_acl(&open_fs),
                 !options.read_write,
                 !options.read_write
-                    && ffs_fuse::auto_xattr_fast_path_enabled()
-                    && ffs_core::vfs::FsOps::xattr_presence(&open_fs, &cli_cx())
+                    && ffs_core::vfs::FsOps::supports_posix_acl(&open_fs)
+                    && std::env::var("FFS_FUSE_POSIX_ACL").is_err()
+                    && ffs_core::vfs::FsOps::posix_acl_presence(&open_fs, &cli_cx())
                         == ffs_core::vfs::XattrPresence::ProvenAbsent,
             ),
         );

@@ -271,6 +271,106 @@ impl OpenFs {
         }
         XattrPresence::ProvenAbsent
     }
+
+    /// Bounded ext4 scan for POSIX ACL extended attributes
+    /// (`system.posix_acl_access` / `system.posix_acl_default`).
+    ///
+    /// Returns [`XattrPresence::ProvenAbsent`] only when every live inode was
+    /// examined and none carries an access or default POSIX ACL (inline or
+    /// external xattr block). Any unreadable/corrupt inode or xattr block,
+    /// cancellation, or inode count above [`XATTR_SCAN_INODE_LIMIT`] fails
+    /// closed to [`XattrPresence::Unknown`].
+    fn ext4_scan_for_any_posix_acl(&self, cx: &Cx) -> XattrPresence {
+        let Some(sb) = self.ext4_superblock() else {
+            return XattrPresence::Unknown;
+        };
+        let count = sb.inodes_count;
+        if count == 0 || count > XATTR_SCAN_INODE_LIMIT {
+            return XattrPresence::Unknown;
+        }
+        let mut clean_acl_blocks = rustc_hash::FxHashSet::default();
+        for ino in 1..=count {
+            if ino.is_multiple_of(1024) && cx.checkpoint().is_err() {
+                return XattrPresence::Unknown;
+            }
+            match self.read_inode(cx, InodeNumber(u64::from(ino))) {
+                Ok(inode) => {
+                    if !ffs_xattr::inode_has_any_xattr(&inode) {
+                        continue;
+                    }
+                    match ffs_ondisk::parse_ibody_xattrs_with_inum(&inode) {
+                        Ok(entries) => {
+                            if entries.iter().any(|(xattr, _)| {
+                                matches!(
+                                    xattr.name_index,
+                                    ffs_types::EXT4_XATTR_INDEX_POSIX_ACL_ACCESS
+                                        | ffs_types::EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT
+                                )
+                            }) {
+                                tracing::debug!(
+                                    ino,
+                                    "posix acl scan: found inline ACL, FUSE_POSIX_ACL required"
+                                );
+                                return XattrPresence::Present;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                ino,
+                                error = %e,
+                                "posix acl scan: malformed inline xattr area, no proof"
+                            );
+                            return XattrPresence::Unknown;
+                        }
+                    }
+                    if inode.file_acl != 0 && !clean_acl_blocks.contains(&inode.file_acl) {
+                        let Ok(block) = self.read_block_vec(cx, BlockNumber(inode.file_acl)) else {
+                            tracing::warn!(
+                                ino,
+                                file_acl = inode.file_acl,
+                                "posix acl scan: unreadable external xattr block, no proof"
+                            );
+                            return XattrPresence::Unknown;
+                        };
+                        match ffs_ondisk::parse_xattr_block_with_inum(&block) {
+                            Ok(entries) => {
+                                if entries.iter().any(|(xattr, _)| {
+                                    matches!(
+                                        xattr.name_index,
+                                        ffs_types::EXT4_XATTR_INDEX_POSIX_ACL_ACCESS
+                                            | ffs_types::EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT
+                                    )
+                                }) {
+                                    tracing::debug!(
+                                        ino,
+                                        file_acl = inode.file_acl,
+                                        "posix acl scan: found external ACL, FUSE_POSIX_ACL required"
+                                    );
+                                    return XattrPresence::Present;
+                                }
+                                clean_acl_blocks.insert(inode.file_acl);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    ino,
+                                    file_acl = inode.file_acl,
+                                    error = %e,
+                                    "posix acl scan: malformed external xattr block, no proof"
+                                );
+                                return XattrPresence::Unknown;
+                            }
+                        }
+                    }
+                }
+                Err(FfsError::NotFound(_)) => {}
+                Err(e) => {
+                    tracing::warn!(ino, error = %e, "posix acl scan: unreadable inode, no proof");
+                    return XattrPresence::Unknown;
+                }
+            }
+        }
+        XattrPresence::ProvenAbsent
+    }
 }
 
 /// The most fs-tree NODES the btrfs xattr scan will read before giving up.
@@ -618,6 +718,147 @@ impl OpenFs {
         }
         XattrPresence::ProvenAbsent
     }
+
+    fn btrfs_xattr_payload_has_posix_acl(data: &[u8]) -> Result<bool, ffs_types::ParseError> {
+        let names = ffs_btrfs::parse_xattr_item_names(data)?;
+        Ok(names.iter().any(|name| {
+            name.as_slice() == super::POSIX_ACL_ACCESS_XATTR.as_bytes()
+                || name.as_slice() == super::POSIX_ACL_DEFAULT_XATTR.as_bytes()
+        }))
+    }
+
+    /// Bounded btrfs streaming scan for POSIX ACL extended attributes
+    /// (`system.posix_acl_access` / `system.posix_acl_default`).
+    ///
+    /// Mirrors [`Self::btrfs_scan_for_any_xattr`] across the tree-log overlay,
+    /// writable COW fs-tree, and read-only on-disk DFS, failing closed to
+    /// [`XattrPresence::Unknown`] on any parse/I/O error, cancellation, or
+    /// node/item cap breach.
+    fn btrfs_scan_for_any_posix_acl(&self, cx: &Cx) -> XattrPresence {
+        if self
+            .btrfs_tree_log_overlay_active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            for item in &self.btrfs_tree_log_items {
+                if item.key.item_type == BTRFS_ITEM_XATTR_ITEM {
+                    match Self::btrfs_xattr_payload_has_posix_acl(&item.data) {
+                        Ok(true) => return XattrPresence::Present,
+                        Ok(false) => {}
+                        Err(_) => return XattrPresence::Unknown,
+                    }
+                }
+            }
+        }
+        if let Some(alloc_lock) = &self.btrfs_alloc_state {
+            if cx.checkpoint().is_err() {
+                return XattrPresence::Unknown;
+            }
+            let Some(alloc) = alloc_lock.try_read_recursive() else {
+                return XattrPresence::Unknown;
+            };
+            let min_key = BtrfsKey {
+                objectid: 0,
+                item_type: 0,
+                offset: 0,
+            };
+            let max_key = BtrfsKey {
+                objectid: u64::MAX,
+                item_type: u8::MAX,
+                offset: u64::MAX,
+            };
+            const XATTR_SCAN_BTRFS_ITEM_LIMIT: usize = XATTR_SCAN_BTRFS_NODE_LIMIT * 64;
+            let mut found = false;
+            let mut aborted = false;
+            let mut visited_items = 0_usize;
+            if alloc
+                .fs_tree
+                .range_until(&min_key, &max_key, |key, data| {
+                    visited_items += 1;
+                    if visited_items > XATTR_SCAN_BTRFS_ITEM_LIMIT
+                        || (visited_items.is_multiple_of(1024) && cx.checkpoint().is_err())
+                    {
+                        aborted = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    if key.item_type == BTRFS_ITEM_XATTR_ITEM {
+                        match Self::btrfs_xattr_payload_has_posix_acl(data) {
+                            Ok(true) => {
+                                found = true;
+                                return std::ops::ControlFlow::Break(());
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                aborted = true;
+                                return std::ops::ControlFlow::Break(());
+                            }
+                        }
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+                .is_err()
+                || aborted
+            {
+                return XattrPresence::Unknown;
+            }
+            return if found {
+                XattrPresence::Present
+            } else {
+                XattrPresence::ProvenAbsent
+            };
+        }
+        let subvol = self
+            .btrfs_context()
+            .map_or(BTRFS_FS_TREE_OBJECTID, |ctx| ctx.subvol_objectid);
+        let Ok(root) = self.btrfs_fs_tree_root_bytenr(cx, subvol) else {
+            return XattrPresence::Unknown;
+        };
+        let mut stack = vec![root];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(logical) = stack.pop() {
+            if cx.checkpoint().is_err() {
+                return XattrPresence::Unknown;
+            }
+            if !seen.insert(logical) || seen.len() > XATTR_SCAN_BTRFS_NODE_LIMIT {
+                return XattrPresence::Unknown;
+            }
+            let Ok(node) = self.btrfs_read_parsed_node(cx, logical) else {
+                return XattrPresence::Unknown;
+            };
+            match node.as_ref() {
+                BtrfsParsedNode::Leaf { block, items } => {
+                    for item in items {
+                        if item.key.item_type == BTRFS_ITEM_XATTR_ITEM {
+                            let Some(payload) = usize::try_from(item.data_offset)
+                                .ok()
+                                .zip(usize::try_from(item.data_size).ok())
+                                .and_then(|(start, size)| {
+                                    start
+                                        .checked_add(size)
+                                        .and_then(|end| block.get(start..end))
+                                })
+                            else {
+                                return XattrPresence::Unknown;
+                            };
+                            match Self::btrfs_xattr_payload_has_posix_acl(payload) {
+                                Ok(true) => return XattrPresence::Present,
+                                Ok(false) => {}
+                                Err(_) => return XattrPresence::Unknown,
+                            }
+                        }
+                    }
+                }
+                BtrfsParsedNode::Internal { ptrs } => {
+                    if stack.len().saturating_add(ptrs.len()) > XATTR_SCAN_BTRFS_NODE_LIMIT {
+                        return XattrPresence::Unknown;
+                    }
+                    for ptr in ptrs.iter().rev() {
+                        stack.push(ptr.blockptr);
+                    }
+                }
+            }
+        }
+        XattrPresence::ProvenAbsent
+    }
 }
 
 /// One parent/child generation disagreement found by [`OpenFs::btrfs_transid_mismatches`].
@@ -947,6 +1188,16 @@ impl FsOps for OpenFs {
         match &self.flavor {
             FsFlavor::Ext4(_) => self.ext4_scan_for_any_xattr(cx),
             FsFlavor::Btrfs(_) => self.btrfs_scan_for_any_xattr(cx),
+        }
+    }
+
+    fn posix_acl_presence(&self, cx: &Cx) -> XattrPresence {
+        let Ok(_view) = self.btrfs_semantic_view_guard() else {
+            return XattrPresence::Unknown;
+        };
+        match &self.flavor {
+            FsFlavor::Ext4(_) => self.ext4_scan_for_any_posix_acl(cx),
+            FsFlavor::Btrfs(_) => self.btrfs_scan_for_any_posix_acl(cx),
         }
     }
 

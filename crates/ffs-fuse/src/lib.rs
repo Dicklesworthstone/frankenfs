@@ -1336,27 +1336,29 @@ fn posix_acl_capability_from_value(value: Option<&str>) -> u64 {
 /// Honors an explicit `FFS_FUSE_POSIX_ACL` override first. When unset:
 /// - Returns `0` when the backend does not support POSIX ACLs.
 /// - On a **read-only** mount whose image proved
-///   [`ffs_core::vfs::XattrPresence::ProvenAbsent`] (`xattr_empty_fast_path`),
-///   zero inodes carry any POSIX ACL and no mutation can ever add one. Omitting
-///   `FUSE_POSIX_ACL` keeps full xattr support (`getxattr`/`listxattr` stay
-///   active, no `ENOSYS`) and full kernel Unix mode checks (`default_permissions`)
-///   while avoiding Linux FUSE's uncached `ACL_DONT_CACHE`
-///   `getxattr("system.posix_acl_access")` round trips on non-owner path walks
-///   (e.g. non-root `uid=1000` traversing a `uid=0` ext4 root).
+///   [`ffs_core::vfs::XattrPresence::ProvenAbsent`] for POSIX ACLs
+///   (`posix_acl_absent`), zero inodes carry any POSIX ACL (even if `user.*` /
+///   `security.*` xattrs are present) and no mutation can ever add one.
+///   Omitting `FUSE_POSIX_ACL` keeps full xattr support (`getxattr`/`listxattr`
+///   stay active, no `ENOSYS`) and full kernel Unix mode checks
+///   (`default_permissions`) while avoiding Linux FUSE's uncached
+///   `ACL_DONT_CACHE` `getxattr("system.posix_acl_access")` round trips on
+///   non-owner path walks (e.g. non-root `uid=1000` traversing a `uid=0` ext4
+///   root or xattr directory).
 /// - Otherwise (any writable mount, or any read-only mount with present/unknown
-///   xattrs), negotiates `FUSE_POSIX_ACL`.
+///   POSIX ACLs), negotiates `FUSE_POSIX_ACL`.
 fn resolve_mount_posix_acl_capability(
     supports_posix_acl: bool,
     env_override: Option<&str>,
     read_only: bool,
-    xattr_empty_fast_path: bool,
+    posix_acl_absent: bool,
 ) -> u64 {
     if !supports_posix_acl {
         return 0;
     }
     match env_override {
         Some(raw) => posix_acl_capability_from_value(Some(raw)),
-        None if read_only && xattr_empty_fast_path => 0,
+        None if read_only && posix_acl_absent => 0,
         None => POSIX_ACL_CAPABILITY,
     }
 }
@@ -1367,13 +1369,13 @@ fn resolve_mount_posix_acl_capability(
 pub fn posix_acl_enabled_for_mount(
     supports_posix_acl: bool,
     read_only: bool,
-    xattr_empty_fast_path: bool,
+    posix_acl_absent: bool,
 ) -> bool {
     resolve_mount_posix_acl_capability(
         supports_posix_acl,
         std::env::var("FFS_FUSE_POSIX_ACL").ok().as_deref(),
         read_only,
-        xattr_empty_fast_path,
+        posix_acl_absent,
     ) != 0
 }
 
@@ -5440,6 +5442,11 @@ struct FuseInner {
     /// (which also proves no directory carries `system.posix_acl_default`, so file creation
     /// cannot synthesize an xattr), and disarmed unconditionally before the first `setxattr`.
     xattr_empty_fast_path: std::sync::atomic::AtomicBool,
+    /// True when the mount proved zero POSIX ACL xattrs exist anywhere in the
+    /// mounted filesystem (even if non-ACL xattrs like `user.*` are present).
+    /// Used on read-only mounts during `init` to omit `FUSE_POSIX_ACL` safely
+    /// while preserving `default_permissions` and full `getxattr`/`listxattr`.
+    posix_acl_absent: bool,
     inode_locks: Arc<FuseInodeLocks>,
     /// bd-2i2ez: stage a run of WRITEs into one MVCC transaction. Default OFF.
     writeback: WritebackBatch,
@@ -7366,30 +7373,27 @@ impl Filesystem for FrankenFuse {
         }
 
         // bd-biwl4 / bd-rnwd7: negotiate FUSE_POSIX_ACL on writable mounts and
-        // on read-only mounts with present/unknown xattrs, unless explicitly
+        // on read-only mounts with present/unknown POSIX ACLs, unless explicitly
         // disabled via FFS_FUSE_POSIX_ACL=0. On a read-only mount whose image
-        // proved XattrPresence::ProvenAbsent (`xattr_empty_fast_path`), no
-        // POSIX ACL exists or can ever be created, so omitting FUSE_POSIX_ACL
-        // preserves identical permission/xattr semantics while avoiding Linux
-        // FUSE's uncached `ACL_DONT_CACHE` getxattr("system.posix_acl_access")
-        // crossings on non-owner path walks.
-        let xattr_empty_fast_path = self
-            .inner
-            .xattr_empty_fast_path
-            .load(std::sync::atomic::Ordering::Acquire);
+        // proved zero POSIX ACLs (`posix_acl_absent`), no POSIX ACL exists or
+        // can ever be created (even when `user.*`/`security.*` xattrs exist),
+        // so omitting FUSE_POSIX_ACL preserves identical permission and xattr
+        // semantics while avoiding Linux FUSE's uncached `ACL_DONT_CACHE`
+        // getxattr("system.posix_acl_access") crossings on non-owner path walks.
+        let posix_acl_absent = self.inner.posix_acl_absent;
         let posix_acl = resolve_mount_posix_acl_capability(
             self.inner.ops.supports_posix_acl(),
             std::env::var("FFS_FUSE_POSIX_ACL").ok().as_deref(),
             self.inner.read_only,
-            xattr_empty_fast_path,
+            posix_acl_absent,
         );
         if posix_acl == 0
             && self.inner.ops.supports_posix_acl()
             && self.inner.read_only
-            && xattr_empty_fast_path
+            && posix_acl_absent
         {
             info!(
-                "FUSE_POSIX_ACL omitted on read-only proven-xattr-absent mount: \
+                "FUSE_POSIX_ACL omitted on read-only proven-posix-acl-absent mount: \
                  default_permissions and full getxattr/listxattr support remain active"
             );
         }
@@ -11337,6 +11341,7 @@ mod tests {
             ),
             missing_capability_xattr: LastMissingCapabilityXattr::default(),
             xattr_empty_fast_path: std::sync::atomic::AtomicBool::new(false),
+            posix_acl_absent: false,
             inode_locks: Arc::new(FuseInodeLocks::default()),
             writeback: WritebackBatch::from_env(),
             zero_message_opendir: std::sync::atomic::AtomicBool::new(false),
@@ -11385,6 +11390,7 @@ mod tests {
             readdirplus_attr_memo: ReaddirplusAttrMemo::with_slots(4, true),
             missing_capability_xattr: LastMissingCapabilityXattr::default(),
             xattr_empty_fast_path: std::sync::atomic::AtomicBool::new(false),
+            posix_acl_absent: false,
             inode_locks: Arc::new(FuseInodeLocks::default()),
             writeback: WritebackBatch::from_env(),
             zero_message_opendir: std::sync::atomic::AtomicBool::new(false),
@@ -12622,6 +12628,7 @@ mod tests {
             readdirplus_attr_memo: ReaddirplusAttrMemo::from_env(),
             missing_capability_xattr: LastMissingCapabilityXattr::default(),
             xattr_empty_fast_path: std::sync::atomic::AtomicBool::new(false),
+            posix_acl_absent: false,
             zero_message_opendir: std::sync::atomic::AtomicBool::new(false),
             readdirplus_observed_fill: AtomicUsize::new(0),
             dir_handles: DirHandles::default(),
@@ -30020,6 +30027,7 @@ mod tests {
             ),
             missing_capability_xattr: LastMissingCapabilityXattr::default(),
             xattr_empty_fast_path: std::sync::atomic::AtomicBool::new(false),
+            posix_acl_absent: false,
             zero_message_opendir: std::sync::atomic::AtomicBool::new(false),
             readdirplus_observed_fill: AtomicUsize::new(0),
             dir_handles: DirHandles::default(),
@@ -32649,6 +32657,7 @@ AllowOther"#;
             ),
             missing_capability_xattr: LastMissingCapabilityXattr::default(),
             xattr_empty_fast_path: std::sync::atomic::AtomicBool::new(false),
+            posix_acl_absent: false,
             zero_message_opendir: std::sync::atomic::AtomicBool::new(false),
             readdirplus_observed_fill: AtomicUsize::new(0),
             dir_handles: DirHandles::default(),
@@ -34582,6 +34591,183 @@ AllowOther"#;
             Some(b"unexpected-format-read".to_vec())
         );
         assert_eq!(getxattr_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn posix_acl_absent_omits_capability_on_ro_user_xattr_mount_without_suppressing_xattrs() {
+        struct SplitPresenceTestFs {
+            posix_acl_presence: ffs_core::vfs::XattrPresence,
+            getxattr_calls: Arc<AtomicU64>,
+        }
+
+        impl FsOps for SplitPresenceTestFs {
+            fn xattr_presence(&self, _cx: &Cx) -> ffs_core::vfs::XattrPresence {
+                ffs_core::vfs::XattrPresence::Present
+            }
+
+            fn posix_acl_presence(&self, _cx: &Cx) -> ffs_core::vfs::XattrPresence {
+                self.posix_acl_presence
+            }
+
+            fn getattr(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                ino: InodeNumber,
+            ) -> ffs_error::Result<InodeAttr> {
+                let mut attr = make_test_attr(FfsFileType::RegularFile, 64);
+                attr.ino = ino;
+                Ok(attr)
+            }
+
+            fn lookup(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _parent: InodeNumber,
+                _name: &OsStr,
+            ) -> ffs_error::Result<InodeAttr> {
+                Err(FfsError::NotFound("not found".into()))
+            }
+
+            fn readdir(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+            ) -> ffs_error::Result<ffs_core::ReaddirPage> {
+                Ok(ffs_core::ReaddirPage::new(Vec::new()))
+            }
+
+            fn read(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+                _offset: u64,
+                _size: u32,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+
+            fn readlink(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+            ) -> ffs_error::Result<Vec<u8>> {
+                Err(FfsError::NotFound("not found".into()))
+            }
+
+            fn statfs(
+                &self,
+                _cx: &Cx,
+                _scope: &mut RequestScope,
+                _ino: InodeNumber,
+            ) -> ffs_error::Result<FsStat> {
+                Ok(FsStat {
+                    blocks: 1000,
+                    blocks_free: 500,
+                    blocks_available: 500,
+                    files: 100,
+                    files_free: 50,
+                    block_size: 4096,
+                    name_max: 255,
+                    fragment_size: 4096,
+                })
+            }
+
+            fn getxattr(
+                &self,
+                _cx: &Cx,
+                _ino: InodeNumber,
+                name: &str,
+            ) -> ffs_error::Result<Option<Vec<u8>>> {
+                self.getxattr_calls.fetch_add(1, Ordering::Relaxed);
+                Ok((name == "user.test").then(|| b"user-val".to_vec()))
+            }
+        }
+
+        let readonly_options = MountOptions {
+            read_only: true,
+            ..MountOptions::default()
+        };
+        let getxattr_calls = Arc::new(AtomicU64::new(0));
+        let readonly_user_only = FrankenFuse::with_options(
+            Box::new(SplitPresenceTestFs {
+                posix_acl_presence: ffs_core::vfs::XattrPresence::ProvenAbsent,
+                getxattr_calls: Arc::clone(&getxattr_calls),
+            }),
+            &readonly_options,
+        );
+        assert!(
+            !readonly_user_only.is_xattr_empty_fast_path_active(),
+            "user.* xattrs present must keep xattr_empty_fast_path disarmed"
+        );
+        assert!(
+            readonly_user_only.inner.posix_acl_absent,
+            "RO mount with ProvenAbsent posix_acl_presence must set posix_acl_absent"
+        );
+        assert_eq!(
+            resolve_mount_posix_acl_capability(
+                true,
+                None,
+                true,
+                readonly_user_only.inner.posix_acl_absent
+            ),
+            0,
+            "RO mount without POSIX ACLs must omit FUSE_POSIX_ACL"
+        );
+        assert_eq!(
+            readonly_user_only
+                .getxattr_value(InodeNumber(99), "user.test")
+                .expect("user.test must still be served"),
+            Some(b"user-val".to_vec())
+        );
+        assert_eq!(getxattr_calls.load(Ordering::Relaxed), 1);
+
+        // RO mount with a real POSIX ACL must keep FUSE_POSIX_ACL negotiated.
+        let readonly_with_acl = FrankenFuse::with_options(
+            Box::new(SplitPresenceTestFs {
+                posix_acl_presence: ffs_core::vfs::XattrPresence::Present,
+                getxattr_calls: Arc::new(AtomicU64::new(0)),
+            }),
+            &readonly_options,
+        );
+        assert!(!readonly_with_acl.inner.posix_acl_absent);
+        assert_eq!(
+            resolve_mount_posix_acl_capability(
+                true,
+                None,
+                true,
+                readonly_with_acl.inner.posix_acl_absent
+            ),
+            POSIX_ACL_CAPABILITY,
+            "RO mount with Present POSIX ACLs must negotiate FUSE_POSIX_ACL"
+        );
+
+        // Writable mounts must always negotiate FUSE_POSIX_ACL when unset.
+        let writable_options = MountOptions {
+            read_only: false,
+            ..MountOptions::default()
+        };
+        let writable_user_only = FrankenFuse::with_options(
+            Box::new(SplitPresenceTestFs {
+                posix_acl_presence: ffs_core::vfs::XattrPresence::ProvenAbsent,
+                getxattr_calls: Arc::new(AtomicU64::new(0)),
+            }),
+            &writable_options,
+        );
+        assert_eq!(
+            resolve_mount_posix_acl_capability(
+                true,
+                None,
+                false,
+                writable_user_only.inner.posix_acl_absent
+            ),
+            POSIX_ACL_CAPABILITY
+        );
     }
 
     #[test]

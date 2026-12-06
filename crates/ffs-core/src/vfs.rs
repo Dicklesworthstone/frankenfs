@@ -1156,6 +1156,26 @@ pub trait FsOps: Send + Sync {
         XattrPresence::Unknown
     }
 
+    /// Whether this filesystem can PROVE it carries no POSIX ACL extended
+    /// attributes (`system.posix_acl_access` / `system.posix_acl_default`).
+    ///
+    /// Distinct from [`FsOps::xattr_presence`]: an image carrying `user.*` or
+    /// `security.*` xattrs but zero POSIX ACLs still reports
+    /// [`XattrPresence::Present`] from `xattr_presence` (keeping all general
+    /// xattr reads intact), while reporting [`XattrPresence::ProvenAbsent`]
+    /// here. On a read-only mount, proving zero POSIX ACLs lets FUSE INIT omit
+    /// `FUSE_POSIX_ACL` while retaining `default_permissions` and full
+    /// `getxattr`/`listxattr`, eliminating Linux FUSE's uncached
+    /// `ACL_DONT_CACHE` `getxattr("system.posix_acl_access")` crossings on
+    /// non-owner path walks.
+    ///
+    /// Defaults to [`FsOps::xattr_presence`] so backends that do not override
+    /// this inherit the conservative whole-xattr proof without risking a false
+    /// `ProvenAbsent`.
+    fn posix_acl_presence(&self, cx: &Cx) -> XattrPresence {
+        self.xattr_presence(cx)
+    }
+
     /// Get file attributes by inode number.
     ///
     /// Returns the attributes for the given inode. Returns
@@ -3460,6 +3480,10 @@ impl<T: FsOps + ?Sized> FsOps for Arc<T> {
         (**self).xattr_presence(cx)
     }
 
+    fn posix_acl_presence(&self, cx: &Cx) -> XattrPresence {
+        (**self).posix_acl_presence(cx)
+    }
+
     // bd-90aey: unforwarded, the transport's pin-count oracle was dropped by
     // the trait default and every mounted unlink/rename freed an inode the
     // client still held open (xfstests generic/035: fstat on the fd ENOENT).
@@ -4748,6 +4772,13 @@ macro_rules! delegate_fs_ops {
             cx: &$crate::vfs::__delegate_support::Cx,
         ) -> $crate::vfs::__delegate_support::XattrPresence {
             ($target).xattr_presence(cx)
+        }
+
+        fn posix_acl_presence(
+            &$self,
+            cx: &$crate::vfs::__delegate_support::Cx,
+        ) -> $crate::vfs::__delegate_support::XattrPresence {
+            ($target).posix_acl_presence(cx)
         }
 
         fn install_open_handle_oracle(
@@ -6802,6 +6833,10 @@ mod fs_ops_wrapper_completeness_pins {
             self.record("xattr_presence");
             XattrPresence::ProvenAbsent
         }
+        fn posix_acl_presence(&self, _cx: &Cx) -> XattrPresence {
+            self.record("posix_acl_presence");
+            XattrPresence::ProvenAbsent
+        }
         fn install_open_handle_oracle(&self, _oracle: OpenHandleOracle) {
             self.record("install_open_handle_oracle");
         }
@@ -8109,6 +8144,7 @@ mod fs_ops_wrapper_completeness_pins {
 
         let _ = ops.getattr_batch(&cx, &mut s, &[ino]);
         let _ = ops.xattr_presence(&cx);
+        let _ = ops.posix_acl_presence(&cx);
         ops.install_open_handle_oracle(Arc::new(|_| 0));
         let _ = ops.pin_lookup_inode(&cx, &SpyFsOps::dummy_attr(ino));
         let _ = ops.finalize_unlinked_inode(&cx, &mut s, ino);

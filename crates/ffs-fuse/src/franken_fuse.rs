@@ -25,6 +25,16 @@ impl FrankenFuse {
         let probe_cx = mount_scope.mint_request_cx();
         let initial_xattr_empty = auto_xattr_fast_path_enabled()
             && ops.xattr_presence(&probe_cx) == ffs_core::vfs::XattrPresence::ProvenAbsent;
+        let initial_posix_acl_absent = if initial_xattr_empty {
+            true
+        } else if options.read_only
+            && ops.supports_posix_acl()
+            && std::env::var("FFS_FUSE_POSIX_ACL").is_err()
+        {
+            ops.posix_acl_presence(&probe_cx) == ffs_core::vfs::XattrPresence::ProvenAbsent
+        } else {
+            false
+        };
         let writeback = WritebackBatch::from_env_for_backend(
             ops.supports_writeback_batch(),
             ops.writeback_batch_max_bytes(),
@@ -58,6 +68,7 @@ impl FrankenFuse {
                 // comparator to A/B the memo from a single ELF (bd-2pq73).
                 missing_capability_xattr: LastMissingCapabilityXattr::from_env(),
                 xattr_empty_fast_path: std::sync::atomic::AtomicBool::new(initial_xattr_empty),
+                posix_acl_absent: initial_posix_acl_absent,
                 inode_locks: Arc::new(FuseInodeLocks::default()),
                 // bd-2i2ez: `from_env_for_backend`, not `default` — this is the
                 // one production mount, and `FFS_FUSE_WRITEBACK_BATCH` has to

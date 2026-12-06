@@ -138254,6 +138254,83 @@ pub(crate) mod scrub;\n";
     }
 
     #[test]
+    fn ext4_posix_acl_presence_distinguishes_non_acl_xattrs_from_acls() {
+        let fs = open_writable_ext4().expect("retained ext4 fixture");
+        let cx = Cx::for_testing();
+        let root = InodeNumber(2);
+
+        // Fresh image without any xattrs proves both xattrs and POSIX ACLs absent.
+        assert_eq!(
+            FsOps::xattr_presence(&fs, &cx),
+            vfs::XattrPresence::ProvenAbsent
+        );
+        assert_eq!(
+            FsOps::posix_acl_presence(&fs, &cx),
+            vfs::XattrPresence::ProvenAbsent
+        );
+
+        let file = fs
+            .create(&cx, root, OsStr::new("user-xattr-file"), 0o644, 0, 0)
+            .unwrap()
+            .ino;
+        // Inline user.* xattr + large external-block user.* xattr: general xattrs
+        // are Present, while POSIX ACLs remain ProvenAbsent.
+        fs.setxattr(
+            &cx,
+            file,
+            "user.inline_key",
+            b"inline",
+            XattrSetMode::Create,
+        )
+        .unwrap();
+        let large_val = vec![b'x'; 512];
+        fs.setxattr(
+            &cx,
+            file,
+            "user.external_key",
+            &large_val,
+            XattrSetMode::Create,
+        )
+        .unwrap();
+        assert_ne!(
+            fs.read_inode(&cx, file).unwrap().file_acl,
+            0,
+            "large user.* xattr should spill to an external xattr block"
+        );
+        assert_eq!(FsOps::xattr_presence(&fs, &cx), vfs::XattrPresence::Present);
+        assert_eq!(
+            FsOps::posix_acl_presence(&fs, &cx),
+            vfs::XattrPresence::ProvenAbsent,
+            "inline + external non-ACL xattrs must not claim POSIX ACLs are present"
+        );
+
+        // Adding system.posix_acl_access flips posix_acl_presence to Present.
+        let acl = ext4_setattr_test_acl(6, 4, 0);
+        fs.setxattr(&cx, file, POSIX_ACL_ACCESS_XATTR, &acl, XattrSetMode::Set)
+            .unwrap();
+        assert_eq!(
+            FsOps::posix_acl_presence(&fs, &cx),
+            vfs::XattrPresence::Present
+        );
+
+        // Removing the access ACL restores ProvenAbsent while user.* xattrs stay.
+        fs.removexattr(&cx, file, POSIX_ACL_ACCESS_XATTR).unwrap();
+        assert_eq!(FsOps::xattr_presence(&fs, &cx), vfs::XattrPresence::Present);
+        assert_eq!(
+            FsOps::posix_acl_presence(&fs, &cx),
+            vfs::XattrPresence::ProvenAbsent
+        );
+
+        // Adding system.posix_acl_default on a directory flips it back to Present.
+        fs.setxattr(&cx, root, POSIX_ACL_DEFAULT_XATTR, &acl, XattrSetMode::Set)
+            .unwrap();
+        assert_eq!(
+            FsOps::posix_acl_presence(&fs, &cx),
+            vfs::XattrPresence::Present
+        );
+    }
+
+    #[test]
     fn acl_stored_corruption_preserves_error_origin_and_aborts_metadata_mutation() {
         for inherit in [false, true] {
             let mut fs = open_writable_ext4().expect("retained ext4 fixture");
