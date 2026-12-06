@@ -22,6 +22,7 @@ use ffs_ondisk::zfs_dmu::{
 };
 use ffs_ondisk::zfs_zap::Entry as RawZapEntry;
 use ffs_ondisk::zfs_zap::names::NamePolicy as ZapNamePolicy;
+use ffs_ondisk::zfs_zpl::acl::NativeAcl;
 use ffs_ondisk::zfs_zpl::{Kind, Metadata, SaRegistry, Timestamp, encode_directory_reference};
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
@@ -5508,6 +5509,30 @@ fn build_fresh_zpl_objectset(
     let p_root_id = zap_required_u64(&p_master, b"ROOT")?;
     let zpl_version = zap_required_u64(&p_master, b"VERSION")?;
     let (p_root_dn, _) = p_view.object_with_ceiling(cx, p_root_id)?;
+    let p_sa_master = zap_optional_u64(&p_master, b"SA_ATTRS")?.filter(|&v| v != 0);
+    if p_sa_master.is_some() && zpl_version < 5 {
+        return Err(corrupt("SA registry on a pre-SA ZPL version"));
+    }
+    if write_crypto.is_some() && p_sa_master.is_none() {
+        return Err(unsupported(
+            "encrypted child creation requires an SA-enabled ZPL parent",
+        ));
+    }
+
+    let root_meta = Metadata {
+        kind: Kind::Directory,
+        mode: 0o040_755,
+        size: 2,
+        parent: 3,
+        links: 2,
+        generation: new_txg.max(1),
+        flags: ZFS_ACL_TRIVIAL | ZFS_NO_EXECS_DENIED,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        times: [timestamp; 4],
+        inline_symlink: None,
+    };
 
     let min_blk = (1_usize << alloc.ashift).max(512);
     let mut zpl_born = SpaceDelta::default();
@@ -5611,8 +5636,9 @@ fn build_fresh_zpl_objectset(
         Ok(used)
     };
 
-    // 2. Copy SA schema (`SA_MASTER = 8`, `REGISTRY = 9`, `LAYOUTS = 10`) if ZPL v5.
-    let mut sa_registry = None;
+    // 2. Build the root bonus before staging its SA schema (`SA_MASTER = 8`,
+    // `REGISTRY = 9`, `LAYOUTS = 10`). An SA-enabled filesystem may still have
+    // a legacy root, including a freshly created pool with empty schema ZAPs.
     let mut master_entries = vec![
         RawZapEntry {
             name: b"VERSION".to_vec(),
@@ -5652,14 +5678,54 @@ fn build_fresh_zpl_objectset(
         },
     ];
 
-    if let Some(p_sa_master) = zap_optional_u64(&p_master, b"SA_ATTRS")?.filter(|&v| v != 0) {
+    let (root_btype, root_bonus) = if let Some(p_sa_master) = p_sa_master {
         let sa_rows = p_view.zap_values(cx, p_sa_master)?;
         let reg_obj = zap_required_u64(&sa_rows, b"REGISTRY")?;
         let lay_obj = zap_required_u64(&sa_rows, b"LAYOUTS")?;
-        let reg_entries = p_view.zap_values(cx, reg_obj)?;
-        let lay_entries = p_view.zap_values(cx, lay_obj)?;
-        sa_registry =
-            Some(SaRegistry::from_zaps(&reg_entries, &lay_entries).map_err(|e| parse_err(&e))?);
+        let mut reg_entries = p_view.zap_values(cx, reg_obj)?;
+        let mut lay_entries = p_view.zap_values(cx, lay_obj)?;
+        let mut registry =
+            SaRegistry::from_zaps(&reg_entries, &lay_entries).map_err(|e| parse_err(&e))?;
+        let root_bonus = match p_root_dn.bonus_type() {
+            DMU_OT_SA => registry
+                .encode_new_from_template(p_root_dn.bonus(), &root_meta)
+                .map_err(|e| parse_err(&e))?,
+            super::dmu_cow::DMU_OT_ZNODE => {
+                let parent_meta = Metadata::legacy(p_root_dn.bonus(), p_root_dn.order())
+                    .map_err(|e| parse_err(&e))?;
+                if p_root_dn.spill().is_some()
+                    || parent_meta.kind != Kind::Directory
+                    || parent_meta.parent != p_root_id
+                {
+                    return Err(corrupt("legacy ZPL ROOT is not a self-parented directory"));
+                }
+                // Native empty layout 1 supplies byte order without treating
+                // a legacy znode as an SA buffer. Register the new complete
+                // core/ACL layout in the child's schema, leaving its parent
+                // unchanged. SA bonuses remain encrypted on encrypted children.
+                let empty_sa_header = match order {
+                    Endian::Little => [0x5a, 0x50, 0x2f, 0, 1, 4, 0, 0],
+                    Endian::Big => [0, 0x2f, 0x50, 0x5a, 4, 1, 0, 0],
+                };
+                let (bonus, spill) = registry
+                    .encode_new_with_acl(
+                        &mut reg_entries,
+                        &mut lay_entries,
+                        &empty_sa_header,
+                        &root_meta,
+                        None,
+                        &NativeAcl::trivial(root_meta.mode, true),
+                        DNODE_BYTES - 64 - 128,
+                        DNODE_BYTES - 64 - 256,
+                    )
+                    .map_err(|e| parse_err(&e))?;
+                if spill.is_some() {
+                    return Err(unsupported("fresh ZPL root ACL requires spill storage"));
+                }
+                bonus
+            }
+            _ => return Err(unsupported("unknown parent ZPL root bonus representation")),
+        };
 
         let _ = write_zpl_zap(
             8,
@@ -5710,7 +5776,19 @@ fn build_fresh_zpl_objectset(
             values: vec![8],
             collision: 0,
         });
-    }
+        (DMU_OT_SA, root_bonus)
+    } else {
+        if p_root_dn.bonus_type() != super::dmu_cow::DMU_OT_ZNODE {
+            return Err(corrupt("non-legacy ZPL root lacks an SA registry"));
+        }
+        let _ = encode_directory_reference(3, Kind::Directory).map_err(|e| parse_err(&e))?;
+        (
+            super::dmu_cow::DMU_OT_ZNODE,
+            root_meta
+                .encode_legacy(None, order)
+                .map_err(|e| parse_err(&e))?,
+        )
+    };
 
     // 3. Object 1 (`MASTER_NODE`) and Object 2 (`DELETE_QUEUE`).
     let _ = write_zpl_zap(
@@ -5735,35 +5813,6 @@ fn build_fresh_zpl_objectset(
     )?;
 
     // 4. Object 3 (`ROOT` directory, mode `0o40755`, self-parented `parent = 3`).
-    let root_meta = Metadata {
-        kind: Kind::Directory,
-        mode: 0o040_755,
-        size: 2,
-        parent: 3,
-        links: 2,
-        generation: new_txg.max(1),
-        flags: ZFS_ACL_TRIVIAL | ZFS_NO_EXECS_DENIED,
-        uid: 0,
-        gid: 0,
-        rdev: 0,
-        times: [timestamp; 4],
-        inline_symlink: None,
-    };
-    let (root_btype, root_bonus) = if let Some(ref reg) = sa_registry {
-        (
-            DMU_OT_SA,
-            reg.encode_new_from_template(p_root_dn.bonus(), &root_meta)
-                .map_err(|e| parse_err(&e))?,
-        )
-    } else {
-        let _ = encode_directory_reference(3, Kind::Directory).map_err(|e| parse_err(&e))?;
-        (
-            super::dmu_cow::DMU_OT_ZNODE,
-            root_meta
-                .encode_legacy(None, order)
-                .map_err(|e| parse_err(&e))?,
-        )
-    };
     let root_used = write_zpl_zap(
         3,
         DMU_OT_DIRECTORY_CONTENTS,
