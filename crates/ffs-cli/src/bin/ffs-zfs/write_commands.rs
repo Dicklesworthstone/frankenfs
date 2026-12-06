@@ -5,7 +5,7 @@
 //! rings (unless `--reconcile-torn-uberblocks` is explicitly passed) fail closed
 //! before mutating pool data.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -332,6 +332,16 @@ pub enum WriteCommand {
         pool: WritePoolArgs,
         /// Snapshot name component (without `@`, `/`, or `#`).
         snap_name: String,
+    },
+    /// Discard changes to the selected head dataset since its latest snapshot.
+    ///
+    /// The snapshot and child datasets are preserved. Older snapshots are not
+    /// rollback targets; this command never destroys intervening snapshots or clones.
+    TxRollback {
+        #[command(flatten)]
+        pool: WritePoolArgs,
+        /// Exact latest snapshot name component (without `@`, `/`, or `#`).
+        snap_name: OsString,
     },
     /// Destroy `<dataset>@<snap_name>` (or defer destroy with `--defer` when held/cloned).
     TxDestroySnapshot {
@@ -1220,6 +1230,11 @@ impl WriteCommand {
                 );
                 emit_tx_outcome("tx_snapshot", &pool.dataset, &engine, outcome)
             }
+            Self::TxRollback { pool, snap_name } => {
+                let (mut engine, components) = pool.open_engine(cx)?;
+                let outcome = engine.rollback_dataset(cx, &components, snap_name.as_bytes());
+                emit_tx_outcome("tx_rollback", &pool.dataset, &engine, outcome)
+            }
             Self::TxDestroySnapshot {
                 pool,
                 snap_name,
@@ -1934,6 +1949,56 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn rollback_keeps_exact_snapshot_and_explicit_storage_selection() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut args = [
+            "ffs-zfs",
+            "tx-rollback",
+            "leaf.img",
+            "--offline-image",
+            "--allow-write",
+            "--pool-guid",
+            "123",
+            "--label",
+            "3",
+            "--slot",
+            "7",
+            "--dataset",
+            "data/child",
+            "--member",
+            "mirror.img",
+            "--offset",
+            "4096",
+            "--length",
+            "67108864",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let snapshot = OsString::from_vec(b"restore-\xff".to_vec());
+        args.push(snapshot.clone());
+        let parsed = Cli::try_parse_from(args.clone()).unwrap();
+        let crate::Command::Write(WriteCommand::TxRollback { pool, snap_name }) = parsed.command
+        else {
+            panic!("expected native rollback command");
+        };
+        assert_eq!(snap_name, snapshot);
+        assert_eq!(pool.dataset, "data/child");
+        assert_eq!((pool.pool_guid, pool.label, pool.slot), (123, 3, 7));
+        assert_eq!((pool.offset, pool.length), (4096, Some(67_108_864)));
+        assert_eq!(pool.members, [PathBuf::from("mirror.img")]);
+        assert!(pool.offline_image && pool.allow_write);
+
+        for authority in ["--offline-image", "--allow-write"] {
+            let unapproved = args.iter().filter(|arg| arg.as_os_str() != authority);
+            assert!(Cli::try_parse_from(unapproved).is_err());
+        }
+        for recursive in ["-r", "-R", "--force"] {
+            assert!(Cli::try_parse_from(args.iter().cloned().chain([recursive.into()])).is_err());
+        }
+    }
+
+    #[test]
     fn zvol_commands_default_to_native_checksum_policy_and_keep_sha256_override() {
         for (command, operation_args) in [
             (
@@ -2242,6 +2307,7 @@ mod tests {
         ];
         for cmd in [
             vec!["ffs-zfs", "tx-snapshot", "leaf.img", "s1"],
+            vec!["ffs-zfs", "tx-rollback", "leaf.img", "s1"],
             vec![
                 "ffs-zfs",
                 "tx-destroy-snapshot",
