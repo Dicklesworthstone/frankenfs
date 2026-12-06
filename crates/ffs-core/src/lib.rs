@@ -25310,7 +25310,7 @@ impl OpenFs {
     /// Mutable current-view fills require the scope to predate the inode load
     /// and still name the current sequence; otherwise an earlier root could poison a newer view.
     fn ext4_mapping_cache_seq(&self, scope: &RequestScope) -> Option<CommitSeq> {
-        if scope.uses_fixed_snapshot() {
+        if scope.fixed_snapshot || scope.tx.is_some() || scope.ssi_reads.is_some() {
             return None;
         }
         let current = self.latest_snapshot().high;
@@ -26670,13 +26670,37 @@ impl OpenFs {
         let ns_gen = self
             .namespace_gen
             .load(std::sync::atomic::Ordering::Acquire);
-        // This index describes the current namespace, not a fixed snapshot's
-        // older directory blocks (timestamps can also collide). Casefold
+        // This index describes the current namespace, not an older fixed
+        // snapshot's directory blocks (timestamps can also collide) or a
+        // writer's uncommitted transaction or an SSI read that must record
+        // exact block read sets. Managed read scopes on writable mounts
+        // (`read_snapshot_pinned`) CAN safely consult and populate it when
+        // their pinned snapshot STILL equals `current_snapshot()` and no
+        // namespace mutation is in flight (`ns_gen & 1 == 0`) — mirroring the
+        // `file_data_extent_cache` current-snapshot proof (`bd-mf9z9`). Casefold
         // directories match names via Unicode 12.1 case-folding rather than
         // raw byte equality, so a raw-byte negative set would falsely report
         // differently-cased existing entries absent.
         let casefold = dir_inode.flags & ffs_types::EXT4_CASEFOLD_FL != 0;
-        let index_keyable = dir_inode.number != 0 && !scope.uses_fixed_snapshot() && !casefold;
+        let pinned_current_snapshot = if scope.uses_fixed_snapshot() {
+            if !scope.fixed_snapshot
+                && scope.read_snapshot_pinned
+                && scope.tx.is_none()
+                && scope.ssi_reads.is_none()
+                && ns_gen & 1 == 0
+                && let Some(snap) = scope.snapshot
+                && snap == self.mvcc_store.current_snapshot()
+            {
+                Some(snap)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let index_keyable = dir_inode.number != 0
+            && !casefold
+            && (!scope.uses_fixed_snapshot() || pinned_current_snapshot.is_some());
         if index_keyable {
             let guard = self.dir_name_index_shard(dir_inode.number).lock();
             if let Some(idx) = guard.as_ref()
@@ -26684,22 +26708,34 @@ impl OpenFs {
                 && idx.validation == dir_validation
                 && idx.ns_gen == ns_gen
             {
-                // A complete name->dirent snapshot (read-only mount, immutable
-                // dir) answers a PRESENT lookup in O(1) too — return the entry
-                // directly instead of descending the htree and linearly scanning
-                // the hash-target leaf (~24% of an ext4 lookup on a large dir).
-                // Absent names return `None` since the snapshot is complete.
-                if let Some(present) = idx.present.as_ref() {
-                    return Ok(present.get(name).map(|&(inode, file_type)| Ext4DirEntry {
-                        inode,
-                        rec_len: 0,
-                        name_len: u8::try_from(name.len()).unwrap_or(u8::MAX),
-                        file_type,
-                        name: name.to_vec(),
-                    }));
-                }
-                if !idx.names.contains(name) {
-                    return Ok(None);
+                // For a pinned writable-mount read scope, re-verify that neither
+                // `current_snapshot` nor `namespace_gen` moved while inspecting
+                // the shard, proving zero commits occurred since `begin_request_scope`.
+                let still_current = pinned_current_snapshot.is_none_or(|snap| {
+                    self.mvcc_store.current_snapshot() == snap
+                        && self
+                            .namespace_gen
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == ns_gen
+                });
+                if still_current {
+                    // A complete name->dirent snapshot (read-only mount, immutable
+                    // dir) answers a PRESENT lookup in O(1) too — return the entry
+                    // directly instead of descending the htree and linearly scanning
+                    // the hash-target leaf (~24% of an ext4 lookup on a large dir).
+                    // Absent names return `None` since the snapshot is complete.
+                    if let Some(present) = idx.present.as_ref() {
+                        return Ok(present.get(name).map(|&(inode, file_type)| Ext4DirEntry {
+                            inode,
+                            rec_len: 0,
+                            name_len: u8::try_from(name.len()).unwrap_or(u8::MAX),
+                            file_type,
+                            name: name.to_vec(),
+                        }));
+                    }
+                    if !idx.names.contains(name) {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -26814,15 +26850,27 @@ impl OpenFs {
                         && idx.ns_gen == ns_gen)
             };
             if !have_current && let Ok(entries) = self.read_dir_with_scope(cx, scope, dir_inode) {
-                let names: rustc_hash::FxHashSet<Vec<u8>> =
-                    entries.into_iter().map(|e| e.name).collect();
-                *self.dir_name_index_shard(dir_inode.number).lock() = Some(DirNameIndex {
-                    inode: dir_inode.number,
-                    validation: dir_validation,
-                    ns_gen,
-                    names,
-                    present: None,
-                });
+                let still_current = || {
+                    self.namespace_gen
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == ns_gen
+                        && pinned_current_snapshot
+                            .is_none_or(|snap| self.mvcc_store.current_snapshot() == snap)
+                };
+                if still_current() {
+                    let names: rustc_hash::FxHashSet<Vec<u8>> =
+                        entries.into_iter().map(|e| e.name).collect();
+                    let mut guard = self.dir_name_index_shard(dir_inode.number).lock();
+                    if still_current() {
+                        *guard = Some(DirNameIndex {
+                            inode: dir_inode.number,
+                            validation: dir_validation,
+                            ns_gen,
+                            names,
+                            present: None,
+                        });
+                    }
+                }
             }
         }
 
@@ -121197,6 +121245,179 @@ pub(crate) mod scrub;\n";
     }
 
     #[test]
+    fn pinned_fuse_lookup_uses_dir_name_index_and_respects_snapshot_and_ssi_isolation() {
+        let Some((fs, _dev, _tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let root = InodeNumber(2);
+        let storm_dir = fs
+            .mkdir(&cx, root, OsStr::new("storm"), 0o755, 0, 0)
+            .expect("mkdir storm")
+            .ino;
+
+        let fuse_lookup = |dir: InodeNumber, name: &str| -> ffs_error::Result<InodeAttr> {
+            let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Lookup)?;
+            assert!(
+                scope.read_snapshot_pinned,
+                "writable FUSE lookup must pin its read snapshot"
+            );
+            let res = <OpenFs as FsOps>::lookup(&fs, &cx, &mut scope, dir, OsStr::new(name));
+            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Lookup, scope)?;
+            res
+        };
+
+        // 1. First managed FUSE lookup populates `dir_name_index` even though
+        // `scope.read_snapshot_pinned` is true.
+        assert!(matches!(
+            fuse_lookup(storm_dir, "storm-0000"),
+            Err(FfsError::NotFound(_))
+        ));
+        {
+            let guard = fs.dir_name_index_shard(storm_dir.0).lock();
+            let idx = guard
+                .as_ref()
+                .expect("pinned current-snapshot FUSE lookup must populate dir_name_index");
+            assert_eq!(idx.inode, storm_dir.0);
+            assert_eq!(idx.ns_gen, fs.namespace_gen_now());
+        }
+
+        // 2. Drive a FUSE-style create+unlink storm past htree promotion (260
+        // entries > 1 4 KiB block), verifying `dir_name_index` stays resident
+        // across both creates and unlinks and that `ext4_mapping_cache_seq`
+        // returns Some(current) for pinned current-snapshot scopes.
+        for i in 0..260_u32 {
+            let name = format!("storm-{i:04}");
+            assert!(matches!(
+                fuse_lookup(storm_dir, &name),
+                Err(FfsError::NotFound(_))
+            ));
+            let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Create)
+                .expect("begin create");
+            <OpenFs as FsOps>::create_open(
+                &fs,
+                &cx,
+                &mut scope,
+                storm_dir,
+                OsStr::new(&name),
+                0o644,
+                0,
+                0,
+                libc::O_RDWR,
+            )
+            .expect("create_open");
+            <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).expect("commit create");
+            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Create, scope)
+                .expect("end create");
+        }
+        assert!(
+            fs.read_inode(&cx, storm_dir)
+                .expect("storm inode")
+                .has_htree_index(),
+            "260 entries must promote storm dir to htree"
+        );
+        for i in 0..260_u32 {
+            let name = format!("storm-{i:04}");
+            let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Unlink)
+                .expect("begin unlink");
+            <OpenFs as FsOps>::unlink(&fs, &cx, &mut scope, storm_dir, OsStr::new(&name))
+                .expect("unlink");
+            <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).expect("commit unlink");
+            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Unlink, scope)
+                .expect("end unlink");
+        }
+        {
+            let guard = fs.dir_name_index_shard(storm_dir.0).lock();
+            let idx = guard
+                .as_ref()
+                .expect("dir_name_index must remain resident across htree create+unlink storm");
+            assert_eq!(idx.inode, storm_dir.0);
+            assert_eq!(idx.ns_gen, fs.namespace_gen_now());
+            assert!(!idx.names.contains(b"storm-0000".as_slice()));
+            assert!(!idx.names.contains(b"storm-0259".as_slice()));
+        }
+        {
+            let scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Read)
+                .expect("begin read");
+            assert_eq!(
+                fs.ext4_mapping_cache_seq(&scope),
+                scope.snapshot.map(|s| s.high),
+                "pinned current-snapshot read scope must be eligible for versioned ExtentCache"
+            );
+            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Read, scope)
+                .expect("end read");
+        }
+
+        // 3. Adversarial snapshot isolation: an OLDER pinned read scope must
+        // NOT observe a concurrently created file via `dir_name_index`, and
+        // must NOT clobber `dir_name_index` with pre-create entries!
+        let mut stale_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Lookup)
+            .expect("begin stale lookup");
+        fs.create(&cx, storm_dir, OsStr::new("ghost"), 0o644, 0, 0)
+            .expect("concurrent create ghost");
+        assert_eq!(
+            fs.ext4_mapping_cache_seq(&stale_scope),
+            None,
+            "stale pinned scope must bypass versioned ExtentCache"
+        );
+        assert!(
+            matches!(
+                <OpenFs as FsOps>::lookup(
+                    &fs,
+                    &cx,
+                    &mut stale_scope,
+                    storm_dir,
+                    OsStr::new("ghost")
+                ),
+                Err(FfsError::NotFound(_))
+            ),
+            "stale pinned scope must preserve snapshot isolation and not see concurrent create"
+        );
+        assert!(matches!(
+            <OpenFs as FsOps>::lookup(&fs, &cx, &mut stale_scope, storm_dir, OsStr::new("never")),
+            Err(FfsError::NotFound(_))
+        ));
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Lookup, stale_scope)
+            .expect("end stale lookup");
+        assert!(
+            fuse_lookup(storm_dir, "ghost").is_ok(),
+            "stale pinned lookup must not poison dir_name_index and hide 'ghost'"
+        );
+
+        // 4. Adversarial SSI isolation: under Serializable mode, pinned FUSE
+        // lookups must bypass `dir_name_index` and `ExtentCache` so SSI block
+        // read sets remain complete.
+        fs.set_mvcc_isolation_mode(MvccIsolationMode::Serializable);
+        let mut ssi_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Lookup)
+            .expect("begin ssi lookup");
+        assert_eq!(
+            fs.ext4_mapping_cache_seq(&ssi_scope),
+            None,
+            "Serializable scope must bypass ExtentCache to keep SSI read sets complete"
+        );
+        assert!(matches!(
+            <OpenFs as FsOps>::lookup(
+                &fs,
+                &cx,
+                &mut ssi_scope,
+                storm_dir,
+                OsStr::new("ssi_absent"),
+            ),
+            Err(FfsError::NotFound(_))
+        ));
+        assert!(
+            !ssi_scope
+                .ssi_reads
+                .as_ref()
+                .expect("ssi tracker")
+                .is_empty(),
+            "Serializable lookup must record real block reads rather than short-circuiting via dir_name_index"
+        );
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Lookup, ssi_scope)
+            .expect("end ssi lookup");
+    }
+
+    #[test]
     fn casefold_directory_bypasses_raw_byte_dir_name_index() {
         let Some(fs) = open_writable_ext4() else {
             return;
@@ -124008,7 +124229,7 @@ pub(crate) mod scrub;\n";
             } else {
                 FsMvccStore::sharded()
             });
-            let block = BlockNumber(64);
+            let block = BlockNumber(10);
             let bs = fs.block_size() as usize;
             let old = vec![0x31; bs];
             let newer = vec![0x62; bs];
