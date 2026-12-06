@@ -7214,23 +7214,68 @@ fn expected_named_stream_bytes(name: &[u16], payload: Vec<u8>) -> BTreeMap<Vec<u
     ])
 }
 
+fn named_stream_unchanged_metadata(
+    raw: &[u8],
+    indexed_child: Option<NtfsReference>,
+) -> Vec<Vec<u8>> {
+    let mut attributes: Vec<_> = copied_test_record_attributes(raw)
+        .into_iter()
+        .filter(|attr| u32::from_le_bytes(attr[..4].try_into().unwrap()) != DATA)
+        .collect();
+    for attr in &mut attributes {
+        let kind = u32::from_le_bytes(attr[..4].try_into().unwrap());
+        if indexed_child.is_none() && matches!(kind, 0x10 | 0x30) {
+            assert_eq!(attr[8], 0);
+            let value_offset = usize::from(u16::from_le_bytes(attr[20..22].try_into().unwrap()));
+            let times_offset = value_offset + if kind == 0x10 { 8 } else { 16 };
+            attr[times_offset..times_offset + 16].fill(0);
+        } else if kind == 0x90
+            && let Some(child) = indexed_child
+        {
+            assert_eq!(attr[8], 0);
+            let value_offset = usize::from(u16::from_le_bytes(attr[20..22].try_into().unwrap()));
+            let root = &mut attr[value_offset..];
+            let mut at = 16 + u32::from_le_bytes(root[16..20].try_into().unwrap()) as usize;
+            let mut matching = 0;
+            loop {
+                let flags = u16::from_le_bytes(root[at + 12..at + 14].try_into().unwrap());
+                assert_eq!(flags & 1, 0, "fixture parent must retain resident $I30");
+                if flags & 2 != 0 {
+                    break;
+                }
+                let reference =
+                    NtfsReference::decode(u64::from_le_bytes(root[at..at + 8].try_into().unwrap()));
+                if reference == child {
+                    root[at + 32..at + 48].fill(0);
+                    matching += 1;
+                }
+                at += usize::from(u16::from_le_bytes(
+                    root[at + 8..at + 10].try_into().unwrap(),
+                ));
+            }
+            assert_eq!(matching, 1);
+        }
+    }
+    attributes
+}
+
 #[test]
 fn writable_fsops_named_stream_edits_preserve_unnamed_sizes_and_native_metadata() {
     use ffs_core::vfs::ReleaseRequest;
     use ffs_core::{FsOps, RequestScope, SetAttrRequest};
     use ffs_types::InodeNumber;
     use std::ffi::OsStr;
+    use std::time::SystemTime;
 
     let cx = Cx::for_testing();
     let name: Vec<_> = "Metadata".encode_utf16().collect();
     let (device, engine, file) = named_stream_fixture(&name);
     let before = device.snapshot_durable_only();
     let file_at = CLUSTER_BYTES + usize::try_from(file.record).unwrap() * RECORD_BYTES;
-    let metadata: Vec<_> = copied_test_record_attributes(&before[file_at..file_at + RECORD_BYTES])
-        .into_iter()
-        .filter(|attr| u32::from_le_bytes(attr[..4].try_into().unwrap()) != DATA)
-        .collect();
+    let metadata = named_stream_unchanged_metadata(&before[file_at..file_at + RECORD_BYTES], None);
     let root_at = CLUSTER_BYTES + 5 * RECORD_BYTES;
+    let parent_metadata =
+        named_stream_unchanged_metadata(&before[root_at..root_at + RECORD_BYTES], Some(file));
     let fs = ffs_ntfs::NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
     let mut scope = RequestScope::empty();
     let root = InodeNumber(1);
@@ -7262,9 +7307,16 @@ fn writable_fsops_named_stream_edits_preserve_unnamed_sizes_and_native_metadata(
 
     // 400 bytes is below the fixed resident threshold, but the existing
     // sentinel attribute leaves too little FILE space for that resident value.
+    let before_write = SystemTime::now();
     fs.write(&cx, &mut scope, ads.ino, 0, &[0x42; 400]).unwrap();
+    let after_write = SystemTime::now();
+    let written = fs.getattr(&cx, &mut scope, base.ino).unwrap();
+    timestamps::current(written.mtime, before_write, after_write);
+    assert_eq!(written.ctime, written.mtime);
+    assert_eq!((written.atime, written.crtime), (base.atime, base.crtime));
     expected = vec![0x42; 400];
     let image = device.snapshot_durable_only();
+    timestamps::assert_native_times(&image, "/Streams.bin", &written);
     let volume = NtfsVolume::from_device(
         &cx,
         Box::new(ArcDevice(FaultInjectingNtfsDevice::new(image.clone()))),
@@ -7280,7 +7332,8 @@ fn writable_fsops_named_stream_edits_preserve_unnamed_sizes_and_native_metadata(
         "a full FILE must promote DATA instead of discarding another attribute"
     );
 
-    for size in [6000_u64, 7, 0] {
+    for size in [6000_u64, 400, 7, 0] {
+        let before_truncate = SystemTime::now();
         fs.setattr(
             &cx,
             &mut scope,
@@ -7291,30 +7344,49 @@ fn writable_fsops_named_stream_edits_preserve_unnamed_sizes_and_native_metadata(
             },
         )
         .unwrap();
+        let after_truncate = SystemTime::now();
         expected.resize(size as usize, 0);
         assert_eq!(
             fs.read(&cx, &mut scope, ads.ino, 0, 8192).unwrap(),
             expected
         );
+        let truncated = fs.getattr(&cx, &mut scope, base.ino).unwrap();
+        assert_eq!(truncated.size, base.size);
+        timestamps::current(truncated.mtime, before_truncate, after_truncate);
+        assert_eq!(truncated.ctime, truncated.mtime);
         assert_eq!(
-            fs.getattr(&cx, &mut scope, base.ino).unwrap().size,
-            base.size
+            (truncated.atime, truncated.crtime),
+            (base.atime, base.crtime)
         );
         let image = device.snapshot_durable_only();
+        timestamps::assert_native_times(&image, "/Streams.bin", &truncated);
         assert_eq!(
             recover_named_stream_bytes(&image, file),
             expected_named_stream_bytes(&name, expected.clone())
         );
-        let stored = copied_test_record_attributes(&image[file_at..file_at + RECORD_BYTES]);
-        let stored_metadata: Vec<_> = stored
+        let record = NtfsFileRecord::parse(&image[file_at..file_at + RECORD_BYTES]).unwrap();
+        let stream = record
+            .attributes()
+            .unwrap()
             .into_iter()
-            .filter(|attr| u32::from_le_bytes(attr[..4].try_into().unwrap()) != DATA)
-            .collect();
-        assert_eq!(stored_metadata, metadata, "FILE_NAME/security/SI changed");
+            .find(|attr| attr.kind == DATA && attr.name == name)
+            .unwrap();
         assert_eq!(
-            &image[root_at..root_at + RECORD_BYTES],
-            &before[root_at..root_at + RECORD_BYTES],
-            "ADS length must not replace the unnamed size in the parent $I30"
+            matches!(stream.value, ffs_ondisk::ntfs::NtfsValue::Resident(_)),
+            size < 400,
+            "truncate must account for the other attributes when choosing resident DATA"
+        );
+        // Only the child's mtime/ctime may change. Keep exact comparisons for
+        // birth/access times, security, flags, unnamed sizes and index structure.
+        assert_eq!(
+            named_stream_unchanged_metadata(&image[file_at..file_at + RECORD_BYTES], None),
+            metadata,
+            "FILE_NAME/security/SI changed beyond the operation timestamps"
+        );
+        assert_eq!(
+            named_stream_unchanged_metadata(&image[root_at..root_at + RECORD_BYTES], Some(file)),
+            parent_metadata,
+            "ADS mutation must preserve the parent's metadata and the unnamed $I30 sizes"
         );
     }
 
@@ -7347,6 +7419,150 @@ fn writable_fsops_named_stream_edits_preserve_unnamed_sizes_and_native_metadata(
             .keys()
             .all(|path| !path.contains(".ffs-unlinked-"))
     );
+}
+
+#[test]
+fn writable_fsops_full_file_resident_growth_preserves_low_space_catalog_fallback() {
+    use ffs_core::{FsOps, RequestScope, SetAttrRequest};
+    use ffs_types::InodeNumber;
+    use std::ffi::OsStr;
+    use std::time::SystemTime;
+
+    let cx = Cx::for_testing();
+    let name: Vec<_> = "Metadata".encode_utf16().collect();
+    for (truncate, external_parent) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let (device, mut engine, file) = named_stream_fixture(&name);
+        if external_parent {
+            engine.grow_mft(&cx, 64).into_result().unwrap();
+            for index in 0..12 {
+                engine
+                    .create_file(&cx, "/", &format!("entry{index:02}"), b"kept")
+                    .into_result()
+                    .unwrap();
+            }
+        }
+        let volume = engine.volume_view(&cx).unwrap();
+        if external_parent {
+            let parent = volume.record(&cx, 5, None).unwrap();
+            let attributes = parent.attributes().unwrap();
+            let allocation = attributes.iter().find(|attr| attr.kind == 0xA0).unwrap();
+            let ffs_ondisk::ntfs::NtfsValue::NonResident(extent) = &allocation.value else {
+                panic!("fixture parent must use an external index block");
+            };
+            assert_eq!(extent.allocated_bytes, CLUSTER_BYTES as u64);
+        }
+        let bitmap = volume.record(&cx, 6, None).unwrap();
+        let stream = volume.data_stream(&cx, &bitmap, &[]).unwrap();
+        let bytes = volume.read(&cx, &stream, 0, stream.size as usize).unwrap();
+        let free = (0..256)
+            .filter(|cluster| bytes[cluster / 8] & (1 << (cluster % 8)) == 0)
+            .count();
+        // An external parent needs the last free cluster for index COW. DATA
+        // promotion can be staged privately, but that failed plan must publish
+        // nothing before the resident-extension retry uses this cluster.
+        let reserved = usize::from(external_parent);
+        let filler = vec![0xA3; (free - reserved) * CLUSTER_BYTES];
+        engine
+            .create_file(&cx, "/", "fill", &filler)
+            .into_result()
+            .unwrap();
+        engine.check_clean_consistency(&cx).unwrap();
+        assert_eq!(
+            engine
+                .volume_view(&cx)
+                .unwrap()
+                .check_allocations(&cx, AllocationLimits::default())
+                .unwrap()
+                .bitmap_allocated_clusters,
+            256 - reserved as u64
+        );
+        let payload_bytes = Arc::new(Mutex::new(0));
+        let captured_payload_bytes = Arc::clone(&payload_bytes);
+        engine.set_stage_hook(Some(Box::new(move |event| {
+            if event.stage == NtfsPersistenceStage::PayloadDataWrite {
+                *captured_payload_bytes.lock().unwrap() += event.bytes;
+            }
+            Ok(())
+        })));
+        let fs = ffs_ntfs::NtfsFs::from_engine(&cx, engine, 1000, 1000).unwrap();
+        let mut scope = RequestScope::empty();
+        let base = fs
+            .lookup(&cx, &mut scope, InodeNumber(1), OsStr::new("Streams.bin"))
+            .unwrap();
+        let ads = fs
+            .lookup(
+                &cx,
+                &mut scope,
+                InodeNumber(1),
+                OsStr::new("Streams.bin:Metadata"),
+            )
+            .unwrap();
+        let before = SystemTime::now();
+        let expected = if truncate {
+            fs.setattr(
+                &cx,
+                &mut scope,
+                ads.ino,
+                &SetAttrRequest {
+                    size: Some(400),
+                    ..SetAttrRequest::default()
+                },
+            )
+            .unwrap();
+            let mut bytes = b"original ADS".to_vec();
+            bytes.resize(400, 0);
+            bytes
+        } else {
+            let bytes = vec![0x42; 400];
+            fs.write(&cx, &mut scope, ads.ino, 0, &bytes).unwrap();
+            bytes
+        };
+        let after = SystemTime::now();
+        assert_eq!(
+            *payload_bytes.lock().unwrap(),
+            reserved * CLUSTER_BYTES,
+            "only the final parent index COW may publish payload"
+        );
+        let changed = fs.getattr(&cx, &mut scope, base.ino).unwrap();
+        timestamps::current(changed.mtime, before, after);
+        assert_eq!(changed.ctime, changed.mtime);
+        assert_eq!((changed.atime, changed.crtime), (base.atime, base.crtime));
+        assert_eq!(changed.size, base.size);
+        let image = device.snapshot_durable_only();
+        timestamps::assert_native_times(&image, "/Streams.bin", &changed);
+        assert_eq!(
+            recover_named_stream_bytes(&image, file),
+            expected_named_stream_bytes(&name, expected)
+        );
+        assert_eq!(read_all_files_from_clean_volume(&image)["/fill"], filler);
+        let volume = NtfsVolume::from_device(
+            &cx,
+            Box::new(ArcDevice(FaultInjectingNtfsDevice::new(image.clone()))),
+            0,
+            image.len() as u64 - SECTOR_BYTES as u64,
+        )
+        .unwrap();
+        let record = volume
+            .record(&cx, file.record, Some(file.sequence))
+            .unwrap();
+        assert!(volume.data_stream(&cx, &record, &name).unwrap().resident());
+        assert!(
+            record
+                .attributes()
+                .unwrap()
+                .iter()
+                .any(|attr| attr.kind == ffs_ondisk::ntfs::ATTRIBUTE_LIST),
+            "low-space mutations must retain the resident extension fallback"
+        );
+        assert_eq!(
+            volume
+                .check_allocations(&cx, AllocationLimits::default())
+                .unwrap()
+                .bitmap_allocated_clusters,
+            256 - reserved as u64
+        );
+    }
 }
 
 #[test]
@@ -10151,45 +10367,84 @@ fn native_rename_replacement_crash_cuts_preserve_complete_names_streams_and_allo
 fn failed_log_prefix_barrier_never_claims_a_native_replacement_commit() {
     let cx = Cx::for_testing();
     let RenameReplacementFixture {
-        device,
-        mut engine,
+        device: alignment_device,
+        engine: mut alignment_engine,
         source,
         victim,
         ..
     } = rename_replacement_fixture(false);
-    let before = recover_rename_replacement_state(&device.snapshot_durable_only(), source, victim);
-    let saw_prefix = Arc::new(Mutex::new(false));
-    let captured_prefix = Arc::clone(&saw_prefix);
-    let mut committed = false;
-    engine.set_stage_hook(Some(Box::new(move |event| {
-        committed |= event.stage == NtfsPersistenceStage::LogCommitBarrier;
-        if event.stage == NtfsPersistenceStage::LogPrefixBarrier && !committed {
-            *captured_prefix.lock().unwrap() = true;
-            return Err(FfsError::Io(std::io::Error::other(
-                "cut after publishing a complete WAL predecessor page",
-            )));
+    let before =
+        recover_rename_replacement_state(&alignment_device.snapshot_durable_only(), source, victim);
+    // Native LFS records are eight-byte aligned. A same-length rename
+    // round trip keeps the namespace, streams, and allocation unchanged while
+    // advancing the journal. Probe each resulting layout on its own reopened
+    // copy: a successful probe must never retire our next victim. Bound the
+    // search by one initial layout plus a page's possible aligned offsets;
+    // round trips may revisit offsets, so passing still requires a real cut.
+    let mut last_outcome = String::new();
+    for attempt in 0..=CLUSTER_BYTES / 8 {
+        let image = alignment_device.snapshot_durable_only();
+        let length = image.len() as u64 - SECTOR_BYTES as u64;
+        let device = FaultInjectingNtfsDevice::new(image);
+        let mut engine = NtfsTransactionEngine::from_device(
+            &cx,
+            Arc::clone(&device) as Arc<dyn ByteDevice>,
+            0,
+            length,
+            write_options_clean(),
+        )
+        .unwrap();
+        let saw_prefix = Arc::new(Mutex::new(false));
+        let captured_prefix = Arc::clone(&saw_prefix);
+        let mut committed = false;
+        engine.set_stage_hook(Some(Box::new(move |event| {
+            committed |= event.stage == NtfsPersistenceStage::LogCommitBarrier;
+            if event.stage == NtfsPersistenceStage::LogPrefixBarrier && !committed {
+                *captured_prefix.lock().unwrap() = true;
+                return Err(FfsError::Io(std::io::Error::other(
+                    "cut after publishing a complete WAL predecessor page",
+                )));
+            }
+            Ok(())
+        })));
+        let outcome = engine.rename_entry(&cx, "/source", "/Streams.bin", Some(source));
+        last_outcome = format!("{outcome:?}");
+        if *saw_prefix.lock().unwrap() {
+            assert!(
+                matches!(outcome, NtfsTxOutcome::NotCommitted(FfsError::Io(_))),
+                "injected precommit prefix failure at layout {attempt}: {outcome:?}"
+            );
+            assert!(engine.requires_recovery());
+            engine.set_stage_hook(None);
+            for image in [
+                device.snapshot_durable_only(),
+                device.snapshot_live(),
+                device.snapshot_reordered_pending(true),
+            ] {
+                assert_eq!(
+                    recover_rename_replacement_state(&image, source, victim),
+                    before,
+                    "a durable precommit page must recover the complete old namespace and allocation"
+                );
+            }
+            return;
         }
-        Ok(())
-    })));
-    let outcome = engine.rename_entry(&cx, "/source", "/Streams.bin", Some(source));
-    assert!(matches!(
-        outcome,
-        NtfsTxOutcome::NotCommitted(FfsError::Io(_))
-    ));
-    assert!(*saw_prefix.lock().unwrap());
-    assert!(engine.requires_recovery());
-    engine.set_stage_hook(None);
-    for image in [
-        device.snapshot_durable_only(),
-        device.snapshot_live(),
-        device.snapshot_reordered_pending(true),
-    ] {
-        assert_eq!(
-            recover_rename_replacement_state(&image, source, victim),
-            before,
-            "a durable precommit page must recover the complete old namespace and allocation"
-        );
+        let (renamed, token) = outcome.into_result().unwrap_or_else(|error| {
+            panic!("non-injecting layout {attempt} must commit: {error:?}; {last_outcome}")
+        });
+        assert_eq!(renamed, source);
+        assert!(token.matches_engine(&engine));
+        assert!(!engine.requires_recovery());
+        for (from, to) in [("/source", "/sourcf"), ("/sourcf", "/source")] {
+            let (renamed, token) = alignment_engine
+                .rename_entry(&cx, from, to, Some(source))
+                .into_result()
+                .expect("alignment-only native rename must commit");
+            assert_eq!(renamed, source);
+            assert!(token.matches_engine(&alignment_engine));
+        }
     }
+    panic!("no native precommit prefix barrier in bounded layouts; last outcome: {last_outcome}");
 }
 
 #[test]

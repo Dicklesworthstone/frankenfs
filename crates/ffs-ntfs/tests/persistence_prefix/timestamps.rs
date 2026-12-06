@@ -23,7 +23,7 @@ fn ticks(time: SystemTime) -> u64 {
     UNIX_FILETIME + duration.as_secs() * 10_000_000 + u64::from(duration.subsec_nanos() / 100)
 }
 
-fn current(time: SystemTime, before: SystemTime, after: SystemTime) {
+pub(super) fn current(time: SystemTime, before: SystemTime, after: SystemTime) {
     assert!(
         ticks(time) >= ticks(before) && ticks(time) <= ticks(after),
         "timestamp {time:?} outside operation [{before:?}, {after:?}]"
@@ -62,7 +62,7 @@ fn standard_times(record: &NtfsFileRecord) -> [u64; 4] {
     })
 }
 
-fn assert_native_times(image: &[u8], path: &str, expected: &InodeAttr) {
+pub(super) fn assert_native_times(image: &[u8], path: &str, expected: &InodeAttr) {
     let cx = Cx::for_testing();
     let (_, engine) = open(image.to_vec());
     engine.check_clean_consistency(&cx).unwrap();
