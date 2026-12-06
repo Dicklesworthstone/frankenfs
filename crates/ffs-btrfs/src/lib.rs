@@ -4842,20 +4842,65 @@ impl InMemoryCowBtrfsTree {
         update_key: &BtrfsKey,
         update_item: &[u8],
     ) -> Result<u64, BtrfsMutationError> {
-        match self.find_in(current_root, update_key) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
+        // Single read-only descent: verify `update_key` exists, and if its
+        // target leaf was already staged in this batch and fits the new payload
+        // without splitting, replace the data in place without a second descent.
+        let mut id = current_root;
+        loop {
+            match self.node_ref(id)? {
+                BtrfsCowNode::Leaf { .. } => break,
+                BtrfsCowNode::Internal { keys, children } => {
+                    let idx = Self::child_slot(keys, update_key);
+                    id = *children
+                        .get(idx)
+                        .ok_or(BtrfsMutationError::BrokenInvariant(
+                            "internal child index out of range",
+                        ))?;
+                }
+            }
+        }
+        let (idx, would_split) = {
+            let BtrfsCowNode::Leaf { items } = self.node_ref(id)? else {
+                return Err(BtrfsMutationError::BrokenInvariant(
+                    "expected leaf at end of descent",
+                ));
+            };
+            let idx = items.partition_point(|e| key_cmp(&e.key, update_key).is_lt());
+            let is_exact = items
+                .get(idx)
+                .is_some_and(|e| key_cmp(&e.key, update_key) == Ordering::Equal);
+            if !is_exact {
                 return Err(BtrfsMutationError::KeyNotFound);
             }
-            Err(err) => return Err(err),
+            let would_split = if items.len() <= 1 || self.leaf_byte_budget == usize::MAX {
+                false
+            } else {
+                let current = Self::leaf_serialized_bytes(items);
+                let old_data = items[idx].data.len();
+                let new_bytes = current
+                    .saturating_sub(old_data)
+                    .saturating_add(update_item.len());
+                new_bytes > self.leaf_byte_budget
+            };
+            (idx, would_split)
+        };
+        if !would_split && self.staged_allocations.contains(&id) {
+            let BtrfsCowNode::Leaf { items } = self
+                .nodes
+                .get_mut(&id)
+                .ok_or(BtrfsMutationError::BrokenInvariant("staged leaf vanished"))?
+            else {
+                return Err(BtrfsMutationError::BrokenInvariant(
+                    "staged leaf type changed",
+                ));
+            };
+            items[idx].data = update_item.into();
+            return Ok(current_root);
         }
         let update_entry = BtrfsTreeItem {
             key: *update_key,
             data: update_item.into(),
         };
-        if self.try_insert_inplace(current_root, &update_entry, true)? {
-            return Ok(current_root);
-        }
         let update_result = self.insert_into(current_root, update_entry, true)?;
         self.root_from_insert_result(current_root, update_result)
     }
