@@ -2921,8 +2921,8 @@ impl FsOps for OpenFs {
         scope: &mut RequestScope,
         label: &[u8],
     ) -> ffs_error::Result<()> {
-        let _mutation = self.mutation_gate_guard_with_pressure(cx);
-        let _view = self.btrfs_semantic_view_guard()?;
+        let mutation = self.mutation_gate_guard_with_pressure(cx);
+        let view = self.btrfs_semantic_view_guard()?;
         if !self.is_writable() {
             return Err(FfsError::ReadOnly);
         }
@@ -2963,7 +2963,7 @@ impl FsOps for OpenFs {
                 }
 
                 let block_dev = self.block_device_adapter();
-                if let Some(tx) = &mut scope.tx {
+                let unscoped = if let Some(tx) = &mut scope.tx {
                     let snapshot_dev = RegisteredSnapshotBlockAdapter::new(
                         &block_dev,
                         &self.mvcc_store,
@@ -2974,9 +2974,11 @@ impl FsOps for OpenFs {
                         tx: Mutex::new(tx),
                     };
                     tx_dev.write_block(cx, sb_block, &block_data)?;
+                    false
                 } else {
                     block_dev.write_block(cx, sb_block, &block_data)?;
-                }
+                    true
+                };
                 // Staging the superblock block in MVCC may carry pre-sync free
                 // counts from an older MVCC version of `sb_block`. Bump the
                 // superblock mutation epoch and disarm the GDT/superblock
@@ -2986,6 +2988,15 @@ impl FsOps for OpenFs {
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 self.ext4_gdt_persisted_fingerprint
                     .store(0, std::sync::atomic::Ordering::Release);
+                if unscoped {
+                    // Direct unscoped callers (`RequestScope::empty()`) have no
+                    // enclosing `commit_request_scope` / unmount lifecycle, so
+                    // persist the MVCC superblock update immediately after
+                    // releasing the mutation gate (matching btrfs `set_fs_label`).
+                    drop(view);
+                    drop(mutation);
+                    self.flush_mvcc_to_device(cx)?;
+                }
                 Ok(())
             }
             FsFlavor::Btrfs(sb) => {

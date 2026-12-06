@@ -3395,6 +3395,13 @@ pub struct OpenFs {
     /// the allocation lock and walking the on-disk orphan list each time.
     /// Orphans from an earlier mount are mount-time recovery's, not this set's.
     ext4_pending_orphans: Mutex<rustc_hash::FxHashSet<u64>>,
+    /// Lock-free count of in-flight ext4 orphan stagings plus resident entries
+    /// in [`Self::ext4_pending_orphans`]. Incremented with a `SeqCst` fence
+    /// BEFORE reading `ext4_open_handle_count` on unlink/rename/tmpfile, so
+    /// ordinary no-op `FUSE_FORGET` calls observing `0` after a `SeqCst` fence
+    /// can return `Ok(false)` without acquiring `mutation_gate` or the global
+    /// `ext4_alloc_state` write lock.
+    ext4_orphan_activity: Arc<std::sync::atomic::AtomicUsize>,
     /// btrfs objectids retained as ORPHAN_ITEMs for live references, whether
     /// created by this mount (bd-90aey) or admitted during cold recovery.
     /// Reclaimed by `finalize_unlinked_inode` or the destroy drain.
@@ -3541,6 +3548,12 @@ pub struct OpenFs {
     /// bytes on disk — but that comparison is what the read is FOR, so the reads
     /// survived it. This lets the boundary answer the same question from memory.
     ext4_gdt_persisted_fingerprint: std::sync::atomic::AtomicU64,
+    /// Monotonic counter bumped whenever an ext4 operation mutates the
+    /// superblock block outside normal free-count/GDT accounting (e.g.
+    /// `FS_IOC_SETFSLABEL` or clearing `EXT4_ORPHAN_FS`). Included in
+    /// [`Self::ext4_group_desc_fingerprint`] so concurrent superblock writes
+    /// cannot race a durability boundary into arming a stale summary memo.
+    ext4_sb_mutation_epoch: std::sync::atomic::AtomicU64,
     /// Per-group inode-table start block (`bg_inode_table`), memoized once.
     ///
     /// The inode-table location of a group is fixed at mkfs and never moves, yet
@@ -5711,6 +5724,10 @@ impl<'a> MetadataLogCaptureDevice<'a> {
     fn take_writes(&self) -> BTreeMap<BlockNumber, Vec<u8>> {
         std::mem::take(&mut *self.writes.write())
     }
+
+    fn has_written(&self, block: BlockNumber) -> bool {
+        self.writes.read().contains_key(&block)
+    }
 }
 
 impl BlockDevice for MetadataLogCaptureDevice<'_> {
@@ -7179,6 +7196,7 @@ struct Ext4StagedInodeRetirement<'a> {
     fs: &'a OpenFs,
     ino: InodeNumber,
     orphan_head: Option<u32>,
+    orphan_activity_token: Option<crate::vfs::Ext4OrphanActivityToken>,
     reclaimed_inode: Option<Ext4Inode>,
     #[cfg(feature = "bhh0i_sharded_alloc")]
     sharded: Option<(parking_lot::MutexGuard<'a, GroupStats>, GroupStats)>,
@@ -7195,8 +7213,9 @@ impl Ext4StagedInodeRetirement<'_> {
         }
         if let Some(head) = self.orphan_head {
             self.fs.ext4_write_orphan_head(head);
-            self.fs.ext4_pending_orphans.lock().insert(self.ino.0);
+            self.fs.ext4_pending_orphans_insert(self.ino.0);
         }
+        drop(self.orphan_activity_token);
         if let Some(inode) = self.reclaimed_inode {
             self.fs
                 .extent_cache
@@ -9327,6 +9346,7 @@ impl OpenFs {
             ext4_orphan_recovery_error: None,
             ext4_open_handle_oracle: std::sync::OnceLock::new(),
             ext4_pending_orphans: Mutex::new(rustc_hash::FxHashSet::default()),
+            ext4_orphan_activity: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             btrfs_pending_orphans: Mutex::new(rustc_hash::FxHashSet::default()),
             ext4_orphan_head: std::sync::atomic::AtomicU64::new(u64::MAX),
             dev,
@@ -9371,6 +9391,7 @@ impl OpenFs {
             bhh0i_sharded_alloc_happened: std::sync::atomic::AtomicBool::new(false),
             ext4_group_desc_cache: ShardedCache::new(),
             ext4_gdt_persisted_fingerprint: std::sync::atomic::AtomicU64::new(0),
+            ext4_sb_mutation_epoch: std::sync::atomic::AtomicU64::new(0),
             ext4_inode_table_locations: OnceLock::new(),
             ext4_inode_table_block_cache: ShardedCache::new(),
             ext4_file_data_block_cache: ShardedCache::new(),
@@ -10832,6 +10853,20 @@ impl OpenFs {
             .store(u64::from(new_head), std::sync::atomic::Ordering::Release);
     }
 
+    fn ext4_pending_orphans_insert(&self, ino: u64) {
+        if self.ext4_pending_orphans.lock().insert(ino) {
+            self.ext4_orphan_activity
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn ext4_pending_orphans_remove(&self, ino: u64) {
+        if self.ext4_pending_orphans.lock().remove(&ino) {
+            self.ext4_orphan_activity
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Stage a new orphan's inode body and next link. The allocation lock
     /// serializes orphan-list changes; the returned head and pending-orphan
     /// membership belong to the caller only after successful publication.
@@ -10881,19 +10916,24 @@ impl OpenFs {
             fs: self,
             ino,
             orphan_head: None,
+            orphan_activity_token: None,
             reclaimed_inode: None,
             #[cfg(feature = "bhh0i_sharded_alloc")]
             sharded: None,
         };
         if inode.links_count == 0 {
+            let orphan_token = retain_open
+                .then(|| crate::vfs::Ext4OrphanActivityToken::acquire(&self.ext4_orphan_activity));
             if retain_open && self.ext4_open_handle_count(ino) > 0 {
                 retirement.orphan_head =
                     Some(u32::try_from(ino.0).map_err(|_| FfsError::Corruption {
                         block: 0,
                         detail: format!("orphan push: inode {ino} exceeds ext4 range"),
                     })?);
+                retirement.orphan_activity_token = orphan_token;
                 inode.dtime = self.ext4_read_orphan_head();
             } else {
+                drop(orphan_token);
                 retirement.reclaimed_inode = Some(inode.clone());
                 let is_dir = ffs_inode::release_inode_storage_deferring_writeback(
                     cx,
@@ -10997,6 +11037,8 @@ impl OpenFs {
             .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?
             .csum_seed();
         if inode.links_count == 0 {
+            let orphan_token = retain_open
+                .then(|| crate::vfs::Ext4OrphanActivityToken::acquire(&self.ext4_orphan_activity));
             if retain_open && self.ext4_open_handle_count(ino) > 0 {
                 let ino_u32 = u32::try_from(ino.0).map_err(|_| FfsError::Corruption {
                     block: 0,
@@ -11010,7 +11052,11 @@ impl OpenFs {
                 scope.ext4_staged.orphan_head = Some(ino_u32);
                 scope.ext4_staged.pending_orphans_add.insert(ino.0);
                 scope.ext4_staged.pending_orphans_remove.remove(&ino.0);
+                if let Some(token) = orphan_token {
+                    scope.ext4_staged.orphan_activity_tokens.push(token);
+                }
             } else {
+                drop(orphan_token);
                 scope
                     .ext4_staged
                     .extent_invalidate_inodes
@@ -11263,6 +11309,8 @@ impl OpenFs {
                 .iter()
                 .zip(&alloc.groups)
                 .any(|(after, before)| after.free_blocks > before.free_blocks);
+            let orphan_token =
+                crate::vfs::Ext4OrphanActivityToken::acquire(&self.ext4_orphan_activity);
             let commit_seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
             {
                 Ok(seq) => seq,
@@ -11279,7 +11327,8 @@ impl OpenFs {
             }
             alloc.groups = working.groups;
             self.ext4_write_orphan_head(head);
-            self.ext4_pending_orphans.lock().insert(ino.0);
+            self.ext4_pending_orphans_insert(ino.0);
+            drop(orphan_token);
             self.forget_ext4_inode_caches(ino);
             drop(snapshot_dev);
             drop(alloc);
@@ -11385,6 +11434,7 @@ impl OpenFs {
                 csum
             });
         dev.write_block(cx, sb_block, &block_data)?;
+        self.ext4_sb_mutation_epoch.fetch_add(1, Ordering::Release);
         self.ext4_gdt_persisted_fingerprint
             .store(0, Ordering::Release);
         Ok((new_state, checksum))
@@ -15469,7 +15519,7 @@ impl OpenFs {
         self.shutdown_metadata_compactor();
         let capture =
             MetadataLogCaptureDevice::new(self.dev.as_ref(), self.block_size(), BTreeMap::new());
-        let writes_before = self.mvcc_store.committed_block_writes();
+        let writes_before = self.mvcc_store.committed_block_writes_fast();
         let (flushed, durable_through) = self
             .mvcc_store
             .flush_to_device_after(cx, &capture, *cursor)?;
@@ -23143,6 +23193,16 @@ impl OpenFs {
             gs.block_bitmap_csum.hash(&mut hasher);
             gs.inode_bitmap_csum.hash(&mut hasher);
         }
+        // Include the runtime orphan-list head and out-of-band superblock
+        // mutation epoch (e.g. `setfslabel`, orphan-flag clear) so an open
+        // unlink or superblock metadata edit with zero free-count movement
+        // never hits a stale persisted summary memo.
+        self.ext4_orphan_head
+            .load(std::sync::atomic::Ordering::Acquire)
+            .hash(&mut hasher);
+        self.ext4_sb_mutation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            .hash(&mut hasher);
         // 0 is the "nothing persisted yet" sentinel, so never hand it back as a
         // real fingerprint — a collision there would skip the FIRST persist.
         Some(match hasher.finish() {
@@ -30000,11 +30060,27 @@ impl OpenFs {
                 || !scope.ext4_staged.pending_orphans_remove.is_empty()
             {
                 let mut pending = self.ext4_pending_orphans.lock();
+                let mut added = 0_usize;
+                let mut removed = 0_usize;
                 for &ino in &scope.ext4_staged.pending_orphans_remove {
-                    pending.remove(&ino);
+                    if pending.remove(&ino) {
+                        removed += 1;
+                    }
                 }
                 for &ino in &scope.ext4_staged.pending_orphans_add {
-                    pending.insert(ino);
+                    if pending.insert(ino) {
+                        added += 1;
+                    }
+                }
+                // Update `ext4_orphan_activity` BEFORE `scope.ext4_staged.clear()`
+                // drops `orphan_activity_tokens`, keeping the counter >= pending.len()
+                // with zero transient gap for concurrent `FUSE_FORGET` readers.
+                if added > removed {
+                    self.ext4_orphan_activity
+                        .fetch_add(added - removed, std::sync::atomic::Ordering::AcqRel);
+                } else if removed > added {
+                    self.ext4_orphan_activity
+                        .fetch_sub(removed - added, std::sync::atomic::Ordering::Release);
                 }
             }
             for inode in &scope.ext4_staged.extent_invalidate_inodes {
@@ -32556,22 +32632,51 @@ impl OpenFs {
         let quiesced = gate.is_some();
         // bd-1o6tq: exact under the gate — every commit counted here is in the
         // capture below.
-        let writes_before = self.mvcc_store.committed_block_writes();
+        let writes_before = self.mvcc_store.committed_block_writes_fast();
         let (flushed, durable_through) =
             self.mvcc_store
                 .flush_to_device_after(cx, &capture, flushed_through)?;
-        self.clear_ext4_writable_group_desc_cache();
-        self.ext4_capture_group_descriptors(cx, &capture)?;
-        self.ext4_sync_superblock_free_totals_to(cx, &capture)?;
+        let sb_block = self.ext4_superblock_location().0;
+        let summary_fingerprint = if quiesced {
+            self.ext4_group_desc_fingerprint()
+        } else {
+            None
+        };
+        let mut summary_already_persisted = summary_fingerprint.is_some_and(|fp| {
+            self.ext4_gdt_persisted_fingerprint
+                .load(std::sync::atomic::Ordering::Acquire)
+                == fp
+        });
+        if summary_already_persisted && flushed > 0 && capture.has_written(sb_block) {
+            summary_already_persisted = false;
+        }
+        if flushed > 0 || !summary_already_persisted {
+            self.clear_ext4_writable_group_desc_cache();
+        }
+        if !summary_already_persisted {
+            self.ext4_capture_group_descriptors(cx, &capture)?;
+            self.ext4_sync_superblock_free_totals_to(cx, &capture)?;
+        }
         self.reject_ext4_revoked_publication(true)?;
-        drop(gate);
 
         let mut writes = capture.take_writes();
         if writes.is_empty() {
+            if !summary_already_persisted
+                && quiesced
+                && let Some(fp) = summary_fingerprint
+            {
+                // Under the closed mutation gate, zero MVCC blocks flushed and
+                // both GDT + superblock summaries verified byte-identical to
+                // disk, so arm the memo before releasing the gate.
+                self.ext4_gdt_persisted_fingerprint
+                    .store(fp, std::sync::atomic::Ordering::Release);
+            }
+            drop(gate);
             self.mvcc_flushed_through_seq
                 .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
             return Ok(Some((flushed, durable_through)));
         }
+        drop(gate);
 
         let ordered_data_writes = if self.ext4_data_mode == Ext4DataMode::Ordered && quiesced {
             let ordered_keys: Vec<BlockNumber> = {
@@ -32621,6 +32726,18 @@ impl OpenFs {
         // as `ext4_persist_group_descriptors_from` does, so drop them.
         self.ext4_group_desc_cache.clear();
         self.ext4_base_block_cache.clear();
+        if !summary_already_persisted {
+            match (summary_fingerprint, self.ext4_group_desc_fingerprint()) {
+                (Some(before), Some(after)) if before == after => {
+                    self.ext4_gdt_persisted_fingerprint
+                        .store(after, std::sync::atomic::Ordering::Release);
+                }
+                _ => {
+                    self.ext4_gdt_persisted_fingerprint
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
         if quiesced {
             self.evict_durable_mvcc_chains(durable_through);
         }
@@ -35229,11 +35346,7 @@ impl OpenFs {
             (logical >= start && logical < start.saturating_add(len))
                 .then(|| BlockNumber(ext.physical_start + u64::from(logical - start)))
         };
-        let read_leaf = |lb| {
-            resolve_logical(lb)
-                .and_then(|phys| dev.read_block(cx, phys).ok())
-                .map(BlockBuf::into_inner)
-        };
+        let read_leaf = |lb| resolve_logical(lb).and_then(|phys| dev.read_block(cx, phys).ok());
 
         let target_logical = if casefold {
             ffs_ondisk::htree_target_leaf_block_casefold(
@@ -35347,11 +35460,7 @@ impl OpenFs {
         let sb = self
             .ext4_superblock()
             .ok_or_else(|| FfsError::Format("htree directory on non-ext4 fs".into()))?;
-        let read_leaf = |lb| {
-            resolve_logical(lb)
-                .and_then(|phys| dev.read_block(cx, phys).ok())
-                .map(BlockBuf::into_inner)
-        };
+        let read_leaf = |lb| resolve_logical(lb).and_then(|phys| dev.read_block(cx, phys).ok());
         let target_logical = if casefold {
             ffs_ondisk::htree_target_leaf_block_casefold(
                 &sb.hash_seed,
@@ -36853,11 +36962,7 @@ impl OpenFs {
             (logical >= start && logical < start.saturating_add(len))
                 .then(|| BlockNumber(ext.physical_start + u64::from(logical - start)))
         };
-        let read_leaf = |lb| {
-            resolve_logical(lb)
-                .and_then(|phys| dev.read_block(cx, phys).ok())
-                .map(BlockBuf::into_inner)
-        };
+        let read_leaf = |lb| resolve_logical(lb).and_then(|phys| dev.read_block(cx, phys).ok());
         // Casefold htree dirs route by the folded name; the top-of-fn gate
         // already rejected non-ASCII casefold names, so the ASCII fold is
         // byte-exact here. Mirror the delete path's casefold descent
@@ -37171,14 +37276,8 @@ impl OpenFs {
                 (logical >= start && logical < start.saturating_add(len))
                     .then(|| BlockNumber(ext.physical_start + u64::from(logical - start)))
             };
-            let read_leaf = |lb| {
-                resolve_logical(lb).and_then(|phys| {
-                    tx_dev
-                        .read_block(cx, phys)
-                        .ok()
-                        .map(|buf| buf.as_slice().to_vec())
-                })
-            };
+            let read_leaf =
+                |lb| resolve_logical(lb).and_then(|phys| tx_dev.read_block(cx, phys).ok());
             let target_logical = if casefold {
                 ffs_ondisk::htree_target_leaf_block_casefold(
                     &sb.hash_seed,
@@ -37504,6 +37603,16 @@ impl OpenFs {
         let Some(alloc_mutex) = self.ext4_alloc_state.as_ref() else {
             return Ok(false);
         };
+        // Dekker-ordered lock-free fast path for ordinary no-op `FUSE_FORGET`:
+        // every orphan producer increments `ext4_orphan_activity` followed by a
+        // `SeqCst` fence BEFORE reading `ext4_open_handle_count`. Observing `0`
+        // after our matching `SeqCst` fence (which follows FUSE's handle-count
+        // drop to 0) proves no orphan is pending or staging, avoiding both
+        // `mutation_gate` contention and the global `ext4_alloc_state` write lock.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.ext4_orphan_activity.load(Ordering::Acquire) == 0 {
+            return Ok(false);
+        }
         // A finalize arrives from FORGET, outside any request scope, yet it
         // frees storage and re-links the orphan list: a durability boundary
         // must see all of it or none (a captured head naming an inode whose
@@ -37598,7 +37707,7 @@ impl OpenFs {
             if let Some(head) = new_head {
                 self.ext4_write_orphan_head(head);
             }
-            self.ext4_pending_orphans.lock().remove(&ino.0);
+            self.ext4_pending_orphans_remove(ino.0);
             drop(snapshot_dev);
             drop(alloc);
             self.prune_mvcc_after_commit_if_due(commit_seq);
@@ -48315,7 +48424,7 @@ impl OpenFs {
         // read guard excludes raw publication. Capture BEFORE draining: sharded
         // installation precedes publication, so a later sample is not proof
         // that the flushed snapshot covered those writes.
-        let data_writes_at_boundary = self.mvcc_store.committed_block_writes();
+        let data_writes_at_boundary = self.mvcc_store.committed_block_writes_fast();
         let mut mvcc_flushed_guard = self.mvcc_flushed_through.lock();
         let (flushed_data_blocks, mvcc_durable_through) = self
             .mvcc_store
@@ -55799,6 +55908,31 @@ impl OpenFs {
         name: &[u8],
         gen_before: u64,
     ) {
+        self.note_dir_name_index_mutation(cx, parent, name, gen_before, true);
+    }
+
+    /// Incrementally remove `name` from `parent`'s cached [`DirNameIndex`]
+    /// after a sole committed `unlink` / `rmdir`, keeping the negative-lookup
+    /// fast path hot across create/delete storms instead of rebuilding it on
+    /// every cycle.
+    pub(crate) fn note_dir_name_index_remove(
+        &self,
+        cx: &Cx,
+        parent: InodeNumber,
+        name: &[u8],
+        gen_before: u64,
+    ) {
+        self.note_dir_name_index_mutation(cx, parent, name, gen_before, false);
+    }
+
+    fn note_dir_name_index_mutation(
+        &self,
+        cx: &Cx,
+        parent: InodeNumber,
+        name: &[u8],
+        gen_before: u64,
+        insert: bool,
+    ) {
         if !matches!(&self.flavor, FsFlavor::Ext4(_)) {
             return;
         }
@@ -55870,7 +56004,11 @@ impl OpenFs {
                 if let Some(present) = idx.present.take() {
                     idx.names.extend(present.into_keys());
                 }
-                idx.names.insert(name.to_vec());
+                if insert {
+                    idx.names.insert(name.to_vec());
+                } else {
+                    idx.names.remove(name);
+                }
                 idx.validation = validation;
                 idx.ns_gen = gen_after;
             }
@@ -94742,6 +94880,215 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ext4_jbd2_summary_fingerprint_skips_clean_fsyncdir_and_tracks_orphan_head() {
+        #[derive(Debug, Clone)]
+        struct ReadSyncCountingDevice {
+            inner: TestDevice,
+            reads: Arc<AtomicUsize>,
+            syncs: Arc<AtomicUsize>,
+        }
+
+        impl ByteDevice for ReadSyncCountingDevice {
+            fn len_bytes(&self) -> u64 {
+                self.inner.len_bytes()
+            }
+
+            fn read_exact_at(
+                &self,
+                cx: &Cx,
+                offset: ByteOffset,
+                buf: &mut [u8],
+            ) -> ffs_error::Result<()> {
+                self.reads.fetch_add(1, AtomicOrdering::SeqCst);
+                self.inner.read_exact_at(cx, offset, buf)
+            }
+
+            fn write_all_at(
+                &self,
+                cx: &Cx,
+                offset: ByteOffset,
+                buf: &[u8],
+            ) -> ffs_error::Result<()> {
+                self.inner.write_all_at(cx, offset, buf)
+            }
+
+            fn sync(&self, cx: &Cx) -> ffs_error::Result<()> {
+                self.syncs.fetch_add(1, AtomicOrdering::SeqCst);
+                self.inner.sync(cx)
+            }
+        }
+
+        let Some((_seed_fs, seed_dev, tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let dev = ReadSyncCountingDevice {
+            inner: TestDevice::from_vec(seed_dev.snapshot_bytes()),
+            reads: Arc::clone(&reads),
+            syncs: Arc::clone(&syncs),
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &OpenOptions::default())
+            .expect("open counting ext4");
+        fs.enable_writes(&cx).expect("enable writes");
+        let segments = ext4_journal_segments_for_test(&fs, &cx)
+            .expect("64 MiB ext4 fixture must have a journal");
+        let writer = {
+            let direct = fs.direct_block_device_adapter();
+            ffs_journal::Jbd2Writer::open_segmented(&cx, &direct, segments, 1)
+                .expect("open journal writer")
+        };
+        fs.attach_jbd2_writer(writer);
+
+        let root = InodeNumber(2);
+        let mut worker_dirs = Vec::new();
+        for w in 0..4_u32 {
+            let d = fs
+                .mkdir(&cx, root, OsStr::new(&format!("w{w}")), 0o755, 0, 0)
+                .expect("mkdir worker");
+            let f = fs
+                .create(&cx, d.ino, OsStr::new("file.bin"), 0o644, 0, 0)
+                .expect("create file");
+            fs.write(&cx, f.ino, 0, &[0x11_u8; 4096])
+                .expect("seed data block");
+            worker_dirs.push((d.ino, f.ino));
+        }
+
+        // First fsyncdir flushes all dirty blocks + GDT + superblock and arms
+        // the persisted summary fingerprint.
+        fs.fsyncdir(&cx, worker_dirs[0].0, 0, false)
+            .expect("first fsyncdir");
+        let armed_fp = fs.ext4_gdt_persisted_fingerprint.load(Ordering::Acquire);
+        assert_ne!(
+            armed_fp, 0,
+            "JBD2 fsyncdir must arm ext4_gdt_persisted_fingerprint after clean commit"
+        );
+
+        // Next 3 consecutive clean fsyncdir calls (matching parallel-metadata-write)
+        // must hit the armed fingerprint and issue ZERO extra device reads or syncs.
+        let reads_after_first = reads.load(AtomicOrdering::SeqCst);
+        let syncs_after_first = syncs.load(AtomicOrdering::SeqCst);
+        for &(dir_ino, _) in &worker_dirs[1..] {
+            fs.fsyncdir(&cx, dir_ino, 0, false).expect("clean fsyncdir");
+        }
+        assert_eq!(
+            syncs.load(AtomicOrdering::SeqCst),
+            syncs_after_first,
+            "clean consecutive JBD2 fsyncdir calls must issue zero extra device syncs"
+        );
+        assert_eq!(
+            reads.load(AtomicOrdering::SeqCst),
+            reads_after_first,
+            "clean consecutive JBD2 fsyncdir calls must skip GDT/bitmap/superblock re-reads"
+        );
+
+        // Lock-free no-op FUSE_FORGET fast path: with zero active orphans,
+        // `finalize_unlinked_inode_public` must return Ok(false) WITHOUT acquiring
+        // `ext4_alloc_state.write()` (holding the write guard on the same thread
+        // proves lock freedom deterministically) and without bumping `mutation_epoch`.
+        assert_eq!(fs.ext4_orphan_activity.load(Ordering::Acquire), 0);
+        let epoch_before_forget = fs.mutation_epoch.load(Ordering::Acquire);
+        {
+            let _alloc_write_guard = fs
+                .ext4_alloc_state
+                .as_ref()
+                .expect("ext4 alloc state")
+                .write();
+            assert!(
+                !fs.finalize_unlinked_inode_public(&cx, worker_dirs[0].1)
+                    .expect("lock-free no-op finalize"),
+                "no-op finalize_unlinked_inode must return false without touching alloc lock"
+            );
+        }
+        assert_eq!(
+            fs.mutation_epoch.load(Ordering::Acquire),
+            epoch_before_forget,
+            "no-op ext4 finalize_unlinked_inode must not bump mutation_epoch"
+        );
+
+        // Non-allocating 4 KiB overwrite + fsync (fsync-journal-commit shape) must
+        // keep the summary fingerprint armed and skip re-reading bitmaps/GDT/SB.
+        fs.write(&cx, worker_dirs[0].1, 0, &[0x22_u8; 4096])
+            .expect("overwrite existing block");
+        let reads_before_overwrite_fsync = reads.load(AtomicOrdering::SeqCst);
+        fs.fsync(&cx, worker_dirs[0].1, 0, false)
+            .expect("overwrite fsync");
+        assert_eq!(
+            fs.ext4_gdt_persisted_fingerprint.load(Ordering::Acquire),
+            armed_fp,
+            "non-allocating overwrite must keep persisted summary fingerprint armed"
+        );
+        // Only superblock needs_recovery + journal superblock RMW reads (not GDT + 2x bitmaps per group).
+        let overwrite_reads = reads
+            .load(AtomicOrdering::SeqCst)
+            .saturating_sub(reads_before_overwrite_fsync);
+        assert!(
+            overwrite_reads <= 4,
+            "non-allocating overwrite fsync should not re-read all bitmaps + GDT (reads={overwrite_reads})"
+        );
+
+        // Adversarial negative case: orphaning an open file leaves free_blocks
+        // and free_inodes completely unchanged, changing ONLY `ext4_orphan_head`.
+        // The fingerprint MUST change so `s_last_orphan` is persisted to disk!
+        let pinned_ino = worker_dirs[1].1;
+        let pinned = Arc::new(AtomicBool::new(true));
+        let pinned_oracle = Arc::clone(&pinned);
+        fs.install_open_handle_oracle(Arc::new(move |ino| {
+            u64::from(ino == pinned_ino && pinned_oracle.load(Ordering::Acquire))
+        }));
+        fs.unlink(&cx, worker_dirs[1].0, OsStr::new("file.bin"))
+            .expect("unlink pinned file");
+        assert_eq!(
+            fs.ext4_orphan_activity.load(Ordering::Acquire),
+            1,
+            "orphaning a pinned file must elevate ext4_orphan_activity"
+        );
+        assert_ne!(
+            fs.ext4_group_desc_fingerprint(),
+            Some(armed_fp),
+            "changing ext4_orphan_head must invalidate the persisted summary fingerprint"
+        );
+        fs.fsync(&cx, worker_dirs[1].0, 0, false)
+            .expect("fsync after orphan push");
+        let (sb_block, sb_off) = fs.ext4_superblock_location();
+        let sb_bytes = fs
+            .direct_block_device_adapter()
+            .read_block(&cx, sb_block)
+            .expect("read sb");
+        let on_disk_orphan_head = u32::from_le_bytes(
+            sb_bytes.as_slice()[sb_off + 0xE8..sb_off + 0xEC]
+                .try_into()
+                .expect("4-byte orphan head"),
+        );
+        assert_eq!(
+            u64::from(on_disk_orphan_head),
+            pinned_ino.0,
+            "fsync after zero-free-delta orphan push MUST persist s_last_orphan to disk"
+        );
+
+        // Release the handle and finalize: orphan must reclaim cleanly and reset
+        // `ext4_orphan_activity` back to 0, leaving the image e2fsck-clean.
+        pinned.store(false, Ordering::Release);
+        assert!(
+            fs.finalize_unlinked_inode_public(&cx, pinned_ino)
+                .expect("finalize pinned orphan"),
+            "finalize_unlinked_inode must reclaim the orphaned inode"
+        );
+        assert_eq!(
+            fs.ext4_orphan_activity.load(Ordering::Acquire),
+            0,
+            "ext4_orphan_activity must return to 0 after reclaiming the sole orphan"
+        );
+        fs.flush_mvcc_to_device(&cx).expect("final flush");
+        let path = tmp.path().join("jbd2_summary_fp.ext4");
+        std::fs::write(&path, dev.inner.snapshot_bytes()).expect("write image");
+        if let Some((clean, output)) = run_e2fsck(&path) {
+            assert!(clean, "e2fsck -fn must pass:\n{output}");
+        }
+    }
+
     /// Special-file inodes — a character device node, a block device node, and a
     /// FIFO — must leave an ext4 image e2fsck-clean. Existing mknod tests only
     /// round-trip the rdev back through FrankenFS's own getattr (internal
@@ -120720,6 +121067,55 @@ pub(crate) mod scrub;\n";
         <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
         <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Rename, scope).unwrap();
         assert_hot_with("FsOps::rename2(RENAME_NOREPLACE)", b"fuse_noreplace");
+
+        // 2b. FsOps::unlink and FsOps::rmdir must also maintain `dir_name_index`
+        // incrementally (removing the deleted name and advancing `ns_gen` +
+        // validation), keeping negative lookups O(1) across create/delete storms
+        // including after htree promotion.
+        let mut scope =
+            <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Unlink).unwrap();
+        <OpenFs as FsOps>::unlink(&fs, &cx, &mut scope, root, OsStr::new("fuse_fifo")).unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Unlink, scope).unwrap();
+        {
+            let guard = fs.dir_name_index_shard(root.0).lock();
+            let idx = guard
+                .as_ref()
+                .expect("FsOps::unlink must keep dir_name_index resident");
+            assert_eq!(idx.ns_gen, fs.namespace_gen_now());
+            assert!(
+                !idx.names.contains(b"fuse_fifo".as_slice()),
+                "FsOps::unlink must remove deleted name from dir_name_index"
+            );
+            assert!(
+                idx.names.contains(b"fuse_a".as_slice()),
+                "FsOps::unlink must preserve surviving names in dir_name_index"
+            );
+        }
+        assert!(matches!(
+            fs.lookup(&cx, root, OsStr::new("fuse_fifo")),
+            Err(FfsError::NotFound(_))
+        ));
+
+        let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Rmdir).unwrap();
+        <OpenFs as FsOps>::rmdir(&fs, &cx, &mut scope, root, OsStr::new("fuse_dir")).unwrap();
+        <OpenFs as FsOps>::commit_request_scope(&fs, &cx, &mut scope).unwrap();
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Rmdir, scope).unwrap();
+        {
+            let guard = fs.dir_name_index_shard(root.0).lock();
+            let idx = guard
+                .as_ref()
+                .expect("FsOps::rmdir must keep dir_name_index resident");
+            assert_eq!(idx.ns_gen, fs.namespace_gen_now());
+            assert!(
+                !idx.names.contains(b"fuse_dir".as_slice()),
+                "FsOps::rmdir must remove deleted subdir from dir_name_index"
+            );
+        }
+        assert!(matches!(
+            fs.lookup(&cx, root, OsStr::new("fuse_dir")),
+            Err(FfsError::NotFound(_))
+        ));
 
         // 3. RENAME_EXCHANGE must bump `namespace_gen` so concurrent creates
         // cannot mistake an overlapping exchange for a sole mutation.
