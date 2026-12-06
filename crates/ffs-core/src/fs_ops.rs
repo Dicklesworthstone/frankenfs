@@ -1680,21 +1680,28 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<()> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        match &self.flavor {
-            FsFlavor::Ext4(_) => self.ext4_unlink_impl(
-                cx,
-                scope,
-                Self::ext4_canonical_inode(parent),
-                name.as_encoded_bytes(),
-                false,
-            ),
-            FsFlavor::Btrfs(_) => {
-                self.check_btrfs_mutation_allowed("unlink")?;
-                self.btrfs_unlink_impl(cx, scope, parent, name.as_encoded_bytes(), false)
+        let gen_before = self.namespace_gen_now();
+        let result = {
+            let _namespace = self.begin_namespace_mutation();
+            clear_readdir_snapshot(&self.readdir_snapshot);
+            match &self.flavor {
+                FsFlavor::Ext4(_) => self.ext4_unlink_impl(
+                    cx,
+                    scope,
+                    Self::ext4_canonical_inode(parent),
+                    name.as_encoded_bytes(),
+                    false,
+                ),
+                FsFlavor::Btrfs(_) => {
+                    self.check_btrfs_mutation_allowed("unlink")?;
+                    self.btrfs_unlink_impl(cx, scope, parent, name.as_encoded_bytes(), false)
+                }
             }
+        };
+        if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+            self.note_dir_name_index_remove(cx, parent, name.as_encoded_bytes(), gen_before);
         }
+        result
     }
 
     fn rmdir(
@@ -1706,21 +1713,28 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<()> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        match &self.flavor {
-            FsFlavor::Ext4(_) => self.ext4_unlink_impl(
-                cx,
-                scope,
-                Self::ext4_canonical_inode(parent),
-                name.as_encoded_bytes(),
-                true,
-            ),
-            FsFlavor::Btrfs(_) => {
-                self.check_btrfs_mutation_allowed("rmdir")?;
-                self.btrfs_unlink_impl(cx, scope, parent, name.as_encoded_bytes(), true)
+        let gen_before = self.namespace_gen_now();
+        let result = {
+            let _namespace = self.begin_namespace_mutation();
+            clear_readdir_snapshot(&self.readdir_snapshot);
+            match &self.flavor {
+                FsFlavor::Ext4(_) => self.ext4_unlink_impl(
+                    cx,
+                    scope,
+                    Self::ext4_canonical_inode(parent),
+                    name.as_encoded_bytes(),
+                    true,
+                ),
+                FsFlavor::Btrfs(_) => {
+                    self.check_btrfs_mutation_allowed("rmdir")?;
+                    self.btrfs_unlink_impl(cx, scope, parent, name.as_encoded_bytes(), true)
+                }
             }
+        };
+        if result.is_ok() && !scope.defers_ext4_op_to_scope_commit() {
+            self.note_dir_name_index_remove(cx, parent, name.as_encoded_bytes(), gen_before);
         }
+        result
     }
 
     fn install_open_handle_oracle(&self, oracle: crate::vfs::OpenHandleOracle) {
@@ -2964,10 +2978,12 @@ impl FsOps for OpenFs {
                     block_dev.write_block(cx, sb_block, &block_data)?;
                 }
                 // Staging the superblock block in MVCC may carry pre-sync free
-                // counts from an older MVCC version of `sb_block`. Disarm the
-                // GDT/superblock persistence memo so the next durability
-                // boundary always re-stamps authoritative free totals after
-                // flushing `sb_block`.
+                // counts from an older MVCC version of `sb_block`. Bump the
+                // superblock mutation epoch and disarm the GDT/superblock
+                // persistence memo so the next durability boundary always
+                // re-stamps authoritative free totals after flushing `sb_block`.
+                self.ext4_sb_mutation_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 self.ext4_gdt_persisted_fingerprint
                     .store(0, std::sync::atomic::Ordering::Release);
                 Ok(())
