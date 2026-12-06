@@ -810,6 +810,12 @@ impl BlockBuf {
     }
 }
 
+impl AsRef<[u8]> for BlockBuf {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// Byte-addressed device for fixed-offset I/O (pread/pwrite semantics).
 pub trait ByteDevice: Send + Sync {
     /// Total length in bytes.
