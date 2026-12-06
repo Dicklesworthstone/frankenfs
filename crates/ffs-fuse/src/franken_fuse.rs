@@ -71,6 +71,7 @@ impl FrankenFuse {
                 // ffs-fuse and everything downstream of it (ffs-cli, and so the
                 // mounted instruments).
                 zero_message_opendir: std::sync::atomic::AtomicBool::new(false),
+                readdirplus_observed_fill: std::sync::atomic::AtomicUsize::new(0),
                 dir_handles: crate::DirHandles::default(),
                 dont_mask: std::sync::atomic::AtomicBool::new(false),
                 lookup_refcounts,
@@ -4704,10 +4705,22 @@ impl FrankenFuse {
                     .inner
                     .ops
                     .read(cx, scope, ino, next_offset, fetch_size)?;
-                let fetched_served_len = (requested_len - served.len()).min(fetched.len());
-                let tail = fetched.split_off(fetched_served_len);
+                let remaining_cap = requested_len - served.len();
+                let fetched_served_len = remaining_cap.min(fetched.len());
+                let tail = if fetched.len() > fetched_served_len {
+                    fetched.split_off(fetched_served_len)
+                } else {
+                    Vec::new()
+                };
 
-                served.append(&mut fetched);
+                // When both the cached prefix and prefetch tail are empty,
+                // move the backend-owned Vec straight into the reply instead
+                // of allocating a second buffer and copying every byte.
+                if served.is_empty() && tail.is_empty() {
+                    served = fetched;
+                } else {
+                    served.append(&mut fetched);
+                }
 
                 if self.inner.read_only && !tail.is_empty() {
                     let consumed = u64::try_from(fetched_served_len).unwrap_or(u64::MAX);
@@ -4724,11 +4737,13 @@ impl FrankenFuse {
                 }
             }
 
-            self.inner.access_predictor.record_read(
-                ino,
-                byte_offset,
-                u32::try_from(served.len()).unwrap_or(u32::MAX),
-            );
+            if self.inner.read_only {
+                self.inner.access_predictor.record_read(
+                    ino,
+                    byte_offset,
+                    u32::try_from(served.len()).unwrap_or(u32::MAX),
+                );
+            }
 
             Ok(served)
         })
