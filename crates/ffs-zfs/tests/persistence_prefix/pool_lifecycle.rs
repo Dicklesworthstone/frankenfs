@@ -308,7 +308,7 @@ fn fresh_pool_legacy_root_initializes_plain_and_encrypted_child_sa_schemas() {
             )
             .into_result()
             .unwrap();
-        files.push((dataset.to_vec(), file, payload.to_vec()));
+        files.push((dataset.clone(), file, payload.to_vec()));
     }
 
     let slot = reopened.committed_slot();
