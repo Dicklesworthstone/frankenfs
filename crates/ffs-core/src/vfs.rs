@@ -587,6 +587,45 @@ impl Ext4StagedGroupDelta {
     }
 }
 
+/// RAII token keeping `OpenFs::ext4_orphan_activity` elevated while an ext4
+/// orphan push is being staged, so concurrent `FUSE_FORGET` finalizers cannot
+/// observe `0` and skip synchronizing against an in-flight orphan publication.
+#[derive(Debug)]
+pub(crate) struct Ext4OrphanActivityToken {
+    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Ext4OrphanActivityToken {
+    pub(crate) fn acquire(counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Self {
+            counter: std::sync::Arc::clone(counter),
+        }
+    }
+}
+
+impl Clone for Ext4OrphanActivityToken {
+    fn clone(&self) -> Self {
+        Self::acquire(&self.counter)
+    }
+}
+
+impl PartialEq for Ext4OrphanActivityToken {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.counter, &other.counter)
+    }
+}
+
+impl Eq for Ext4OrphanActivityToken {}
+
+impl Drop for Ext4OrphanActivityToken {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Staged ext4 runtime metadata effects deferred until [`RequestScope`] commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Ext4StagedScopeState {
@@ -594,6 +633,7 @@ pub(crate) struct Ext4StagedScopeState {
     pub(crate) orphan_head: Option<u32>,
     pub(crate) pending_orphans_add: std::collections::BTreeSet<u64>,
     pub(crate) pending_orphans_remove: std::collections::BTreeSet<u64>,
+    pub(crate) orphan_activity_tokens: Vec<Ext4OrphanActivityToken>,
     pub(crate) forget_inodes: Vec<InodeNumber>,
     pub(crate) extent_invalidate_inodes: Vec<ffs_ondisk::Ext4Inode>,
     pub(crate) xattr_invalidate_inodes: Vec<InodeNumber>,
@@ -606,6 +646,7 @@ impl Ext4StagedScopeState {
             && self.orphan_head.is_none()
             && self.pending_orphans_add.is_empty()
             && self.pending_orphans_remove.is_empty()
+            && self.orphan_activity_tokens.is_empty()
             && self.forget_inodes.is_empty()
             && self.extent_invalidate_inodes.is_empty()
             && self.xattr_invalidate_inodes.is_empty()
@@ -617,6 +658,7 @@ impl Ext4StagedScopeState {
         self.orphan_head = None;
         self.pending_orphans_add.clear();
         self.pending_orphans_remove.clear();
+        self.orphan_activity_tokens.clear();
         self.forget_inodes.clear();
         self.extent_invalidate_inodes.clear();
         self.xattr_invalidate_inodes.clear();
