@@ -3704,26 +3704,26 @@ impl FsOps for OpenFs {
                         item_type: BTRFS_ITEM_EXTENT_DATA,
                         offset: file_offset,
                     };
-                    self.walk_btrfs_fs_tree_floor(cx, seek)?
-                        .filter(|e| {
-                            e.key.objectid == canonical && e.key.item_type == BTRFS_ITEM_EXTENT_DATA
-                        })
-                        .and_then(|e| {
-                            parse_extent_data(&e.data)
-                                .ok()
-                                .map(|ext| (e.key.offset, ext))
-                        })
-                        .filter(|(start, ext)| {
-                            let end = match ext {
-                                BtrfsExtentData::Inline { data, .. } => {
-                                    start.saturating_add(data.len() as u64)
-                                }
-                                BtrfsExtentData::Regular { num_bytes, .. } => {
-                                    start.saturating_add(*num_bytes)
-                                }
-                            };
-                            file_offset >= *start && file_offset < end
-                        })
+                    self.walk_btrfs_fs_tree_floor_with(cx, seek, |entry| {
+                        Ok(entry
+                            .filter(|(key, _)| {
+                                key.objectid == canonical && key.item_type == BTRFS_ITEM_EXTENT_DATA
+                            })
+                            .and_then(|(key, data)| {
+                                parse_extent_data(data).ok().map(|ext| (key.offset, ext))
+                            })
+                            .filter(|(start, ext)| {
+                                let end = match ext {
+                                    BtrfsExtentData::Inline { data, .. } => {
+                                        start.saturating_add(data.len() as u64)
+                                    }
+                                    BtrfsExtentData::Regular { num_bytes, .. } => {
+                                        start.saturating_add(*num_bytes)
+                                    }
+                                };
+                                file_offset >= *start && file_offset < end
+                            }))
+                    })?
                 } else {
                     let items = self.walk_btrfs_fs_tree_object(cx, canonical)?;
                     items

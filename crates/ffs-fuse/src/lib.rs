@@ -1785,11 +1785,14 @@ pub fn readdirplus_inode_order_enabled() -> bool {
 /// would make an A/B measure ordering and scoping together and attribute the
 /// result to whichever the reader had in mind.
 fn readdirplus_batch_attrs_from_env() -> bool {
-    readdirplus_batch_attrs_from_value(
-        std::env::var("FFS_FUSE_READDIRPLUS_BATCH_ATTRS")
-            .ok()
-            .as_deref(),
-    )
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        readdirplus_batch_attrs_from_value(
+            std::env::var("FFS_FUSE_READDIRPLUS_BATCH_ATTRS")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// Pure half of [`readdirplus_batch_attrs_from_env`], split out so the parsing
@@ -1809,11 +1812,14 @@ pub fn readdirplus_batch_attrs_enabled() -> bool {
 
 /// come from one ELF.
 fn readdirplus_inode_order_from_env() -> bool {
-    readdirplus_inode_order_from_value(
-        std::env::var("FFS_FUSE_READDIRPLUS_INODE_ORDER")
-            .ok()
-            .as_deref(),
-    )
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        readdirplus_inode_order_from_value(
+            std::env::var("FFS_FUSE_READDIRPLUS_INODE_ORDER")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// Pure half of [`readdirplus_inode_order_from_env`], split out so the parsing
@@ -1952,9 +1958,9 @@ fn readdirplus_prefetch_attrs(
     // from "scopes are not the cost".
     READDIRPLUS_PREFETCH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     READDIRPLUS_PREFETCH_BOUND_SUM.fetch_add(bound as u64, std::sync::atomic::Ordering::Relaxed);
-    let inos: Vec<u64> = entries[..bound].iter().map(|e| e.ino.0).collect();
-    let mut slots: Vec<Option<ffs_core::vfs::InodeAttr>> =
-        (0..entries.len()).map(|_| None).collect();
+    if bound == 0 {
+        return Some(Vec::new());
+    }
     // bd-xfe7z: ONE scope for the whole fill, not one per inode. The fetch
     // ORDER is unchanged -- still inode order, which is what buys the
     // inode-table locality -- but the N scope opens collapse to 1.
@@ -1969,9 +1975,28 @@ fn readdirplus_prefetch_attrs(
     // layer does exactly the same work and this isolates the scope overhead.
     // If an A/B shows nothing, the 60.80% is the attribute fetch itself and
     // the next lever belongs in the format layer.
-    let order: Vec<usize> = readdirplus_fetch_order(sort_by_inode, &inos);
+    //
+    // Allocate only `bound` slots (not `entries.len()`): entries at `index >= bound`
+    // are never prefetched and `take_prefetched` uses `.get_mut(index)` to fall
+    // through cleanly to the inline path.
     if readdirplus_batch_attrs_from_env() {
+        if !sort_by_inode {
+            let ordered: Vec<InodeNumber> = entries[..bound].iter().map(|e| e.ino).collect();
+            let slots = fuse
+                .with_request_scope(cx, RequestOp::Getattr, |cx, scope| {
+                    let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
+                    Ok(fuse.inner.ops.getattr_batch(cx, scope, &ordered))
+                })
+                .map_or_else(
+                    |_| Vec::new(),
+                    |results| results.into_iter().map(Result::ok).collect(),
+                );
+            return Some(slots);
+        }
+        let inos: Vec<u64> = entries[..bound].iter().map(|e| e.ino.0).collect();
+        let order: Vec<usize> = readdirplus_fetch_order(true, &inos);
         let ordered: Vec<InodeNumber> = order.iter().map(|index| entries[*index].ino).collect();
+        let mut slots: Vec<Option<ffs_core::vfs::InodeAttr>> = (0..bound).map(|_| None).collect();
         if let Ok(results) = fuse.with_request_scope(cx, RequestOp::Getattr, |cx, scope| {
             // bd-xfe7z: time the OPS-layer call only, so dispatch_ns -
             // ops_ns is the FUSE layer's own overhead and ops_ns is the
@@ -1985,18 +2010,21 @@ fn readdirplus_prefetch_attrs(
                 }
             }
         }
-    } else {
-        // The control: one request scope per inode, which is what 1.01
-        // scopes/entry measures.
-        for index in order {
-            let ino = entries[index].ino;
-            let _scope_timer = crossings::ScopeTimer::start(crossings::CrossingOp::Getattr);
-            if let Ok(attr) = fuse.with_request_scope(cx, RequestOp::Getattr, |cx, scope| {
-                let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
-                fuse.inner.ops.getattr(cx, scope, ino)
-            }) {
-                slots[index] = Some(attr);
-            }
+        return Some(slots);
+    }
+    let inos: Vec<u64> = entries[..bound].iter().map(|e| e.ino.0).collect();
+    let order: Vec<usize> = readdirplus_fetch_order(sort_by_inode, &inos);
+    let mut slots: Vec<Option<ffs_core::vfs::InodeAttr>> = (0..bound).map(|_| None).collect();
+    // The control: one request scope per inode, which is what 1.01
+    // scopes/entry measures.
+    for index in order {
+        let ino = entries[index].ino;
+        let _scope_timer = crossings::ScopeTimer::start(crossings::CrossingOp::Getattr);
+        if let Ok(attr) = fuse.with_request_scope(cx, RequestOp::Getattr, |cx, scope| {
+            let _t = crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
+            fuse.inner.ops.getattr(cx, scope, ino)
+        }) {
+            slots[index] = Some(attr);
         }
     }
     Some(slots)
@@ -2166,7 +2194,10 @@ fn readdirplus_census_from_value(value: Option<&str>) -> bool {
 /// This census exists for COUNTED runs, so it gets its own opt-in knob and an
 /// unset environment prints nothing.
 fn readdirplus_census_enabled() -> bool {
-    readdirplus_census_from_value(std::env::var("FFS_FUSE_READDIRPLUS_CENSUS").ok().as_deref())
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        readdirplus_census_from_value(std::env::var("FFS_FUSE_READDIRPLUS_CENSUS").ok().as_deref())
+    })
 }
 
 /// One line per readdirplus reply, in the same `key=value` shape the other
@@ -7545,41 +7576,43 @@ impl Filesystem for FrankenFuse {
             Ok(entries) => {
                 let visible = self.inner.dir_handles.visible_len(fh, fs_offset, &entries);
                 let mut has_entries = false;
-                for entry in entries.iter().take(visible) {
-                    let Ok(next_offset) = i64::try_from(entry.offset) else {
-                        warn!(ino, cookie = entry.offset, "readdir: cookie overflow");
-                        // Preserve a valid prefix; the next request fails at
-                        // this entry. Saturation aliases distinct cookies and
-                        // can make directory iteration repeat indefinitely.
-                        if !has_entries {
-                            reply.error(libc::EOVERFLOW);
-                            return;
-                        }
-                        break;
-                    };
-                    #[cfg(unix)]
-                    let name = OsStr::from_bytes(&entry.name);
-                    #[cfg(not(unix))]
-                    let owned_name = entry.name_str();
-                    #[cfg(not(unix))]
-                    let name = OsStr::new(&owned_name);
-
+                {
                     let _reply_timer =
                         crossings::ReplyTimer::start(crossings::CrossingOp::Readdirplus);
-                    let full = reply.add(
-                        entry.ino.0,
-                        next_offset,
-                        to_fuser_file_type(entry.kind),
-                        name,
-                    );
-                    if full {
-                        if !has_entries {
-                            reply.error(libc::EINVAL);
-                            return;
+                    for entry in entries.iter().take(visible) {
+                        let Ok(next_offset) = i64::try_from(entry.offset) else {
+                            warn!(ino, cookie = entry.offset, "readdir: cookie overflow");
+                            // Preserve a valid prefix; the next request fails at
+                            // this entry. Saturation aliases distinct cookies and
+                            // can make directory iteration repeat indefinitely.
+                            if !has_entries {
+                                reply.error(libc::EOVERFLOW);
+                                return;
+                            }
+                            break;
+                        };
+                        #[cfg(unix)]
+                        let name = OsStr::from_bytes(&entry.name);
+                        #[cfg(not(unix))]
+                        let owned_name = entry.name_str();
+                        #[cfg(not(unix))]
+                        let name = OsStr::new(&owned_name);
+
+                        let full = reply.add(
+                            entry.ino.0,
+                            next_offset,
+                            to_fuser_file_type(entry.kind),
+                            name,
+                        );
+                        if full {
+                            if !has_entries {
+                                reply.error(libc::EINVAL);
+                                return;
+                            }
+                            break;
                         }
-                        break;
+                        has_entries = true;
                     }
-                    has_entries = true;
                 }
                 // bd-xfe7z: the census must be emitted from BOTH directory
                 // handlers, and leaving it out of this one is what made the
@@ -8954,10 +8987,11 @@ impl FrankenFuse {
                 .readdir(cx, scope, InodeNumber(ino), fs_offset)
         }) {
             Ok(entries) => {
+                let visible = self.inner.dir_handles.visible_len(fh, fs_offset, &entries);
                 // bd-xfe7z: optionally pre-fetch entry attributes in inode
                 // order before emitting; the lever's full measured history
                 // lives on [`readdirplus_prefetch_attrs`].
-                let mut prefetched = readdirplus_prefetch_attrs(self, &cx, &entries);
+                let mut prefetched = readdirplus_prefetch_attrs(self, &cx, &entries[..visible]);
                 // End the phase HERE, explicitly. `phase_timer` is bound in
                 // the same block as the emit loop, so RAII alone would keep it
                 // alive across that loop and the "phase" would silently
@@ -8973,123 +9007,123 @@ impl FrankenFuse {
                 let mut census_served: u64 = 0;
                 let mut census_inline: u64 = 0;
                 let entry_ttl = entry_ttl.min(self.entry_ttl_for_parent(&cx, ino));
-                let visible = self.inner.dir_handles.visible_len(fh, fs_offset, &entries);
-                for (index, entry) in entries.iter().take(visible).enumerate() {
-                    // bd-xfe7z: time the whole loop body so loop_ns - scope_ns -
-                    // reply_ns attributes the 46.2% that is neither the attribute
-                    // fetch nor the reply. Declared first so it covers every path
-                    // out of the iteration, including a failed attribute fetch
-                    // or a full reply buffer.
+                {
+                    // bd-xfe7z: time the whole emit loop once per reply rather
+                    // than issuing two clock reads + an atomic fetch_add per
+                    // directory entry. RAII still accounts for early returns
+                    // and buffer-full breaks.
                     let _loop_timer =
                         crossings::LoopTimer::start(crossings::CrossingOp::Readdirplus);
-                    let Ok(next_offset) = i64::try_from(entry.offset) else {
-                        warn!(ino, cookie = entry.offset, "readdirplus: cookie overflow");
-                        // A successful prefix already owns lookup references.
-                        // Send it unchanged and report overflow when the caller
-                        // resumes, without fabricating a continuation cookie.
-                        if !has_entries {
-                            reply.error(libc::EOVERFLOW);
-                            return;
-                        }
-                        break;
-                    };
-                    #[cfg(unix)]
-                    let name = OsStr::from_bytes(&entry.name);
-                    #[cfg(not(unix))]
-                    let owned_name = entry.name_str();
-                    #[cfg(not(unix))]
-                    let name = OsStr::new(&owned_name);
-
-                    // Get attributes for each entry: served free from a filled
-                    // prefetch slot, inline bounded scope past the bound, plain
-                    // scope on the OFF arm. Preserve the final fetch or admission
-                    // error instead of turning a failed nonempty page into EOF.
-                    let admitted = self
-                        .readdirplus_entry_attr(
-                            &cx,
-                            &mut prefetched,
-                            entry,
-                            index,
-                            &mut census_served,
-                            &mut census_inline,
-                        )
-                        .and_then(|attr| {
-                            let pin = self.inner.ops.pin_lookup_inode(&cx, &attr)?;
-                            Ok((attr, pin))
-                        });
-                    // Prefetched attributes may outlive their native object.
-                    // Keep the identity pinned until its kernel reference is
-                    // published, or drop the pin if the reply buffer is full.
-                    let (inode_attr, _lookup_pin) = match admitted {
-                        Ok(admitted) => admitted,
-                        Err(error) => {
-                            let errno = FuseErrorContext {
-                                error: &error,
-                                operation: "readdirplus",
-                                ino: entry.ino.0,
-                                offset: Some(entry.offset),
-                            }
-                            .log_and_errno();
+                    for (index, entry) in entries.iter().take(visible).enumerate() {
+                        let Ok(next_offset) = i64::try_from(entry.offset) else {
+                            warn!(ino, cookie = entry.offset, "readdirplus: cookie overflow");
+                            // A successful prefix already owns lookup references.
+                            // Send it unchanged and report overflow when the caller
+                            // resumes, without fabricating a continuation cookie.
                             if !has_entries {
-                                reply.error(errno);
+                                reply.error(libc::EOVERFLOW);
                                 return;
                             }
-                            // The accepted prefix owns lookup references. Send it
-                            // unchanged; its last cookie retries this failed entry
-                            // instead of skipping it or losing the prefix's refs.
+                            break;
+                        };
+                        #[cfg(unix)]
+                        let name = OsStr::from_bytes(&entry.name);
+                        #[cfg(not(unix))]
+                        let owned_name = entry.name_str();
+                        #[cfg(not(unix))]
+                        let name = OsStr::new(&owned_name);
+
+                        // Get attributes for each entry: served free from a filled
+                        // prefetch slot, inline bounded scope past the bound, plain
+                        // scope on the OFF arm. Preserve the final fetch or admission
+                        // error instead of turning a failed nonempty page into EOF.
+                        let admitted = self
+                            .readdirplus_entry_attr(
+                                &cx,
+                                &mut prefetched,
+                                entry,
+                                index,
+                                &mut census_served,
+                                &mut census_inline,
+                            )
+                            .and_then(|attr| {
+                                let pin = self.inner.ops.pin_lookup_inode(&cx, &attr)?;
+                                Ok((attr, pin))
+                            });
+                        // Prefetched attributes may outlive their native object.
+                        // Keep the identity pinned until its kernel reference is
+                        // published, or drop the pin if the reply buffer is full.
+                        let (inode_attr, _lookup_pin) = match admitted {
+                            Ok(admitted) => admitted,
+                            Err(error) => {
+                                let errno = FuseErrorContext {
+                                    error: &error,
+                                    operation: "readdirplus",
+                                    ino: entry.ino.0,
+                                    offset: Some(entry.offset),
+                                }
+                                .log_and_errno();
+                                if !has_entries {
+                                    reply.error(errno);
+                                    return;
+                                }
+                                // The accepted prefix owns lookup references. Send it
+                                // unchanged; its last cookie retries this failed entry
+                                // instead of skipping it or losing the prefix's refs.
+                                break;
+                            }
+                        };
+                        let attr = to_file_attr(&inode_attr);
+
+                        let full = reply.add(
+                            entry.ino.0,
+                            next_offset,
+                            name,
+                            &entry_ttl,
+                            &attr,
+                            // bd-q0xnl: report the REAL generation, as `lookup`, `mknod`,
+                            // `mkdir` and `create` all already do. This was a literal `0`
+                            // commented "generation - not tracked", which made the same
+                            // inode report two different generations depending on which
+                            // call the client made.
+                            //
+                            // The kernel keys an inode by (nodeid, generation), so an
+                            // entry disagreeing with what `lookup` reported for that inode
+                            // is not the same inode from its point of view. That is a
+                            // candidate reason it declines to install the attributes this
+                            // reply supplies: measured, the kernel still issues ~1.0
+                            // getattr per entry on the first `ls -lU` pass despite this
+                            // reply carrying `attr_valid` = ATTR_TTL = 60s, while a second
+                            // pass costs it ~0 because the getattr REPLIES did populate
+                            // the cache. Fixing the inconsistency is correct regardless of
+                            // whether it also recovers those round trips.
+                            inode_attr.generation,
+                        );
+                        if full {
+                            // A nonempty page is not EOF just because its first
+                            // entry cannot fit the caller's buffer.
+                            if !has_entries {
+                                reply.error(libc::EINVAL);
+                                return;
+                            }
                             break;
                         }
-                    };
-                    let attr = to_file_attr(&inode_attr);
-
-                    let full = reply.add(
-                        entry.ino.0,
-                        next_offset,
-                        name,
-                        &entry_ttl,
-                        &attr,
-                        // bd-q0xnl: report the REAL generation, as `lookup`, `mknod`,
-                        // `mkdir` and `create` all already do. This was a literal `0`
-                        // commented "generation - not tracked", which made the same
-                        // inode report two different generations depending on which
-                        // call the client made.
-                        //
-                        // The kernel keys an inode by (nodeid, generation), so an
-                        // entry disagreeing with what `lookup` reported for that inode
-                        // is not the same inode from its point of view. That is a
-                        // candidate reason it declines to install the attributes this
-                        // reply supplies: measured, the kernel still issues ~1.0
-                        // getattr per entry on the first `ls -lU` pass despite this
-                        // reply carrying `attr_valid` = ATTR_TTL = 60s, while a second
-                        // pass costs it ~0 because the getattr REPLIES did populate
-                        // the cache. Fixing the inconsistency is correct regardless of
-                        // whether it also recovers those round trips.
-                        inode_attr.generation,
-                    );
-                    emitted += 1;
-                    if full {
-                        // A nonempty page is not EOF just because its first
-                        // entry cannot fit the caller's buffer.
-                        if !has_entries {
-                            reply.error(libc::EINVAL);
-                            return;
+                        emitted += 1;
+                        has_entries = true;
+                        // bd-q0xnl: hand these attributes to the getattr the kernel
+                        // issues for this same inode moments from now, so the daemon
+                        // does not recompute what it just computed.
+                        self.inner
+                            .readdirplus_attr_memo
+                            .remember(entry.ino, &inode_attr);
+                        if self.inner.readdirplus_attr_memo.is_enabled() {
+                            self.inner.metrics.record_readdirplus_memo_remember();
                         }
-                        break;
-                    }
-                    has_entries = true;
-                    // bd-q0xnl: hand these attributes to the getattr the kernel
-                    // issues for this same inode moments from now, so the daemon
-                    // does not recompute what it just computed.
-                    self.inner
-                        .readdirplus_attr_memo
-                        .remember(entry.ino, &inode_attr);
-                    if self.inner.readdirplus_attr_memo.is_enabled() {
-                        self.inner.metrics.record_readdirplus_memo_remember();
-                    }
-                    // An entry the reply carried takes a kernel lookup
-                    // reference, except "." and ".." (bd-90aey).
-                    if entry.name != b"." && entry.name != b".." {
-                        self.inner.lookup_refcounts.retain(entry.ino.0);
+                        // An entry the reply carried takes a kernel lookup
+                        // reference, except "." and ".." (bd-90aey).
+                        if entry.name != b"." && entry.name != b".." {
+                            self.inner.lookup_refcounts.retain(entry.ino.0);
+                        }
                     }
                 }
                 // bd-xfe7z: teach the next call how many entries this reply
@@ -11088,6 +11122,37 @@ mod tests {
             "an exhausted prefetch must charge every entry an inline scope; if this \
              reports entries as SERVED the census cannot tell the two apart and the \
              assertion above proves nothing"
+        );
+
+        // BOUNDED PREFIX: slots allocated only to `bound` (not `entries.len()`).
+        // Leading `bound` entries are served from the prefix without extra scopes;
+        // indices `>= bound` cleanly fall through via `.get_mut(index)` to inline.
+        const BOUND: usize = 16;
+        let mut bounded = Some(
+            entries[..BOUND]
+                .iter()
+                .map(|entry| {
+                    let mut attr = make_test_attr(FfsFileType::RegularFile, entry.ino.0 * 10);
+                    attr.ino = entry.ino;
+                    Some(attr)
+                })
+                .collect::<Vec<_>>(),
+        );
+        let (mut served_bounded, mut inline_bounded) = (0_u64, 0_u64);
+        for (index, entry) in entries.iter().enumerate() {
+            let _ = fuse.readdirplus_entry_attr(
+                &cx,
+                &mut bounded,
+                entry,
+                index,
+                &mut served_bounded,
+                &mut inline_bounded,
+            );
+        }
+        assert_eq!(
+            (served_bounded, inline_bounded),
+            (BOUND as u64, (ENTRIES - BOUND) as u64),
+            "a bound-sized prefetch vector must serve 0..bound and fall through past bound"
         );
     }
 

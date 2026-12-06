@@ -68,7 +68,8 @@ use ffs_btrfs::{
     generate_send_stream, lookup_data_block_csum, map_logical_to_physical,
     parse_btrfs_tree_node_owned, parse_dir_items, parse_extent_data, parse_inode_item,
     parse_root_item, parse_xattr_item_names, parse_xattr_items, visit_dir_items, walk_tree,
-    walk_tree_floor_with_nodes, walk_tree_parallel_with_nodes, walk_tree_range_parallel_with_nodes,
+    walk_tree_floor_with_nodes_map, walk_tree_parallel_with_nodes,
+    walk_tree_range_parallel_with_nodes,
     writeback::{DiskWritebackContext, WriteDependencyDag, WritebackExecutor},
     xflags_to_btrfs_inode_flags,
 };
@@ -18118,12 +18119,17 @@ impl OpenFs {
     /// largest key `<= target`, reading only O(log N) nodes (bd-kms5z). Does NOT
     /// apply the tree-log overlay — callers that may have a pending log must
     /// guard on [`Self::btrfs_tree_log_items`] being empty.
-    fn walk_btrfs_tree_floor(
+    ///
+    /// Zero-copy floor descent: invokes `f` with the matched `(BtrfsKey, &[u8])`
+    /// slice directly from the retained/parsed leaf without cloning item bytes
+    /// into an owned `Vec<u8>`.
+    fn walk_btrfs_tree_floor_with<R>(
         &self,
         cx: &Cx,
         root_logical: u64,
         target: BtrfsKey,
-    ) -> Result<Option<BtrfsLeafEntry>, FfsError> {
+        f: impl FnOnce(Option<(BtrfsKey, &[u8])>) -> Result<R, FfsError>,
+    ) -> Result<R, FfsError> {
         cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         let ctx = self
             .btrfs_context()
@@ -18163,11 +18169,12 @@ impl OpenFs {
                     .map(|slot| Arc::clone(&slot.leaf))
             };
             if let Some(leaf) = hit {
-                let result = ffs_btrfs::floor_in_leaf(leaf.as_ref(), &target);
+                let entry = ffs_btrfs::floor_in_leaf_slice(leaf.as_ref(), &target)
+                    .map_err(|e| parse_to_ffs_error(&e))?;
                 cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
                 self.btrfs_floor_memo_consecutive_misses
                     .store(0, std::sync::atomic::Ordering::Relaxed);
-                return result.map_err(|e| parse_to_ffs_error(&e));
+                return f(entry);
             }
         }
 
@@ -18180,9 +18187,19 @@ impl OpenFs {
             reached = Some(Arc::clone(&node));
             Ok(node)
         };
-        let result = walk_tree_floor_with_nodes(&mut provider, root_logical, nodesize, target);
+        let mut callback_out: Option<Result<R, FfsError>> = None;
+        let result = walk_tree_floor_with_nodes_map(
+            &mut provider,
+            root_logical,
+            nodesize,
+            target,
+            |entry| {
+                callback_out = Some(f(entry));
+                Ok(())
+            },
+        );
         cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-        let entry = result.map_err(|e| parse_to_ffs_error(&e))?;
+        result.map_err(|e| parse_to_ffs_error(&e))?;
         if memoizable
             && self.btrfs_floor_memo_should_replace()
             && let Some(node) = reached
@@ -18247,22 +18264,39 @@ impl OpenFs {
                     });
             slots[victim] = Some(fresh);
         }
-        Ok(entry)
+        callback_out
+            .ok_or_else(|| FfsError::Format("btrfs floor callback did not execute".to_owned()))?
     }
 
-    /// Resolve the mounted subvolume's fs-tree root and run a floor descent on it
-    /// (no tree-log overlay — see [`Self::walk_btrfs_tree_floor`]).
-    fn walk_btrfs_fs_tree_floor(
+    /// Resolve the mounted subvolume's fs-tree root and run a zero-copy floor
+    /// descent on it (no tree-log overlay — see [`Self::walk_btrfs_tree_floor_with`]).
+    fn walk_btrfs_fs_tree_floor_with<R>(
         &self,
         cx: &Cx,
         target: BtrfsKey,
-    ) -> Result<Option<BtrfsLeafEntry>, FfsError> {
+        f: impl FnOnce(Option<(BtrfsKey, &[u8])>) -> Result<R, FfsError>,
+    ) -> Result<R, FfsError> {
         let subvol_id = self
             .btrfs_context
             .as_ref()
             .map_or(BTRFS_FS_TREE_OBJECTID, |ctx| ctx.subvol_objectid);
         let root_bytenr = self.btrfs_fs_tree_root_bytenr(cx, subvol_id)?;
-        self.walk_btrfs_tree_floor(cx, root_bytenr, target)
+        self.walk_btrfs_tree_floor_with(cx, root_bytenr, target, f)
+    }
+
+    #[cfg(test)]
+    fn walk_btrfs_tree_floor(
+        &self,
+        cx: &Cx,
+        root_logical: u64,
+        target: BtrfsKey,
+    ) -> Result<Option<BtrfsLeafEntry>, FfsError> {
+        self.walk_btrfs_tree_floor_with(cx, root_logical, target, |entry| {
+            Ok(entry.map(|(key, data)| BtrfsLeafEntry {
+                key,
+                data: data.to_vec(),
+            }))
+        })
     }
 
     /// Half-open key range `[(objectid, 0, 0), (objectid + 1, 0, 0))` covering
@@ -19737,15 +19771,22 @@ impl OpenFs {
         // objectid+type (the inode item is the only INODE_ITEM key for the object,
         // so this equals the range walk's `btrfs_find_inode_item`). Skip only when
         // no tree-log overlay must be merged (bd-cc-btrfs-point).
-        let inode_item = if self.btrfs_tree_log_overlay_active.load(Ordering::Acquire) {
+        if self.btrfs_tree_log_overlay_active.load(Ordering::Acquire) {
             let items = self.walk_btrfs_fs_tree_range(cx, inode_lo, inode_hi)?;
-            Self::btrfs_find_inode_item(&items, canonical)?.clone()
+            let inode_item = Self::btrfs_find_inode_item(&items, canonical)?;
+            parse_inode_item(&inode_item.data).map_err(|e| parse_to_ffs_error(&e))
         } else {
-            self.walk_btrfs_fs_tree_floor(cx, inode_hi)?
-                .filter(|e| e.key.objectid == canonical && e.key.item_type == BTRFS_ITEM_INODE_ITEM)
-                .ok_or_else(|| FfsError::NotFound(format!("btrfs inode objectid {canonical}")))?
-        };
-        parse_inode_item(&inode_item.data).map_err(|e| parse_to_ffs_error(&e))
+            self.walk_btrfs_fs_tree_floor_with(cx, inode_hi, |entry| match entry {
+                Some((key, data))
+                    if key.objectid == canonical && key.item_type == BTRFS_ITEM_INODE_ITEM =>
+                {
+                    parse_inode_item(data).map_err(|e| parse_to_ffs_error(&e))
+                }
+                _ => Err(FfsError::NotFound(format!(
+                    "btrfs inode objectid {canonical}"
+                ))),
+            })
+        }
     }
 
     fn btrfs_lookup_child(
@@ -19834,27 +19875,34 @@ impl OpenFs {
         // non-empty log falls back to the overlay-applying range walk. Keys are
         // unique in a btrfs tree, so the floor-exact result is identical to the
         // one-key range walk's (bd-cc-btrfs-point).
-        let bucket: Vec<BtrfsLeafEntry> =
-            if self.btrfs_tree_log_overlay_active.load(Ordering::Acquire) {
-                self.walk_btrfs_fs_tree_range(cx, dir_item_lo, dir_item_hi)?
-            } else {
-                self.walk_btrfs_fs_tree_floor(cx, dir_item_lo)?
-                    .filter(|e| e.key == dir_item_lo)
-                    .into_iter()
-                    .collect()
-            };
-        for item in &bucket {
-            let dir_items = parse_dir_items(&item.data).map_err(|e| parse_to_ffs_error(&e))?;
-            for dir_item in dir_items {
-                if dir_item.name == name {
-                    let child_ino = self.btrfs_dir_child_ino(
-                        cx,
-                        dir_item.child_key_type,
-                        dir_item.child_objectid,
-                    )?;
-                    return self.btrfs_read_inode_attr(cx, child_ino);
+        let matched_child = if self.btrfs_tree_log_overlay_active.load(Ordering::Acquire) {
+            let bucket = self.walk_btrfs_fs_tree_range(cx, dir_item_lo, dir_item_hi)?;
+            let mut found = None;
+            'outer: for item in &bucket {
+                let dir_items = parse_dir_items(&item.data).map_err(|e| parse_to_ffs_error(&e))?;
+                for dir_item in dir_items {
+                    if dir_item.name == name {
+                        found = Some((dir_item.child_key_type, dir_item.child_objectid));
+                        break 'outer;
+                    }
                 }
             }
+            found
+        } else {
+            self.walk_btrfs_fs_tree_floor_with(cx, dir_item_lo, |entry| {
+                let Some((_, data)) = entry.filter(|(k, _)| *k == dir_item_lo) else {
+                    return Ok(None);
+                };
+                let dir_items = parse_dir_items(data).map_err(|e| parse_to_ffs_error(&e))?;
+                Ok(dir_items
+                    .into_iter()
+                    .find(|dir_item| dir_item.name == name)
+                    .map(|dir_item| (dir_item.child_key_type, dir_item.child_objectid)))
+            })?
+        };
+        if let Some((child_key_type, child_objectid)) = matched_child {
+            let child_ino = self.btrfs_dir_child_ino(cx, child_key_type, child_objectid)?;
+            return self.btrfs_read_inode_attr(cx, child_ino);
         }
 
         // Fallback for directories that carry the name only in a DIR_INDEX
@@ -22025,19 +22073,7 @@ impl OpenFs {
             //     does not see logged items; the assembly loop skips any
             //     non-overlapping item either way and the output is pre-zeroed
             //     for holes, so the read is byte-identical to the full walk.
-            let inode_lo = BtrfsKey {
-                objectid: canonical,
-                item_type: BTRFS_ITEM_INODE_ITEM,
-                offset: 0,
-            };
-            let inode_hi = BtrfsKey {
-                objectid: canonical,
-                item_type: BTRFS_ITEM_INODE_ITEM,
-                offset: u64::MAX,
-            };
-            let inode_items = self.walk_btrfs_fs_tree_range(cx, inode_lo, inode_hi)?;
-            let inode_entry = Self::btrfs_find_inode_item(&inode_items, canonical)?;
-            let inode = parse_inode_item(&inode_entry.data).map_err(|e| parse_to_ffs_error(&e))?;
+            let inode = self.btrfs_read_ondisk_inode_item(cx, canonical)?;
 
             let lower_offset = if self.btrfs_tree_log_overlay_active.load(Ordering::Acquire) {
                 0
@@ -22047,15 +22083,17 @@ impl OpenFs {
                     item_type: BTRFS_ITEM_EXTENT_DATA,
                     offset,
                 };
-                match self.walk_btrfs_fs_tree_floor(cx, seek)? {
-                    Some(e)
-                        if e.key.objectid == canonical
-                            && e.key.item_type == BTRFS_ITEM_EXTENT_DATA =>
-                    {
-                        e.key.offset
-                    }
-                    _ => 0,
-                }
+                self.walk_btrfs_fs_tree_floor_with(cx, seek, |entry| {
+                    Ok(match entry {
+                        Some((key, _))
+                            if key.objectid == canonical
+                                && key.item_type == BTRFS_ITEM_EXTENT_DATA =>
+                        {
+                            key.offset
+                        }
+                        _ => 0,
+                    })
+                })?
             };
             let ext_lo = BtrfsKey {
                 objectid: canonical,
@@ -23615,7 +23653,7 @@ impl OpenFs {
                 // Result discarded on purpose: this asks the tree a question only
                 // to leave the answer's leaf resident. Whether the attribute
                 // exists is decided by the real probe, from the same leaf.
-                let _ = self.walk_btrfs_fs_tree_floor(cx, probe_key);
+                let _ = self.walk_btrfs_fs_tree_floor_with(cx, probe_key, |_| Ok(()));
             }
         }
     }
@@ -53955,20 +53993,19 @@ impl OpenFs {
             .btrfs_xattr_memo_disabled
             .load(std::sync::atomic::Ordering::Relaxed);
         if xattr_memo_enabled && !self.btrfs_tree_log_overlay_active.load(Ordering::Acquire) {
-            return match self.walk_btrfs_fs_tree_floor(cx, lo)? {
+            return self.walk_btrfs_fs_tree_floor_with(cx, lo, |entry| match entry {
                 // ⚠️ THE KEY EQUALITY IS LOAD-BEARING. A floor descent returns the
                 // greatest key `<= lo`, so when this bucket is absent it hands
                 // back a SMALLER key — in a directory sweep, very likely another
                 // inode's XATTR_ITEM. Using that entry's data without this check
                 // would return ANOTHER FILE'S xattr value: silent and wrong.
-                Some(entry) if entry.key == lo => {
-                    find_xattr_item_value(&entry.data, name.as_bytes())
-                        .map_err(|e| parse_to_ffs_error(&e))
+                Some((key, data)) if key == lo => {
+                    find_xattr_item_value(data, name.as_bytes()).map_err(|e| parse_to_ffs_error(&e))
                 }
                 // A smaller key (or no key at all) proves the bucket is absent:
                 // the descent landed where `lo` would live and it is not there.
                 _ => Ok(None),
-            };
+            });
         }
 
         let items = self.walk_btrfs_fs_tree_range(cx, lo, hi)?;
@@ -57848,15 +57885,17 @@ impl OpenFs {
                     item_type: BTRFS_ITEM_EXTENT_DATA,
                     offset: from_offset,
                 };
-                match self.walk_btrfs_fs_tree_floor(cx, seek)? {
-                    Some(e)
-                        if e.key.objectid == canonical
-                            && e.key.item_type == BTRFS_ITEM_EXTENT_DATA =>
-                    {
-                        e.key.offset
-                    }
-                    _ => 0,
-                }
+                self.walk_btrfs_fs_tree_floor_with(cx, seek, |entry| {
+                    Ok(match entry {
+                        Some((key, _))
+                            if key.objectid == canonical
+                                && key.item_type == BTRFS_ITEM_EXTENT_DATA =>
+                        {
+                            key.offset
+                        }
+                        _ => 0,
+                    })
+                })?
             };
             let ext_lo = BtrfsKey {
                 objectid: canonical,

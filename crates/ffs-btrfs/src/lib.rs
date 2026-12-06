@@ -2786,28 +2786,37 @@ pub fn walk_tree_floor_with_nodes(
     nodesize: u32,
     target: BtrfsKey,
 ) -> Result<Option<BtrfsLeafEntry>, ParseError> {
-    floor_descend(node_provider, root_logical, nodesize, &target, 0)
+    walk_tree_floor_with_nodes_map(node_provider, root_logical, nodesize, target, |entry| {
+        Ok(entry.map(|(key, data)| BtrfsLeafEntry {
+            key,
+            data: data.to_vec(),
+        }))
+    })
 }
 
-/// The floor entry for `target` WITHIN one already-parsed leaf: the last item
-/// whose key is `<= target`, or `None` when every key in the leaf exceeds it.
+/// Zero-copy predecessor-or-equal descent driven by a [`BtrfsParsedNode`] provider.
 ///
-/// Extracted from `floor_descend`'s leaf arm so a caller holding a leaf can
-/// resolve against it without re-descending (bd-5vis3). Returns `None` for an
-/// internal node rather than erroring — callers pass leaves.
+/// Passes the matched leaf item's `(key, &[u8])` slice directly to `f` without
+/// cloning item bytes into an intermediate `Vec<u8>`.
 ///
-/// ⚠ CORRECTNESS PRECONDITION FOR REUSE. Answering from a retained leaf is only
-/// equivalent to a full descent when `target` lies within that leaf's own key
-/// span, i.e. `first_key <= target <= last_key`. Leaves partition the ordered key
-/// space, so under that condition every key `<= target` that is `>= first_key`
-/// lives in this leaf and the greatest is the tree-wide floor. OUTSIDE the span
-/// it is NOT equivalent: for `target > last_key` the true floor may be `last_key`
-/// or may sit in a later leaf, and this function cannot tell which. A caller
-/// reusing a leaf MUST check the span first.
-pub fn floor_in_leaf(
-    node: &BtrfsParsedNode,
+/// # Errors
+/// Propagates any [`ParseError`] from the provider, structural validation, or `f`.
+pub fn walk_tree_floor_with_nodes_map<R>(
+    node_provider: &mut dyn FnMut(u64) -> Result<Arc<BtrfsParsedNode>, ParseError>,
+    root_logical: u64,
+    nodesize: u32,
+    target: BtrfsKey,
+    f: impl FnOnce(Option<(BtrfsKey, &[u8])>) -> Result<R, ParseError>,
+) -> Result<R, ParseError> {
+    floor_descend_map(node_provider, root_logical, nodesize, &target, 0, f)
+}
+
+/// Zero-copy counterpart to [`floor_in_leaf`]: returns the matched key and a
+/// borrowed slice into `node`'s block buffer without allocating a `Vec<u8>`.
+pub fn floor_in_leaf_slice<'a>(
+    node: &'a BtrfsParsedNode,
     target: &BtrfsKey,
-) -> Result<Option<BtrfsLeafEntry>, ParseError> {
+) -> Result<Option<(BtrfsKey, &'a [u8])>, ParseError> {
     let BtrfsParsedNode::Leaf { block, items } = node else {
         return Ok(None);
     };
@@ -2837,19 +2846,44 @@ pub fn floor_in_leaf(
             reason: "item data extends past block",
         });
     }
-    Ok(Some(BtrfsLeafEntry {
-        key: item.key,
-        data: block[off..end].to_vec(),
-    }))
+    Ok(Some((item.key, &block[off..end])))
 }
 
-fn floor_descend(
+/// The floor entry for `target` WITHIN one already-parsed leaf: the last item
+/// whose key is `<= target`, or `None` when every key in the leaf exceeds it.
+///
+/// Extracted from `floor_descend`'s leaf arm so a caller holding a leaf can
+/// resolve against it without re-descending (bd-5vis3). Returns `None` for an
+/// internal node rather than erroring — callers pass leaves.
+///
+/// ⚠ CORRECTNESS PRECONDITION FOR REUSE. Answering from a retained leaf is only
+/// equivalent to a full descent when `target` lies within that leaf's own key
+/// span, i.e. `first_key <= target <= last_key`. Leaves partition the ordered key
+/// space, so under that condition every key `<= target` that is `>= first_key`
+/// lives in this leaf and the greatest is the tree-wide floor. OUTSIDE the span
+/// it is NOT equivalent: for `target > last_key` the true floor may be `last_key`
+/// or may sit in a later leaf, and this function cannot tell which. A caller
+/// reusing a leaf MUST check the span first.
+pub fn floor_in_leaf(
+    node: &BtrfsParsedNode,
+    target: &BtrfsKey,
+) -> Result<Option<BtrfsLeafEntry>, ParseError> {
+    Ok(
+        floor_in_leaf_slice(node, target)?.map(|(key, data)| BtrfsLeafEntry {
+            key,
+            data: data.to_vec(),
+        }),
+    )
+}
+
+fn floor_descend_map<R>(
     node_provider: &mut dyn FnMut(u64) -> Result<Arc<BtrfsParsedNode>, ParseError>,
     logical: u64,
     nodesize: u32,
     target: &BtrfsKey,
     depth: u16,
-) -> Result<Option<BtrfsLeafEntry>, ParseError> {
+    f: impl FnOnce(Option<(BtrfsKey, &[u8])>) -> Result<R, ParseError>,
+) -> Result<R, ParseError> {
     // A floor descent follows ONE child per level (root -> leaf), so a node can be
     // revisited only through a cycle in the tree pointers. A depth bound catches
     // that with zero allocation — the prior per-descent `visited` HashSet (alloc +
@@ -2879,7 +2913,10 @@ fn floor_descend(
 
     let node = node_provider(logical)?;
     match node.as_ref() {
-        BtrfsParsedNode::Leaf { .. } => floor_in_leaf(node.as_ref(), target),
+        BtrfsParsedNode::Leaf { .. } => {
+            let entry = floor_in_leaf_slice(node.as_ref(), target)?;
+            f(entry)
+        }
         BtrfsParsedNode::Internal { ptrs } => {
             // Key-ptrs are sorted ascending by key (each key is the child
             // subtree's minimum); the floor child is the rightmost whose key is
@@ -2887,7 +2924,7 @@ fn floor_descend(
             // (bd-hv6ww). O(ptrs) -> O(log ptrs).
             let pp = ptrs.partition_point(|kp| key_cmp(&kp.key, target) != Ordering::Greater);
             if pp == 0 {
-                return Ok(None);
+                return f(None);
             }
             let blockptr = ptrs[pp - 1].blockptr;
             if blockptr % nodesize_u64 != 0 {
@@ -2896,7 +2933,7 @@ fn floor_descend(
                     reason: "not aligned to nodesize",
                 });
             }
-            floor_descend(node_provider, blockptr, nodesize, target, depth + 1)
+            floor_descend_map(node_provider, blockptr, nodesize, target, depth + 1, f)
         }
     }
 }
@@ -15725,6 +15762,29 @@ mod tests {
             assert!(
                 floor_reads <= 2,
                 "floor for target {t} read {floor_reads} nodes (expected <= 2)"
+            );
+
+            // Zero-copy `walk_tree_floor_with_nodes_map` must return the exact
+            // same (key, slice) as `walk_tree_floor` without cloning item bytes.
+            let mut read_map = |phys: u64| -> Result<Vec<u8>, ParseError> {
+                blocks.get(&phys).cloned().ok_or(ParseError::InvalidField {
+                    field: "physical",
+                    reason: "block not in test image",
+                })
+            };
+            let mut provider = byte_node_provider(&mut read_map, &chunks, NODESIZE, 0);
+            let mapped = walk_tree_floor_with_nodes_map(
+                &mut provider,
+                root_logical,
+                NODESIZE,
+                target,
+                |entry| Ok(entry.map(|(k, d)| (k, d.to_vec()))),
+            )
+            .expect("zero-copy floor map");
+            assert_eq!(
+                mapped,
+                got.as_ref().map(|e| (e.key, e.data.clone())),
+                "walk_tree_floor_with_nodes_map must match walk_tree_floor for target {t}"
             );
         }
     }
