@@ -15,8 +15,7 @@ use super::{
 };
 use crate::security_policy::{NtfsSecurityPatch, NtfsSidPolicy};
 use crate::transaction::{
-    NtfsEaSetMode, NtfsTxOutcome, ORPHAN_STREAM_NAME, RetainedStream,
-    validate_ntfs_component_utf16,
+    NtfsEaSetMode, NtfsTxOutcome, ORPHAN_STREAM_NAME, RetainedStream, validate_ntfs_component_utf16,
 };
 use ffs_ondisk::ntfs::ea::{MAX_EA_NAME_BYTES, NtfsEa};
 use ffs_ondisk::ntfs_security::{
@@ -65,7 +64,9 @@ fn check_entry_reference(
     expected: NtfsReference,
 ) -> Result<()> {
     if engine.lookup_reference(cx, parent, name)? != expected {
-        return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::ESTALE)));
+        return Err(FfsError::Io(std::io::Error::from_raw_os_error(
+            libc::ESTALE,
+        )));
     }
     Ok(())
 }
@@ -99,7 +100,8 @@ impl NtfsFs {
         // retained files. An unsupported mount must not begin recovery writes.
         let volume = engine.volume_view(cx)?;
         let mut fs = Self::new_with_policy(cx, volume, policy)?;
-        let last_token = engine.recover_retained_files(cx)?;
+        let now = system_time_to_filetime(SystemTime::now())?;
+        let last_token = engine.recover_retained_files(cx, now)?;
         if last_token.is_some() {
             // Recovery changes allocation and directory contents, but preserves
             // the root identity and UpCase table admitted above. Drop the old
@@ -1149,14 +1151,7 @@ impl NtfsFs {
                 .collect();
             self.check_retained_file(ino, &retained, directory_parent)?;
             let outcome = self.transact(cx, |engine| {
-                engine.retain_unlinked_at(
-                    cx,
-                    parent,
-                    name,
-                    target,
-                    &retained,
-                    now_ticks,
-                )
+                engine.retain_unlinked_at(cx, parent, name, target, &retained, now_ticks)
             });
             match outcome {
                 Ok(_) => {
@@ -1227,7 +1222,9 @@ impl NtfsFs {
         let target = reference(&self.record(cx, ino)?);
         self.enforce_namespace_add(cx, parent, target)?;
         let now = system_time_to_filetime(SystemTime::now())?;
-        self.transact(cx, |engine| engine.link_entry_at(cx, target, parent, &name, now))?;
+        self.transact(cx, |engine| {
+            engine.link_entry_at(cx, target, parent, &name, now)
+        })?;
         cx.masked(|| self.describe(cx, ino))
     }
 
@@ -1511,7 +1508,9 @@ impl NtfsFs {
                 if !force && self.pinned(ino)? {
                     return Ok(false);
                 }
-                self.transact(cx, |engine| engine.reclaim_retained_stream_at(cx, &owned))?;
+                self.transact(cx, |engine| {
+                    engine.reclaim_retained_stream_at(cx, &owned, now)
+                })?;
                 if let Err(error) = self.retire_ads(ino) {
                     self.health.fail();
                     return Err(error);
@@ -1535,8 +1534,7 @@ impl NtfsFs {
                 let parent = self.retained_directory_parent(base)?;
                 let target = reference(&self.record(cx, base)?);
                 self.transact(cx, |engine| {
-                    if let Err(error) =
-                        check_entry_reference(engine, cx, self.root, &name, target)
+                    if let Err(error) = check_entry_reference(engine, cx, self.root, &name, target)
                     {
                         return NtfsTxOutcome::NotCommitted(error);
                     }
@@ -1604,15 +1602,7 @@ impl NtfsFs {
         let dir_ref = self.directory_reference(cx, parent)?;
         let now = system_time_to_filetime(SystemTime::now())?;
         let child_ref = self.transact(cx, |engine| {
-            engine.create_symlink_at(
-                cx,
-                dir_ref,
-                &name_utf16,
-                &target_utf16,
-                true,
-                false,
-                now,
-            )
+            engine.create_symlink_at(cx, dir_ref, &name_utf16, &target_utf16, true, false, now)
         })?;
         cx.masked(|| self.describe(cx, self.inode(child_ref)?))
     }
@@ -1638,8 +1628,7 @@ mod tests {
             system_time_to_filetime(UNIX_EPOCH - Duration::from_nanos(101)).unwrap(),
             UNIX_FILETIME - 2
         );
-        let native_epoch =
-            UNIX_EPOCH - Duration::from_secs(UNIX_FILETIME / TICKS_PER_SECOND);
+        let native_epoch = UNIX_EPOCH - Duration::from_secs(UNIX_FILETIME / TICKS_PER_SECOND);
         assert_eq!(system_time_to_filetime(native_epoch).unwrap(), 0);
         assert!(system_time_to_filetime(native_epoch - Duration::from_nanos(1)).is_err());
 

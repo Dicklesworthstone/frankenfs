@@ -4190,12 +4190,7 @@ impl NtfsTransactionEngine {
             Ok(plan) => Ok(plan),
             Err(FfsError::NoSpace) => self
                 .plan_unlink_zero_cluster_fallback(
-                    cx,
-                    digest,
-                    parent_ref,
-                    name_utf16,
-                    expect_dir,
-                    now_ticks,
+                    cx, digest, parent_ref, name_utf16, expect_dir, now_ticks,
                 )
                 .map_err(|_| FfsError::NoSpace),
             Err(err) => Err(err),
@@ -4292,16 +4287,16 @@ impl NtfsTransactionEngine {
         // A full volume must still publish the parent's namespace-change
         // timestamps. Patch the existing resident value through the native log
         // instead of rebuilding its $I30 tree and requiring COW clusters.
-        let parent_restored = restore_record(&del_plan.updated_dir_raw, b"FILE")
-            .map_err(|err| parse_err(&err))?;
+        let parent_restored =
+            restore_record(&del_plan.updated_dir_raw, b"FILE").map_err(|err| parse_err(&err))?;
         let (std_at, _) = find_attr_offset_in_restored(&parent_restored, 0x10, &[])?
             .ok_or_else(|| corrupt(0, "parent lacks STANDARD_INFORMATION"))?;
         let value_offset = usize::from(u16::from_le_bytes([
             parent_restored[std_at + 20],
             parent_restored[std_at + 21],
         ]));
-        let attribute_offset = u16::try_from(value_offset + 8)
-            .map_err(|_| corrupt(0, "parent timestamp offset"))?;
+        let attribute_offset =
+            u16::try_from(value_offset + 8).map_err(|_| corrupt(0, "parent timestamp offset"))?;
         let record_offset =
             u16::try_from(std_at).map_err(|_| corrupt(0, "parent standard-info offset"))?;
         let old_times = parent_restored

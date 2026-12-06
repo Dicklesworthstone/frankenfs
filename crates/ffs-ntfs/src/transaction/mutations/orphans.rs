@@ -556,6 +556,7 @@ impl NtfsTransactionEngine {
         &mut self,
         cx: &Cx,
         owned: &RetainedStream,
+        now_ticks: u64,
     ) -> NtfsTxOutcome<()> {
         let plan = (|| {
             checkpoint(cx)?;
@@ -581,7 +582,7 @@ impl NtfsTransactionEngine {
             ws.push_usn_event_for_catalog(
                 &snapshot,
                 USN_REASON_STREAM_CHANGE | USN_REASON_CLOSE,
-                super::DEFAULT_NTFS_FILETIME,
+                now_ticks,
             );
             ws.sync_target_into_parent_dirs(self, cx, owned.target)?;
             let marker = owned.marker(
@@ -785,7 +786,11 @@ impl NtfsTransactionEngine {
     /// or handles are exposed. Validate the complete bounded candidate set
     /// before starting a deletion; a late malformed marker must not consume an
     /// earlier valid file. Prefix-only files, including legacy survivors, stay.
-    pub(crate) fn recover_retained_files(&mut self, cx: &Cx) -> Result<Option<NtfsDurableToken>> {
+    pub(crate) fn recover_retained_files(
+        &mut self,
+        cx: &Cx,
+        now_ticks: u64,
+    ) -> Result<Option<NtfsDurableToken>> {
         checkpoint(cx)?;
         self.require_clean_writer()?;
         self.check_clean_consistency(cx)?;
@@ -805,7 +810,7 @@ impl NtfsTransactionEngine {
         for owned in streams {
             checkpoint(cx)?;
             self.device.begin_durability_commit(cx)?;
-            match self.reclaim_retained_stream_at(cx, &owned) {
+            match self.reclaim_retained_stream_at(cx, &owned, now_ticks) {
                 NtfsTxOutcome::Committed { token, .. } => {
                     if !token.matches_engine(self) {
                         self.device.abort_durability_commit();
@@ -823,8 +828,11 @@ impl NtfsTransactionEngine {
         }
         for file in retained {
             checkpoint(cx)?;
+            if self.lookup_reference(cx, file.root, &file.name)? != file.target {
+                return Err(stale_target());
+            }
             self.device.begin_durability_commit(cx)?;
-            match self.unlink_at(cx, file.root, &file.name, file.target) {
+            match self.unlink_entry_at(cx, file.root, &file.name, None, now_ticks) {
                 NtfsTxOutcome::Committed { token, .. } => {
                     if !token.matches_engine(self) {
                         self.device.abort_durability_commit();

@@ -2,14 +2,14 @@
 
 use super::{
     Arc, ByteDevice, CLUSTER_BYTES, Cx, DEFAULT_FILETIME, FaultInjectingNtfsDevice, FfsError,
-    Mutex, NtfsFileRecord, NtfsPersistenceStage, NtfsReference, NtfsTransactionEngine, SECTOR_BYTES,
-    build_clean_ntfs_image, hard_link_index_values, write_options_recover,
+    Mutex, NtfsFileRecord, NtfsPersistenceStage, NtfsReference, NtfsTransactionEngine,
+    SECTOR_BYTES, build_clean_ntfs_image, hard_link_index_values, write_options_recover,
 };
 use ffs_core::vfs::ReleaseRequest;
 use ffs_core::{FsOps, InodeAttr, RequestScope, SetAttrRequest};
 use ffs_ntfs::NtfsFs;
 use ffs_ondisk::ntfs::NtfsValue;
-use ffs_ondisk::ntfs::usn::parse_usn_journal_slice;
+use ffs_ondisk::ntfs::usn::{USN_REASON_STREAM_CHANGE, UsnRecordV2, parse_usn_journal_slice};
 use ffs_types::InodeNumber;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -105,6 +105,26 @@ fn assert_native_times(image: &[u8], path: &str, expected: &InodeAttr) {
     }
 }
 
+fn journal_events(image: &[u8]) -> Vec<UsnRecordV2> {
+    let cx = Cx::for_testing();
+    let (_, reopened) = open(image.to_vec());
+    let volume = reopened.volume_view(&cx).unwrap();
+    let summary = volume.usn_summary(&cx).unwrap().unwrap();
+    let journal = volume.record(&cx, u64::from(summary.record), None).unwrap();
+    let stream = volume
+        .data_stream(&cx, &journal, &"$J".encode_utf16().collect::<Vec<_>>())
+        .unwrap();
+    let bytes = volume
+        .read(
+            &cx,
+            &stream,
+            summary.lowest_valid_usn,
+            usize::try_from(summary.next_usn - summary.lowest_valid_usn).unwrap(),
+        )
+        .unwrap();
+    parse_usn_journal_slice(summary.lowest_valid_usn, &bytes).unwrap()
+}
+
 #[test]
 fn mounted_data_and_explicit_times_use_the_operation_clock_and_survive_reopen() {
     let cx = Cx::for_testing();
@@ -112,7 +132,15 @@ fn mounted_data_and_explicit_times_use_the_operation_clock_and_survive_reopen() 
     let mut scope = RequestScope::empty();
     let before = SystemTime::now();
     let file = fs
-        .create(&cx, &mut scope, ROOT, OsStr::new("clock"), 0o644, 1000, 1000)
+        .create(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("clock"),
+            0o644,
+            1000,
+            1000,
+        )
         .unwrap();
     current(file.crtime, before, SystemTime::now());
     assert_eq!(
@@ -218,10 +246,7 @@ fn mounted_data_and_explicit_times_use_the_operation_clock_and_survive_reopen() 
         .unwrap();
     let retained = fs.getattr(&cx, &mut scope, file.ino).unwrap();
     current(retained.ctime, before, SystemTime::now());
-    assert_eq!(
-        fs.read(&cx, &mut scope, ads.ino, 0, 32).unwrap(),
-        b"aud"
-    );
+    assert_eq!(fs.read(&cx, &mut scope, ads.ino, 0, 32).unwrap(), b"aud");
     assert_native_times(&device.snapshot_durable_only(), "/clock", &retained);
     fs.release(
         &cx,
@@ -273,7 +298,15 @@ fn mounted_namespace_changes_share_their_clock_with_parents_and_usn() {
     );
     assert_native_times(&device.snapshot_durable_only(), "/directory", &directory);
     let file = fs
-        .create(&cx, &mut scope, ROOT, OsStr::new("source"), 0o644, 1000, 1000)
+        .create(
+            &cx,
+            &mut scope,
+            ROOT,
+            OsStr::new("source"),
+            0o644,
+            1000,
+            1000,
+        )
         .unwrap();
     let before = SystemTime::now();
     fs.write(&cx, &mut scope, file.ino, 0, b"journaled data")
@@ -343,24 +376,61 @@ fn mounted_namespace_changes_share_their_clock_with_parents_and_usn() {
     current(symlink.crtime, before, SystemTime::now());
     assert_native_times(&device.snapshot_durable_only(), "/shortcut", &symlink);
 
-    let (_, reopened) = open(device.snapshot_durable_only());
-    let volume = reopened.volume_view(&cx).unwrap();
-    let summary = volume.usn_summary(&cx).unwrap().unwrap();
-    let journal = volume
-        .record(&cx, u64::from(summary.record), None)
-        .unwrap();
-    let stream = volume
-        .data_stream(&cx, &journal, &"$J".encode_utf16().collect::<Vec<_>>())
-        .unwrap();
-    let bytes = volume
-        .read(
+    let ads = fs
+        .create(
             &cx,
-            &stream,
-            summary.lowest_valid_usn,
-            usize::try_from(summary.next_usn - summary.lowest_valid_usn).unwrap(),
+            &mut scope,
+            directory.ino,
+            OsStr::new("moved:audit"),
+            0o644,
+            1000,
+            1000,
         )
         .unwrap();
-    let events = parse_usn_journal_slice(summary.lowest_valid_usn, &bytes).unwrap();
+    let (handle, _) = fs.open(&cx, &mut scope, ads.ino, libc::O_RDONLY).unwrap();
+    fs.unlink(&cx, &mut scope, directory.ino, OsStr::new("moved:audit"))
+        .unwrap();
+    let retained_snapshot = device.snapshot_durable_only();
+    let release_before = ticks(SystemTime::now());
+    fs.release(
+        &cx,
+        &mut scope,
+        ReleaseRequest {
+            ino: ads.ino,
+            fh: handle,
+            flags: libc::O_RDONLY,
+            lock_owner: None,
+            flush: false,
+        },
+    )
+    .unwrap();
+    let release_after = ticks(SystemTime::now());
+    let events = journal_events(&device.snapshot_durable_only());
+    let cleanup = events.last().unwrap();
+    assert_ne!(cleanup.reason & USN_REASON_STREAM_CHANGE, 0);
+    assert!(
+        cleanup.timestamp >= release_before && cleanup.timestamp <= release_after,
+        "retained ADS release must journal the release clock"
+    );
+
+    // Recover the same still-owned stream as a new writable mount would after
+    // a crash. Its cleanup event must carry this mount's clock, too.
+    let (recovery_device, recovery_engine) = open(retained_snapshot);
+    let recovery_before = ticks(SystemTime::now());
+    let recovered_fs = NtfsFs::from_engine(&cx, recovery_engine, 1000, 1000).unwrap();
+    let recovery_after = ticks(SystemTime::now());
+    assert!(
+        recovered_fs
+            .lookup(&cx, &mut scope, directory.ino, OsStr::new("moved:audit"))
+            .is_err()
+    );
+    let recovery_events = journal_events(&recovery_device.snapshot_durable_only());
+    let cleanup = recovery_events.last().unwrap();
+    assert_ne!(cleanup.reason & USN_REASON_STREAM_CHANGE, 0);
+    assert!(
+        cleanup.timestamp >= recovery_before && cleanup.timestamp <= recovery_after,
+        "retained ADS recovery must journal the adopting mount's clock"
+    );
     for (name, time) in [
         ("source", file.ctime),
         ("source", written.ctime),
@@ -386,13 +456,29 @@ fn retained_open_files_keep_operation_times_through_unlink_and_replacement() {
         let (device, fs) = fixture();
         let mut scope = RequestScope::empty();
         let victim = fs
-            .create(&cx, &mut scope, ROOT, OsStr::new("victim"), 0o644, 1000, 1000)
+            .create(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new("victim"),
+                0o644,
+                1000,
+                1000,
+            )
             .unwrap();
         fs.write(&cx, &mut scope, victim.ino, 0, b"open victim")
             .unwrap();
         let original = fs.getattr(&cx, &mut scope, victim.ino).unwrap();
         let source = fs
-            .create(&cx, &mut scope, ROOT, OsStr::new("source"), 0o644, 1000, 1000)
+            .create(
+                &cx,
+                &mut scope,
+                ROOT,
+                OsStr::new("source"),
+                0o644,
+                1000,
+                1000,
+            )
             .unwrap();
         let (_, seed) = open(device.snapshot_durable_only());
         let reference = seed.resolve_path_reference(&cx, "/victim").unwrap();
@@ -423,7 +509,10 @@ fn retained_open_files_keep_operation_times_through_unlink_and_replacement() {
             b"open victim"
         );
         let parent = fs.getattr(&cx, &mut scope, ROOT).unwrap();
-        assert_eq!((parent.mtime, parent.ctime), (retained.ctime, retained.ctime));
+        assert_eq!(
+            (parent.mtime, parent.ctime),
+            (retained.ctime, retained.ctime)
+        );
         if replacement {
             let moved = fs.getattr(&cx, &mut scope, source.ino).unwrap();
             assert_eq!(moved.ctime, retained.ctime);
@@ -447,6 +536,22 @@ fn retained_open_files_keep_operation_times_through_unlink_and_replacement() {
         let name = ffs_ondisk::ntfs::index::NtfsFileName::parse(value).unwrap();
         let path = format!("/{}", String::from_utf16(&name.name).unwrap());
         assert_native_times(&snapshot, &path, &retained);
+        let (recovery_device, recovery_engine) = open(snapshot);
+        let recovery_before = SystemTime::now();
+        let recovered_fs = NtfsFs::from_engine(&cx, recovery_engine, 1000, 1000).unwrap();
+        current(
+            recovered_fs.getattr(&cx, &mut scope, ROOT).unwrap().mtime,
+            recovery_before,
+            SystemTime::now(),
+        );
+        let (_, checked) = open(recovery_device.snapshot_durable_only());
+        assert!(
+            checked
+                .volume_view(&cx)
+                .unwrap()
+                .resolve_indexed_no_follow(&cx, &path)
+                .is_err()
+        );
         let before = SystemTime::now();
         fs.release(
             &cx,
@@ -505,8 +610,14 @@ fn mounted_write_recovers_payload_and_timestamps_at_the_same_commit_boundary() {
             .unwrap();
         let before = SystemTime::now();
         assert!(
-            fs.write(&cx, &mut scope, file.ino, 0, &vec![0x93; CLUSTER_BYTES + 37])
-                .is_err()
+            fs.write(
+                &cx,
+                &mut scope,
+                file.ino,
+                0,
+                &vec![0x93; CLUSTER_BYTES + 37]
+            )
+            .is_err()
         );
         let after = SystemTime::now();
         assert!(
@@ -522,8 +633,7 @@ fn mounted_write_recovers_payload_and_timestamps_at_the_same_commit_boundary() {
         let times = standard_times(&record);
         if bytes == vec![0x19; CLUSTER_BYTES + 37] {
             assert_eq!(
-                times,
-                [DEFAULT_FILETIME; 4],
+                times, [DEFAULT_FILETIME; 4],
                 "old data must retain old timestamps at {stage:?}"
             );
         } else {
@@ -561,12 +671,7 @@ fn full_volume_unlink_logs_parent_times_without_allocating_clusters() {
     engine.mkdir(&cx, "/", "directory").into_result().unwrap();
     for index in 0..12 {
         engine
-            .create_file(
-                &cx,
-                "/directory",
-                &format!("entry{index:02}"),
-                b"kept",
-            )
+            .create_file(&cx, "/directory", &format!("entry{index:02}"), b"kept")
             .into_result()
             .unwrap();
     }
