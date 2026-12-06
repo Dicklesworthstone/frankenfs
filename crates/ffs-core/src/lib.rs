@@ -2594,18 +2594,31 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
     }
 
     /// Begin a lightweight rollback guard for pure FS-tree namespace ops
-    /// (`btrfs_create`, `btrfs_mkdir`, batchable `btrfs_unlink_impl`) that
-    /// never mutate `extent_alloc`, `root_tree`, `csum_tree`, `chunk_tree`,
-    /// `dev_tree`, `written_tree_blocks`, `btrfs_logged_inodes`,
-    /// `btrfs_live_log_blocks`, `btrfs_grown_chunks`, or `btrfs_pending_orphans`.
+    /// (`btrfs_create`, `btrfs_mkdir`, batchable `btrfs_unlink_impl`,
+    /// zero-extent `btrfs_finalize_unlinked_inode`) that never mutate
+    /// `extent_alloc`, `root_tree`, `csum_tree`, `chunk_tree`, `dev_tree`,
+    /// `written_tree_blocks`, `btrfs_logged_inodes`, `btrfs_live_log_blocks`,
+    /// or `btrfs_grown_chunks`.
     fn begin_fs_tree_only(
         fs: &'a OpenFs,
         alloc: &'a mut BtrfsAllocState,
         parents: [u64; 2],
     ) -> Self {
+        Self::begin_fs_tree_only_with_orphan(fs, alloc, parents, None)
+    }
+
+    /// Lightweight rollback guard for pure FS-tree namespace ops that may also
+    /// publish one pending orphan (`victim`) into `fs.btrfs_pending_orphans`.
+    fn begin_fs_tree_only_with_orphan(
+        fs: &'a OpenFs,
+        alloc: &'a mut BtrfsAllocState,
+        parents: [u64; 2],
+        victim: Option<u64>,
+    ) -> Self {
         let directory_indices =
             parents.map(|parent| (parent, alloc.dir_index_counters.get(&parent).copied()));
         let saved_next_objectid = alloc.next_objectid;
+        let new_orphan = victim.filter(|ino| !fs.btrfs_pending_orphans.lock().contains(ino));
         let tree_log_has_deletions = alloc.btrfs_tree_log_has_deletions;
         let fs_tree = alloc.fs_tree.checkpoint();
         Self {
@@ -2621,7 +2634,7 @@ impl<'a> BtrfsNamespaceTransaction<'a> {
             )),
             directory_indices,
             saved_next_objectid,
-            new_orphan: None,
+            new_orphan,
         }
     }
 
@@ -52131,11 +52144,28 @@ impl OpenFs {
         let (victim_inode, dir_index, is_simple_two_item) =
             Self::btrfs_inspect_unlink_child(&alloc, parent_oid, child_oid, name, expect_dir)?;
         let child_will_be_purged = victim_inode.nlink <= 1;
-        // A pinned last link becomes an orphan, not a purge, which the batch
-        // (it removes the INODE_ITEM) cannot express.
+        // A pinned last link becomes an orphan (retaining INODE_ITEM with nlink=0
+        // plus an ORPHAN_ITEM) until the final FUSE FORGET calls
+        // `btrfs_finalize_unlinked_inode`. Neither the unpinned simple purge nor
+        // ANY pinned-orphan unlink touches `extent_alloc`, `csum_tree`,
+        // `root_tree`, `chunk_tree`, `dev_tree`, or `btrfs_logged_dir_keys`, so
+        // both avoid O(N) `BtrfsCommitSnapshot::take` deep cloning on every
+        // mounted unlink.
         let child_pinned =
             child_will_be_purged && self.ext4_open_handle_count(InodeNumber(child_oid)) > 0;
-        if child_will_be_purged && !child_pinned && is_sole_dir_item && is_simple_two_item {
+        let orphan_key = Self::btrfs_orphan_item_key(child_oid);
+        let can_batch_pinned_orphan = child_will_be_purged
+            && child_pinned
+            && is_sole_dir_item
+            && is_simple_two_item
+            && alloc
+                .fs_tree
+                .get_slice(&orphan_key)
+                .map_err(|e| btrfs_mutation_to_ffs(&e))?
+                .is_none();
+        let can_batch_unpinned_purge =
+            child_will_be_purged && !child_pinned && is_sole_dir_item && is_simple_two_item;
+        if can_batch_unpinned_purge || can_batch_pinned_orphan {
             let inode_key = BtrfsKey {
                 objectid: child_oid,
                 item_type: BTRFS_ITEM_INODE_ITEM,
@@ -52174,36 +52204,67 @@ impl OpenFs {
                 offset: 0,
             };
             let parent_bytes = parent_inode.to_bytes();
-            // Batchable unlink only mutates `alloc.fs_tree` and
-            // `btrfs_tree_log_has_deletions`, so use the lightweight FS-tree
-            // transaction and a single COW remove+update pass (updating the
-            // parent INODE_ITEM in-place inside its already-staged leaf).
-            let mut alloc = BtrfsNamespaceTransaction::begin_fs_tree_only(
+            // Batchable unlink only mutates `alloc.fs_tree`,
+            // `btrfs_tree_log_has_deletions`, and (when pinned)
+            // `btrfs_pending_orphans`, so use the lightweight FS-tree
+            // transaction and a single COW pass.
+            let mut alloc = BtrfsNamespaceTransaction::begin_fs_tree_only_with_orphan(
                 self,
                 &mut alloc,
                 [parent_oid, parent_oid],
+                can_batch_pinned_orphan.then_some(child_oid),
             );
             alloc.btrfs_tree_log_has_deletions = true;
-            alloc
-                .fs_tree
-                .remove_many_then_insert_many_then_update(
-                    &[dir_item_key, dir_index_key, ref_key, inode_key],
-                    &[],
-                    &parent_key,
-                    &parent_bytes,
-                )
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            if can_batch_pinned_orphan {
+                let mut child_inode = victim_inode;
+                child_inode.nlink = 0;
+                child_inode.ctime_sec = secs;
+                child_inode.ctime_nsec = nanos;
+                let child_bytes = child_inode.to_bytes();
+                alloc
+                    .fs_tree
+                    .remove_many_then_insert_many_then_update(
+                        &[dir_item_key, dir_index_key, ref_key, inode_key],
+                        &[(inode_key, child_bytes.as_slice()), (orphan_key, &[])],
+                        &parent_key,
+                        &parent_bytes,
+                    )
+                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                self.btrfs_pending_orphans.lock().insert(child_oid);
+            } else {
+                alloc
+                    .fs_tree
+                    .remove_many_then_insert_many_then_update(
+                        &[dir_item_key, dir_index_key, ref_key, inode_key],
+                        &[],
+                        &parent_key,
+                        &parent_bytes,
+                    )
+                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            }
             alloc.commit();
         } else {
-            // A later parent update or extent purge may still fail after the name
-            // disappears. Keep the per-op unlink path inside the full rollback
-            // boundary covering extent reclamation, csum tree, and pending orphans.
-            let mut alloc = BtrfsNamespaceTransaction::begin(
-                self,
-                &mut alloc,
-                [parent_oid, parent_oid],
-                Some(child_oid),
-            );
+            // Hardlink removal (`!child_will_be_purged`) and pinned orphan
+            // deferral (`child_pinned`) never release data extents, checksums,
+            // or allocator state — only unpinned purges need the full rollback
+            // snapshot. Deciding `btrfs_mark_orphan` vs `btrfs_purge_inode`
+            // from the same `child_pinned` boolean eliminates any TOCTOU
+            // between the transaction kind and the purge action.
+            let mut alloc = if !child_will_be_purged || child_pinned {
+                BtrfsNamespaceTransaction::begin_fs_tree_only_with_orphan(
+                    self,
+                    &mut alloc,
+                    [parent_oid, parent_oid],
+                    child_pinned.then_some(child_oid),
+                )
+            } else {
+                BtrfsNamespaceTransaction::begin(
+                    self,
+                    &mut alloc,
+                    [parent_oid, parent_oid],
+                    Some(child_oid),
+                )
+            };
             // The current single-leaf log has no tombstone encoding, so make
             // fsync take the pre-existing full-commit fallback before it
             // allocates a log.
@@ -52221,7 +52282,11 @@ impl OpenFs {
             // The pre-mutation nlink decision is the exact post-adjustment
             // zero-link predicate, so avoid a third child inode B-tree lookup.
             if child_will_be_purged {
-                self.btrfs_purge_or_orphan(&mut alloc, child_oid)?;
+                if child_pinned {
+                    self.btrfs_mark_orphan(&mut alloc, child_oid)?;
+                } else {
+                    self.btrfs_purge_inode(&mut alloc, child_oid)?;
+                }
             }
 
             self.btrfs_touch_inode_times(&mut alloc, parent_oid, secs, nanos)?;
@@ -55151,6 +55216,19 @@ impl OpenFs {
     /// until [`Self::btrfs_finalize_unlinked_inode`] reclaims it. Before this a
     /// rename over, or unlink of, an open file freed it under the open fd
     /// (xfstests generic/035: fstat ENOENT).
+    fn btrfs_mark_orphan(
+        &self,
+        alloc: &mut BtrfsAllocState,
+        objectid: u64,
+    ) -> ffs_error::Result<()> {
+        alloc
+            .fs_tree
+            .upsert(Self::btrfs_orphan_item_key(objectid), &[])
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        self.btrfs_pending_orphans.lock().insert(objectid);
+        Ok(())
+    }
+
     fn btrfs_purge_or_orphan(
         &self,
         alloc: &mut BtrfsAllocState,
@@ -55159,12 +55237,7 @@ impl OpenFs {
         if self.ext4_open_handle_count(InodeNumber(objectid)) == 0 {
             return self.btrfs_purge_inode(alloc, objectid);
         }
-        alloc
-            .fs_tree
-            .upsert(Self::btrfs_orphan_item_key(objectid), &[])
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        self.btrfs_pending_orphans.lock().insert(objectid);
-        Ok(())
+        self.btrfs_mark_orphan(alloc, objectid)
     }
 
     const fn btrfs_orphan_item_key(objectid: u64) -> BtrfsKey {
@@ -55200,31 +55273,60 @@ impl OpenFs {
             // rolled back while we waited for the allocation lock. A restored
             // linked inode needs no reclamation. An unlinked inode still
             // strictly requires its marker, including on retries.
-            if inode.nlink != 0
-                && alloc
+            if inode.nlink != 0 {
+                if alloc
                     .fs_tree
                     .get_slice(&orphan_key)
                     .map_err(|e| btrfs_mutation_to_ffs(&e))?
                     .is_none()
-            {
-                return Ok(false);
-            }
-            let mut alloc =
-                BtrfsNamespaceTransaction::begin(self, &mut alloc, [ino.0, ino.0], None);
-            // A previous full commit may have cleared this flag since unlink.
-            // Reclamation also deletes keys that the tree log cannot encode.
-            alloc.btrfs_tree_log_has_deletions = true;
-            alloc
-                .fs_tree
-                .delete(&orphan_key)
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-            if inode.nlink != 0 {
+                {
+                    return Ok(false);
+                }
+                let mut alloc =
+                    BtrfsNamespaceTransaction::begin_fs_tree_only(self, &mut alloc, [ino.0, ino.0]);
+                alloc.btrfs_tree_log_has_deletions = true;
+                alloc
+                    .fs_tree
+                    .delete(&orphan_key)
+                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
                 alloc.commit();
                 mutated = true;
                 return Ok(false);
             }
-            self.btrfs_purge_inode(&mut alloc, ino.0)?;
-            alloc.commit();
+            // Collect the purge plan under the read-only pre-transaction view so
+            // zero-extent orphans (empty / inline-data files, 100% of small-file
+            // create/delete storms) take the lightweight FS-tree-only transaction
+            // and one batched `remove_many` pass instead of deep-cloning
+            // `ExtentAllocator`, `written_tree_blocks`, and `btrfs_logged_dir_keys`.
+            let purge_plan = Self::btrfs_collect_purge_plan(&alloc, ino.0)?;
+            let releases_extents = purge_plan
+                .iter()
+                .any(|(_, disp)| matches!(disp, BtrfsExtentDisposition::Release { .. }));
+            if releases_extents {
+                let mut alloc =
+                    BtrfsNamespaceTransaction::begin(self, &mut alloc, [ino.0, ino.0], None);
+                alloc.btrfs_tree_log_has_deletions = true;
+                alloc
+                    .fs_tree
+                    .delete(&orphan_key)
+                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                Self::btrfs_execute_purge_plan(&mut alloc, purge_plan)?;
+                alloc.commit();
+            } else {
+                let mut keys = Vec::with_capacity(1 + purge_plan.len());
+                keys.push(orphan_key);
+                keys.extend(purge_plan.into_iter().map(|(key, _)| key));
+                let mut alloc =
+                    BtrfsNamespaceTransaction::begin_fs_tree_only(self, &mut alloc, [ino.0, ino.0]);
+                // A previous full commit may have cleared this flag since unlink.
+                // Reclamation also deletes keys that the tree log cannot encode.
+                alloc.btrfs_tree_log_has_deletions = true;
+                alloc
+                    .fs_tree
+                    .remove_many(&keys)
+                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                alloc.commit();
+            }
             mutated = true;
             Ok(true)
         })();
@@ -126557,6 +126659,119 @@ pub(crate) mod scrub;\n";
                 .get(&OpenFs::btrfs_orphan_item_key(gone.0))
                 .is_none(),
             "finalize removes the ORPHAN_ITEM"
+        );
+    }
+
+    #[test]
+    fn btrfs_batched_pinned_unlink_and_zero_extent_finalize_preserve_dir_size_and_extents() {
+        let (fs, cx) = open_writable_btrfs();
+        let root = InodeNumber(u64::from(BTRFS_FIRST_FREE_OBJECTID));
+        let root_size_before = fs.getattr(&cx, root).expect("root attr before").size;
+
+        // 1. Simple two-item empty file -> hits `can_batch_pinned_orphan` + zero-extent `remove_many` finalize.
+        let empty_name = OsStr::new("empty_pinned_file");
+        let empty = fs
+            .create(&cx, root, empty_name, 0o644, 0, 0)
+            .expect("create empty")
+            .ino;
+        // 2. Regular-extent file (16 KiB > inline limit) -> pinned unlink stays FsTreeOnly,
+        //    finalize takes the `releases_extents == true` full-rollback path.
+        let big_name = OsStr::new("extent_pinned_file");
+        let big = fs
+            .create(&cx, root, big_name, 0o644, 0, 0)
+            .expect("create big")
+            .ino;
+        let payload = vec![0x5Au8; 16 * 1024];
+        let payload_len = u32::try_from(payload.len()).expect("payload fits u32");
+        assert_eq!(
+            fs.write(&cx, big, 0, &payload).expect("write 16 KiB"),
+            payload_len
+        );
+        // 3. Hardlinked file -> `!child_will_be_purged` FsTreeOnly unlink.
+        let hl_a = OsStr::new("hardlink_a");
+        let hl_b = OsStr::new("hardlink_b");
+        let linked = fs
+            .create(&cx, root, hl_a, 0o644, 0, 0)
+            .expect("create hardlink_a")
+            .ino;
+        fs.link(&cx, linked, root, hl_b).expect("link hardlink_b");
+
+        fs.install_open_handle_oracle(std::sync::Arc::new(move |q| {
+            u64::from(q == empty || q == big || q == linked)
+        }));
+
+        // Unlink empty pinned file (batched pinned-orphan path).
+        let size_before_empty_unlink = fs.getattr(&cx, root).expect("root attr").size;
+        fs.unlink(&cx, root, empty_name)
+            .expect("batched pinned unlink of empty file");
+        let size_after_empty_unlink = fs.getattr(&cx, root).expect("root attr").size;
+        assert_eq!(
+            size_before_empty_unlink - size_after_empty_unlink,
+            u64::try_from(empty_name.len() * 2).expect("name len fits u64"),
+            "batched pinned unlink must subtract 2 * name_len from parent i_size"
+        );
+        assert_eq!(fs.getattr(&cx, empty).expect("empty orphan fstat").nlink, 0);
+        assert!(
+            fs.btrfs_pending_orphans.lock().contains(&empty.0),
+            "batched pinned unlink must register pending orphan"
+        );
+        {
+            let alloc = fs.require_btrfs_alloc_state().expect("alloc").read();
+            assert!(
+                alloc
+                    .fs_tree
+                    .get(&OpenFs::btrfs_orphan_item_key(empty.0))
+                    .is_some(),
+                "batched pinned unlink must insert ORPHAN_ITEM"
+            );
+        }
+
+        // Unlink extent-backed pinned file (non-batched FsTreeOnly orphan path).
+        fs.unlink(&cx, root, big_name)
+            .expect("pinned unlink of extent-backed file");
+        assert_eq!(fs.getattr(&cx, big).expect("big orphan fstat").nlink, 0);
+        assert_eq!(
+            fs.read(&cx, big, 0, payload_len)
+                .expect("read extent-backed orphan"),
+            payload
+        );
+
+        // Unlink one hardlink (FsTreeOnly, no orphan created).
+        fs.unlink(&cx, root, hl_a).expect("unlink hardlink_a");
+        assert_eq!(fs.getattr(&cx, linked).expect("linked attr").nlink, 1);
+        assert!(!fs.btrfs_pending_orphans.lock().contains(&linked.0));
+
+        // Finalize both orphans: empty takes zero-extent `remove_many`, big takes extent-release path.
+        assert!(
+            fs.finalize_unlinked_inode_public(&cx, empty)
+                .expect("finalize empty orphan")
+        );
+        assert!(fs.getattr(&cx, empty).is_err());
+        assert!(
+            fs.finalize_unlinked_inode_public(&cx, big)
+                .expect("finalize extent-backed orphan")
+        );
+        assert!(fs.getattr(&cx, big).is_err());
+
+        // Clean up remaining hardlink so root i_size returns to exact starting value.
+        fs.install_open_handle_oracle(std::sync::Arc::new(|_| 0));
+        fs.unlink(&cx, root, hl_b).expect("unlink hardlink_b");
+        assert_eq!(
+            fs.getattr(&cx, root).expect("root attr after cleanup").size,
+            root_size_before,
+            "parent i_size must match starting value after all unlinks"
+        );
+        let alloc = fs.require_btrfs_alloc_state().expect("alloc").read();
+        assert!(
+            alloc
+                .fs_tree
+                .get(&OpenFs::btrfs_orphan_item_key(empty.0))
+                .is_none()
+                && alloc
+                    .fs_tree
+                    .get(&OpenFs::btrfs_orphan_item_key(big.0))
+                    .is_none(),
+            "both ORPHAN_ITEMs must be removed after finalize"
         );
     }
 
