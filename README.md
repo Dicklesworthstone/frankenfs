@@ -843,6 +843,37 @@ destination, including another hard link to the source. The existing
 `--expected-record` and `--expected-sequence` pair can bind the requested source
 identity; volume `--offset` and `--length` bounds apply to replacement as well.
 
+## ZFS: restore a dataset's latest snapshot
+
+`ffs-zfs tx-rollback` restores a ZPL filesystem head to its latest named snapshot
+in one native TXG. Files, directory entries, attributes and file contents return
+to the saved state. The dataset keeps its identity and current properties; the
+target snapshot, its holds and clones, and child datasets remain available.
+
+```bash
+ffs-zfs tx-rollback pool.img checkpoint --dataset data \
+  --pool-guid "$POOL_GUID" --label 0 --slot "$SLOT" \
+  --offline-image --allow-write
+```
+
+Supply the current committed uberblock slot and every required pool member, using
+`--member` for additional images. The existing `--offset` and `--length` options
+bound partition access. The committed JSON response includes the new TXG, its
+published slot and a native commit token; use that new slot for subsequent edits.
+
+The named snapshot must be the most recent snapshot of the selected dataset.
+Older targets and bookmarks newer than the target are refused without destroying
+them. Current quotas and reservations remain in force. The transaction validates
+saved and current block ownership before reclaiming head-exclusive allocations,
+restores snapshot-sharing accounting, and preserves checkpoint-protected blocks.
+Encrypted datasets require their loaded keys to validate the private ZPL state.
+
+This command uses the explicitly admitted offline writer. ZVOLs, pending unlinked
+objects, asynchronous destruction or pool-free queues, nonempty ZIL headers,
+extended bookmark/deadlist ownership forms and
+embedded-data rollback remain outside its admitted profile. Unsupported or
+inconsistent state is rejected before backing writes.
+
 ## ZFS: offline hard links
 
 `ffs-zfs tx-link` adds a name for an existing regular file within one selected
