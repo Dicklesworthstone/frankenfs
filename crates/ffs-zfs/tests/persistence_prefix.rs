@@ -11729,18 +11729,22 @@ fn dsl_rollback_refreservation_requires_existing_free_headroom() {
         .create_snapshot(&cx, &dataset, b"small", timestamp)
         .into_result()
         .unwrap();
+    // The 16 MiB image has only two 4 MiB metaslabs after labels and alignment.
+    // Consume most of the actual free space while retaining enough for COW
+    // metadata; an 8 MiB payload alone would exhaust the whole native pool.
+    let payload_bytes = usize::try_from(engine.free_bytes() / 4 * 3).unwrap();
     engine
         .write_file_data(
             &cx,
             &dataset,
             4,
             0,
-            &vec![0x6C; 8 * 1024 * 1024],
+            &vec![0x6C; payload_bytes],
             timestamp,
             ZfsDataChecksum::Fletcher4,
         )
         .into_result()
-        .unwrap();
+        .expect("write must leave room for snapshot-preserving COW metadata");
     let head = engine
         .open_read_objects(&cx)
         .unwrap()
