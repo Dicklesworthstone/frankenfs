@@ -3200,9 +3200,11 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
         .unwrap();
 
     if spec.rollback_container_alias == Some(RollbackContainerAlias::RetainedMosRoot) {
-        // A zero-entry retained bpobj never reads this payload. Disable its
-        // checksum to avoid a checksum cycle through the MOS table and root;
-        // the live Uberblock's actual root pointer still has a valid checksum.
+        // A zero-entry retained bpobj never reads this payload. Its ordinary
+        // Fletcher4 descriptor uses a placeholder checksum to avoid a checksum
+        // cycle through the MOS table and root; the test requires the duplicate
+        // allocation error, so a checksum rejection cannot satisfy this case.
+        // The live Uberblock's actual root pointer still has a valid checksum.
         // Only the new root claim catches this alias: publication otherwise
         // retires the MOS root once and leaves this retained pointer dangling.
         let placeholder = vec![0_u8; mos_root_lsize];
@@ -3216,7 +3218,7 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
             logical_bytes: mos_root_lsize,
             physical: &placeholder,
             compression: 2,
-            checksum_type: 2,
+            checksum_type: 7,
             object_type: 5,
             level: 0,
             payload_order: order,
@@ -11616,7 +11618,13 @@ fn dsl_rollback_refuses_log_tails_unlinked_roots_and_unknown_ownership() {
         seconds: 1_741_000_002,
         nanos: 0,
     };
-    let (mut engine, devices) = file_range_fixture(&cx, &PoolFixtureSpec::default());
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
     engine
         .create_snapshot(&cx, &dataset, b"base", timestamp)
         .into_result()
@@ -11713,6 +11721,7 @@ fn dsl_rollback_refreservation_requires_existing_free_headroom() {
         &cx,
         &PoolFixtureSpec {
             data_properties: vec![(b"compression", 2)],
+            deadlist_mode: DeadlistMode::NativeDeadlist,
             ..PoolFixtureSpec::default()
         },
     );
@@ -11845,6 +11854,9 @@ fn dsl_rollback_validates_native_deadlist_identity_and_actual_ownership() {
 
 #[test]
 fn dsl_bookmarks_use_native_guid_txg_time_order_for_rollback_history() {
+    use ffs_ondisk::zfs_zap::FatHeader;
+    use ffs_ondisk::zfs_zap::names::NamePolicy;
+
     let cx = Cx::for_testing();
     let dataset = [b"data".to_vec()];
     let timestamp = Timestamp {
@@ -11880,11 +11892,35 @@ fn dsl_bookmarks_use_native_guid_txg_time_order_for_rollback_history() {
         .create_bookmark(&cx, &dataset, b"copy", b"native", true)
         .into_result()
         .unwrap();
-    let rows = engine
-        .open_read_objects(&cx)
-        .unwrap()
-        .zap_values(&cx, bookmarks)
-        .unwrap();
+    // Read the native integer arrays independently of the bookmark decoder.
+    // Generic ZAP enumeration intentionally rejects this owner's uppercase
+    // normalization contract, so opt into it in the on-disk parser explicitly.
+    let mut mos = engine.open_read_objects(&cx).unwrap();
+    let node = mos.object(&cx, bookmarks).unwrap();
+    assert_eq!(node.levels(), 1);
+    let block_bytes = node.data_bytes();
+    let order = node.pointers()[0].payload_order();
+    let raw = mos.read(&cx, bookmarks, 0, block_bytes).unwrap();
+    let header =
+        FatHeader::parse_with_names(&raw, order, node.max_block(), NamePolicy::AsciiUppercase)
+            .unwrap();
+    assert_eq!(header.normflags(), 2);
+    assert_eq!(header.table_blocks(), 0..0);
+    let table = header.embedded_table(&raw, order).unwrap();
+    let mut rows = Vec::new();
+    for route in header.routes(&table, node.max_block()).unwrap() {
+        let raw = mos
+            .read(
+                &cx,
+                bookmarks,
+                route.block * block_bytes as u64,
+                block_bytes,
+            )
+            .unwrap();
+        let order = node.pointers()[usize::try_from(route.block).unwrap()].payload_order();
+        rows.extend(header.leaf(&raw, order, route).unwrap());
+    }
+    assert_eq!(rows.len(), 2);
     for row in rows {
         assert_eq!(row.integer_bytes, 8);
         assert_eq!(row.values, expected, "native zfs_bookmark_phys_t v1 layout");
@@ -11915,6 +11951,7 @@ fn dsl_rollback_restores_feature_ownership_and_reactivates_retained_properties()
         &cx,
         &PoolFixtureSpec {
             image_bytes: 32 * 1024 * 1024,
+            deadlist_mode: DeadlistMode::NativeDeadlist,
             data_properties: vec![(b"recordsize", 4096), (b"compression", 2)],
             additional_read_features: vec![
                 (b"org.open-zfs:large_blocks", 0),
@@ -12604,7 +12641,15 @@ fn dsl_rollback_preserves_exclusive_deadlist_containers_and_refuses_aliases() {
             );
         } else {
             assert_native_write_refused(&mut engine, &devices, libc::EIO, |writer| {
-                writer.rollback_dataset(&cx, &dataset, b"before")
+                let outcome = writer.rollback_dataset(&cx, &dataset, b"before");
+                if profile == RollbackContainerAlias::RetainedMosRoot {
+                    assert!(
+                        matches!(&outcome, ZfsTxOutcome::NotCommitted(FfsError::Corruption { detail, .. })
+                            if detail.contains("space-map free includes unallocated space")),
+                        "MOS-root alias must fail its allocation claim before reading its empty payload: {outcome:?}"
+                    );
+                }
+                outcome
             });
         }
     }
