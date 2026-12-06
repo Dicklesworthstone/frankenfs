@@ -13,6 +13,8 @@ mod orphans;
 mod punch;
 #[path = "persistence_prefix/sparse_fsops.rs"]
 mod sparse_fsops;
+#[path = "persistence_prefix/timestamps.rs"]
+mod timestamps;
 #[path = "persistence_prefix/transforms.rs"]
 mod transforms;
 

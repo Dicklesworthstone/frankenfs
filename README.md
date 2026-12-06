@@ -589,6 +589,15 @@ the final link is removed. These operations require complete ordinary
 base-record metadata; coupled DOS aliases, extension-record catalogs and
 transformed streams retain their existing refusal boundaries.
 
+Mounted creates and mutations use the current operation time. DATA writes and
+truncation update mtime and ctime, including changes through a named stream;
+namespace changes update the affected directory times. Explicit `setattr`
+atime/mtime values are preserved while ctime records when the change happened,
+even when the requested values equal the previous values. Empty writes preserve
+timestamps. File timestamp copies and enabled USN events publish through the
+same native log transaction as the mutation. Full-volume deletion updates the
+parent times without allocating another directory-index cluster.
+
 Named streams on an existing ordinary file use `file:stream` or
 `file:stream:$DATA`. Creation refuses an existing stream alias according to the
 volume's native `$UpCase` table. Removal reclaims that stream's allocation and

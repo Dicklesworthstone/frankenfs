@@ -3,6 +3,9 @@
 //! The transaction engine owns native allocation and WAL ordering. This layer
 //! retains its exclusive device, refreshes the reader only after a committed
 //! outcome, and refuses further requests when publication becomes uncertain.
+//! Mounted mutations sample their clock once and use explicit-time native
+//! transactions, committing timestamps, directory copies and USN records with
+//! the mutation instead of inheriting the deterministic helper timestamp.
 
 use super::{
     Cache, Cx, FfsError, FileType, InodeAttr, InodeNumber, Mutex, NtfsFs, NtfsReference,
@@ -12,7 +15,7 @@ use super::{
 };
 use crate::security_policy::{NtfsSecurityPatch, NtfsSidPolicy};
 use crate::transaction::{
-    DEFAULT_NTFS_FILETIME, NtfsEaSetMode, NtfsTxOutcome, ORPHAN_STREAM_NAME, RetainedStream,
+    NtfsEaSetMode, NtfsTxOutcome, ORPHAN_STREAM_NAME, RetainedStream,
     validate_ntfs_component_utf16,
 };
 use ffs_ondisk::ntfs::ea::{MAX_EA_NAME_BYTES, NtfsEa};
@@ -52,6 +55,19 @@ fn system_time_to_filetime(time: SystemTime) -> Result<u64> {
         return Err(unsupported("SystemTime exceeds signed NTFS FILETIME range"));
     }
     Ok(ticks)
+}
+
+fn check_entry_reference(
+    engine: &NtfsTransactionEngine,
+    cx: &Cx,
+    parent: NtfsReference,
+    name: &[u16],
+    expected: NtfsReference,
+) -> Result<()> {
+    if engine.lookup_reference(cx, parent, name)? != expected {
+        return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::ESTALE)));
+    }
+    Ok(())
 }
 
 impl NtfsFs {
@@ -532,6 +548,7 @@ impl NtfsFs {
         self.ensure_writable()?;
         let parent_rec = self.record(cx, parent)?;
         let (read_only, mapped_mode) = self.create_mode(mode, false)?;
+        let now = system_time_to_filetime(SystemTime::now())?;
         if let Some((base, stream)) = self.ads_mutation_component(cx, parent, name)? {
             if read_only {
                 return Err(unsupported(
@@ -548,7 +565,9 @@ impl NtfsFs {
                 ));
             }
             self.check_ads_registration(target, &stream)?;
-            self.transact(cx, |engine| engine.create_stream(cx, target, &stream, &[]))?;
+            self.transact(cx, |engine| {
+                engine.create_stream_at(cx, target, &stream, &[], now)
+            })?;
             return cx.masked(|| {
                 let ino = self.register_ads(target, &stream)?;
                 self.describe(cx, ino)
@@ -585,16 +604,14 @@ impl NtfsFs {
                     false,
                     read_only,
                     &[],
-                    DEFAULT_NTFS_FILETIME,
+                    now,
                     Some(&patch),
                 )
             })?
-        } else if read_only {
-            self.transact(cx, |engine| {
-                engine.create_entry_at(cx, parent, &name, false, true, &[], DEFAULT_NTFS_FILETIME)
-            })?
         } else {
-            self.transact(cx, |engine| engine.create_file_at(cx, parent, &name, &[]))?
+            self.transact(cx, |engine| {
+                engine.create_entry_at(cx, parent, &name, false, read_only, &[], now)
+            })?
         };
         cx.masked(|| self.describe(cx, self.inode(target)?))
     }
@@ -612,6 +629,7 @@ impl NtfsFs {
         let (read_only, mapped_mode) = self.create_mode(mode, true)?;
         let name = self.component(parent, name)?;
         let parent = self.directory_reference(cx, parent)?;
+        let now = system_time_to_filetime(SystemTime::now())?;
         let target = if let (
             Some(perm),
             NtfsSidPolicy::Mapped {
@@ -638,16 +656,14 @@ impl NtfsFs {
                     true,
                     read_only,
                     &[],
-                    DEFAULT_NTFS_FILETIME,
+                    now,
                     Some(&patch),
                 )
             })?
-        } else if read_only {
-            self.transact(cx, |engine| {
-                engine.create_entry_at(cx, parent, &name, true, true, &[], DEFAULT_NTFS_FILETIME)
-            })?
         } else {
-            self.transact(cx, |engine| engine.mkdir_at(cx, parent, &name))?
+            self.transact(cx, |engine| {
+                engine.create_entry_at(cx, parent, &name, true, read_only, &[], now)
+            })?
         };
         cx.masked(|| self.describe(cx, self.inode(target)?))
     }
@@ -662,8 +678,9 @@ impl NtfsFs {
         self.ensure_writable()?;
         let size = u32::try_from(data.len()).map_err(|_| invalid_argument())?;
         let (target, stream) = self.data_target(cx, ino)?;
+        let now = system_time_to_filetime(SystemTime::now())?;
         self.transact(cx, |engine| {
-            engine.write_stream_range(cx, target, &stream, offset, data)
+            engine.write_stream_at(cx, target, &stream, offset, data, false, now)
         })?;
         Ok(size)
     }
@@ -854,8 +871,9 @@ impl NtfsFs {
             }
             if let Some(size) = attrs.size {
                 let (target, stream) = self.data_target(cx, ino)?;
+                let now = system_time_to_filetime(SystemTime::now())?;
                 self.transact(cx, |engine| {
-                    engine.truncate_stream(cx, target, &stream, size)
+                    engine.truncate_stream_at(cx, target, &stream, size, now)
                 })?;
                 return cx.masked(|| self.describe(cx, ino));
             }
@@ -957,16 +975,10 @@ impl NtfsFs {
             }
         }
 
-        let mtime_ft = match attrs.mtime {
-            Some(mtime) if attrs.size.is_some() || mtime != current.mtime => {
-                Some(system_time_to_filetime(mtime)?)
-            }
-            _ => None,
-        };
-        let atime_ft = match attrs.atime {
-            Some(atime) if atime != current.atime => Some(system_time_to_filetime(atime)?),
-            _ => None,
-        };
+        // Explicit time requests still change ctime when the requested value
+        // happens to equal the existing timestamp. None alone means omit.
+        let mtime_ft = attrs.mtime.map(system_time_to_filetime).transpose()?;
+        let atime_ft = attrs.atime.map(system_time_to_filetime).transpose()?;
         if mtime_ft.is_some() || atime_ft.is_some() {
             self.enforce_dacl(
                 cx,
@@ -997,7 +1009,10 @@ impl NtfsFs {
         {
             return Ok(current);
         }
-        let now_ft = mtime_ft.or(atime_ft).unwrap_or(DEFAULT_NTFS_FILETIME);
+        // An explicit historical atime/mtime never supplies Unix ctime. The
+        // metadata change and any implicit resize mtime use this operation's
+        // clock sample, while requested timestamps retain their exact values.
+        let now_ft = system_time_to_filetime(SystemTime::now())?;
         let native = crate::NtfsSetAttributes {
             size: attrs.size,
             read_only: new_read_only,
@@ -1026,14 +1041,17 @@ impl NtfsFs {
 
     pub(super) fn unlink_locked(&self, cx: &Cx, parent: InodeNumber, name: &OsStr) -> Result<()> {
         self.ensure_writable()?;
+        let now = system_time_to_filetime(SystemTime::now())?;
         if let Some((base, stream)) = self.ads_mutation_component(cx, parent, name)? {
             let attr = self.lookup_ads_component(cx, parent, &base, &stream)?;
             let (target, exact_name) = self.data_target(cx, attr.ino)?;
             self.enforce_namespace_delete(cx, self.directory_reference(cx, parent)?, target)?;
             if self.pinned(attr.ino)? {
-                return self.retain_ads(cx, attr.ino, &exact_name, None);
+                return self.retain_ads(cx, attr.ino, &exact_name, None, now);
             }
-            self.transact(cx, |engine| engine.remove_stream(cx, target, &exact_name))?;
+            self.transact(cx, |engine| {
+                engine.unlink_stream_at(cx, target, &exact_name, now)
+            })?;
             self.retire_ads(attr.ino)?;
             return Ok(());
         }
@@ -1047,9 +1065,14 @@ impl NtfsFs {
             return Err(FfsError::IsDirectory);
         }
         if attr.nlink == 1 && self.pinned(ino)? {
-            self.retain_unlinked(cx, parent, &name, target, ino)?;
+            self.retain_unlinked(cx, parent, &name, target, ino, now)?;
         } else {
-            self.transact(cx, |engine| engine.unlink_at(cx, parent, &name, target))?;
+            self.transact(cx, |engine| {
+                if let Err(error) = check_entry_reference(engine, cx, parent, &name, target) {
+                    return NtfsTxOutcome::NotCommitted(error);
+                }
+                engine.unlink_entry_at(cx, parent, &name, Some(false), now)
+            })?;
             if attr.nlink == 1 {
                 self.retire_ads_for_base(ino)?;
             }
@@ -1063,6 +1086,7 @@ impl NtfsFs {
         ino: InodeNumber,
         exact_name: &[u16],
         replacement: Option<(&[u16], &[u16])>,
+        now_ticks: u64,
     ) -> Result<()> {
         let (target, current_name) = self.ads_target(ino)?;
         if current_name != exact_name {
@@ -1082,7 +1106,7 @@ impl NtfsFs {
                 Err(error) => return Err(error),
             }
             let outcome = self.transact(cx, |engine| {
-                engine.retain_stream_at(cx, &owned, exact_name, replacement, DEFAULT_NTFS_FILETIME)
+                engine.retain_stream_at(cx, &owned, exact_name, replacement, now_ticks)
             });
             match outcome {
                 Ok(()) => {
@@ -1109,6 +1133,7 @@ impl NtfsFs {
         name: &[u16],
         target: NtfsReference,
         ino: InodeNumber,
+        now_ticks: u64,
     ) -> Result<()> {
         // The retained native name and its identity-bound ownership stream
         // publish in one transaction. Only this mount's exact names are hidden;
@@ -1130,7 +1155,7 @@ impl NtfsFs {
                     name,
                     target,
                     &retained,
-                    DEFAULT_NTFS_FILETIME,
+                    now_ticks,
                 )
             });
             match outcome {
@@ -1164,10 +1189,16 @@ impl NtfsFs {
             return Err(FfsError::NotDirectory);
         }
         self.enforce_namespace_delete(cx, parent, target)?;
+        let now = system_time_to_filetime(SystemTime::now())?;
         if attr.nlink == 1 && self.pinned(ino)? {
-            self.retain_unlinked(cx, parent, &name, target, ino)?;
+            self.retain_unlinked(cx, parent, &name, target, ino, now)?;
         } else {
-            self.transact(cx, |engine| engine.unlink_at(cx, parent, &name, target))?;
+            self.transact(cx, |engine| {
+                if let Err(error) = check_entry_reference(engine, cx, parent, &name, target) {
+                    return NtfsTxOutcome::NotCommitted(error);
+                }
+                engine.unlink_entry_at(cx, parent, &name, Some(true), now)
+            })?;
         }
         Ok(())
     }
@@ -1195,7 +1226,8 @@ impl NtfsFs {
         let parent = self.directory_reference(cx, parent)?;
         let target = reference(&self.record(cx, ino)?);
         self.enforce_namespace_add(cx, parent, target)?;
-        self.transact(cx, |engine| engine.link_at(cx, target, parent, &name))?;
+        let now = system_time_to_filetime(SystemTime::now())?;
+        self.transact(cx, |engine| engine.link_entry_at(cx, target, parent, &name, now))?;
         cx.masked(|| self.describe(cx, ino))
     }
 
@@ -1242,6 +1274,7 @@ impl NtfsFs {
         no_replace: bool,
     ) -> Result<()> {
         self.ensure_writable()?;
+        let now = system_time_to_filetime(SystemTime::now())?;
         let src_ads = self.ads_mutation_component(cx, parent, name)?;
         let dst_ads = self.ads_mutation_component(cx, new_parent, new_name)?;
         if src_ads.is_some() || dst_ads.is_some() {
@@ -1305,6 +1338,7 @@ impl NtfsFs {
                         victim,
                         &exact_victim,
                         Some((&exact_old_stream, &dst_stream)),
+                        now,
                     )?;
                     true
                 } else {
@@ -1321,7 +1355,7 @@ impl NtfsFs {
                         &exact_old_stream,
                         &dst_stream,
                         no_replace,
-                        DEFAULT_NTFS_FILETIME,
+                        now,
                     )
                 })?;
             }
@@ -1383,6 +1417,11 @@ impl NtfsFs {
                                 .collect();
                         self.check_retained_file(ino, &retained, directory_parent)?;
                         let outcome = self.transact(cx, |engine| {
+                            if let Err(error) =
+                                check_entry_reference(engine, cx, parent, &name, target)
+                            {
+                                return NtfsTxOutcome::NotCommitted(error);
+                            }
                             engine.rename_entry_at(
                                 cx,
                                 parent,
@@ -1391,7 +1430,7 @@ impl NtfsFs {
                                 &new_name,
                                 false,
                                 Some(retained.as_slice()),
-                                DEFAULT_NTFS_FILETIME,
+                                now,
                             )
                         });
                         match outcome {
@@ -1420,10 +1459,15 @@ impl NtfsFs {
             }
             let final_destination = (dst_attr.nlink == 1).then_some((destination, ino));
             let outcome = self.transact(cx, |engine| {
-                engine.rename_at(cx, parent, &name, new_parent, &new_name, target, no_replace)
+                if let Err(error) = check_entry_reference(engine, cx, parent, &name, target) {
+                    return NtfsTxOutcome::NotCommitted(error);
+                }
+                engine.rename_entry_at(
+                    cx, parent, &name, new_parent, &new_name, no_replace, None, now,
+                )
             })?;
             if let Some((reference, ino)) = final_destination
-                && outcome.replaced == Some(reference)
+                && outcome.overwritten_reference == Some(reference)
             {
                 self.retire_ads_for_base(ino)?;
             }
@@ -1431,7 +1475,12 @@ impl NtfsFs {
         }
 
         let _ = self.transact(cx, |engine| {
-            engine.rename_at(cx, parent, &name, new_parent, &new_name, target, no_replace)
+            if let Err(error) = check_entry_reference(engine, cx, parent, &name, target) {
+                return NtfsTxOutcome::NotCommitted(error);
+            }
+            engine.rename_entry_at(
+                cx, parent, &name, new_parent, &new_name, no_replace, None, now,
+            )
         })?;
         Ok(())
     }
@@ -1454,6 +1503,7 @@ impl NtfsFs {
             ino
         };
         checkpoint(cx)?;
+        let now = system_time_to_filetime(SystemTime::now())?;
         // Finish registry publication and the dependency chain even if
         // cancellation arrives at a committed native cleanup barrier.
         cx.masked(|| {
@@ -1484,7 +1534,14 @@ impl NtfsFs {
                 }
                 let parent = self.retained_directory_parent(base)?;
                 let target = reference(&self.record(cx, base)?);
-                self.transact(cx, |engine| engine.unlink_at(cx, self.root, &name, target))?;
+                self.transact(cx, |engine| {
+                    if let Err(error) =
+                        check_entry_reference(engine, cx, self.root, &name, target)
+                    {
+                        return NtfsTxOutcome::NotCommitted(error);
+                    }
+                    engine.unlink_entry_at(cx, self.root, &name, None, now)
+                })?;
                 if let Err(error) = self.forget_retained_file(base) {
                     self.health.fail();
                     return Err(error);
@@ -1545,6 +1602,7 @@ impl NtfsFs {
         let target_utf16: Vec<u16> = native_target.encode_utf16().collect();
         let name_utf16 = self.component(parent, name)?;
         let dir_ref = self.directory_reference(cx, parent)?;
+        let now = system_time_to_filetime(SystemTime::now())?;
         let child_ref = self.transact(cx, |engine| {
             engine.create_symlink_at(
                 cx,
@@ -1553,9 +1611,45 @@ impl NtfsFs {
                 &target_utf16,
                 true,
                 false,
-                DEFAULT_NTFS_FILETIME,
+                now,
             )
         })?;
         cx.masked(|| self.describe(cx, self.inode(child_ref)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TICKS_PER_SECOND, UNIX_EPOCH, UNIX_FILETIME, system_time_to_filetime};
+    use std::time::Duration;
+
+    #[test]
+    fn filetime_conversion_checks_epochs_subticks_and_signed_range() {
+        assert_eq!(system_time_to_filetime(UNIX_EPOCH).unwrap(), UNIX_FILETIME);
+        assert_eq!(
+            system_time_to_filetime(UNIX_EPOCH + Duration::new(1, 199)).unwrap(),
+            UNIX_FILETIME + TICKS_PER_SECOND + 1
+        );
+        assert_eq!(
+            system_time_to_filetime(UNIX_EPOCH - Duration::from_nanos(1)).unwrap(),
+            UNIX_FILETIME - 1
+        );
+        assert_eq!(
+            system_time_to_filetime(UNIX_EPOCH - Duration::from_nanos(101)).unwrap(),
+            UNIX_FILETIME - 2
+        );
+        let native_epoch =
+            UNIX_EPOCH - Duration::from_secs(UNIX_FILETIME / TICKS_PER_SECOND);
+        assert_eq!(system_time_to_filetime(native_epoch).unwrap(), 0);
+        assert!(system_time_to_filetime(native_epoch - Duration::from_nanos(1)).is_err());
+
+        let last_unix_tick = i64::MAX as u64 - UNIX_FILETIME;
+        let last = UNIX_EPOCH
+            + Duration::new(
+                last_unix_tick / TICKS_PER_SECOND,
+                ((last_unix_tick % TICKS_PER_SECOND) * 100) as u32,
+            );
+        assert_eq!(system_time_to_filetime(last).unwrap(), i64::MAX as u64);
+        assert!(system_time_to_filetime(last + Duration::from_nanos(100)).is_err());
     }
 }

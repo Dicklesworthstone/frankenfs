@@ -3343,9 +3343,9 @@ impl NtfsTransactionEngine {
             reason |= USN_REASON_STREAM_CHANGE;
         }
         ws.push_usn_event_for_catalog(&usn_snapshot, reason, now_ticks);
-        if stream_utf16.is_empty() {
-            ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
-        }
+        // ADS data has its own length, but all streams share the FILE's
+        // timestamps. Synchronize names using the unnamed stream's sizes.
+        ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
 
         ws.finalize(self, cx, "write_stream_at", digest, new_size)
     }
@@ -3710,9 +3710,7 @@ impl NtfsTransactionEngine {
         };
         let reason = stream_data_change_reason(!stream_utf16.is_empty(), old_size, new_size, false);
         ws.push_usn_event_for_catalog(&usn_snapshot, reason, now_ticks);
-        if stream_utf16.is_empty() {
-            ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
-        }
+        ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
         Ok(true)
     }
 
@@ -4191,7 +4189,14 @@ impl NtfsTransactionEngine {
         let final_plan = match plan_res {
             Ok(plan) => Ok(plan),
             Err(FfsError::NoSpace) => self
-                .plan_unlink_zero_cluster_fallback(cx, digest, parent_ref, name_utf16, expect_dir)
+                .plan_unlink_zero_cluster_fallback(
+                    cx,
+                    digest,
+                    parent_ref,
+                    name_utf16,
+                    expect_dir,
+                    now_ticks,
+                )
                 .map_err(|_| FfsError::NoSpace),
             Err(err) => Err(err),
         };
@@ -4202,6 +4207,7 @@ impl NtfsTransactionEngine {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn plan_unlink_zero_cluster_fallback(
         &self,
         cx: &Cx,
@@ -4209,6 +4215,7 @@ impl NtfsTransactionEngine {
         parent_ref: NtfsReference,
         name_utf16: &[u16],
         expect_dir: Option<bool>,
+        now_ticks: u64,
     ) -> Result<PreparedTxPlan<(NtfsReference, u32)>> {
         validate_ntfs_component_utf16(name_utf16)?;
         let mut ws = TxWorkspace::load(self, cx)?;
@@ -4282,13 +4289,58 @@ impl NtfsTransactionEngine {
             &matched.file_name.name,
         )?;
         ws.mutation_specs.extend(del_plan.log_specs);
-        if del_plan.updated_dir_raw != parent_cat.old_base_raw {
-            ws.target_writes.push(TargetWriteKind::MftRecord {
-                runs: ws.mft_runs.clone(),
-                record_no: parent_no,
-                raw_protected: del_plan.updated_dir_raw,
-            });
-        }
+        // A full volume must still publish the parent's namespace-change
+        // timestamps. Patch the existing resident value through the native log
+        // instead of rebuilding its $I30 tree and requiring COW clusters.
+        let parent_restored = restore_record(&del_plan.updated_dir_raw, b"FILE")
+            .map_err(|err| parse_err(&err))?;
+        let (std_at, _) = find_attr_offset_in_restored(&parent_restored, 0x10, &[])?
+            .ok_or_else(|| corrupt(0, "parent lacks STANDARD_INFORMATION"))?;
+        let value_offset = usize::from(u16::from_le_bytes([
+            parent_restored[std_at + 20],
+            parent_restored[std_at + 21],
+        ]));
+        let attribute_offset = u16::try_from(value_offset + 8)
+            .map_err(|_| corrupt(0, "parent timestamp offset"))?;
+        let record_offset =
+            u16::try_from(std_at).map_err(|_| corrupt(0, "parent standard-info offset"))?;
+        let old_times = parent_restored
+            .get(std_at + value_offset + 8..std_at + value_offset + 24)
+            .ok_or_else(|| corrupt(0, "short parent STANDARD_INFORMATION"))?
+            .to_vec();
+        let new_times = [now_ticks.to_le_bytes(), now_ticks.to_le_bytes()].concat();
+        let FileEditResult::Applied(updated_parent) = apply_file_edit(
+            &del_plan.updated_dir_raw,
+            parent_no,
+            RecoveryPass::Undo,
+            &FileEdit {
+                operation: FileOperation::UpdateResident { resize: false },
+                record_offset,
+                attribute_offset,
+                data: &new_times,
+            },
+        )
+        .map_err(|err| parse_err(&err))?
+        else {
+            return Err(corrupt(0, "parent timestamp update already applied"));
+        };
+        ws.mutation_specs.push(NtfsClientUpdateSpec {
+            redo_op: NtfsLogOp::UpdateResidentValue,
+            undo_op: NtfsLogOp::UpdateResidentValue,
+            target_attribute: ws.mft_attr_slot,
+            record_offset,
+            attribute_offset,
+            cluster_block_offset: p_cbo,
+            target_vcn: p_vcn,
+            target_lcns: p_lcns,
+            redo_data: new_times,
+            undo_data: old_times,
+        });
+        ws.target_writes.push(TargetWriteKind::MftRecord {
+            runs: ws.mft_runs.clone(),
+            record_no: parent_no,
+            raw_protected: updated_parent,
+        });
         if !del_plan.updated_indx_blocks.is_empty() {
             let (a0_runs, _, _) = extract_plain_nonresident_stream(
                 &self.geometry,
@@ -4305,6 +4357,17 @@ impl NtfsTransactionEngine {
             }
         }
 
+        // The allocation-free directory path must not silently omit an active
+        // change journal. Finalization either persists this event with deletion
+        // or refuses before any publication if the journal needs COW space.
+        ws.push_usn_event_explicit(
+            target_ref,
+            parent_ref,
+            USN_REASON_FILE_DELETE | USN_REASON_CLOSE,
+            target_ro.std_flags(),
+            now_ticks,
+            matched.file_name.name,
+        );
         ws.deallocate_entire_catalog(self, cx, target_ref.record)?;
         ws.finalize(
             self,
