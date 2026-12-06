@@ -10005,9 +10005,18 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
             // ext4 JBD2 data journaling mode (`journal` default vs `ordered`
             // matching Linux kernel ext4's default `data=ordered`).
             open_fs.ext4_data_mode().as_str(),
-            // FUSE_POSIX_ACL capability negotiation state (default true;
-            // FFS_FUSE_POSIX_ACL=0 disables).
-            ffs_fuse::posix_acl_enabled() && ffs_core::vfs::FsOps::supports_posix_acl(&open_fs),
+            // FUSE_POSIX_ACL capability negotiation state (matches FrankenFuse::init:
+            // enabled on writable mounts and read-only mounts with present/unknown
+            // xattrs, omitted automatically on read-only proven-xattr-absent mounts
+            // unless explicitly overridden via FFS_FUSE_POSIX_ACL).
+            ffs_fuse::posix_acl_enabled_for_mount(
+                ffs_core::vfs::FsOps::supports_posix_acl(&open_fs),
+                !options.read_write,
+                !options.read_write
+                    && ffs_fuse::auto_xattr_fast_path_enabled()
+                    && ffs_core::vfs::FsOps::xattr_presence(&open_fs, &cli_cx())
+                        == ffs_core::vfs::XattrPresence::ProvenAbsent,
+            ),
         );
     }
 

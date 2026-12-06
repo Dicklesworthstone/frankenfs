@@ -33,15 +33,19 @@ pub type OpenHandleOracle = Arc<dyn Fn(InodeNumber) -> u64 + Send + Sync>;
 #[derive(Debug, Default)]
 #[must_use = "hold the pin until the lookup reference has been published"]
 pub struct LookupPin {
-    _token: Option<Arc<()>>,
+    token: Option<Arc<()>>,
 }
 
 impl LookupPin {
     /// Hold a token whose live strong references prevent backend reclamation.
     pub fn new(token: Arc<()>) -> Self {
-        Self {
-            _token: Some(token),
-        }
+        Self { token: Some(token) }
+    }
+
+    /// Whether this pin carries an active backend reclamation token.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.token.is_some()
     }
 }
 

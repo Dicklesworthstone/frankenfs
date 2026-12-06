@@ -44,9 +44,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 use thiserror::Error;
@@ -1335,6 +1333,52 @@ fn posix_acl_capability_from_value(value: Option<&str>) -> u64 {
         value == "0" || value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("off")
     });
     if disabled { 0 } else { POSIX_ACL_CAPABILITY }
+}
+
+/// Resolve the effective `FUSE_POSIX_ACL` INIT capability for one mount.
+///
+/// Honors an explicit `FFS_FUSE_POSIX_ACL` override first. When unset:
+/// - Returns `0` when the backend does not support POSIX ACLs.
+/// - On a **read-only** mount whose image proved
+///   [`ffs_core::vfs::XattrPresence::ProvenAbsent`] (`xattr_empty_fast_path`),
+///   zero inodes carry any POSIX ACL and no mutation can ever add one. Omitting
+///   `FUSE_POSIX_ACL` keeps full xattr support (`getxattr`/`listxattr` stay
+///   active, no `ENOSYS`) and full kernel Unix mode checks (`default_permissions`)
+///   while avoiding Linux FUSE's uncached `ACL_DONT_CACHE`
+///   `getxattr("system.posix_acl_access")` round trips on non-owner path walks
+///   (e.g. non-root `uid=1000` traversing a `uid=0` ext4 root).
+/// - Otherwise (any writable mount, or any read-only mount with present/unknown
+///   xattrs), negotiates `FUSE_POSIX_ACL`.
+fn resolve_mount_posix_acl_capability(
+    supports_posix_acl: bool,
+    env_override: Option<&str>,
+    read_only: bool,
+    xattr_empty_fast_path: bool,
+) -> u64 {
+    if !supports_posix_acl {
+        return 0;
+    }
+    match env_override {
+        Some(raw) => posix_acl_capability_from_value(Some(raw)),
+        None if read_only && xattr_empty_fast_path => 0,
+        None => POSIX_ACL_CAPABILITY,
+    }
+}
+
+/// Effective `FUSE_POSIX_ACL` negotiation state for one mount, shared by
+/// `FrankenFuse::init` and the CLI `mount_candidate_knobs` self-report.
+#[must_use]
+pub fn posix_acl_enabled_for_mount(
+    supports_posix_acl: bool,
+    read_only: bool,
+    xattr_empty_fast_path: bool,
+) -> bool {
+    resolve_mount_posix_acl_capability(
+        supports_posix_acl,
+        std::env::var("FFS_FUSE_POSIX_ACL").ok().as_deref(),
+        read_only,
+        xattr_empty_fast_path,
+    ) != 0
 }
 
 /// Resolve the one-way xattr switch ONCE, before the first request can reach a
@@ -3696,9 +3740,48 @@ impl AccessPredictorState {
     }
 }
 
+/// Lightweight non-cryptographic `u64` hasher for trusted kernel/VFS inode and
+/// file-handle tables (`LookupRefcounts`, `AtimeFresh`, `CasefoldDirCache`,
+/// `DirHandles`), avoiding SipHash overhead on every FUSE request.
+#[derive(Default)]
+struct FxU64Hasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for FxU64Hasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.hash =
+                (self.hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BuildFxU64Hasher;
+
+impl std::hash::BuildHasher for BuildFxU64Hasher {
+    type Hasher = FxU64Hasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        FxU64Hasher::default()
+    }
+}
+
+type FastU64Map<V> = std::collections::HashMap<u64, V, BuildFxU64Hasher>;
+
 #[derive(Debug)]
 struct AccessPredictor {
     state: Mutex<AccessPredictorState>,
+    count: AtomicUsize,
     max_entries: usize,
 }
 
@@ -3712,11 +3795,15 @@ impl AccessPredictor {
     fn new(max_entries: usize) -> Self {
         Self {
             state: Mutex::new(AccessPredictorState::default()),
+            count: AtomicUsize::new(0),
             max_entries: max_entries.max(1),
         }
     }
 
     fn fetch_size(&self, ino: InodeNumber, offset: u64, requested: u32) -> u32 {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return requested;
+        }
         let guard = match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -3801,12 +3888,16 @@ impl AccessPredictor {
                     break;
                 }
             }
+            self.count.store(guard.history.len(), Ordering::Release);
 
             drop(guard);
         }
     }
 
     fn invalidate_inode(&self, ino: InodeNumber) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut guard = match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -3816,6 +3907,30 @@ impl AccessPredictor {
         };
         if let Some(entry) = guard.history.remove(&ino.0) {
             guard.lru.remove(&entry.last_touch);
+            self.count.store(guard.history.len(), Ordering::Release);
+        }
+    }
+
+    fn invalidate_batch(&self, nodes: &[fuse_forget_one]) {
+        if nodes.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                warn!("AccessPredictor state lock poisoned in invalidate_batch, recovering");
+                poisoned.into_inner()
+            }
+        };
+        let mut removed = false;
+        for node in nodes {
+            if let Some(entry) = guard.history.remove(&node.nodeid) {
+                guard.lru.remove(&entry.last_touch);
+                removed = true;
+            }
+        }
+        if removed {
+            self.count.store(guard.history.len(), Ordering::Release);
         }
     }
 }
@@ -3829,6 +3944,7 @@ struct ReadaheadState {
 #[derive(Debug)]
 struct ReadaheadManager {
     pending: Mutex<ReadaheadState>,
+    count: AtomicUsize,
     max_pending: usize,
 }
 
@@ -3836,6 +3952,7 @@ impl ReadaheadManager {
     fn new(max_pending: usize) -> Self {
         Self {
             pending: Mutex::new(ReadaheadState::default()),
+            count: AtomicUsize::new(0),
             max_pending: max_pending.max(1),
         }
     }
@@ -3859,6 +3976,7 @@ impl ReadaheadManager {
         Self::remove_fifo_entry(state, key);
         state.fifo.push_back(key);
         self.enforce_limit(state);
+        self.count.store(state.map.len(), Ordering::Release);
     }
 
     fn insert(&self, ino: InodeNumber, offset: u64, data: Vec<u8>) {
@@ -3878,7 +3996,7 @@ impl ReadaheadManager {
     }
 
     fn take(&self, ino: InodeNumber, offset: u64, requested_len: usize) -> Option<Vec<u8>> {
-        if requested_len == 0 {
+        if requested_len == 0 || self.count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let mut guard = match self.pending.lock() {
@@ -3893,6 +4011,7 @@ impl ReadaheadManager {
         Self::remove_fifo_entry(&mut guard, (ino.0, offset));
 
         if cached.len() <= requested_len {
+            self.count.store(guard.map.len(), Ordering::Release);
             drop(guard);
             return Some(cached);
         }
@@ -3906,6 +4025,9 @@ impl ReadaheadManager {
     }
 
     fn invalidate_inode(&self, ino: InodeNumber) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut guard = match self.pending.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -3915,6 +4037,46 @@ impl ReadaheadManager {
         };
         guard.map.retain(|(cached_ino, _), _| *cached_ino != ino.0);
         guard.fifo.retain(|(cached_ino, _)| *cached_ino != ino.0);
+        self.count.store(guard.map.len(), Ordering::Release);
+        drop(guard);
+    }
+
+    fn invalidate_batch(&self, nodes: &[fuse_forget_one]) {
+        if nodes.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = match self.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                warn!("ReadaheadCache pending lock poisoned in invalidate_batch, recovering");
+                poisoned.into_inner()
+            }
+        };
+        if guard.map.is_empty() {
+            self.count.store(0, Ordering::Release);
+            return;
+        }
+        if nodes.len() <= 8 {
+            guard
+                .map
+                .retain(|(cached_ino, _), _| !nodes.iter().any(|n| n.nodeid == *cached_ino));
+            guard
+                .fifo
+                .retain(|(cached_ino, _)| !nodes.iter().any(|n| n.nodeid == *cached_ino));
+        } else {
+            let mut drop_set: std::collections::HashSet<u64, BuildFxU64Hasher> =
+                std::collections::HashSet::with_capacity_and_hasher(nodes.len(), BuildFxU64Hasher);
+            for node in nodes {
+                drop_set.insert(node.nodeid);
+            }
+            guard
+                .map
+                .retain(|(cached_ino, _), _| !drop_set.contains(cached_ino));
+            guard
+                .fifo
+                .retain(|(cached_ino, _)| !drop_set.contains(cached_ino));
+        }
+        self.count.store(guard.map.len(), Ordering::Release);
         drop(guard);
     }
 }
@@ -4671,7 +4833,7 @@ impl ReaddirplusAttrMemo {
         let idx = self.slot(ino, state.len());
         if state[idx].is_none() {
             self.occupied
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         state[idx] = Some((ino, attr.generation, attr.clone()));
     }
@@ -4685,7 +4847,10 @@ impl ReaddirplusAttrMemo {
     }
 
     fn take(&self, ino: InodeNumber) -> Option<InodeAttr> {
-        if !self.enabled || ino.0 == 0 {
+        if !self.enabled
+            || ino.0 == 0
+            || self.occupied.load(std::sync::atomic::Ordering::Acquire) == 0
+        {
             return None;
         }
         let mut state = self.state.lock().ok()?;
@@ -4697,7 +4862,7 @@ impl ReaddirplusAttrMemo {
                 let attr = attr.clone();
                 state[idx] = None;
                 self.occupied
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
                 Some(attr)
             }
             _ => None,
@@ -4708,7 +4873,10 @@ impl ReaddirplusAttrMemo {
 
     /// Drop `ino`, on mutation or on the kernel dropping the inode.
     fn forget(&self, ino: InodeNumber) {
-        if ino.0 == 0 {
+        if !self.enabled
+            || ino.0 == 0
+            || self.occupied.load(std::sync::atomic::Ordering::Acquire) == 0
+        {
             return;
         }
         let Ok(mut state) = self.state.lock() else {
@@ -4718,7 +4886,37 @@ impl ReaddirplusAttrMemo {
         if matches!(&state[idx], Some((slot_ino, _, _)) if *slot_ino == ino) {
             state[idx] = None;
             self.occupied
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Drop every inode in `nodes` under a single lock acquisition.
+    fn forget_batch(&self, nodes: &[fuse_forget_one]) {
+        if !self.enabled
+            || nodes.is_empty()
+            || self.occupied.load(std::sync::atomic::Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let len = state.len();
+        let mut removed = 0usize;
+        for node in nodes {
+            if node.nodeid == 0 {
+                continue;
+            }
+            let ino = InodeNumber(node.nodeid);
+            let idx = self.slot(ino, len);
+            if matches!(&state[idx], Some((slot_ino, _, _)) if *slot_ino == ino) {
+                state[idx] = None;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.occupied
+                .fetch_sub(removed, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -4738,14 +4936,14 @@ impl ReaddirplusAttrMemo {
         // Relaxed is sufficient: a concurrent insert that this load misses is one
         // whose own `clear()` ordering the caller was already racing, and the memo
         // is a single-use hand-off whose miss costs a re-read, never a wrong answer.
-        if !self.enabled || self.occupied.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        if !self.enabled || self.occupied.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return;
         }
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         state.fill(None);
-        self.occupied.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.occupied.store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -4840,7 +5038,7 @@ impl ReaddirplusAttrMemo {
 /// the count map alone still reports zero.
 #[derive(Clone, Default)]
 struct LookupRefcounts {
-    counts: Arc<Mutex<std::collections::HashMap<u64, u64>>>,
+    counts: Arc<parking_lot::Mutex<FastU64Map<u64>>>,
     gate: Arc<EntryLifetimeGate>,
 }
 
@@ -4948,13 +5146,13 @@ impl Drop for EntryLifetimePermit<'_> {
             EntryLifetimeRegistration::Unregistered => false,
             EntryLifetimeRegistration::Waiting => {
                 state.waiting[own] -= 1;
-                true
+                state.waiting[0] > 0 || state.waiting[1] > 0
             }
             EntryLifetimeRegistration::Active => {
                 state.active[own] -= 1;
                 if state.active[own] == 0 {
                     state.preferred = self.phase.opposite();
-                    true
+                    state.waiting[0] > 0 || state.waiting[1] > 0
                 } else {
                     false
                 }
@@ -4976,13 +5174,23 @@ impl LookupRefcounts {
     }
 
     fn retain(&self, ino: u64) {
-        let mut counts = self.counts.lock().expect("lookup refcounts poisoned");
+        let mut counts = self.counts.lock();
         *counts.entry(ino).or_insert(0) += 1;
+    }
+
+    fn retain_batch(&self, inos: &[u64]) {
+        if inos.is_empty() {
+            return;
+        }
+        let mut counts = self.counts.lock();
+        for &ino in inos {
+            *counts.entry(ino).or_insert(0) += 1;
+        }
     }
 
     /// Return `nlookup` kernel references; `true` when the count reached zero.
     fn forget(&self, ino: u64, nlookup: u64) -> bool {
-        let mut counts = self.counts.lock().expect("lookup refcounts poisoned");
+        let mut counts = self.counts.lock();
         match counts.entry(ino) {
             std::collections::hash_map::Entry::Occupied(mut slot) => {
                 let left = slot.get().saturating_sub(nlookup);
@@ -4998,13 +5206,33 @@ impl LookupRefcounts {
         }
     }
 
+    /// Return kernel references for every entry in `nodes` under a single lock,
+    /// returning the inodes whose reference count reached zero.
+    fn forget_batch(&self, nodes: &[fuse_forget_one]) -> Vec<u64> {
+        let mut zeroed = Vec::new();
+        if nodes.is_empty() {
+            return zeroed;
+        }
+        let mut counts = self.counts.lock();
+        for node in nodes {
+            match counts.entry(node.nodeid) {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let left = slot.get().saturating_sub(node.nlookup);
+                    if left == 0 {
+                        slot.remove();
+                        zeroed.push(node.nodeid);
+                    } else {
+                        *slot.get_mut() = left;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(_) => {}
+            }
+        }
+        zeroed
+    }
+
     fn count(&self, ino: u64) -> u64 {
-        self.counts
-            .lock()
-            .expect("lookup refcounts poisoned")
-            .get(&ino)
-            .copied()
-            .unwrap_or(0)
+        self.counts.lock().get(&ino).copied().unwrap_or(0)
     }
 }
 
@@ -5014,32 +5242,53 @@ impl LookupRefcounts {
 /// older than relatime's one-day horizon is ignored.
 #[derive(Default)]
 struct AtimeFresh {
-    since: Mutex<std::collections::HashMap<u64, Instant>>,
+    since: parking_lot::Mutex<FastU64Map<Instant>>,
+    count: AtomicUsize,
 }
 
 impl AtimeFresh {
     const HORIZON: Duration = Duration::from_hours(24);
 
     fn is_fresh(&self, ino: u64) -> bool {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.since
             .lock()
-            .expect("atime freshness poisoned")
             .get(&ino)
             .is_some_and(|at| at.elapsed() < Self::HORIZON)
     }
 
     fn mark(&self, ino: u64) {
-        self.since
-            .lock()
-            .expect("atime freshness poisoned")
-            .insert(ino, Instant::now());
+        let mut since = self.since.lock();
+        since.insert(ino, Instant::now());
+        self.count.store(since.len(), Ordering::Release);
     }
 
     fn forget(&self, ino: u64) {
-        self.since
-            .lock()
-            .expect("atime freshness poisoned")
-            .remove(&ino);
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut since = self.since.lock();
+        if since.remove(&ino).is_some() {
+            self.count.store(since.len(), Ordering::Release);
+        }
+    }
+
+    fn forget_batch(&self, nodes: &[fuse_forget_one]) {
+        if nodes.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut since = self.since.lock();
+        let mut removed = false;
+        for node in nodes {
+            if since.remove(&node.nodeid).is_some() {
+                removed = true;
+            }
+        }
+        if removed {
+            self.count.store(since.len(), Ordering::Release);
+        }
     }
 }
 
@@ -5052,20 +5301,58 @@ impl AtimeFresh {
 /// path walk revalidates against userspace.
 #[derive(Default)]
 struct CasefoldDirCache {
-    dirs: parking_lot::RwLock<std::collections::HashMap<u64, bool>>,
+    dirs: parking_lot::RwLock<FastU64Map<bool>>,
+    count: AtomicUsize,
 }
 
 impl CasefoldDirCache {
     fn get(&self, dir_ino: u64) -> Option<bool> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.dirs.read().get(&dir_ino).copied()
     }
 
     fn remember(&self, dir_ino: u64, is_casefold: bool) {
-        self.dirs.write().insert(dir_ino, is_casefold);
+        let mut dirs = self.dirs.write();
+        dirs.insert(dir_ino, is_casefold);
+        self.count.store(dirs.len(), Ordering::Release);
     }
 
     fn forget(&self, dir_ino: u64) {
-        self.dirs.write().remove(&dir_ino);
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if !self.dirs.read().contains_key(&dir_ino) {
+            return;
+        }
+        let mut dirs = self.dirs.write();
+        if dirs.remove(&dir_ino).is_some() {
+            self.count.store(dirs.len(), Ordering::Release);
+        }
+    }
+
+    fn forget_batch(&self, nodes: &[fuse_forget_one]) {
+        if nodes.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let any_cached = {
+            let dirs = self.dirs.read();
+            nodes.iter().any(|node| dirs.contains_key(&node.nodeid))
+        };
+        if !any_cached {
+            return;
+        }
+        let mut dirs = self.dirs.write();
+        let mut removed = false;
+        for node in nodes {
+            if dirs.remove(&node.nodeid).is_some() {
+                removed = true;
+            }
+        }
+        if removed {
+            self.count.store(dirs.len(), Ordering::Release);
+        }
     }
 }
 
@@ -5085,7 +5372,8 @@ impl CasefoldDirCache {
 #[derive(Default)]
 struct DirHandles {
     next: std::sync::atomic::AtomicU64,
-    caps: Mutex<std::collections::HashMap<u64, u64>>,
+    caps: parking_lot::Mutex<FastU64Map<u64>>,
+    count: AtomicUsize,
 }
 
 impl DirHandles {
@@ -5102,12 +5390,13 @@ impl DirHandles {
         if fh == 0 {
             return page.len();
         }
-        let mut caps = self.caps.lock().expect("dir handle caps poisoned");
+        let mut caps = self.caps.lock();
         if offset == 0 {
             match page.end_cookie() {
                 Some(cap) => caps.insert(fh, cap),
                 None => caps.remove(&fh),
             };
+            self.count.store(caps.len(), Ordering::Release);
             return page.len();
         }
         caps.get(&fh).map_or(page.len(), |&cap| {
@@ -5116,10 +5405,13 @@ impl DirHandles {
     }
 
     fn release(&self, fh: u64) {
-        self.caps
-            .lock()
-            .expect("dir handle caps poisoned")
-            .remove(&fh);
+        if fh == 0 || self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut caps = self.caps.lock();
+        if caps.remove(&fh).is_some() {
+            self.count.store(caps.len(), Ordering::Release);
+        }
     }
 }
 
@@ -6876,7 +7168,14 @@ impl FrankenFuse {
     /// the inode on the on-disk orphan list, where mount-time recovery reclaims
     /// it — the same fallback the kernel's orphan facility provides.
     fn forget_and_finalize(&self, ino: u64, nlookup: u64) {
-        if !self.inner.lookup_refcounts.forget(ino, nlookup) {
+        if !self.inner.lookup_refcounts.forget(ino, nlookup) || self.inner.read_only {
+            return;
+        }
+        self.finalize_zeroed_inodes(&[ino]);
+    }
+
+    fn finalize_zeroed_inodes(&self, zeroed: &[u64]) {
+        if zeroed.is_empty() || self.inner.read_only {
             return;
         }
         // FORGET has no reply and cannot be retried. Its count decrement
@@ -6885,27 +7184,33 @@ impl FrankenFuse {
         let _reclamation = match self.begin_entry_reclamation(&cx) {
             Ok(permit) => permit,
             Err(error) => {
-                warn!(ino, %error, "deferred unlink reclaim admission failed");
+                warn!(
+                    count = zeroed.len(),
+                    %error,
+                    "deferred unlink reclaim admission failed"
+                );
                 return;
             }
         };
-        // A producer admitted before FORGET may have published a new
-        // reference while this request waited. Native finalizers may trust
-        // the transport's zero-reference precondition instead of the oracle.
-        if self.inner.lookup_refcounts.count(ino) != 0 {
-            return;
-        }
-        match self.inner.ops.finalize_unlinked_inode(
-            &cx,
-            &mut RequestScope::empty(),
-            InodeNumber(ino),
-        ) {
-            Ok(true) => debug!(
-                ino,
-                "reclaimed unlinked inode after the last kernel reference"
-            ),
-            Ok(false) => {}
-            Err(error) => warn!(ino, %error, "deferred unlink reclaim failed"),
+        for &ino in zeroed {
+            // A producer admitted before FORGET may have published a new
+            // reference while this request waited. Native finalizers may trust
+            // the transport's zero-reference precondition instead of the oracle.
+            if self.inner.lookup_refcounts.count(ino) != 0 {
+                continue;
+            }
+            match self.inner.ops.finalize_unlinked_inode(
+                &cx,
+                &mut RequestScope::empty(),
+                InodeNumber(ino),
+            ) {
+                Ok(true) => debug!(
+                    ino,
+                    "reclaimed unlinked inode after the last kernel reference"
+                ),
+                Ok(false) => {}
+                Err(error) => warn!(ino, %error, "deferred unlink reclaim failed"),
+            }
         }
     }
 
@@ -7091,14 +7396,34 @@ impl Filesystem for FrankenFuse {
             info!("FUSE_WRITEBACK_CACHE negotiated (explicit writeback_cache opt-in)");
         }
 
-        // bd-biwl4 / bd-rnwd7: on unless FFS_FUSE_POSIX_ACL=0 (see
-        // POSIX_ACL_CAPABILITY). Logged at info when on, because it decides
-        // permission semantics and must be visible in a run's own evidence.
-        let posix_acl = if self.inner.ops.supports_posix_acl() {
-            posix_acl_capability_from_env()
-        } else {
-            0
-        };
+        // bd-biwl4 / bd-rnwd7: negotiate FUSE_POSIX_ACL on writable mounts and
+        // on read-only mounts with present/unknown xattrs, unless explicitly
+        // disabled via FFS_FUSE_POSIX_ACL=0. On a read-only mount whose image
+        // proved XattrPresence::ProvenAbsent (`xattr_empty_fast_path`), no
+        // POSIX ACL exists or can ever be created, so omitting FUSE_POSIX_ACL
+        // preserves identical permission/xattr semantics while avoiding Linux
+        // FUSE's uncached `ACL_DONT_CACHE` getxattr("system.posix_acl_access")
+        // crossings on non-owner path walks.
+        let xattr_empty_fast_path = self
+            .inner
+            .xattr_empty_fast_path
+            .load(std::sync::atomic::Ordering::Acquire);
+        let posix_acl = resolve_mount_posix_acl_capability(
+            self.inner.ops.supports_posix_acl(),
+            std::env::var("FFS_FUSE_POSIX_ACL").ok().as_deref(),
+            self.inner.read_only,
+            xattr_empty_fast_path,
+        );
+        if posix_acl == 0
+            && self.inner.ops.supports_posix_acl()
+            && self.inner.read_only
+            && xattr_empty_fast_path
+        {
+            info!(
+                "FUSE_POSIX_ACL omitted on read-only proven-xattr-absent mount: \
+                 default_permissions and full getxattr/listxattr support remain active"
+            );
+        }
         if posix_acl != 0 {
             match config.add_capabilities(posix_acl) {
                 Ok(()) => {
@@ -7320,16 +7645,21 @@ impl Filesystem for FrankenFuse {
         self.inner
             .metrics
             .record_forget_nodes(nodes.len().try_into().unwrap_or(u64::MAX));
-        for node in nodes {
-            let inode = InodeNumber(node.nodeid);
-            self.inner.readahead.invalidate_inode(inode);
-            self.inner.access_predictor.invalidate_inode(inode);
-            self.inner.missing_capability_xattr.forget(inode);
-            self.inner.readdirplus_attr_memo.forget(inode);
-            self.inner.atime_fresh.forget(node.nodeid);
-            self.inner.casefold_dirs.forget(node.nodeid);
-            self.forget_and_finalize(node.nodeid, node.nlookup);
+        if nodes.is_empty() {
+            return;
         }
+        self.inner.readahead.invalidate_batch(nodes);
+        self.inner.access_predictor.invalidate_batch(nodes);
+        for node in nodes {
+            self.inner
+                .missing_capability_xattr
+                .forget(InodeNumber(node.nodeid));
+        }
+        self.inner.readdirplus_attr_memo.forget_batch(nodes);
+        self.inner.atime_fresh.forget_batch(nodes);
+        self.inner.casefold_dirs.forget_batch(nodes);
+        let zeroed = self.inner.lookup_refcounts.forget_batch(nodes);
+        self.finalize_zeroed_inodes(&zeroed);
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
@@ -9001,6 +9331,12 @@ impl FrankenFuse {
 
                 let mut emitted: usize = 0;
                 let mut has_entries = false;
+                let mut retained_inos: Vec<u64> = Vec::with_capacity(
+                    READDIRPLUS_OBSERVED_FILL
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .min(visible),
+                );
+                let mut active_pins: Vec<ffs_core::vfs::LookupPin> = Vec::new();
                 // bd-xfe7z census, accumulated LOCALLY across this reply's emit
                 // loop and folded into the process counters once below, so the
                 // cost is per REPLY rather than per directory entry.
@@ -9053,7 +9389,7 @@ impl FrankenFuse {
                         // Prefetched attributes may outlive their native object.
                         // Keep the identity pinned until its kernel reference is
                         // published, or drop the pin if the reply buffer is full.
-                        let (inode_attr, _lookup_pin) = match admitted {
+                        let (inode_attr, lookup_pin) = match admitted {
                             Ok(admitted) => admitted,
                             Err(error) => {
                                 let errno = FuseErrorContext {
@@ -9120,11 +9456,20 @@ impl FrankenFuse {
                             self.inner.metrics.record_readdirplus_memo_remember();
                         }
                         // An entry the reply carried takes a kernel lookup
-                        // reference, except "." and ".." (bd-90aey).
+                        // reference, except "." and ".." (bd-90aey). Retain them
+                        // in one batched lock after the emit loop while keeping
+                        // every active backend pin alive across publication.
                         if entry.name != b"." && entry.name != b".." {
-                            self.inner.lookup_refcounts.retain(entry.ino.0);
+                            retained_inos.push(entry.ino.0);
+                            if lookup_pin.is_active() {
+                                active_pins.push(lookup_pin);
+                            }
                         }
                     }
+                    if !retained_inos.is_empty() {
+                        self.inner.lookup_refcounts.retain_batch(&retained_inos);
+                    }
+                    drop(active_pins);
                 }
                 // bd-xfe7z: teach the next call how many entries this reply
                 // actually held. This is the whole bound: it is measured, not
@@ -12241,6 +12586,110 @@ mod tests {
             "a forgotten inode must not carry a memoized capability answer into \
              the next file that reuses its number"
         );
+    }
+
+    #[test]
+    fn batch_forget_and_retain_batch_maintain_exact_cache_and_refcount_state() {
+        let refs = LookupRefcounts::default();
+        refs.retain_batch(&[10, 10, 11, 12, 13]);
+        assert_eq!(refs.count(10), 2);
+        assert_eq!(refs.count(11), 1);
+        assert_eq!(refs.count(12), 1);
+        assert_eq!(refs.count(13), 1);
+
+        // Duplicate nodeid in a single batch (10 decremented 1 + 1 -> 0 once),
+        // partial decrement (11 stays 0), absent inode (99 ignored), retained (13).
+        let batch = vec![
+            fuse_forget_one {
+                nodeid: 10,
+                nlookup: 1,
+            },
+            fuse_forget_one {
+                nodeid: 10,
+                nlookup: 1,
+            },
+            fuse_forget_one {
+                nodeid: 11,
+                nlookup: 1,
+            },
+            fuse_forget_one {
+                nodeid: 99,
+                nlookup: 3,
+            },
+        ];
+        let zeroed = refs.forget_batch(&batch);
+        assert_eq!(zeroed, vec![10, 11]);
+        assert_eq!(refs.count(10), 0);
+        assert_eq!(refs.count(11), 0);
+        assert_eq!(refs.count(12), 1);
+        assert_eq!(refs.count(13), 1);
+
+        // ReadaheadManager: both small (<=8) and large (>8) invalidate_batch paths.
+        let ra = ReadaheadManager::new(16);
+        assert!(ra.take(InodeNumber(10), 0, 4).is_none());
+        ra.insert(InodeNumber(10), 0, vec![1, 2, 3, 4]);
+        ra.insert(InodeNumber(12), 0, vec![5, 6, 7, 8]);
+        ra.invalidate_batch(&batch);
+        assert!(ra.take(InodeNumber(10), 0, 4).is_none());
+        assert_eq!(ra.take(InodeNumber(12), 0, 4), Some(vec![5, 6, 7, 8]));
+        assert_eq!(ra.count.load(Ordering::Acquire), 0);
+
+        for ino in 1..=12_u64 {
+            ra.insert(InodeNumber(ino), 0, vec![u8::try_from(ino).unwrap()]);
+        }
+        let large_batch: Vec<fuse_forget_one> = (1..=10_u64)
+            .map(|nodeid| fuse_forget_one { nodeid, nlookup: 1 })
+            .collect();
+        ra.invalidate_batch(&large_batch);
+        assert!(ra.take(InodeNumber(5), 0, 1).is_none());
+        assert_eq!(ra.take(InodeNumber(11), 0, 1), Some(vec![11]));
+        assert_eq!(ra.take(InodeNumber(12), 0, 1), Some(vec![12]));
+        assert_eq!(ra.count.load(Ordering::Acquire), 0);
+
+        // AccessPredictor, AtimeFresh, CasefoldDirCache, ReaddirplusAttrMemo batch forget.
+        let pred = AccessPredictor::default();
+        assert_eq!(pred.fetch_size(InodeNumber(10), 0, 4096), 4096);
+        pred.record_read(InodeNumber(10), 0, 4096);
+        pred.record_read(InodeNumber(10), 4096, 4096);
+        pred.record_read(InodeNumber(12), 0, 4096);
+        pred.invalidate_batch(&batch);
+        assert_eq!(pred.fetch_size(InodeNumber(10), 8192, 4096), 4096);
+        assert_eq!(pred.count.load(Ordering::Acquire), 1);
+
+        let atime = AtimeFresh::default();
+        assert!(!atime.is_fresh(10));
+        atime.mark(10);
+        atime.mark(12);
+        atime.forget_batch(&batch);
+        assert!(!atime.is_fresh(10));
+        assert!(atime.is_fresh(12));
+        assert_eq!(atime.count.load(Ordering::Acquire), 1);
+
+        let cf = CasefoldDirCache::default();
+        assert_eq!(cf.get(2), None);
+        cf.remember(2, false);
+        cf.remember(10, true);
+        // Batch containing only non-cached inodes leaves cached dirs untouched.
+        cf.forget_batch(&[fuse_forget_one {
+            nodeid: 999,
+            nlookup: 1,
+        }]);
+        assert_eq!(cf.get(2), Some(false));
+        assert_eq!(cf.get(10), Some(true));
+        cf.forget_batch(&batch);
+        assert_eq!(cf.get(2), Some(false));
+        assert_eq!(cf.get(10), None);
+        assert_eq!(cf.count.load(Ordering::Acquire), 1);
+
+        let memo = ReaddirplusAttrMemo::with_slots(16, true);
+        let attr10 = make_test_attr(FfsFileType::RegularFile, 100);
+        let attr12 = make_test_attr(FfsFileType::RegularFile, 200);
+        memo.remember(InodeNumber(10), &attr10);
+        memo.remember(InodeNumber(12), &attr12);
+        memo.forget_batch(&batch);
+        assert!(memo.take(InodeNumber(10)).is_none());
+        assert!(memo.take(InodeNumber(12)).is_some());
+        assert_eq!(memo.occupied.load(Ordering::Acquire), 0);
     }
 
     /// Inode 0 is not a real inode; it must never be memoized or match, or a
@@ -15433,6 +15882,40 @@ mod tests {
             0,
             "the ACL bit must not overlap the readdirplus bits, or one knob would \
              silently toggle the other"
+        );
+    }
+
+    #[test]
+    fn mount_posix_acl_omits_on_readonly_proven_absent_but_keeps_writable_and_present() {
+        // Read-only + proven xattr-absent -> omitted when env unset (zero ACLs exist or can be created).
+        assert_eq!(
+            resolve_mount_posix_acl_capability(true, None, true, true),
+            0
+        );
+        // Explicit env=1 still forces negotiation even on RO proven-absent (supports A/B).
+        assert_eq!(
+            resolve_mount_posix_acl_capability(true, Some("1"), true, true),
+            fuse_consts::FUSE_POSIX_ACL
+        );
+        // Read-only with present/unknown xattrs MUST negotiate so existing ACLs are enforced.
+        assert_eq!(
+            resolve_mount_posix_acl_capability(true, None, true, false),
+            fuse_consts::FUSE_POSIX_ACL
+        );
+        // Writable mounts MUST negotiate even when initially xattr-absent so setfacl works.
+        assert_eq!(
+            resolve_mount_posix_acl_capability(true, None, false, true),
+            fuse_consts::FUSE_POSIX_ACL
+        );
+        // Explicit env=0 disables even on writable mounts.
+        assert_eq!(
+            resolve_mount_posix_acl_capability(true, Some("0"), false, false),
+            0
+        );
+        // Backends without POSIX ACL support never negotiate it even if env=1.
+        assert_eq!(
+            resolve_mount_posix_acl_capability(false, Some("1"), false, false),
+            0
         );
     }
 

@@ -18689,6 +18689,16 @@ impl OpenFs {
         let Some(alloc_mutex) = self.btrfs_alloc_state.as_ref() else {
             return Ok(crate::vfs::LookupPin::default());
         };
+        // Fast-path atomic guard mirroring `btrfs_nested_route`: every insert
+        // into `from_vfs` / `link_from_vfs` publishes with Release before the
+        // synthetic VFS inode is returned, so observing both flags false with
+        // Acquire proves `ino` cannot require a nested-subvolume lookup pin.
+        if !self.btrfs_nested_enabled
+            || (!self.btrfs_nested_has_entries.load(Ordering::Acquire)
+                && !self.btrfs_subvol_links_active.load(Ordering::Acquire))
+        {
+            return Ok(crate::vfs::LookupPin::default());
+        }
         // Same lock order as namespace deletion and nested-view admission.
         let alloc = alloc_mutex.read();
         let mut state = self.btrfs_nested.lock();
