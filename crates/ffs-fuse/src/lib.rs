@@ -52,6 +52,13 @@ use tracing::{debug, error, info, trace, warn};
 
 /// Default per-request wall-clock deadline for FUSE dispatch contexts (`bd-lza2g`).
 pub const FUSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wall-clock deadline for FUSE durability boundaries (`fsync`, `syncfs`,
+/// `fsyncdir`, and unmount final flush). Large ordered/journaled flushes (e.g.
+/// 64 MiB `bulk-durable-write`) on contended SATA/HDD backing devices can
+/// legitimately exceed 30s during host write-cache flushes while remaining
+/// healthy; 300s keeps a finite wall-clock ceiling without spuriously timing
+/// out in-progress durability flushes.
+pub const FUSE_DURABILITY_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default per-request poll quota for FUSE dispatch contexts (`bd-lza2g`).
 pub const FUSE_REQUEST_POLL_QUOTA: u32 = 1_000_000;
 
@@ -403,9 +410,17 @@ impl MountRuntimeScope {
     }
 
     fn mint_request_cx(&self) -> Cx {
+        self.mint_request_cx_with_timeout(FUSE_REQUEST_TIMEOUT)
+    }
+
+    fn mint_durability_request_cx(&self) -> Cx {
+        self.mint_request_cx_with_timeout(FUSE_DURABILITY_TIMEOUT)
+    }
+
+    fn mint_request_cx_with_timeout(&self, timeout: Duration) -> Cx {
         let timeout_budget = self
             .principal_cx
-            .budget_for_timeout(FUSE_REQUEST_TIMEOUT)
+            .budget_for_timeout(timeout)
             .with_poll_quota(FUSE_REQUEST_POLL_QUOTA);
         let budget = self.parent_cx.budget().combine(timeout_budget);
         let cx = self
@@ -426,7 +441,7 @@ impl MountRuntimeScope {
     fn mint_flush_cx(&self) -> Cx {
         let flush_budget = self
             .principal_cx
-            .budget_for_timeout(FUSE_REQUEST_TIMEOUT)
+            .budget_for_timeout(FUSE_DURABILITY_TIMEOUT)
             .with_poll_quota(FUSE_REQUEST_POLL_QUOTA);
         let cx = self
             .runtime_handle
@@ -9004,7 +9019,7 @@ impl Filesystem for FrankenFuse {
             reply.error(libc::EROFS);
             return;
         }
-        let cx = self.cx_for_request();
+        let cx = self.cx_for_durability_request();
         if let Some(errno) = self.backpressure_errno(&cx, RequestOp::Fsync) {
             warn!(ino, "backpressure: shedding fsync");
             reply.error(errno);
@@ -9033,7 +9048,7 @@ impl Filesystem for FrankenFuse {
     }
 
     fn syncfs(&mut self, _req: &Request<'_>, reply: ReplyEmpty) {
-        let cx = self.cx_for_request();
+        let cx = self.cx_for_durability_request();
         match self.dispatch_syncfs(&cx) {
             Ok(()) => reply.ok(),
             Err(error) => Self::reply_error_empty(
@@ -9060,7 +9075,7 @@ impl Filesystem for FrankenFuse {
             reply.error(libc::EROFS);
             return;
         }
-        let cx = self.cx_for_request();
+        let cx = self.cx_for_durability_request();
         if let Some(errno) = self.backpressure_errno(&cx, RequestOp::Fsyncdir) {
             warn!(ino, "backpressure: shedding fsyncdir");
             reply.error(errno);
@@ -30331,6 +30346,47 @@ mod tests {
         let cfg = MountConfig::default();
         assert_eq!(cfg.unmount_timeout, Duration::from_secs(30));
         assert!(cfg.options.read_only);
+    }
+
+    #[test]
+    fn mount_scope_durability_cx_has_longer_timeout_and_honors_parent_cancel() {
+        // Use the real mount runtime root to verify actual minted deadlines
+        // without mutating the shared root context.
+        let scope = MountRuntimeScope::open_adapter(fuse_root_cx());
+        let req_cx = scope.mint_request_cx();
+        let dur_cx = scope.mint_durability_request_cx();
+        let flush_cx = scope.mint_flush_cx();
+
+        assert_eq!(FUSE_REQUEST_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(FUSE_DURABILITY_TIMEOUT, Duration::from_secs(300));
+        let req_deadline = req_cx
+            .budget()
+            .deadline
+            .expect("request cx must have finite deadline");
+        let dur_deadline = dur_cx
+            .budget()
+            .deadline
+            .expect("durability cx must have finite deadline");
+        let flush_deadline = flush_cx
+            .budget()
+            .deadline
+            .expect("flush cx must have finite deadline");
+        assert!(
+            dur_deadline > req_deadline,
+            "durability timeout ({dur_deadline:?}) must exceed standard request timeout ({req_deadline:?})"
+        );
+        assert!(
+            flush_deadline > req_deadline,
+            "flush timeout ({flush_deadline:?}) must exceed standard request timeout ({req_deadline:?})"
+        );
+
+        // Parent cancellation must still propagate immediately to minted durability contexts
+        // (tested on an isolated Cx so the shared root context is never mutated).
+        let cancel_parent = Cx::for_testing();
+        let cancel_scope = MountRuntimeScope::open_adapter(&cancel_parent);
+        cancel_parent.set_cancel_requested(true);
+        let cancelled_dur = cancel_scope.mint_durability_request_cx();
+        assert!(cancelled_dur.checkpoint().is_err());
     }
 
     #[test]

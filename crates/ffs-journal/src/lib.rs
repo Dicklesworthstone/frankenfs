@@ -1661,6 +1661,7 @@ impl Jbd2Writer {
         dev: &dyn BlockDevice,
         txn: &Jbd2Transaction,
     ) -> Result<(u32, Jbd2WriteStats)> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         self.preflight_transaction(dev, txn)?;
         let bs = usize::try_from(dev.block_size())
             .map_err(|_| FfsError::Format("block_size does not fit usize".to_owned()))?;
@@ -1687,255 +1688,254 @@ impl Jbd2Writer {
         // this writer aborted: writes returning an error may still have reached
         // storage. Reusing a sequence can match a stale commit; skipping one can
         // make recovery stop before a later acknowledged transaction.
+        //
+        // Once past the point of no return, mask soft caller cancellation /
+        // request-deadline expiration so a slow storage barrier cannot tear the
+        // JBD2 commit between descriptor/data writes and the commit block and
+        // permanently brick the mount's journal writer.
         self.aborted = true;
-        let mut stats = Jbd2WriteStats::default();
-        let mut staged_head = self.head;
+        let (staged_head, stats) = cx.masked(|| -> Result<(u64, Jbd2WriteStats)> {
+            let mut stats = Jbd2WriteStats::default();
+            let mut staged_head = self.head;
 
-        // --- Phase 1: descriptor + data blocks ---
-        let tag_size = if self.is_64bit {
-            self.tag_format.tag_size(true)
-        } else {
-            self.tag_format.tag_size(false)
-        };
-        let mut item_idx = 0;
-        while item_idx < txn.body_items.len() {
-            match &txn.body_items[item_idx] {
-                Jbd2TxnBodyItem::Write(..) => {
-                    let mut chunk: Vec<(BlockNumber, bool, Cow<'_, [u8]>)> = Vec::new();
-                    while item_idx < txn.body_items.len() && chunk.len() < tags_per_desc {
-                        match &txn.body_items[item_idx] {
-                            Jbd2TxnBodyItem::Write(target, payload) => {
-                                let copy_len = payload.len().min(bs);
-                                // The JBD2 escape rule and the in-place magic
-                                // zeroing both key on the SAME test — the original
-                                // payload's first four bytes equal JBD2_MAGIC.
-                                // Compute it once here (the descriptor tag loop
-                                // below reuses it) instead of re-comparing the
-                                // bytes a second time per block.
-                                let escaped =
-                                    payload.len() >= 4 && payload[0..4] == JBD2_MAGIC.to_be_bytes();
-                                // Full, non-escaped payloads already have the
-                                // exact bytes and lifetime needed by the device
-                                // write, so borrow them through this descriptor
-                                // chunk. Escaped or short payloads still need an
-                                // owned mutable/padded buffer.
-                                let padded = if copy_len == bs && !escaped {
-                                    Cow::Borrowed(&payload[..bs])
-                                } else {
-                                    let mut p = if copy_len == bs {
-                                        payload[..bs].to_vec()
+            // --- Phase 1: descriptor + data blocks ---
+            let tag_size = if self.is_64bit {
+                self.tag_format.tag_size(true)
+            } else {
+                self.tag_format.tag_size(false)
+            };
+            let mut item_idx = 0;
+            while item_idx < txn.body_items.len() {
+                match &txn.body_items[item_idx] {
+                    Jbd2TxnBodyItem::Write(..) => {
+                        let mut chunk: Vec<(BlockNumber, bool, Cow<'_, [u8]>)> = Vec::new();
+                        while item_idx < txn.body_items.len() && chunk.len() < tags_per_desc {
+                            match &txn.body_items[item_idx] {
+                                Jbd2TxnBodyItem::Write(target, payload) => {
+                                    let copy_len = payload.len().min(bs);
+                                    // The JBD2 escape rule and the in-place magic
+                                    // zeroing both key on the SAME test — the original
+                                    // payload's first four bytes equal JBD2_MAGIC.
+                                    // Compute it once here (the descriptor tag loop
+                                    // below reuses it) instead of re-comparing the
+                                    // bytes a second time per block.
+                                    let escaped = payload.len() >= 4
+                                        && payload[0..4] == JBD2_MAGIC.to_be_bytes();
+                                    // Full, non-escaped payloads already have the
+                                    // exact bytes and lifetime needed by the device
+                                    // write, so borrow them through this descriptor
+                                    // chunk. Escaped or short payloads still need an
+                                    // owned mutable/padded buffer.
+                                    let padded = if copy_len == bs && !escaped {
+                                        Cow::Borrowed(&payload[..bs])
                                     } else {
-                                        let mut p = vec![0_u8; bs];
-                                        p[..copy_len].copy_from_slice(&payload[..copy_len]);
-                                        p
+                                        let mut p = if copy_len == bs {
+                                            payload[..bs].to_vec()
+                                        } else {
+                                            let mut p = vec![0_u8; bs];
+                                            p[..copy_len].copy_from_slice(&payload[..copy_len]);
+                                            p
+                                        };
+                                        if escaped {
+                                            p[0..4].copy_from_slice(&[0u8; 4]);
+                                        }
+                                        Cow::Owned(p)
                                     };
-                                    if escaped {
-                                        p[0..4].copy_from_slice(&[0u8; 4]);
-                                    }
-                                    Cow::Owned(p)
-                                };
 
-                                chunk.push((*target, escaped, padded));
-                                item_idx += 1;
+                                    chunk.push((*target, escaped, padded));
+                                    item_idx += 1;
+                                }
+                                Jbd2TxnBodyItem::Revoke(_) => break,
                             }
-                            Jbd2TxnBodyItem::Revoke(_) => break,
                         }
-                    }
 
-                    let mut desc = vec![0_u8; bs];
-                    encode_jbd2_header(&mut desc, JBD2_BLOCKTYPE_DESCRIPTOR, seq);
+                        let mut desc = vec![0_u8; bs];
+                        encode_jbd2_header(&mut desc, JBD2_BLOCKTYPE_DESCRIPTOR, seq);
 
-                    let mut off = JBD2_HEADER_SIZE;
-                    for (i, (target, escaped, padded)) in chunk.iter().enumerate() {
-                        let is_last_in_desc = i == chunk.len() - 1;
-                        let mut flags = if is_last_in_desc {
-                            JBD2_TAG_FLAG_LAST
+                        let mut off = JBD2_HEADER_SIZE;
+                        for (i, (target, escaped, padded)) in chunk.iter().enumerate() {
+                            let is_last_in_desc = i == chunk.len() - 1;
+                            let mut flags = if is_last_in_desc {
+                                JBD2_TAG_FLAG_LAST
+                            } else {
+                                0
+                            };
+
+                            if *escaped {
+                                flags |= JBD2_TAG_FLAG_ESCAPE;
+                            }
+
+                            flags |= JBD2_TAG_FLAG_SAME_UUID;
+
+                            match self.tag_format {
+                                Jbd2TagFormat::CsumV3 => {
+                                    let target_low = (target.0 & 0xFFFF_FFFF) as u32;
+                                    let target_high = (target.0 >> 32) as u32;
+                                    desc[off..off + 4].copy_from_slice(&target_low.to_be_bytes());
+                                    desc[off + JBD2_TAG_FLAGS_OFFSET_V3
+                                        ..off + JBD2_TAG_FLAGS_OFFSET_V3 + 4]
+                                        .copy_from_slice(&flags.to_be_bytes());
+                                    desc[off + JBD2_TAG_HIGH_OFFSET_V3
+                                        ..off + JBD2_TAG_HIGH_OFFSET_V3 + 4]
+                                        .copy_from_slice(&target_high.to_be_bytes());
+                                    stamp_jbd2_tag_data_checksum(
+                                        &mut desc[off..off + tag_size],
+                                        self.tag_format,
+                                        padded,
+                                        seq,
+                                        self.csum_seed,
+                                    )?;
+                                }
+                                Jbd2TagFormat::Legacy | Jbd2TagFormat::CsumV2 if self.is_64bit => {
+                                    let target_low = (target.0 & 0xFFFF_FFFF) as u32;
+                                    let target_high = (target.0 >> 32) as u32;
+                                    desc[off..off + 4].copy_from_slice(&target_low.to_be_bytes());
+                                    let flags_u16 = u16::try_from(flags).map_err(|_| {
+                                        FfsError::Format("JBD2 tag flags exceed u16".to_owned())
+                                    })?;
+                                    desc[off + JBD2_TAG_FLAGS_OFFSET_V1_V2
+                                        ..off + JBD2_TAG_FLAGS_OFFSET_V1_V2 + 2]
+                                        .copy_from_slice(&flags_u16.to_be_bytes());
+                                    desc[off + 8..off + 12]
+                                        .copy_from_slice(&target_high.to_be_bytes());
+                                    stamp_jbd2_tag_data_checksum(
+                                        &mut desc[off..off + tag_size],
+                                        self.tag_format,
+                                        padded,
+                                        seq,
+                                        self.csum_seed,
+                                    )?;
+                                }
+                                Jbd2TagFormat::Legacy | Jbd2TagFormat::CsumV2 => {
+                                    let target_u32 = u32::try_from(target.0).map_err(|_| {
+                                        FfsError::Format(format!(
+                                            "target block {} exceeds u32 range",
+                                            target.0
+                                        ))
+                                    })?;
+                                    desc[off..off + 4].copy_from_slice(&target_u32.to_be_bytes());
+                                    let flags_u16 = u16::try_from(flags).map_err(|_| {
+                                        FfsError::Format("JBD2 tag flags exceed u16".to_owned())
+                                    })?;
+                                    desc[off + JBD2_TAG_FLAGS_OFFSET_V1_V2
+                                        ..off + JBD2_TAG_FLAGS_OFFSET_V1_V2 + 2]
+                                        .copy_from_slice(&flags_u16.to_be_bytes());
+                                    stamp_jbd2_tag_data_checksum(
+                                        &mut desc[off..off + tag_size],
+                                        self.tag_format,
+                                        padded,
+                                        seq,
+                                        self.csum_seed,
+                                    )?;
+                                }
+                            }
+                            off += tag_size;
+                        }
+
+                        if self.has_checksum {
+                            stamp_jbd2_tail_checksum(&mut desc, self.csum_seed)?;
+                        }
+
+                        let desc_block = self.alloc_block(&mut staged_head)?;
+                        let mut data_blocks = Vec::with_capacity(chunk.len());
+                        for _ in &chunk {
+                            data_blocks.push(self.alloc_block(&mut staged_head)?);
+                        }
+
+                        let physically_contiguous =
+                            data_blocks.iter().enumerate().all(|(index, block)| {
+                                u64::try_from(index)
+                                    .ok()
+                                    .and_then(|index| index.checked_add(1))
+                                    .and_then(|delta| desc_block.0.checked_add(delta))
+                                    == Some(block.0)
+                            });
+
+                        if dev.supports_contiguous_writes() && physically_contiguous {
+                            let run = assemble_jbd2_descriptor_data_run(&desc, &chunk, bs)?;
+                            dev.write_contiguous_blocks(cx, desc_block, &run)?;
                         } else {
-                            0
-                        };
-
-                        if *escaped {
-                            flags |= JBD2_TAG_FLAG_ESCAPE;
+                            dev.write_block(cx, desc_block, &desc)?;
+                            for (data_block, (_, _, padded)) in
+                                data_blocks.iter().copied().zip(&chunk)
+                            {
+                                dev.write_block(cx, data_block, padded)?;
+                            }
+                        }
+                        stats.descriptor_blocks = stats.descriptor_blocks.saturating_add(1);
+                        stats.data_blocks = stats
+                            .data_blocks
+                            .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                    }
+                    Jbd2TxnBodyItem::Revoke(_) => {
+                        let entry_size = if self.is_64bit { 8 } else { 4 };
+                        let mut chunk = Vec::new();
+                        while item_idx < txn.body_items.len() && chunk.len() < entries_per_revoke {
+                            match &txn.body_items[item_idx] {
+                                Jbd2TxnBodyItem::Revoke(target) => {
+                                    chunk.push(*target);
+                                    item_idx += 1;
+                                }
+                                Jbd2TxnBodyItem::Write(_, _) => break,
+                            }
                         }
 
-                        flags |= JBD2_TAG_FLAG_SAME_UUID;
+                        let mut revoke = vec![0_u8; bs];
+                        encode_jbd2_header(&mut revoke, JBD2_BLOCKTYPE_REVOKE, seq);
 
-                        match self.tag_format {
-                            Jbd2TagFormat::CsumV3 => {
-                                let target_low = (target.0 & 0xFFFF_FFFF) as u32;
-                                let target_high = (target.0 >> 32) as u32;
-                                desc[off..off + 4].copy_from_slice(&target_low.to_be_bytes());
-                                desc[off + JBD2_TAG_FLAGS_OFFSET_V3
-                                    ..off + JBD2_TAG_FLAGS_OFFSET_V3 + 4]
-                                    .copy_from_slice(&flags.to_be_bytes());
-                                desc[off + JBD2_TAG_HIGH_OFFSET_V3
-                                    ..off + JBD2_TAG_HIGH_OFFSET_V3 + 4]
-                                    .copy_from_slice(&target_high.to_be_bytes());
-                                stamp_jbd2_tag_data_checksum(
-                                    &mut desc[off..off + tag_size],
-                                    self.tag_format,
-                                    padded,
-                                    seq,
-                                    self.csum_seed,
-                                )?;
-                            }
-                            Jbd2TagFormat::Legacy | Jbd2TagFormat::CsumV2 if self.is_64bit => {
-                                let target_low = (target.0 & 0xFFFF_FFFF) as u32;
-                                let target_high = (target.0 >> 32) as u32;
-                                desc[off..off + 4].copy_from_slice(&target_low.to_be_bytes());
-                                let flags_u16 = u16::try_from(flags).map_err(|_| {
-                                    FfsError::Format("JBD2 tag flags exceed u16".to_owned())
+                        let r_count =
+                            u32::try_from(JBD2_REVOKE_HEADER_SIZE + chunk.len() * entry_size)
+                                .map_err(|_| {
+                                    FfsError::Format("revoke r_count overflow".to_owned())
                                 })?;
-                                desc[off + JBD2_TAG_FLAGS_OFFSET_V1_V2
-                                    ..off + JBD2_TAG_FLAGS_OFFSET_V1_V2 + 2]
-                                    .copy_from_slice(&flags_u16.to_be_bytes());
-                                desc[off + 8..off + 12].copy_from_slice(&target_high.to_be_bytes());
-                                stamp_jbd2_tag_data_checksum(
-                                    &mut desc[off..off + tag_size],
-                                    self.tag_format,
-                                    padded,
-                                    seq,
-                                    self.csum_seed,
-                                )?;
-                            }
-                            Jbd2TagFormat::Legacy | Jbd2TagFormat::CsumV2 => {
+                        revoke[12..16].copy_from_slice(&r_count.to_be_bytes());
+
+                        let mut off = JBD2_REVOKE_HEADER_SIZE;
+                        for target in &chunk {
+                            if self.is_64bit {
+                                let high = (target.0 >> 32) as u32;
+                                let low = (target.0 & 0xFFFF_FFFF) as u32;
+                                revoke[off..off + 4].copy_from_slice(&high.to_be_bytes());
+                                revoke[off + 4..off + 8].copy_from_slice(&low.to_be_bytes());
+                            } else {
                                 let target_u32 = u32::try_from(target.0).map_err(|_| {
                                     FfsError::Format(format!(
-                                        "target block {} exceeds u32 range",
+                                        "revoke target {} exceeds u32 range",
                                         target.0
                                     ))
                                 })?;
-                                desc[off..off + 4].copy_from_slice(&target_u32.to_be_bytes());
-                                let flags_u16 = u16::try_from(flags).map_err(|_| {
-                                    FfsError::Format("JBD2 tag flags exceed u16".to_owned())
-                                })?;
-                                desc[off + JBD2_TAG_FLAGS_OFFSET_V1_V2
-                                    ..off + JBD2_TAG_FLAGS_OFFSET_V1_V2 + 2]
-                                    .copy_from_slice(&flags_u16.to_be_bytes());
-                                stamp_jbd2_tag_data_checksum(
-                                    &mut desc[off..off + tag_size],
-                                    self.tag_format,
-                                    padded,
-                                    seq,
-                                    self.csum_seed,
-                                )?;
+                                revoke[off..off + 4].copy_from_slice(&target_u32.to_be_bytes());
                             }
+                            off += entry_size;
                         }
-                        off += tag_size;
-                    }
 
-                    if self.has_checksum {
-                        stamp_jbd2_tail_checksum(&mut desc, self.csum_seed)?;
-                    }
-
-                    let desc_block = self.alloc_block(&mut staged_head)?;
-                    let mut data_blocks = Vec::with_capacity(chunk.len());
-                    for _ in &chunk {
-                        data_blocks.push(self.alloc_block(&mut staged_head)?);
-                    }
-
-                    let physically_contiguous =
-                        data_blocks.iter().enumerate().all(|(index, block)| {
-                            u64::try_from(index)
-                                .ok()
-                                .and_then(|index| index.checked_add(1))
-                                .and_then(|delta| desc_block.0.checked_add(delta))
-                                == Some(block.0)
-                        });
-
-                    if dev.supports_contiguous_writes() && physically_contiguous {
-                        let run = assemble_jbd2_descriptor_data_run(&desc, &chunk, bs)?;
-                        dev.write_contiguous_blocks(cx, desc_block, &run)?;
-                    } else {
-                        dev.write_block(cx, desc_block, &desc)?;
-                        for (data_block, (_, _, padded)) in data_blocks.iter().copied().zip(&chunk)
-                        {
-                            dev.write_block(cx, data_block, padded)?;
+                        if self.has_checksum {
+                            stamp_jbd2_tail_checksum(&mut revoke, self.csum_seed)?;
                         }
+
+                        let rev_block = self.alloc_block(&mut staged_head)?;
+                        dev.write_block(cx, rev_block, &revoke)?;
+                        stats.revoke_blocks = stats.revoke_blocks.saturating_add(1);
                     }
-                    stats.descriptor_blocks = stats.descriptor_blocks.saturating_add(1);
-                    stats.data_blocks = stats
-                        .data_blocks
-                        .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                }
-                Jbd2TxnBodyItem::Revoke(_) => {
-                    let entry_size = if self.is_64bit { 8 } else { 4 };
-                    let mut chunk = Vec::new();
-                    while item_idx < txn.body_items.len() && chunk.len() < entries_per_revoke {
-                        match &txn.body_items[item_idx] {
-                            Jbd2TxnBodyItem::Revoke(target) => {
-                                chunk.push(*target);
-                                item_idx += 1;
-                            }
-                            Jbd2TxnBodyItem::Write(_, _) => break,
-                        }
-                    }
-
-                    let mut revoke = vec![0_u8; bs];
-                    encode_jbd2_header(&mut revoke, JBD2_BLOCKTYPE_REVOKE, seq);
-
-                    let r_count = u32::try_from(JBD2_REVOKE_HEADER_SIZE + chunk.len() * entry_size)
-                        .map_err(|_| FfsError::Format("revoke r_count overflow".to_owned()))?;
-                    revoke[12..16].copy_from_slice(&r_count.to_be_bytes());
-
-                    let mut off = JBD2_REVOKE_HEADER_SIZE;
-                    for target in &chunk {
-                        if self.is_64bit {
-                            let high = (target.0 >> 32) as u32;
-                            let low = (target.0 & 0xFFFF_FFFF) as u32;
-                            revoke[off..off + 4].copy_from_slice(&high.to_be_bytes());
-                            revoke[off + 4..off + 8].copy_from_slice(&low.to_be_bytes());
-                        } else {
-                            let target_u32 = u32::try_from(target.0).map_err(|_| {
-                                FfsError::Format(format!(
-                                    "revoke target {} exceeds u32 range",
-                                    target.0
-                                ))
-                            })?;
-                            revoke[off..off + 4].copy_from_slice(&target_u32.to_be_bytes());
-                        }
-                        off += entry_size;
-                    }
-
-                    if self.has_checksum {
-                        stamp_jbd2_tail_checksum(&mut revoke, self.csum_seed)?;
-                    }
-
-                    let rev_block = self.alloc_block(&mut staged_head)?;
-                    dev.write_block(cx, rev_block, &revoke)?;
-                    stats.revoke_blocks = stats.revoke_blocks.saturating_add(1);
                 }
             }
-        }
 
-        // --- Barrier: the journalled body must be durable BEFORE the commit
-        // block that vouches for it (bd-4zjkz) ---
-        //
-        // Without this, nothing orders the descriptor/data/revoke writes above
-        // against the commit block below. A device free to reorder can land the
-        // commit block first; a crash in that window leaves a journal whose
-        // commit record is valid and whose data blocks are stale or absent, and
-        // replay then copies that garbage OVER good home blocks. That turns the
-        // journal from a recovery mechanism into a corruption mechanism — strictly
-        // worse than not journalling, because replay trusts what it finds.
-        //
-        // This is exactly why jbd2 issues a barrier (or writes the commit block
-        // FUA) between the two phases; `barrier_prefix_check.py` in the fsync rig
-        // exists to police the same property. The cost is one flush per
-        // transaction and it is not optional: a journal without this ordering is
-        // not a journal.
-        dev.sync(cx)?;
+            // --- Barrier: the journalled body must be durable BEFORE the commit
+            // block that vouches for it (bd-4zjkz) ---
+            dev.sync(cx)?;
 
-        // --- Final phase: commit block ---
-        let mut commit = vec![0_u8; bs];
-        encode_jbd2_header(&mut commit, JBD2_BLOCKTYPE_COMMIT, seq);
-        if self.has_checksum {
-            stamp_jbd2_commit_checksum(&mut commit, self.csum_seed)?;
-        }
+            // --- Final phase: commit block ---
+            let mut commit = vec![0_u8; bs];
+            encode_jbd2_header(&mut commit, JBD2_BLOCKTYPE_COMMIT, seq);
+            if self.has_checksum {
+                stamp_jbd2_commit_checksum(&mut commit, self.csum_seed)?;
+            }
 
-        let commit_blk = self.alloc_block(&mut staged_head)?;
-        dev.write_block(cx, commit_blk, &commit)?;
-        stats.commit_blocks = stats.commit_blocks.saturating_add(1);
+            let commit_blk = self.alloc_block(&mut staged_head)?;
+            dev.write_block(cx, commit_blk, &commit)?;
+            stats.commit_blocks = stats.commit_blocks.saturating_add(1);
+            Ok((staged_head, stats))
+        })?;
 
         self.head = staged_head;
         self.aborted = false;
@@ -9544,6 +9544,89 @@ mod tests {
             0,
             "failed commit must not consume journal space"
         );
+    }
+
+    #[test]
+    fn commit_transaction_masks_mid_commit_cancellation_and_rejects_pre_cancelled_cx() {
+        struct CancelOnFirstWriteDevice {
+            inner: MemBlockDevice,
+            armed: std::sync::atomic::AtomicBool,
+        }
+
+        impl BlockDevice for CancelOnFirstWriteDevice {
+            fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<ffs_block::BlockBuf> {
+                self.inner.read_block(cx, block)
+            }
+
+            fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<()> {
+                let res = self.inner.write_block(cx, block, data);
+                if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    cx.set_cancel_requested(true);
+                }
+                res
+            }
+
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+
+            fn sync(&self, cx: &Cx) -> Result<()> {
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+                self.inner.sync(cx)
+            }
+        }
+
+        let region = JournalRegion {
+            start: BlockNumber(0),
+            blocks: 16,
+        };
+        let dev = CancelOnFirstWriteDevice {
+            inner: MemBlockDevice::new(512, 64),
+            armed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut writer = Jbd2Writer::new(region, 1);
+
+        // 1. Pre-cancelled Cx is rejected cleanly BEFORE burning a sequence or
+        //    aborting the writer.
+        let pre_cancelled = test_cx();
+        pre_cancelled.set_cancel_requested(true);
+        let mut txn0 = writer.begin_transaction();
+        txn0.add_write(BlockNumber(32), vec![0x11; 512]);
+        let err = writer
+            .commit_transaction(&pre_cancelled, &dev, &txn0)
+            .expect_err("pre-cancelled cx must fail before write phase");
+        assert!(matches!(err, FfsError::Cancelled));
+        assert_eq!(writer.head(), 0);
+        assert_eq!(writer.next_seq(), 1);
+
+        // 2. Cancellation arriving AFTER the first journal block write (before
+        //    the pre-commit barrier + commit block) must be masked so the commit
+        //    finishes atomically and leaves the writer healthy for subsequent commits.
+        dev.armed.store(true, std::sync::atomic::Ordering::Release);
+        let mid_cx = test_cx();
+        let (seq1, stats1) = writer
+            .commit_transaction(&mid_cx, &dev, &txn0)
+            .expect("mid-commit cancellation must not tear JBD2 commit");
+        assert_eq!(seq1, 1);
+        assert_eq!(stats1.commit_blocks, 1);
+        assert!(
+            mid_cx.is_cancel_requested(),
+            "cancellation flag remains observable to the caller after masked commit"
+        );
+
+        // 3. Subsequent commit on a fresh Cx succeeds (writer is NOT aborted).
+        let fresh_cx = test_cx();
+        let mut txn1 = writer.begin_transaction();
+        txn1.add_write(BlockNumber(33), vec![0x22; 512]);
+        let (seq2, stats2) = writer
+            .commit_transaction(&fresh_cx, &dev, &txn1)
+            .expect("writer must remain usable after masked mid-commit cancellation");
+        assert_eq!(seq2, 2);
+        assert_eq!(stats2.commit_blocks, 1);
     }
 
     /// A failed journal write must not permit a later success hidden behind a

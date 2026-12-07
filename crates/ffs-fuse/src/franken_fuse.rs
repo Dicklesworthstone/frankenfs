@@ -1291,6 +1291,10 @@ impl FrankenFuse {
         self.mount_scope.mint_request_cx()
     }
 
+    fn cx_for_durability_request(&self) -> Cx {
+        self.mount_scope.mint_durability_request_cx()
+    }
+
     #[cfg(test)]
     fn cx_for_request_for_test() -> Cx {
         MountRuntimeScope::open_adapter(crate::fuse_root_cx()).mint_request_cx()
