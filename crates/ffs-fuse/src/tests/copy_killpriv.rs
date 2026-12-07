@@ -461,3 +461,399 @@ fn copy_killpriv_clamps_large_requests_to_readable_source_bytes() {
     assert_eq!(state.destination_bytes, b"new-data");
     assert_eq!((state.mode, state.capability), (0o2666, false));
 }
+
+struct WriteKillprivState {
+    mode: u16,
+    gid: u32,
+    flags: u32,
+    xattr_presence: ffs_core::vfs::XattrPresence,
+    capability: bool,
+    removexattr_eperm_on_append: bool,
+    data: Vec<u8>,
+    getattr_calls: usize,
+    setattr_calls: usize,
+    removexattr_calls: usize,
+    getxattr_calls: usize,
+}
+
+impl Default for WriteKillprivState {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            gid: 0,
+            flags: 0,
+            xattr_presence: ffs_core::vfs::XattrPresence::Unknown,
+            capability: false,
+            removexattr_eperm_on_append: false,
+            data: Vec::new(),
+            getattr_calls: 0,
+            setattr_calls: 0,
+            removexattr_calls: 0,
+            getxattr_calls: 0,
+        }
+    }
+}
+
+struct WriteKillprivFs(Arc<Mutex<WriteKillprivState>>);
+
+impl FsOps for WriteKillprivFs {
+    fn xattr_presence(&self, _cx: &Cx) -> ffs_core::vfs::XattrPresence {
+        self.0.lock().unwrap().xattr_presence
+    }
+
+    fn read(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        _ino: InodeNumber,
+        offset: u64,
+        size: u32,
+    ) -> ffs_error::Result<Vec<u8>> {
+        let state = self.0.lock().unwrap();
+        let start = usize::try_from(offset).unwrap().min(state.data.len());
+        let end = (start + size as usize).min(state.data.len());
+        Ok(state.data[start..end].to_vec())
+    }
+
+    fn getattr(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        ino: InodeNumber,
+    ) -> ffs_error::Result<InodeAttr> {
+        let mut state = self.0.lock().unwrap();
+        state.getattr_calls += 1;
+        let mut attr = test_inode_attr(ino.0, FfsFileType::RegularFile, state.mode);
+        attr.gid = state.gid;
+        attr.size = state.data.len() as u64;
+        Ok(attr)
+    }
+
+    fn lookup(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        _parent: InodeNumber,
+        _name: &OsStr,
+    ) -> ffs_error::Result<InodeAttr> {
+        Err(FfsError::NotFound("unused".into()))
+    }
+
+    fn readdir(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        _ino: InodeNumber,
+        _offset: u64,
+    ) -> ffs_error::Result<ReaddirPage> {
+        Ok(ReaddirPage::new(Vec::new()))
+    }
+
+    fn readlink(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        _ino: InodeNumber,
+    ) -> ffs_error::Result<Vec<u8>> {
+        Err(FfsError::NotFound("unused".into()))
+    }
+
+    fn get_inode_flags(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        _ino: InodeNumber,
+    ) -> ffs_error::Result<u32> {
+        Ok(self.0.lock().unwrap().flags)
+    }
+
+    fn getxattr(
+        &self,
+        _cx: &Cx,
+        _ino: InodeNumber,
+        name: &str,
+    ) -> ffs_error::Result<Option<Vec<u8>>> {
+        let mut state = self.0.lock().unwrap();
+        state.getxattr_calls += 1;
+        if name == SECURITY_CAPABILITY_XATTR && state.capability {
+            Ok(Some(vec![1, 2, 3, 4]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn setxattr(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        _ino: InodeNumber,
+        name: &str,
+        _value: &[u8],
+        _mode: ffs_core::vfs::XattrSetMode,
+    ) -> ffs_error::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if name == SECURITY_CAPABILITY_XATTR {
+            state.capability = true;
+        }
+        Ok(())
+    }
+
+    fn removexattr(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        _ino: InodeNumber,
+        name: &str,
+    ) -> ffs_error::Result<bool> {
+        let mut state = self.0.lock().unwrap();
+        state.removexattr_calls += 1;
+        if state.removexattr_eperm_on_append && (state.flags & ffs_types::EXT4_APPEND_FL) != 0 {
+            return Err(FfsError::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
+        }
+        if name == SECURITY_CAPABILITY_XATTR && state.capability {
+            state.capability = false;
+            Ok(true)
+        } else {
+            Err(FfsError::Io(std::io::Error::from_raw_os_error(
+                libc::ENODATA,
+            )))
+        }
+    }
+
+    fn setattr(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        ino: InodeNumber,
+        attrs: &SetAttrRequest,
+    ) -> ffs_error::Result<InodeAttr> {
+        let mut state = self.0.lock().unwrap();
+        state.setattr_calls += 1;
+        if let Some(mode) = attrs.mode {
+            state.mode = mode;
+        }
+        if let Some(gid) = attrs.gid {
+            state.gid = gid;
+        }
+        let mut attr = test_inode_attr(ino.0, FfsFileType::RegularFile, state.mode);
+        attr.gid = state.gid;
+        attr.size = state.data.len() as u64;
+        Ok(attr)
+    }
+
+    fn write(
+        &self,
+        _cx: &Cx,
+        _scope: &mut RequestScope,
+        _ino: InodeNumber,
+        offset: u64,
+        bytes: &[u8],
+    ) -> ffs_error::Result<u32> {
+        let mut state = self.0.lock().unwrap();
+        let start = usize::try_from(offset).unwrap();
+        let end = start + bytes.len();
+        if state.data.len() < end {
+            state.data.resize(end, 0);
+        }
+        state.data[start..end].copy_from_slice(bytes);
+        Ok(u32::try_from(bytes.len()).unwrap())
+    }
+}
+
+#[test]
+fn write_killpriv_caches_clean_regular_file_and_invalidates_on_chmod_and_setxattr() {
+    let state = Arc::new(Mutex::new(WriteKillprivState {
+        mode: 0o0644,
+        gid: 1000,
+        xattr_presence: ffs_core::vfs::XattrPresence::ProvenAbsent,
+        ..WriteKillprivState::default()
+    }));
+    let fuse = FrankenFuse::with_options(
+        Box::new(WriteKillprivFs(Arc::clone(&state))),
+        &MountOptions {
+            read_only: false,
+            ..MountOptions::default()
+        },
+    );
+    let cx = Cx::for_testing();
+    assert!(fuse.is_xattr_empty_fast_path_active());
+
+    // First write verifies clean mode and skips `removexattr` via `xattr_empty_fast_path`.
+    assert_eq!(
+        fuse.dispatch_write_with_intent_and_killpriv(
+            42,
+            0,
+            b"abc",
+            WriteIntent::default(),
+            Some(UNPRIVILEGED),
+        )
+        .unwrap(),
+        3
+    );
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.getattr_calls, 1);
+        assert_eq!(s.removexattr_calls, 0);
+        assert_eq!(s.setattr_calls, 0);
+    }
+
+    // Second write hits `write_priv_clean`: zero `getattr`, zero `removexattr`, zero `setattr`.
+    assert_eq!(
+        fuse.dispatch_write_with_intent_and_killpriv(
+            42,
+            3,
+            b"def",
+            WriteIntent::default(),
+            Some(UNPRIVILEGED),
+        )
+        .unwrap(),
+        3
+    );
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.getattr_calls, 1);
+        assert_eq!(s.removexattr_calls, 0);
+        assert_eq!(s.setattr_calls, 0);
+        assert_eq!(s.data, b"abcdef");
+    }
+
+    // `chmod u+s` invalidates `write_priv_clean`; next write must strip `S_ISUID`.
+    fuse.dispatch_setattr(
+        &cx,
+        42,
+        &SetAttrRequest {
+            mode: Some(0o4755),
+            ..SetAttrRequest::default()
+        },
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        fuse.dispatch_write_with_intent_and_killpriv(
+            42,
+            6,
+            b"!",
+            WriteIntent::default(),
+            Some(UNPRIVILEGED),
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(state.lock().unwrap().mode, 0o0755);
+
+    // Non-group-exec `S_ISGID` (`0o2644`) preserved for in-group writer must NOT
+    // mark `write_priv_clean`, so an out-of-group writer still clears `S_ISGID`.
+    fuse.dispatch_setattr(
+        &cx,
+        42,
+        &SetAttrRequest {
+            mode: Some(0o2644),
+            ..SetAttrRequest::default()
+        },
+        0,
+    )
+    .unwrap();
+    fuse.dispatch_write_with_intent_and_killpriv(
+        42,
+        7,
+        b"g",
+        WriteIntent::default(),
+        Some((1000, 1000, u32::MAX)),
+    )
+    .unwrap();
+    assert_eq!(
+        state.lock().unwrap().mode,
+        0o2644,
+        "in-group writer must preserve non-group-exec S_ISGID"
+    );
+    fuse.dispatch_write_with_intent_and_killpriv(
+        42,
+        8,
+        b"o",
+        WriteIntent::default(),
+        Some((2000, 2000, u32::MAX)),
+    )
+    .unwrap();
+    assert_eq!(
+        state.lock().unwrap().mode,
+        0o0644,
+        "out-of-group writer must strip S_ISGID even after an in-group write"
+    );
+
+    // `setxattr("security.capability")` disarms `xattr_empty_fast_path` and
+    // invalidates both `write_priv_clean` and `missing_capability_xattr`.
+    fuse.dispatch_setxattr(&cx, 42, SECURITY_CAPABILITY_XATTR, &[1, 2, 3, 4], 0, 0)
+        .unwrap();
+    assert!(state.lock().unwrap().capability);
+    fuse.dispatch_write_with_intent_and_killpriv(
+        42,
+        9,
+        b"c",
+        WriteIntent::default(),
+        Some(UNPRIVILEGED),
+    )
+    .unwrap();
+    {
+        let s = state.lock().unwrap();
+        assert!(
+            !s.capability,
+            "write after setxattr(security.capability) must strip capability"
+        );
+        assert_eq!(s.removexattr_calls, 1);
+    }
+}
+
+#[test]
+fn write_killpriv_append_only_file_without_capability_succeeds_and_with_capability_fails() {
+    let state = Arc::new(Mutex::new(WriteKillprivState {
+        mode: 0o0644,
+        gid: 1000,
+        flags: ffs_types::EXT4_APPEND_FL,
+        xattr_presence: ffs_core::vfs::XattrPresence::Unknown,
+        capability: false,
+        removexattr_eperm_on_append: true,
+        data: b"seed".to_vec(),
+        ..WriteKillprivState::default()
+    }));
+    let fuse = FrankenFuse::with_options(
+        Box::new(WriteKillprivFs(Arc::clone(&state))),
+        &MountOptions {
+            read_only: false,
+            ..MountOptions::default()
+        },
+    );
+    let append_intent = WriteIntent::from_fuse(1, 0, libc::O_APPEND);
+
+    // Append-only file without `security.capability` must succeed on non-root append
+    // even when `ops.removexattr` rejects `EXT4_APPEND_FL` with `EPERM`, and reuse
+    // the single `getattr` for both killpriv and `O_APPEND`.
+    assert_eq!(
+        fuse.dispatch_write_with_intent_and_killpriv(
+            77,
+            0,
+            b"-app",
+            append_intent,
+            Some(UNPRIVILEGED),
+        )
+        .unwrap(),
+        4
+    );
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.data, b"seed-app");
+        assert_eq!(s.getattr_calls, 1);
+        assert_eq!(s.removexattr_calls, 1);
+        assert_eq!(s.getxattr_calls, 1);
+    }
+
+    // Negative control: if the append-only file actually HAS `security.capability`,
+    // `EPERM` from `removexattr` must still abort the write.
+    fuse.inner.write_priv_clean.forget(77);
+    fuse.inner.missing_capability_xattr.forget(InodeNumber(77));
+    state.lock().unwrap().capability = true;
+    let err = fuse
+        .dispatch_write_with_intent_and_killpriv(77, 0, b"-bad", append_intent, Some(UNPRIVILEGED))
+        .unwrap_err();
+    assert_eq!(copy_errno(err), libc::EPERM);
+    assert_eq!(state.lock().unwrap().data, b"seed-app");
+}

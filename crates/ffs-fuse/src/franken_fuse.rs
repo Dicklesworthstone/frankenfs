@@ -87,6 +87,7 @@ impl FrankenFuse {
                 dont_mask: std::sync::atomic::AtomicBool::new(false),
                 lookup_refcounts,
                 casefold_dirs: crate::CasefoldDirCache::default(),
+                write_priv_clean: crate::WritePrivCleanCache::default(),
             }),
             final_flush_errno: Arc::new(std::sync::atomic::AtomicI32::new(0)),
             mount_scope,
@@ -834,6 +835,7 @@ impl FrankenFuse {
                         ttl
                     }
                 };
+                self.inner.write_priv_clean.note_created_inode(&attr);
                 self.inner.lookup_refcounts.retain(attr.ino.0);
                 reply.created(
                     &entry_ttl,
@@ -913,6 +915,7 @@ impl FrankenFuse {
         });
         match result {
             Ok((attr, fh, open_flags)) => {
+                self.inner.write_priv_clean.note_created_inode(&attr);
                 self.inner.lookup_refcounts.retain(attr.ino.0);
                 reply.created(
                     &ATTR_TTL,
@@ -982,6 +985,10 @@ impl FrankenFuse {
         attrs: &SetAttrRequest,
         caller_uid: u32,
     ) -> ffs_error::Result<InodeAttr> {
+        let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(ino)]);
+        if attrs.mode.is_some() || attrs.uid.is_some() || attrs.gid.is_some() {
+            self.inner.write_priv_clean.forget(ino);
+        }
         self.with_request_scope(cx, RequestOp::Setattr, |cx, scope| {
             self.authorize_setattr_owner_change(cx, scope, InodeNumber(ino), attrs, caller_uid)?;
             let attr = self.inner.ops.setattr(cx, scope, InodeNumber(ino), attrs)?;
@@ -4079,6 +4086,7 @@ impl FrankenFuse {
                         .ops
                         .mkdir(cx, scope, InodeNumber(parent), name, mode, uid, gid)?;
                 self.inner.ops.commit_request_scope(cx, scope)?;
+                self.inner.write_priv_clean.note_created_inode(&attr);
                 Ok((attr, ttl))
             })
         }
@@ -4173,6 +4181,7 @@ impl FrankenFuse {
                         gid,
                     )?;
                     self.inner.ops.commit_request_scope(cx, scope)?;
+                    self.inner.write_priv_clean.note_created_inode(&attr);
                     Ok((attr, ttl))
                 })
             }
@@ -4210,6 +4219,7 @@ impl FrankenFuse {
                     gid,
                 )?;
                 self.inner.ops.commit_request_scope(cx, scope)?;
+                self.inner.write_priv_clean.note_created_inode(&attr);
                 Ok((attr, ttl))
             })
         }
@@ -4284,6 +4294,18 @@ impl FrankenFuse {
         data: &[u8],
         intent: WriteIntent,
     ) -> Result<u32, MutationDispatchError> {
+        self.dispatch_write_with_intent_and_killpriv(ino, offset, data, intent, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_write_with_intent_and_killpriv(
+        &self,
+        ino: u64,
+        offset: i64,
+        data: &[u8],
+        intent: WriteIntent,
+        kill_suidgid: Option<(u32, u32, u32)>,
+    ) -> Result<u32, MutationDispatchError> {
         let cx = self.cx_for_request();
         self.enforce_mutation_guards(&cx, RequestOp::Write, ino)?;
         if let Some(errno) = intent.unsupported_errno() {
@@ -4297,6 +4319,16 @@ impl FrankenFuse {
         // contract is to be durable on return, and which therefore keep the
         // per-request commit.
         if self.inner.writeback.enabled && intent.sync_mode().is_none() {
+            if let Some(caller) = kill_suidgid
+                && !self.inner.write_priv_clean.is_clean(ino)
+            {
+                self.kill_suidgid(&cx, ino, caller).map_err(|error| {
+                    MutationDispatchError::Operation {
+                        error,
+                        offset: Some(operation_offset),
+                    }
+                })?;
+            }
             return self.dispatch_batched_write(&cx, ino, byte_offset, data, intent);
         }
         let (written, _commit_seq) = {
@@ -4307,8 +4339,28 @@ impl FrankenFuse {
                 self.acquire_mutation_inode_guards(&[InodeNumber(ino)])
             };
             self.with_request_scope(&cx, RequestOp::Write, |cx, scope| {
+                let mut fetched_attr: Option<InodeAttr> = None;
+                let mut killpriv_checked = false;
+                let mut priv_clean_after = false;
+                if let Some(caller) = kill_suidgid
+                    && !self.inner.write_priv_clean.is_clean(ino)
+                {
+                    let attr = self.inner.ops.getattr(cx, scope, InodeNumber(ino))?;
+                    if attr.kind != FfsFileType::Directory {
+                        let outcome = self.remove_write_privileges_in_scope(
+                            cx, scope, ino, &attr, caller, true,
+                        )?;
+                        killpriv_checked = true;
+                        priv_clean_after = outcome.priv_clean_after;
+                    }
+                    fetched_attr = Some(attr);
+                }
                 let write_offset = if intent.append_to_eof() {
-                    self.inner.ops.getattr(cx, scope, InodeNumber(ino))?.size
+                    if let Some(attr) = fetched_attr {
+                        attr.size
+                    } else {
+                        self.inner.ops.getattr(cx, scope, InodeNumber(ino))?.size
+                    }
                 } else {
                     byte_offset
                 };
@@ -4318,6 +4370,14 @@ impl FrankenFuse {
                         .ops
                         .write(cx, scope, InodeNumber(ino), write_offset, data)?;
                 let seq = self.inner.ops.commit_request_scope(cx, scope)?;
+                if killpriv_checked {
+                    self.inner
+                        .missing_capability_xattr
+                        .remember(InodeNumber(ino));
+                    if priv_clean_after {
+                        self.inner.write_priv_clean.mark(ino);
+                    }
+                }
                 self.inner.readahead.invalidate_inode(InodeNumber(ino));
                 self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
                 self.inner.atime_fresh.forget(ino);
@@ -4589,7 +4649,7 @@ impl FrankenFuse {
                 self.acquire_mutation_inode_guards(&[InodeNumber(ino_in), InodeNumber(ino_out)]);
             self.with_request_scope(&cx, RequestOp::Write, |cx, scope| {
                 let mut copy_len = copy_len;
-                if let Some((uid, gid, pid)) = caller {
+                let copy_priv_outcome = if let Some((uid, gid, pid)) = caller {
                     let source = self.inner.ops.getattr(cx, scope, InodeNumber(ino_in))?;
                     let destination = self.inner.ops.getattr(cx, scope, InodeNumber(ino_out))?;
                     for attr in [&source, &destination] {
@@ -4617,8 +4677,10 @@ impl FrankenFuse {
                         &destination,
                         (uid, gid, pid),
                         caller_lacks_fsetid(uid, pid),
-                    )?;
-                }
+                    )?
+                } else {
+                    crate::KillPrivOutcome::default()
+                };
                 let copied = self.inner.ops.copy_file_range(
                     cx,
                     scope,
@@ -4629,6 +4691,14 @@ impl FrankenFuse {
                     copy_len,
                 )?;
                 self.inner.ops.commit_request_scope(cx, scope)?;
+                if caller.is_some() {
+                    self.inner
+                        .missing_capability_xattr
+                        .remember(InodeNumber(ino_out));
+                    if copy_priv_outcome.priv_clean_after {
+                        self.inner.write_priv_clean.mark(ino_out);
+                    }
+                }
                 Ok(copied)
             })
         }
@@ -4659,6 +4729,11 @@ impl FrankenFuse {
             Self::parse_setxattr_mode(flags, position).map_err(MutationDispatchError::Errno)?;
         {
             let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(ino)]);
+            self.inner
+                .xattr_empty_fast_path
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.inner.missing_capability_xattr.forget(InodeNumber(ino));
+            self.inner.write_priv_clean.forget(ino);
             self.with_request_scope(cx, RequestOp::Setxattr, |cx, scope| {
                 self.inner
                     .ops

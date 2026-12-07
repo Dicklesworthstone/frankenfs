@@ -5323,6 +5323,88 @@ impl CasefoldDirCache {
     }
 }
 
+/// Lock-free bounded direct-mapped cache of regular-file inodes known to carry
+/// neither `S_ISUID`/`S_ISGID` mode bits nor a `security.capability` xattr.
+///
+/// Entries are recorded only after an operation holding the inode's mutation
+/// guard commits a privilege-clean state (`(perm & 0o6000) == 0` and no
+/// `security.capability`), and evicted under the same guard before `setattr`
+/// mode/owner changes, `setxattr`, or inode `forget`. Slot value `0` means
+/// empty (`ino == 0` is never a valid FUSE inode).
+struct WritePrivCleanCache {
+    slots: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl Default for WritePrivCleanCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WritePrivCleanCache {
+    const SLOTS: usize = 1024;
+
+    fn new() -> Self {
+        let slots = (0..Self::SLOTS)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { slots }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn slot(ino: u64) -> usize {
+        // 64-bit Fibonacci hash; upper 10 bits select the 1024-slot bucket.
+        (ino.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize
+    }
+
+    #[inline]
+    fn is_clean(&self, ino: u64) -> bool {
+        ino != 0 && self.slots[Self::slot(ino)].load(Ordering::Acquire) == ino
+    }
+
+    #[inline]
+    fn mark(&self, ino: u64) {
+        if ino != 0 {
+            self.slots[Self::slot(ino)].store(ino, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn forget(&self, ino: u64) {
+        if ino != 0 {
+            let _ = self.slots[Self::slot(ino)].compare_exchange(
+                ino,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn forget_batch(&self, nodes: &[fuse_forget_one]) {
+        for node in nodes {
+            self.forget(node.nodeid);
+        }
+    }
+
+    #[inline]
+    fn note_created_inode(&self, attr: &InodeAttr) {
+        if attr.kind == FfsFileType::RegularFile && (attr.perm & 0o6000) == 0 {
+            self.mark(attr.ino.0);
+        } else {
+            self.forget(attr.ino.0);
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct KillPrivOutcome {
+    mutated: bool,
+    priv_clean_after: bool,
+}
+
 /// Directory handles and the end-of-listing cap each one took on its first read.
 ///
 /// A listing reads only the entries present when it started (or was rewound):
@@ -5456,6 +5538,10 @@ struct FuseInner {
     lookup_refcounts: LookupRefcounts,
     /// bd-vsuni.3: per-directory `EXT4_CASEFOLD_FL` memo for entry-TTL selection.
     casefold_dirs: CasefoldDirCache,
+    /// Per-inode cache of regular files verified to carry neither SUID/SGID nor
+    /// `security.capability`, eliminating per-write `Setattr` + `removexattr`
+    /// overhead under `FUSE_HANDLE_KILLPRIV_V2`.
+    write_priv_clean: WritePrivCleanCache,
 }
 
 impl FuseInner {
@@ -7643,6 +7729,7 @@ impl Filesystem for FrankenFuse {
         self.inner.readdirplus_attr_memo.forget(inode);
         self.inner.atime_fresh.forget(ino);
         self.inner.casefold_dirs.forget(ino);
+        self.inner.write_priv_clean.forget(ino);
         self.forget_and_finalize(ino, nlookup);
     }
 
@@ -7666,6 +7753,7 @@ impl Filesystem for FrankenFuse {
         self.inner.readdirplus_attr_memo.forget_batch(nodes);
         self.inner.atime_fresh.forget_batch(nodes);
         self.inner.casefold_dirs.forget_batch(nodes);
+        self.inner.write_priv_clean.forget_batch(nodes);
         if self.inner.read_only {
             self.inner.lookup_refcounts.forget_batch_discard(nodes);
         } else {
@@ -8287,7 +8375,10 @@ impl Filesystem for FrankenFuse {
                 if !req.setattr_kill_suidgid() {
                     return Ok(attr);
                 }
-                self.kill_suidgid(&cx, ino, (req.uid(), req.gid(), req.pid()))?;
+                let mutated = self.kill_suidgid(&cx, ino, (req.uid(), req.gid(), req.pid()))?;
+                if !mutated {
+                    return Ok(attr);
+                }
                 self.with_request_scope(&cx, RequestOp::Getattr, |cx, scope| {
                     self.inner.ops.getattr(cx, scope, InodeNumber(ino))
                 })
@@ -8588,23 +8679,19 @@ impl Filesystem for FrankenFuse {
             "FUSE write"
         );
         // FUSE_HANDLE_KILLPRIV_V2: the writer lacks CAP_FSETID, so the set-ID
-        // bits and capabilities go before the data changes (bd-fvd78).
-        if write_flags & fuse_consts::FUSE_WRITE_KILL_SUIDGID != 0
-            && !self.inner.read_only
-            && let Err(error) = self.kill_suidgid(
-                &self.cx_for_request(),
-                ino,
-                (req.uid(), req.gid(), req.pid()),
-            )
-        {
-            reply.error(error.to_errno());
-            return;
-        }
-        match self.dispatch_write_with_intent(
+        // bits and capabilities go before the data changes (bd-fvd78). Pass the
+        // caller into write dispatch so privilege removal runs under the SAME
+        // inode mutation guard and RequestOp::Write scope (closing the chmod
+        // race and skipping work via `write_priv_clean` on repeat writes).
+        let kill_suidgid = (write_flags & fuse_consts::FUSE_WRITE_KILL_SUIDGID != 0
+            && !self.inner.read_only)
+            .then_some((req.uid(), req.gid(), req.pid()));
+        match self.dispatch_write_with_intent_and_killpriv(
             ino,
             offset,
             data,
             WriteIntent::from_fuse(fh, write_flags, flags),
+            kill_suidgid,
         ) {
             Ok(written) => {
                 reply.written(written);
@@ -9683,17 +9770,33 @@ impl FrankenFuse {
     /// (setattr_should_drop_sgid); security.capability always. Without v2 the
     /// kernel's FUSE path kept the old rule and left S_ISGID on a
     /// non-group-executable file (xfstests generic/683-685).
-    fn kill_suidgid(&self, cx: &Cx, ino: u64, caller: (u32, u32, u32)) -> ffs_error::Result<()> {
+    fn kill_suidgid(&self, cx: &Cx, ino: u64, caller: (u32, u32, u32)) -> ffs_error::Result<bool> {
         let _inode_guards = self.acquire_mutation_inode_guards(&[InodeNumber(ino)]);
-        self.with_request_scope(cx, RequestOp::Setattr, |cx, scope| {
-            let attr = self.inner.ops.getattr(cx, scope, InodeNumber(ino))?;
-            if attr.kind == FfsFileType::Directory {
-                return Ok(());
-            }
-            self.remove_write_privileges_in_scope(cx, scope, ino, &attr, caller, true)?;
-            self.inner.ops.commit_request_scope(cx, scope)?;
-            Ok(())
-        })
+        if self.inner.write_priv_clean.is_clean(ino) {
+            return Ok(false);
+        }
+        let (mutated, priv_clean_after, cap_absent_after) =
+            self.with_request_scope(cx, RequestOp::Setattr, |cx, scope| {
+                let attr = self.inner.ops.getattr(cx, scope, InodeNumber(ino))?;
+                if attr.kind == FfsFileType::Directory {
+                    return Ok((false, false, false));
+                }
+                let outcome =
+                    self.remove_write_privileges_in_scope(cx, scope, ino, &attr, caller, true)?;
+                if outcome.mutated {
+                    self.inner.ops.commit_request_scope(cx, scope)?;
+                }
+                Ok((outcome.mutated, outcome.priv_clean_after, true))
+            })?;
+        if cap_absent_after {
+            self.inner
+                .missing_capability_xattr
+                .remember(InodeNumber(ino));
+        }
+        if priv_clean_after {
+            self.inner.write_priv_clean.mark(ino);
+        }
+        Ok(mutated)
     }
 
     /// Clear privileges while the caller retains the inode mutation guard and scope.
@@ -9706,10 +9809,12 @@ impl FrankenFuse {
         attr: &InodeAttr,
         caller: (u32, u32, u32),
         clear_setid: bool,
-    ) -> ffs_error::Result<()> {
+    ) -> ffs_error::Result<KillPrivOutcome> {
         if attr.kind == FfsFileType::Directory {
-            return Ok(());
+            return Ok(KillPrivOutcome::default());
         }
+        let mut mutated = false;
+        let mut effective_perm = attr.perm;
         if clear_setid {
             let (uid, gid, pid) = caller;
             let perm = killpriv_perm(attr.perm, || caller_in_group(uid, gid, pid, attr.gid));
@@ -9721,16 +9826,64 @@ impl FrankenFuse {
                 self.inner
                     .ops
                     .setattr(cx, scope, InodeNumber(ino), &attrs)?;
+                mutated = true;
+                effective_perm = perm;
             }
         }
-        match self
+        let cap_known_absent = self
             .inner
-            .ops
-            .removexattr(cx, scope, InodeNumber(ino), "security.capability")
-        {
-            Err(error) if error.to_errno() != libc::ENODATA => Err(error),
-            _ => Ok(()),
+            .xattr_empty_fast_path
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .inner
+                .missing_capability_xattr
+                .contains(InodeNumber(ino));
+        if !cap_known_absent {
+            match self
+                .inner
+                .ops
+                .removexattr(cx, scope, InodeNumber(ino), SECURITY_CAPABILITY_XATTR)
+            {
+                Ok(removed) => {
+                    if removed {
+                        mutated = true;
+                    }
+                }
+                Err(error) if error.to_errno() == libc::ENODATA => {}
+                // Append-only files reject `removexattr` with `EPERM` even when
+                // no `security.capability` xattr exists; verify absence via
+                // `getxattr` before failing an ordinary non-root append write.
+                Err(error)
+                    if error.to_errno() == libc::EPERM
+                        && self
+                            .inner
+                            .ops
+                            .get_inode_flags(cx, scope, InodeNumber(ino))
+                            .is_ok_and(|flags| {
+                                (flags & ffs_types::EXT4_APPEND_FL) != 0
+                                    && (flags & ffs_types::EXT4_IMMUTABLE_FL) == 0
+                            })
+                        && matches!(
+                            self.inner.ops.getxattr(
+                                cx,
+                                InodeNumber(ino),
+                                SECURITY_CAPABILITY_XATTR
+                            ),
+                            Ok(None)
+                        ) => {}
+                Err(error) => return Err(error),
+            }
         }
+        // Only mark privilege-clean when NO set-ID bit survives: if `S_ISGID`
+        // was preserved on a non-group-executable file because this caller was
+        // in-group (generic/683-685), a different out-of-group writer must
+        // still evaluate `caller_in_group` and strip it.
+        let priv_clean_after =
+            attr.kind == FfsFileType::RegularFile && (effective_perm & 0o6000) == 0;
+        Ok(KillPrivOutcome {
+            mutated,
+            priv_clean_after,
+        })
     }
 
     /// FUSE_SETXATTR_ACL_KILL_SGID: setting an access ACL by a caller outside
@@ -9846,6 +9999,7 @@ impl FrankenFuse {
             .xattr_empty_fast_path
             .store(false, std::sync::atomic::Ordering::Release);
         self.inner.missing_capability_xattr.forget(InodeNumber(ino));
+        self.inner.write_priv_clean.forget(ino);
         self.inner.readdirplus_attr_memo.forget(InodeNumber(ino));
         match self.dispatch_setxattr(&cx, ino, name, value, flags, position) {
             Ok(_) => {
@@ -11395,6 +11549,7 @@ mod tests {
             dont_mask: std::sync::atomic::AtomicBool::new(false),
             lookup_refcounts: LookupRefcounts::default(),
             casefold_dirs: CasefoldDirCache::default(),
+            write_priv_clean: WritePrivCleanCache::default(),
         };
         let ino = InodeNumber(404);
         let mut stale = make_test_attr(FfsFileType::RegularFile, 4096);
@@ -11444,6 +11599,7 @@ mod tests {
             dont_mask: std::sync::atomic::AtomicBool::new(false),
             lookup_refcounts: LookupRefcounts::default(),
             casefold_dirs: CasefoldDirCache::default(),
+            write_priv_clean: WritePrivCleanCache::default(),
         };
         let fuse = FrankenFuse {
             inner: Arc::new(inner),
@@ -12680,6 +12836,7 @@ mod tests {
             dont_mask: std::sync::atomic::AtomicBool::new(false),
             lookup_refcounts: LookupRefcounts::default(),
             casefold_dirs: CasefoldDirCache::default(),
+            write_priv_clean: WritePrivCleanCache::default(),
             inode_locks: Arc::new(FuseInodeLocks::default()),
             writeback: WritebackBatch::from_env(),
         };
@@ -30131,6 +30288,7 @@ mod tests {
             dont_mask: std::sync::atomic::AtomicBool::new(false),
             lookup_refcounts: LookupRefcounts::default(),
             casefold_dirs: CasefoldDirCache::default(),
+            write_priv_clean: WritePrivCleanCache::default(),
             inode_locks: Arc::new(FuseInodeLocks::default()),
             writeback: WritebackBatch::from_env(),
         });
@@ -32761,6 +32919,7 @@ AllowOther"#;
             dont_mask: std::sync::atomic::AtomicBool::new(false),
             lookup_refcounts: LookupRefcounts::default(),
             casefold_dirs: CasefoldDirCache::default(),
+            write_priv_clean: WritePrivCleanCache::default(),
             inode_locks: Arc::new(FuseInodeLocks::default()),
             writeback: WritebackBatch::from_env(),
         };
