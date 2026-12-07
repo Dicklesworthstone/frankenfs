@@ -16679,7 +16679,8 @@ impl OpenFs {
         let items = self.walk_btrfs_fs_tree(cx)?;
         let mut fs_tree = InMemoryCowBtrfsTree::new(max_items)
             .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .with_node_byte_budget((nodesize as usize).saturating_sub(101));
+            .with_node_byte_budget((nodesize as usize).saturating_sub(101))
+            .with_in_generation_inplace(true);
 
         // Find the highest objectid in use so we can mint new ones.
         // Only inode numbers count: see BTRFS_LAST_FREE_OBJECTID.
@@ -16713,6 +16714,9 @@ impl OpenFs {
         // device and mark known extents as allocated.
         let mut extent_alloc =
             BtrfsExtentAllocator::new(generation).map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        extent_alloc
+            .extent_tree_mut()
+            .set_in_generation_inplace(true);
         // Size skinny METADATA_ITEM extents by the real node size so the gap
         // finder fences off live metadata tree blocks instead of allocating into
         // them (bd-x36qn: a skinny METADATA_ITEM key offset is the tree level,
@@ -16995,7 +16999,8 @@ impl OpenFs {
             // EXTENT_CSUM items are variable-size (many block checksums per item),
             // so — like fs_tree/root_tree — this tree needs the byte budget or a leaf
             // overflows `nodesize` on serialization at commit (bd-6uyto/bd-cc-btrfs-syncpersist).
-            .with_node_byte_budget((nodesize as usize).saturating_sub(101));
+            .with_node_byte_budget((nodesize as usize).saturating_sub(101))
+            .with_in_generation_inplace(true);
         if let Some(csum_root_entry) = root_items.iter().find(|item| {
             item.key.objectid == BTRFS_CSUM_TREE_OBJECTID
                 && item.key.item_type == BTRFS_ITEM_ROOT_ITEM
@@ -49477,6 +49482,10 @@ impl OpenFs {
                 })
                 .collect();
             alloc.written_tree_blocks.insert(fs_root, recorded);
+            // Freeze every fs_tree block now referenced by `written_tree_blocks`
+            // so subsequent transactions COW them before mutation even if a
+            // post-durable superblock sync fails before `reset_pending_metadata`.
+            alloc.fs_tree.advance_inplace_cow_floor();
         }
 
         // Get fs_tree root location for ROOT_ITEM update
@@ -51894,7 +51903,8 @@ impl OpenFs {
         let max_items = ((alloc.nodesize as usize).saturating_sub(101) / 25).max(3);
         let mut subvol_tree = InMemoryCowBtrfsTree::new(max_items)
             .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .with_node_byte_budget((alloc.nodesize as usize).saturating_sub(101));
+            .with_node_byte_budget((alloc.nodesize as usize).saturating_sub(101))
+            .with_in_generation_inplace(true);
         let root_dir = BtrfsInodeItem {
             generation: alloc.generation,
             size: 0,
@@ -52036,7 +52046,8 @@ impl OpenFs {
         let max_items = ((alloc.nodesize as usize).saturating_sub(101) / 25).max(3);
         let mut snap_tree = InMemoryCowBtrfsTree::new(max_items)
             .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .with_node_byte_budget((alloc.nodesize as usize).saturating_sub(101));
+            .with_node_byte_budget((alloc.nodesize as usize).saturating_sub(101))
+            .with_in_generation_inplace(true);
         for (key, data) in &source_items {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
             snap_tree

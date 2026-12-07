@@ -3833,7 +3833,19 @@ pub struct InMemoryCowBtrfsTree {
     dirty_live_nodes: u64,
     max_allocated_block_id: u64,
     baseline_max_block_id: u64,
+    /// Block-id floor at or below which nodes belong to a previously committed
+    /// or `written_tree_blocks`-recorded generation and must be COW'd before
+    /// mutation even when [`Self::in_generation_inplace`] is enabled.
+    inplace_cow_floor: u64,
+    /// When enabled (for live mutable filesystem trees whose superseded
+    /// within-generation roots are never read via `node_snapshot`), leaves
+    /// already allocated in the current uncommitted generation (`id >
+    /// inplace_cow_floor`) are mutated in place with `O(1)` undo records
+    /// instead of re-cloning the root-to-leaf path on every operation — matching
+    /// Linux kernel btrfs `should_cow_block`.
+    in_generation_inplace: bool,
     staged_deferred_frees: Vec<u64>,
+    staged_undo: Vec<LeafUndo>,
     /// Block ids retired by the PREVIOUS committed batch, retained for exactly
     /// one generation so the immediately-previous version stays readable via
     /// `node_snapshot(old_root)` (the COW snapshot contract — see
@@ -3848,11 +3860,29 @@ pub struct InMemoryCowBtrfsTree {
     checkpoint: Option<CheckpointLog>,
 }
 
+#[derive(Debug, Clone)]
+enum LeafUndo {
+    RemoveInserted {
+        node_id: u64,
+        key: BtrfsKey,
+    },
+    RestoreReplaced {
+        node_id: u64,
+        key: BtrfsKey,
+        old_data: Arc<[u8]>,
+    },
+    RestoreRemoved {
+        node_id: u64,
+        item: BtrfsTreeItem,
+    },
+}
+
 #[derive(Debug, Default)]
 struct CheckpointLog {
     depth: usize,
     allocated: Vec<u64>,
     held_retired: Vec<u64>,
+    undo: Vec<LeafUndo>,
 }
 
 /// What [`InMemoryCowBtrfsTree::rollback_to`] restores (bd-x4h1q).
@@ -3861,6 +3891,7 @@ pub struct CowCheckpoint {
     depth: usize,
     allocated_len: usize,
     held_retired_len: usize,
+    undo_len: usize,
     root: u64,
     prev_committed_retired: Vec<u64>,
     deferred_frees_len: usize,
@@ -3868,6 +3899,7 @@ pub struct CowCheckpoint {
     dirty_live_nodes: u64,
     max_allocated_block_id: u64,
     baseline_max_block_id: u64,
+    inplace_cow_floor: u64,
 }
 
 impl InMemoryCowBtrfsTree {
@@ -3905,11 +3937,32 @@ impl InMemoryCowBtrfsTree {
             dirty_live_nodes: 0,
             max_allocated_block_id: root,
             baseline_max_block_id: root,
+            inplace_cow_floor: root,
+            in_generation_inplace: false,
             staged_deferred_frees: Vec::new(),
+            staged_undo: Vec::new(),
             prev_committed_retired: Vec::new(),
             nodes,
             checkpoint: None,
         })
+    }
+
+    /// Enable or disable in-generation in-place leaf mutation (builder style).
+    #[must_use]
+    pub const fn with_in_generation_inplace(mut self, enabled: bool) -> Self {
+        self.in_generation_inplace = enabled;
+        self
+    }
+
+    /// Enable or disable in-generation in-place leaf mutation on an existing tree.
+    pub const fn set_in_generation_inplace(&mut self, enabled: bool) {
+        self.in_generation_inplace = enabled;
+    }
+
+    /// Advance the in-place COW floor to the highest block id allocated so far,
+    /// guaranteeing every existing node is COW'd fresh before its next mutation.
+    pub const fn advance_inplace_cow_floor(&mut self) {
+        self.inplace_cow_floor = self.max_allocated_block_id;
     }
 
     /// Open a checkpoint the tree can later be rolled back to with
@@ -3924,12 +3977,14 @@ impl InMemoryCowBtrfsTree {
     /// checkpoints must be released or rolled back in reverse order.
     pub fn checkpoint(&mut self) -> CowCheckpoint {
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
+        debug_assert!(self.staged_undo.is_empty());
         let log = self.checkpoint.get_or_insert_with(CheckpointLog::default);
         log.depth += 1;
         CowCheckpoint {
             depth: log.depth,
             allocated_len: log.allocated.len(),
             held_retired_len: log.held_retired.len(),
+            undo_len: log.undo.len(),
             root: self.root,
             prev_committed_retired: self.prev_committed_retired.clone(),
             deferred_frees_len: self.deferred_frees.len(),
@@ -3937,6 +3992,7 @@ impl InMemoryCowBtrfsTree {
             dirty_live_nodes: self.dirty_live_nodes,
             max_allocated_block_id: self.max_allocated_block_id,
             baseline_max_block_id: self.baseline_max_block_id,
+            inplace_cow_floor: self.inplace_cow_floor,
         }
     }
 
@@ -3949,15 +4005,23 @@ impl InMemoryCowBtrfsTree {
     /// # Panics
     /// Panics if the checkpoint is no longer open or an inner one is still open.
     pub fn rollback_to(&mut self, checkpoint: CowCheckpoint) {
-        let log = self.checkpoint.as_mut().expect("open checkpoint");
-        assert_eq!(log.depth, checkpoint.depth, "out-of-order rollback");
-        for block in log.allocated.drain(checkpoint.allocated_len..) {
-            self.nodes.remove(&block);
-        }
-        log.held_retired.truncate(checkpoint.held_retired_len);
-        log.depth -= 1;
-        if log.depth == 0 {
-            self.checkpoint = None;
+        debug_assert!(self.staged_undo.is_empty());
+        let undo: Vec<LeafUndo> = {
+            let log = self.checkpoint.as_mut().expect("open checkpoint");
+            assert_eq!(log.depth, checkpoint.depth, "out-of-order rollback");
+            for block in log.allocated.drain(checkpoint.allocated_len..) {
+                self.nodes.remove(&block);
+            }
+            log.held_retired.truncate(checkpoint.held_retired_len);
+            let undo = log.undo.drain(checkpoint.undo_len..).collect();
+            log.depth -= 1;
+            if log.depth == 0 {
+                self.checkpoint = None;
+            }
+            undo
+        };
+        for entry in undo.into_iter().rev() {
+            self.replay_undo_entry(entry);
         }
         self.root = checkpoint.root;
         self.prev_committed_retired = checkpoint.prev_committed_retired;
@@ -3966,6 +4030,7 @@ impl InMemoryCowBtrfsTree {
         self.dirty_live_nodes = checkpoint.dirty_live_nodes;
         self.max_allocated_block_id = checkpoint.max_allocated_block_id;
         self.baseline_max_block_id = checkpoint.baseline_max_block_id;
+        self.inplace_cow_floor = checkpoint.inplace_cow_floor;
     }
 
     /// Keep everything done since the checkpoint and resume eviction: the
@@ -4006,6 +4071,7 @@ impl InMemoryCowBtrfsTree {
         self.pending_allocated_nodes = 0;
         self.dirty_live_nodes = 0;
         self.baseline_max_block_id = self.max_allocated_block_id;
+        self.inplace_cow_floor = self.max_allocated_block_id;
     }
 
     /// Set the per-node serialized-byte budget (`nodesize - BTRFS_HEADER_SIZE`)
@@ -4206,9 +4272,55 @@ impl InMemoryCowBtrfsTree {
         }
     }
 
+    #[inline]
+    fn can_mutate_leaf_inplace(&self, id: u64) -> bool {
+        self.staged_allocations.contains(&id)
+            || (self.in_generation_inplace && id > self.inplace_cow_floor)
+    }
+
+    fn replay_undo_entry(&mut self, entry: LeafUndo) {
+        match entry {
+            LeafUndo::RemoveInserted { node_id, key } => {
+                if let Some(BtrfsCowNode::Leaf { items }) = self.nodes.get_mut(&node_id)
+                    && let Ok(idx) = items.binary_search_by(|e| key_cmp(&e.key, &key))
+                {
+                    items.remove(idx);
+                }
+            }
+            LeafUndo::RestoreReplaced {
+                node_id,
+                key,
+                old_data,
+            } => {
+                if let Some(BtrfsCowNode::Leaf { items }) = self.nodes.get_mut(&node_id)
+                    && let Ok(idx) = items.binary_search_by(|e| key_cmp(&e.key, &key))
+                {
+                    items[idx].data = old_data;
+                }
+            }
+            LeafUndo::RestoreRemoved { node_id, item } => {
+                if let Some(BtrfsCowNode::Leaf { items }) = self.nodes.get_mut(&node_id) {
+                    let idx = items.partition_point(|e| key_cmp(&e.key, &item.key).is_lt());
+                    items.insert(idx, item);
+                }
+            }
+        }
+    }
+
     fn commit_allocated_nodes(&mut self) {
         let count = u64::try_from(self.staged_allocations.len()).unwrap_or(u64::MAX);
-        self.pending_allocated_nodes = self.pending_allocated_nodes.saturating_add(count);
+        let had_inplace_mutation = !self.staged_undo.is_empty();
+        if let Some(log) = &mut self.checkpoint {
+            log.undo.append(&mut self.staged_undo);
+        } else {
+            self.staged_undo.clear();
+        }
+        let pending_delta = if count == 0 && had_inplace_mutation {
+            1
+        } else {
+            count
+        };
+        self.pending_allocated_nodes = self.pending_allocated_nodes.saturating_add(pending_delta);
         self.dirty_live_nodes = self.dirty_live_nodes.saturating_add(count);
         for &block in &self.staged_allocations {
             self.max_allocated_block_id = self.max_allocated_block_id.max(block);
@@ -4231,6 +4343,10 @@ impl InMemoryCowBtrfsTree {
     fn rollback_mutation(&mut self) {
         self.discard_retired_nodes();
         self.rollback_allocated_nodes();
+        let undo = std::mem::take(&mut self.staged_undo);
+        for entry in undo.into_iter().rev() {
+            self.replay_undo_entry(entry);
+        }
     }
 
     fn child_slot(keys: &[BtrfsKey], key: &BtrfsKey) -> usize {
@@ -4249,6 +4365,7 @@ impl InMemoryCowBtrfsTree {
     ) -> Result<u64, BtrfsMutationError> {
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
         debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
+        debug_assert!(self.staged_undo.is_empty());
         let old_root = self.root;
         trace!(
             root = old_root,
@@ -4258,6 +4375,21 @@ impl InMemoryCowBtrfsTree {
             allow_replace,
             "btrfs_cow_insert_start"
         );
+        if self.in_generation_inplace {
+            match self.try_insert_inplace(self.root, &entry, allow_replace) {
+                Ok(true) => {
+                    self.commit_allocated_nodes();
+                    self.commit_retired_nodes();
+                    trace!(old_root, new_root = self.root, "btrfs_cow_insert_complete");
+                    return Ok(self.root);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.rollback_mutation();
+                    return Err(err);
+                }
+            }
+        }
         let result = match self.insert_into(self.root, entry, allow_replace) {
             Ok(result) => result,
             Err(err) => {
@@ -4318,33 +4450,36 @@ impl InMemoryCowBtrfsTree {
     ) -> Result<u64, BtrfsMutationError> {
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
         debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
+        debug_assert!(self.staged_undo.is_empty());
+        let mut current_root = self.root;
         for entry in entries {
-            let inserted_inplace = match self.try_insert_inplace(self.root, &entry, allow_replace) {
-                Ok(inserted_inplace) => inserted_inplace,
-                Err(err) => {
-                    self.rollback_mutation();
-                    return Err(err);
-                }
-            };
+            let inserted_inplace =
+                match self.try_insert_inplace(current_root, &entry, allow_replace) {
+                    Ok(inserted_inplace) => inserted_inplace,
+                    Err(err) => {
+                        self.rollback_mutation();
+                        return Err(err);
+                    }
+                };
             if inserted_inplace {
                 continue;
             }
-            let old_root = self.root;
-            let result = match self.insert_into(self.root, entry, allow_replace) {
+            let result = match self.insert_into(current_root, entry, allow_replace) {
                 Ok(r) => r,
                 Err(err) => {
                     self.rollback_mutation();
                     return Err(err);
                 }
             };
-            match self.root_from_insert_result(old_root, result) {
-                Ok(root) => self.root = root,
+            current_root = match self.root_from_insert_result(current_root, result) {
+                Ok(root) => root,
                 Err(err) => {
                     self.rollback_mutation();
                     return Err(err);
                 }
-            }
+            };
         }
+        self.root = current_root;
         self.commit_allocated_nodes();
         self.commit_retired_nodes();
         Ok(self.root)
@@ -4380,8 +4515,9 @@ impl InMemoryCowBtrfsTree {
                 }
             }
         }
-        // Only a node allocated in THIS batch is safe to mutate in place.
-        if !self.staged_allocations.contains(&id) {
+        // Only a node private to this batch or already allocated in the current
+        // uncommitted generation (when enabled) is safe to mutate in place.
+        if !self.can_mutate_leaf_inplace(id) {
             return Ok(false);
         }
         let (idx, is_exact, would_split) = {
@@ -4396,31 +4532,33 @@ impl InMemoryCowBtrfsTree {
             // mutating. A replace does NOT add an item, but it DOES change the
             // byte total by the difference between the old and new payloads —
             // item data is variable-length, so a replace can grow the leaf past
-            // the node budget (bd-cjqhh). Treating `is_exact` as "never splits"
-            // is what let an unserializable leaf reach writeback.
+            // the node budget (bd-cjqhh). When replacing with a payload of the
+            // same or smaller length (e.g. fixed-size 160-byte BtrfsInodeItem),
+            // the leaf cannot grow past its existing budget, skipping an O(N)
+            // byte scan.
             let new_len = if is_exact {
                 items.len()
             } else {
                 items.len().saturating_add(1)
             };
-            let new_bytes = {
+            let would_split = if new_len <= 1 {
+                false
+            } else if new_len > self.max_items {
+                true
+            } else if self.leaf_byte_budget == usize::MAX
+                || (is_exact && entry.data.len() <= items[idx].data.len())
+            {
+                false
+            } else {
                 let current = Self::leaf_serialized_bytes(items);
-                if is_exact {
+                let new_bytes = if is_exact {
                     let old_data = items.get(idx).map_or(0, |e| e.data.len());
                     current
                         .saturating_sub(old_data)
                         .saturating_add(entry.data.len())
                 } else {
                     current.saturating_add(BTRFS_ITEM_SIZE + entry.data.len())
-                }
-            };
-            let would_split = if new_len <= 1 {
-                false
-            } else if new_len > self.max_items {
-                true
-            } else if self.leaf_byte_budget == usize::MAX {
-                false
-            } else {
+                };
                 new_bytes > self.leaf_byte_budget
             };
             (idx, is_exact, would_split)
@@ -4431,6 +4569,7 @@ impl InMemoryCowBtrfsTree {
         if would_split {
             return Ok(false);
         }
+        let record_undo = !self.staged_allocations.contains(&id);
         let BtrfsCowNode::Leaf { items } = self
             .nodes
             .get_mut(&id)
@@ -4439,9 +4578,22 @@ impl InMemoryCowBtrfsTree {
             return Ok(false);
         };
         if is_exact {
-            items[idx].data = entry.data.clone();
+            let old_data = std::mem::replace(&mut items[idx].data, entry.data.clone());
+            if record_undo {
+                self.staged_undo.push(LeafUndo::RestoreReplaced {
+                    node_id: id,
+                    key: entry.key,
+                    old_data,
+                });
+            }
         } else {
             items.insert(idx, entry.clone());
+            if record_undo {
+                self.staged_undo.push(LeafUndo::RemoveInserted {
+                    node_id: id,
+                    key: entry.key,
+                });
+            }
         }
         Ok(true)
     }
@@ -4462,8 +4614,10 @@ impl InMemoryCowBtrfsTree {
     pub fn remove_many(&mut self, keys: &[BtrfsKey]) -> Result<u64, BtrfsMutationError> {
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
         debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
+        debug_assert!(self.staged_undo.is_empty());
+        let mut current_root = self.root;
         for key in keys {
-            let removed_inplace = match self.try_remove_inplace(self.root, key) {
+            let removed_inplace = match self.try_remove_inplace(current_root, key) {
                 Ok(removed_inplace) => removed_inplace,
                 Err(err) => {
                     self.rollback_mutation();
@@ -4473,7 +4627,7 @@ impl InMemoryCowBtrfsTree {
             if removed_inplace {
                 continue;
             }
-            let deleted = match self.delete_from(self.root, key) {
+            let deleted = match self.delete_from(current_root, key) {
                 Ok(d) => d,
                 Err(err) => {
                     self.rollback_mutation();
@@ -4484,14 +4638,15 @@ impl InMemoryCowBtrfsTree {
                 self.rollback_mutation();
                 return Err(BtrfsMutationError::KeyNotFound);
             }
-            self.root = match self.normalized_root_after_delete(deleted.node_id) {
+            current_root = match self.normalized_root_after_delete(deleted.node_id) {
                 Ok(root) => root,
                 Err(err) => {
                     self.rollback_mutation();
                     return Err(err);
                 }
-            }
+            };
         }
+        self.root = current_root;
         self.commit_allocated_nodes();
         self.commit_retired_nodes();
         Ok(self.root)
@@ -4524,7 +4679,7 @@ impl InMemoryCowBtrfsTree {
                 }
             }
         }
-        if !self.staged_allocations.contains(&id) {
+        if !self.can_mutate_leaf_inplace(id) {
             return Ok(false);
         }
         let (idx, found, len) = {
@@ -4551,6 +4706,7 @@ impl InMemoryCowBtrfsTree {
         if !leaf_is_root && len.saturating_sub(1) < self.min_items {
             return Ok(false);
         }
+        let record_undo = !self.staged_allocations.contains(&id);
         let BtrfsCowNode::Leaf { items } = self
             .nodes
             .get_mut(&id)
@@ -4558,7 +4714,13 @@ impl InMemoryCowBtrfsTree {
         else {
             return Ok(false);
         };
-        items.remove(idx);
+        let removed = items.remove(idx);
+        if record_undo {
+            self.staged_undo.push(LeafUndo::RestoreRemoved {
+                node_id: id,
+                item: removed,
+            });
+        }
         Ok(true)
     }
 
@@ -4624,6 +4786,7 @@ impl InMemoryCowBtrfsTree {
 
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
         debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
+        debug_assert!(self.staged_undo.is_empty());
         let old_root = self.root;
         let insert_result = match self.insert_into(
             self.root,
@@ -4701,18 +4864,25 @@ impl InMemoryCowBtrfsTree {
             return <Self as BtrfsBTree>::update(self, update_key, update_item);
         }
 
-        if let Some(root) =
-            self.try_insert_many_then_update_root_leaf(inserts, update_key, update_item)?
+        if !(self.in_generation_inplace && self.root > self.inplace_cow_floor)
+            && let Some(root) =
+                self.try_insert_many_then_update_root_leaf(inserts, update_key, update_item)?
         {
             return Ok(root);
         }
 
-        if self.find(update_key)?.is_none() {
+        if (!self.in_generation_inplace
+            || inserts
+                .iter()
+                .any(|(k, _)| key_cmp(k, update_key) == Ordering::Equal))
+            && self.find(update_key)?.is_none()
+        {
             return Err(BtrfsMutationError::KeyNotFound);
         }
 
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
         debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
+        debug_assert!(self.staged_undo.is_empty());
         let old_root = self.root;
         let mut current_root = old_root;
         for &(key, item) in inserts {
@@ -4721,8 +4891,8 @@ impl InMemoryCowBtrfsTree {
                 data: item.into(),
             };
             // bd-cowbatch: if this entry's target leaf was already cloned earlier
-            // in THIS batch and won't split, apply it in place (no path re-clone,
-            // current_root unchanged) — same in-place fast path as `insert_many`.
+            // in THIS batch (or this generation when `in_generation_inplace` is
+            // enabled) and won't split, apply it in place without re-cloning.
             match self.try_insert_inplace(current_root, &entry, false) {
                 Ok(true) => continue,
                 Ok(false) => {}
@@ -4747,28 +4917,8 @@ impl InMemoryCowBtrfsTree {
             };
         }
 
-        let update_entry = BtrfsTreeItem {
-            key: *update_key,
-            data: update_item.into(),
-        };
-        let new_root = match self.try_insert_inplace(current_root, &update_entry, true) {
-            Ok(true) => current_root,
-            Ok(false) => {
-                let update_result = match self.insert_into(current_root, update_entry, true) {
-                    Ok(result) => result,
-                    Err(err) => {
-                        self.rollback_mutation();
-                        return Err(err);
-                    }
-                };
-                match self.root_from_insert_result(current_root, update_result) {
-                    Ok(root) => root,
-                    Err(err) => {
-                        self.rollback_mutation();
-                        return Err(err);
-                    }
-                }
-            }
+        let new_root = match self.replace_existing_in_root(current_root, update_key, update_item) {
+            Ok(root) => root,
             Err(err) => {
                 self.rollback_mutation();
                 return Err(err);
@@ -4811,6 +4961,7 @@ impl InMemoryCowBtrfsTree {
 
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
         debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
+        debug_assert!(self.staged_undo.is_empty());
         let old_root = self.root;
         let mut current_root = old_root;
 
@@ -4917,7 +5068,10 @@ impl InMemoryCowBtrfsTree {
             if !is_exact {
                 return Err(BtrfsMutationError::KeyNotFound);
             }
-            let would_split = if items.len() <= 1 || self.leaf_byte_budget == usize::MAX {
+            let would_split = if items.len() <= 1
+                || self.leaf_byte_budget == usize::MAX
+                || update_item.len() <= items[idx].data.len()
+            {
                 false
             } else {
                 let current = Self::leaf_serialized_bytes(items);
@@ -4929,7 +5083,8 @@ impl InMemoryCowBtrfsTree {
             };
             (idx, would_split)
         };
-        if !would_split && self.staged_allocations.contains(&id) {
+        if !would_split && self.can_mutate_leaf_inplace(id) {
+            let record_undo = !self.staged_allocations.contains(&id);
             let BtrfsCowNode::Leaf { items } = self
                 .nodes
                 .get_mut(&id)
@@ -4939,7 +5094,14 @@ impl InMemoryCowBtrfsTree {
                     "staged leaf type changed",
                 ));
             };
-            items[idx].data = update_item.into();
+            let old_data = std::mem::replace(&mut items[idx].data, update_item.into());
+            if record_undo {
+                self.staged_undo.push(LeafUndo::RestoreReplaced {
+                    node_id: id,
+                    key: *update_key,
+                    old_data,
+                });
+            }
             return Ok(current_root);
         }
         let update_entry = BtrfsTreeItem {
@@ -6043,6 +6205,7 @@ impl BtrfsBTree for InMemoryCowBtrfsTree {
     fn delete(&mut self, key: &BtrfsKey) -> Result<u64, BtrfsMutationError> {
         debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
         debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
+        debug_assert!(self.staged_undo.is_empty());
         let old_root = self.root;
         trace!(
             root = old_root,
@@ -6051,6 +6214,21 @@ impl BtrfsBTree for InMemoryCowBtrfsTree {
             offset = key.offset,
             "btrfs_cow_delete_start"
         );
+        if self.in_generation_inplace {
+            match self.try_remove_inplace(self.root, key) {
+                Ok(true) => {
+                    self.commit_allocated_nodes();
+                    self.commit_retired_nodes();
+                    trace!(old_root, new_root = self.root, "btrfs_cow_delete_complete");
+                    return Ok(self.root);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.rollback_mutation();
+                    return Err(err);
+                }
+            }
+        }
         let deleted = match self.delete_from(self.root, key) {
             Ok(deleted) => deleted,
             Err(err) => {
@@ -6077,6 +6255,22 @@ impl BtrfsBTree for InMemoryCowBtrfsTree {
     }
 
     fn update(&mut self, key: &BtrfsKey, item: &[u8]) -> Result<u64, BtrfsMutationError> {
+        if self.in_generation_inplace {
+            debug_assert_eq!(self.staged_allocations, [] as [u64; 0]);
+            debug_assert_eq!(self.staged_deferred_frees, [] as [u64; 0]);
+            debug_assert!(self.staged_undo.is_empty());
+            let new_root = match self.replace_existing_in_root(self.root, key, item) {
+                Ok(root) => root,
+                Err(err) => {
+                    self.rollback_mutation();
+                    return Err(err);
+                }
+            };
+            self.root = new_root;
+            self.commit_allocated_nodes();
+            self.commit_retired_nodes();
+            return Ok(self.root);
+        }
         if self.find(key)?.is_none() {
             return Err(BtrfsMutationError::KeyNotFound);
         }
@@ -14707,6 +14901,325 @@ mod tests {
             seq.range(&mk(0, 0, 0), &mk(u64::MAX, u8::MAX, u64::MAX))
                 .expect("seq range"),
         );
+    }
+
+    #[test]
+    fn cow_in_generation_inplace_matches_persistent_cow_and_respects_commit_floor() {
+        fn mk(objectid: u64, item_type: u8, offset: u64) -> BtrfsKey {
+            BtrfsKey {
+                objectid,
+                item_type,
+                offset,
+            }
+        }
+        fn payload(tag: u64, len: usize) -> Vec<u8> {
+            let mut out = vec![0_u8; len.max(16)];
+            out[..8].copy_from_slice(&tag.to_le_bytes());
+            out[8..16].copy_from_slice(&(tag ^ 0xa5a5_5a5a_dead_beef).to_le_bytes());
+            out
+        }
+
+        let all_lo = mk(0, 0, 0);
+        let all_hi = mk(u64::MAX, u8::MAX, u64::MAX);
+        let mut fast = InMemoryCowBtrfsTree::new(16)
+            .expect("fast tree")
+            .with_node_byte_budget(1024)
+            .with_in_generation_inplace(true);
+        let mut ref_tree = InMemoryCowBtrfsTree::new(16)
+            .expect("ref tree")
+            .with_node_byte_budget(1024);
+
+        let parent_key = mk(256, BTRFS_ITEM_INODE_ITEM, 0);
+        let parent_v0 = payload(1, 64);
+        fast.insert(parent_key, &parent_v0).expect("fast parent");
+        ref_tree.insert(parent_key, &parent_v0).expect("ref parent");
+        fast.reset_pending_allocated_node_count();
+        ref_tree.reset_pending_allocated_node_count();
+
+        // Phase 1: create 200 files across splits in generation 1.
+        for i in 1..=200_u64 {
+            let child_oid = 256 + i;
+            let inode_k = mk(child_oid, BTRFS_ITEM_INODE_ITEM, 0);
+            let dir_item_k = mk(256, BTRFS_ITEM_DIR_ITEM, i.wrapping_mul(0x9e37));
+            let dir_idx_k = mk(256, BTRFS_ITEM_DIR_INDEX, i + 1);
+            let ref_k = mk(child_oid, BTRFS_ITEM_INODE_REF, 256);
+            let inode_v = payload(i, 48);
+            let dir_v = payload(i + 1000, 32);
+            let ref_v = payload(i + 2000, 24);
+            let parent_v = payload(i + 3000, 64);
+            fast.insert_many_then_update(
+                &[
+                    (inode_k, inode_v.as_slice()),
+                    (dir_item_k, dir_v.as_slice()),
+                    (dir_idx_k, dir_v.as_slice()),
+                    (ref_k, ref_v.as_slice()),
+                ],
+                &parent_key,
+                &parent_v,
+            )
+            .expect("fast create");
+            ref_tree
+                .insert_many_then_update(
+                    &[
+                        (inode_k, inode_v.as_slice()),
+                        (dir_item_k, dir_v.as_slice()),
+                        (dir_idx_k, dir_v.as_slice()),
+                        (ref_k, ref_v.as_slice()),
+                    ],
+                    &parent_key,
+                    &parent_v,
+                )
+                .expect("ref create");
+        }
+        fast.validate_invariants().expect("fast invariants phase 1");
+        assert_eq!(
+            fast.range(&all_lo, &all_hi).expect("fast range"),
+            ref_tree.range(&all_lo, &all_hi).expect("ref range"),
+        );
+
+        // Within the same uncommitted generation, repeated same-size updates to
+        // already-dirty leaves must mutate in place with zero new node allocations
+        // and zero retired blocks, while still advancing `pending_allocated_node_count`.
+        let root_before_updates = fast.root_block();
+        let dirty_before_updates = fast.dirty_live_node_count();
+        let deferred_before_updates = fast.deferred_free_blocks().len();
+        let pending_before_updates = fast.pending_allocated_node_count();
+        for step in 0..20_u64 {
+            let v = payload(90_000 + step, 64);
+            fast.update(&parent_key, &v).expect("fast in-gen update");
+            ref_tree.update(&parent_key, &v).expect("ref update");
+        }
+        assert_eq!(
+            fast.root_block(),
+            root_before_updates,
+            "in-generation updates to dirty leaf must not re-COW the root"
+        );
+        assert_eq!(fast.dirty_live_node_count(), dirty_before_updates);
+        assert_eq!(fast.deferred_free_blocks().len(), deferred_before_updates);
+        assert!(
+            fast.pending_allocated_node_count() > pending_before_updates,
+            "in-place updates must still charge pending_allocated_node_count for custom thresholds"
+        );
+
+        // Simulate `written_tree_blocks.insert` freezing the committed floor:
+        // the very next update MUST COW fresh and leave the frozen root untouched.
+        let committed_root = fast.root_block();
+        let committed_root_snapshot = fast
+            .node_snapshot(committed_root)
+            .expect("committed root snapshot");
+        fast.advance_inplace_cow_floor();
+        let post_commit_v = payload(123_456, 64);
+        fast.update(&parent_key, &post_commit_v)
+            .expect("post-floor update");
+        ref_tree
+            .update(&parent_key, &post_commit_v)
+            .expect("ref post-floor update");
+        assert_ne!(
+            fast.root_block(),
+            committed_root,
+            "first mutation after commit floor must COW a new root"
+        );
+        assert_eq!(
+            fast.node_snapshot(committed_root)
+                .expect("frozen root still intact"),
+            committed_root_snapshot,
+            "frozen generation block must never be mutated in place"
+        );
+
+        // Phase 2: delete all 200 files (triggering in-place deletes, first-key
+        // deletes, and merges/rebalances) after a full commit baseline reset.
+        fast.reset_pending_allocated_node_count();
+        ref_tree.reset_pending_allocated_node_count();
+        for i in 1..=200_u64 {
+            let child_oid = 256 + i;
+            let inode_k = mk(child_oid, BTRFS_ITEM_INODE_ITEM, 0);
+            let dir_item_k = mk(256, BTRFS_ITEM_DIR_ITEM, i.wrapping_mul(0x9e37));
+            let dir_idx_k = mk(256, BTRFS_ITEM_DIR_INDEX, i + 1);
+            let ref_k = mk(child_oid, BTRFS_ITEM_INODE_REF, 256);
+            let parent_v = payload(50_000 + i, 64);
+            fast.remove_many_then_insert_many_then_update(
+                &[dir_item_k, dir_idx_k, ref_k, inode_k],
+                &[],
+                &parent_key,
+                &parent_v,
+            )
+            .expect("fast unlink");
+            ref_tree
+                .remove_many_then_insert_many_then_update(
+                    &[dir_item_k, dir_idx_k, ref_k, inode_k],
+                    &[],
+                    &parent_key,
+                    &parent_v,
+                )
+                .expect("ref unlink");
+        }
+        fast.validate_invariants().expect("fast invariants phase 2");
+        assert_eq!(
+            fast.range(&all_lo, &all_hi).expect("fast final range"),
+            ref_tree.range(&all_lo, &all_hi).expect("ref final range"),
+        );
+    }
+
+    #[test]
+    fn cow_in_generation_inplace_rollback_restores_mixed_inplace_and_split_mutations() {
+        fn mk(objectid: u64, offset: u64) -> BtrfsKey {
+            BtrfsKey {
+                objectid,
+                item_type: BTRFS_ITEM_INODE_ITEM,
+                offset,
+            }
+        }
+
+        let all_lo = mk(0, 0);
+        let all_hi = mk(u64::MAX, u64::MAX);
+        let mut tree = InMemoryCowBtrfsTree::new(8)
+            .expect("tree")
+            .with_node_byte_budget(512)
+            .with_in_generation_inplace(true);
+
+        for i in 0..40_u64 {
+            tree.insert(mk(100 + i * 2, 0), &[u8::try_from(i).unwrap(); 24])
+                .expect("seed");
+        }
+        // Dirty every leaf in the current generation so subsequent ops hit the
+        // in-place path rather than fresh COW.
+        tree.update(&mk(100, 0), &[0x11; 24]).expect("dirty 100");
+        tree.update(&mk(140, 0), &[0x22; 24]).expect("dirty 140");
+        let snapshot_before_batch_err = tree.range(&all_lo, &all_hi).expect("range before");
+
+        // 1. Batch rollback after in-place inserts when `update_key` is missing.
+        let err = tree
+            .insert_many_then_update(
+                &[(mk(141, 0), &[0x33; 24]), (mk(101, 0), &[0x44; 24])],
+                &mk(999_999, 0),
+                &[0x55; 24],
+            )
+            .expect_err("missing update_key must fail");
+        assert!(matches!(err, BtrfsMutationError::KeyNotFound));
+        assert_eq!(
+            tree.range(&all_lo, &all_hi).expect("after batch err"),
+            snapshot_before_batch_err,
+            "batch rollback must undo in-place inserts cleanly"
+        );
+        tree.validate_invariants().expect("valid after batch err");
+
+        // 2. Batch rollback after in-place removals + in-place inserts when update fails.
+        let err = tree
+            .remove_many_then_insert_many_then_update(
+                &[mk(140, 0)],
+                &[(mk(141, 0), &[0x66; 24])],
+                &mk(999_999, 0),
+                &[0x77; 24],
+            )
+            .expect_err("missing update_key after remove+insert must fail");
+        assert!(matches!(err, BtrfsMutationError::KeyNotFound));
+        assert_eq!(
+            tree.range(&all_lo, &all_hi).expect("after remove err"),
+            snapshot_before_batch_err,
+            "batch rollback must undo both in-place removals and inserts"
+        );
+
+        // 2b. `insert_many_then_update` where `update_key` appears inside `inserts`
+        // but does not exist in the tree must still fail with `KeyNotFound`.
+        let err = tree
+            .insert_many_then_update(
+                &[(mk(141, 0), &[0x61; 24]), (mk(888_888, 0), &[0x62; 24])],
+                &mk(888_888, 0),
+                &[0x63; 24],
+            )
+            .expect_err("absent update_key duplicated in inserts must fail");
+        assert!(matches!(err, BtrfsMutationError::KeyNotFound));
+        assert_eq!(
+            tree.range(&all_lo, &all_hi).expect("after self-update err"),
+            snapshot_before_batch_err
+        );
+
+        // 2c. `insert_many` and `remove_many` failing mid-batch AFTER an earlier
+        // item mutated in place AND another item COW'd/changed the staged root
+        // must keep `self.root` intact (no dangling root id) and restore exact state.
+        let root_before_batch = tree.root_block();
+        let mut overflow_batch = vec![BtrfsTreeItem {
+            key: mk(141, 0),
+            data: vec![0x71; 24].into(),
+        }];
+        for extra in 0..12_u64 {
+            overflow_batch.push(BtrfsTreeItem {
+                key: mk(140, extra + 1),
+                data: vec![0x72; 40].into(),
+            });
+        }
+        // Final item collides with an existing key -> must roll back whole batch.
+        overflow_batch.push(BtrfsTreeItem {
+            key: mk(100, 0),
+            data: vec![0x73; 24].into(),
+        });
+        let err = tree
+            .insert_many(overflow_batch, false)
+            .expect_err("insert_many duplicate after staged split must fail");
+        assert!(matches!(err, BtrfsMutationError::KeyAlreadyExists));
+        assert_eq!(tree.root_block(), root_before_batch);
+        assert_eq!(
+            tree.range(&all_lo, &all_hi).expect("after insert_many err"),
+            snapshot_before_batch_err
+        );
+        tree.validate_invariants()
+            .expect("valid after insert_many err");
+
+        // Force a non-in-place delete (first key in non-root leaf or floor-protected)
+        // followed by a missing key in `remove_many`.
+        let err = tree
+            .remove_many(&[mk(140, 0), mk(100, 0), mk(999_999, 0)])
+            .expect_err("remove_many missing key after COW delete must fail");
+        assert!(matches!(err, BtrfsMutationError::KeyNotFound));
+        assert_eq!(tree.root_block(), root_before_batch);
+        assert_eq!(
+            tree.range(&all_lo, &all_hi).expect("after remove_many err"),
+            snapshot_before_batch_err
+        );
+        tree.validate_invariants()
+            .expect("valid after remove_many err");
+
+        // 3. Nested checkpoints mixing in-place insert/replace/delete AND a leaf
+        // split that retires the in-place-mutated leaf into `held_retired`.
+        let outer_cp = tree.checkpoint();
+        let outer_items = tree.range(&all_lo, &all_hi).expect("outer items");
+        let outer_root = tree.root_block();
+        let outer_dirty = tree.dirty_live_node_count();
+
+        tree.update(&mk(140, 0), &[0x88; 24])
+            .expect("outer replace");
+        tree.insert(mk(141, 0), &[0x89; 24]).expect("outer insert");
+        let inner_cp = tree.checkpoint();
+        let inner_items = tree.range(&all_lo, &all_hi).expect("inner items");
+
+        // Force splits in the same subtree + delete an existing item.
+        for extra in 0..16_u64 {
+            tree.insert(mk(140, extra + 1), &[0x9a; 40])
+                .expect("force split");
+        }
+        tree.delete(&mk(141, 0)).expect("inner delete");
+        tree.update(&mk(140, 0), &[0xab; 24])
+            .expect("inner replace");
+
+        tree.rollback_to(inner_cp);
+        tree.validate_invariants()
+            .expect("valid after inner rollback");
+        assert_eq!(
+            tree.range(&all_lo, &all_hi).expect("after inner rollback"),
+            inner_items,
+            "inner checkpoint rollback must restore exact pre-split in-place state"
+        );
+
+        tree.rollback_to(outer_cp);
+        tree.validate_invariants()
+            .expect("valid after outer rollback");
+        assert_eq!(
+            tree.range(&all_lo, &all_hi).expect("after outer rollback"),
+            outer_items,
+            "outer checkpoint rollback must undo earlier in-place mutations"
+        );
+        assert_eq!(tree.root_block(), outer_root);
+        assert_eq!(tree.dirty_live_node_count(), outer_dirty);
     }
 
     // bd-cowbatch timing proxy (run explicitly: `cargo test -p ffs-btrfs --
