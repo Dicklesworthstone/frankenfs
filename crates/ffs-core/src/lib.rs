@@ -1114,6 +1114,22 @@ impl Ext4OrderedTracker {
     }
 }
 
+/// Deferred JBD2 checkpoint state for `Ext4DataMode::Ordered` `fsync`/`fsyncdir`.
+///
+/// Tracks metadata blocks already committed durably inside the live circular
+/// JBD2 journal (`needs_recovery=1`, `s_start != 0`) awaiting Phase-2 home
+/// checkpoint and Phase-3 log-empty cleanup. Keeping the journal live across
+/// consecutive ordered fsyncs matches Linux kernel JBD2 (2 device sync barriers
+/// per fsync instead of 4) while clean unmount, explicit `flush_mvcc_to_device`,
+/// journal-ring wrap, resident-block pressure, and block-free epochs flush
+/// `pending_blocks` to home locations and restore `s_start=0` / `needs_recovery=0`.
+#[derive(Debug, Default)]
+struct Ext4DeferredCheckpoint {
+    pending_blocks: BTreeMap<BlockNumber, Arc<[u8]>>,
+    log_live: bool,
+    live_through: CommitSeq,
+}
+
 // ── OpenFs API ──────────────────────────────────────────────────────────────
 
 /// Options controlling how a filesystem image is opened.
@@ -3520,6 +3536,14 @@ pub struct OpenFs {
     /// ext4 journal region before committing to the MVCC store. This ensures
     /// crash consistency compatible with standard ext4 mount.
     jbd2_writer: Option<Mutex<Jbd2Writer>>,
+    /// Deferred JBD2 metadata checkpoint state for `Ext4DataMode::Ordered` fsyncs.
+    jbd2_deferred_checkpoint: Mutex<Ext4DeferredCheckpoint>,
+    /// Highest `CommitSeq` whose blocks are durably checkpointed to home locations
+    /// (safe for MVCC chain eviction when `jbd2_writer` is attached).
+    jbd2_checkpointed_through_seq: std::sync::atomic::AtomicU64,
+    /// Highest `CommitSeq` produced by a raw SDK `commit_transaction` /
+    /// `commit_transaction_ssi` call outside `Ext4OrderedTracker`.
+    raw_mvcc_commit_seq: std::sync::atomic::AtomicU64,
     /// Mutable ext4 allocation state (block/inode bitmaps, group stats).
     ///
     /// Protected by a Mutex since write operations need exclusive access.
@@ -9411,6 +9435,9 @@ impl OpenFs {
             metadata_compactor: Mutex::new(None),
             metadata_log,
             jbd2_writer: None,
+            jbd2_deferred_checkpoint: Mutex::new(Ext4DeferredCheckpoint::default()),
+            jbd2_checkpointed_through_seq: std::sync::atomic::AtomicU64::new(0),
+            raw_mvcc_commit_seq: std::sync::atomic::AtomicU64::new(0),
             ext4_alloc_state: None,
             #[cfg(feature = "bhh0i_sharded_alloc")]
             ext4_sharded_alloc: None,
@@ -14304,6 +14331,8 @@ impl OpenFs {
 
         match &result {
             Ok(commit_seq) => {
+                self.raw_mvcc_commit_seq
+                    .fetch_max(commit_seq.0, std::sync::atomic::Ordering::Release);
                 info!(
                     target: "ffs::mvcc",
                     txn_id = txn_id.0,
@@ -14452,6 +14481,8 @@ impl OpenFs {
 
         match &result {
             Ok(commit_seq) => {
+                self.raw_mvcc_commit_seq
+                    .fetch_max(commit_seq.0, std::sync::atomic::Ordering::Release);
                 info!(
                     target: "ffs::mvcc",
                     txn_id = txn_id.0,
@@ -14589,7 +14620,14 @@ impl OpenFs {
         let Some(_gate) = gate else {
             return;
         };
-        let durable_through = *self.mvcc_flushed_through.lock();
+        let durable_through = if self.jbd2_writer.is_some() {
+            CommitSeq(
+                self.jbd2_checkpointed_through_seq
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+        } else {
+            *self.mvcc_flushed_through.lock()
+        };
         self.evict_durable_mvcc_chains(durable_through);
     }
 
@@ -15610,8 +15648,9 @@ impl OpenFs {
         // Append/index/enqueue all hold log, so no old batch can arrive after
         // this join or overwrite the checkpoint once it is acknowledged.
         self.shutdown_metadata_compactor();
+        let prior_index = self.jbd2_deferred_checkpoint.lock().pending_blocks.clone();
         let capture =
-            MetadataLogCaptureDevice::new(self.dev.as_ref(), self.block_size(), BTreeMap::new());
+            MetadataLogCaptureDevice::new(self.dev.as_ref(), self.block_size(), prior_index);
         let writes_before = self.mvcc_store.committed_block_writes_fast();
         let (flushed, durable_through) = self
             .mvcc_store
@@ -15628,14 +15667,23 @@ impl OpenFs {
             }
         }
         let mut writes = capture.take_writes();
-        if !writes.is_empty() {
-            if let Some(journal) = self.jbd2_writer.as_ref() {
-                self.ext4_journal_and_checkpoint(cx, &mut journal.lock(), &mut writes)?;
-            } else {
-                let direct = self.direct_block_device_adapter();
-                Self::write_sorted_blocks_vectored(&direct, cx, &writes).map_err(|(_, e)| e)?;
-                self.dev.sync(cx)?;
+        if let Some(journal_mutex) = self.jbd2_writer.as_ref() {
+            let mut journal = journal_mutex.lock();
+            let mut deferred = self.jbd2_deferred_checkpoint.lock();
+            if deferred.log_live || !deferred.pending_blocks.is_empty() {
+                self.ext4_checkpoint_pending_jbd2_locked(cx, &mut journal, &mut deferred)?;
             }
+            if !writes.is_empty() {
+                self.ext4_journal_and_checkpoint(cx, &mut journal, &mut writes)?;
+            }
+            drop(deferred);
+            drop(journal);
+            self.jbd2_checkpointed_through_seq
+                .fetch_max(durable_through.0, Ordering::AcqRel);
+        } else if !writes.is_empty() {
+            let direct = self.direct_block_device_adapter();
+            Self::write_sorted_blocks_vectored(&direct, cx, &writes).map_err(|(_, e)| e)?;
+            self.dev.sync(cx)?;
         }
         // Old WAL records must not replay over the newer durable home image.
         // A failure retains versions and the cursor for an idempotent retry.
@@ -32916,6 +32964,16 @@ impl OpenFs {
         cx: &Cx,
         flushed_through: CommitSeq,
     ) -> Result<Option<(usize, CommitSeq)>, FfsError> {
+        self.ext4_flush_boundary_via_jbd2_inner(cx, flushed_through, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ext4_flush_boundary_via_jbd2_inner(
+        &self,
+        cx: &Cx,
+        flushed_through: CommitSeq,
+        force_checkpoint: bool,
+    ) -> Result<Option<(usize, CommitSeq)>, FfsError> {
         let Some(jbd2_mutex) = self.jbd2_writer.as_ref() else {
             return Ok(None);
         };
@@ -32923,10 +32981,12 @@ impl OpenFs {
             return Ok(None);
         }
 
-        // Empty prior index: this capture exists only to intercept THIS
-        // boundary's writes, not to shadow a metadata log.
+        // Seed the capture device with any uncheckpointed metadata blocks from
+        // an active deferred JBD2 batch so GDT/superblock summary reads see the
+        // latest committed metadata rather than pre-batch home bytes.
+        let prior_index = self.jbd2_deferred_checkpoint.lock().pending_blocks.clone();
         let capture =
-            MetadataLogCaptureDevice::new(self.dev.as_ref(), self.block_size(), BTreeMap::new());
+            MetadataLogCaptureDevice::new(self.dev.as_ref(), self.block_size(), prior_index);
         // bd-9rutw: capture a QUIESCENT state — no mutation half-applied. The
         // gate is held only for this in-memory capture, not the journal I/O.
         // `None` from inside a gated mutation (a sync write's own fsync): the
@@ -32940,6 +33000,10 @@ impl OpenFs {
         let (flushed, durable_through) =
             self.mvcc_store
                 .flush_to_device_after(cx, &capture, flushed_through)?;
+        let no_untracked_commits = self
+            .raw_mvcc_commit_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+            <= flushed_through.0;
         let sb_block = self.ext4_superblock_location().0;
         let summary_fingerprint = if quiesced {
             self.ext4_group_desc_fingerprint()
@@ -32976,60 +33040,132 @@ impl OpenFs {
                     .store(fp, std::sync::atomic::Ordering::Release);
             }
             drop(gate);
+            if force_checkpoint {
+                let mut journal = jbd2_mutex.lock();
+                let mut deferred = self.jbd2_deferred_checkpoint.lock();
+                if deferred.log_live || !deferred.pending_blocks.is_empty() {
+                    self.ext4_checkpoint_pending_jbd2_locked(cx, &mut journal, &mut deferred)?;
+                }
+                drop(deferred);
+                drop(journal);
+                self.jbd2_checkpointed_through_seq
+                    .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
+                if quiesced {
+                    self.evict_durable_mvcc_chains(durable_through);
+                }
+            }
             self.mvcc_flushed_through_seq
                 .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
             return Ok(Some((flushed, durable_through)));
         }
         drop(gate);
 
-        let ordered_data_writes = if self.ext4_data_mode == Ext4DataMode::Ordered && quiesced {
-            let ordered_keys: Vec<BlockNumber> = {
+        let checkpointed_seq = CommitSeq(
+            self.jbd2_checkpointed_through_seq
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        let (ordered_data_writes, epoch_had_block_frees) =
+            if self.ext4_data_mode == Ext4DataMode::Ordered && quiesced {
                 let tracker = self.ext4_ordered_tracker.lock();
-                if tracker.last_block_free_seq > flushed_through {
-                    Vec::new()
+                let had_frees = tracker.last_block_free_seq > flushed_through
+                    || tracker.last_block_free_seq > checkpointed_seq;
+                if had_frees || tracker.data_blocks.is_empty() {
+                    drop(tracker);
+                    (BTreeMap::new(), had_frees)
                 } else {
-                    writes
-                        .keys()
-                        .copied()
-                        .filter(|&block| {
-                            tracker.data_blocks.get(&block).is_some_and(|&data_seq| {
-                                data_seq > flushed_through
-                                    && data_seq <= durable_through
-                                    && tracker
-                                        .must_journal_blocks
-                                        .get(&block)
-                                        .is_none_or(|&meta_seq| meta_seq <= flushed_through)
-                                    && self.mvcc_store.latest_commit_seq(block) == data_seq
-                            })
+                    let is_ordered = |block: BlockNumber| -> bool {
+                        tracker.data_blocks.get(&block).is_some_and(|&data_seq| {
+                            data_seq > flushed_through
+                                && data_seq <= durable_through
+                                && tracker
+                                    .must_journal_blocks
+                                    .get(&block)
+                                    .is_none_or(|&meta_seq| meta_seq <= flushed_through)
+                                && (no_untracked_commits
+                                    || self.mvcc_store.latest_commit_seq(block) == data_seq)
                         })
-                        .collect()
+                    };
+                    // When the bulk of the boundary is regular-file payload
+                    // (e.g., 16,384 data blocks vs 1 inode block on a 64 MiB
+                    // overwrite), move ONLY the tiny metadata set out of
+                    // `writes` instead of removing & re-inserting every data block.
+                    if writes.len() > 16 && tracker.data_blocks.len() > writes.len() / 2 {
+                        let meta_keys: Vec<BlockNumber> = writes
+                            .keys()
+                            .copied()
+                            .filter(|&block| !is_ordered(block))
+                            .collect();
+                        drop(tracker);
+                        let mut meta_writes = BTreeMap::new();
+                        for block in meta_keys {
+                            if let Some(bytes) = writes.remove(&block) {
+                                meta_writes.insert(block, bytes);
+                            }
+                        }
+                        let ordered = std::mem::replace(&mut writes, meta_writes);
+                        (ordered, false)
+                    } else {
+                        let ordered_keys: Vec<BlockNumber> = writes
+                            .keys()
+                            .copied()
+                            .filter(|&block| is_ordered(block))
+                            .collect();
+                        drop(tracker);
+                        let mut ordered = BTreeMap::new();
+                        for block in ordered_keys {
+                            if let Some(bytes) = writes.remove(&block) {
+                                ordered.insert(block, bytes);
+                            }
+                        }
+                        (ordered, false)
+                    }
                 }
+            } else {
+                (BTreeMap::new(), false)
             };
-            let mut ordered = BTreeMap::new();
-            for block in ordered_keys {
-                if let Some(bytes) = writes.remove(&block) {
-                    ordered.insert(block, bytes);
-                }
-            }
-            ordered
-        } else {
-            BTreeMap::new()
-        };
 
-        {
+        let cap = self
+            .mvcc_resident_block_cap
+            .load(std::sync::atomic::Ordering::Acquire);
+        let resident_pressure = cap != usize::MAX && self.mvcc_store.tracked_block_count() >= cap;
+        #[cfg(test)]
+        let fault_armed = self
+            .jbd2_crash_after_commit_sync
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || JBD2_CRASH_AFTER_COMMIT_SYNC_ON_THIS_THREAD.get();
+        #[cfg(not(test))]
+        let fault_armed = false;
+        let defer_checkpoint = !force_checkpoint
+            && self.ext4_data_mode == Ext4DataMode::Ordered
+            && quiesced
+            && !epoch_had_block_frees
+            && !resident_pressure
+            && !fault_armed
+            && self.native_repair_device.is_none();
+
+        let checkpointed = {
             let mut journal = jbd2_mutex.lock();
-            self.ext4_journal_and_checkpoint_with_ordered(
+            let mut deferred = self.jbd2_deferred_checkpoint.lock();
+            self.ext4_journal_with_ordered_inner(
                 cx,
                 &mut journal,
+                &mut deferred,
                 &ordered_data_writes,
                 &mut writes,
-            )?;
-        }
+                durable_through,
+                defer_checkpoint,
+            )?
+        };
 
-        // The home writes bypassed the MVCC overlay and both read caches, exactly
-        // as `ext4_persist_group_descriptors_from` does, so drop them.
-        self.ext4_group_desc_cache.clear();
-        self.ext4_base_block_cache.clear();
+        // Home writes bypassed the MVCC overlay and read caches, so clear them
+        // when home blocks changed; under deferred checkpoint, ordered data
+        // blocks still wrote directly to home so drop the base-block cache.
+        if checkpointed {
+            self.ext4_group_desc_cache.clear();
+            self.ext4_base_block_cache.clear();
+        } else if !ordered_data_writes.is_empty() {
+            self.ext4_base_block_cache.clear();
+        }
         if !summary_already_persisted {
             match (summary_fingerprint, self.ext4_group_desc_fingerprint()) {
                 (Some(before), Some(after)) if before == after => {
@@ -33042,8 +33178,12 @@ impl OpenFs {
                 }
             }
         }
-        if quiesced {
-            self.evict_durable_mvcc_chains(durable_through);
+        if checkpointed {
+            self.jbd2_checkpointed_through_seq
+                .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
+            if quiesced {
+                self.evict_durable_mvcc_chains(durable_through);
+            }
         }
         self.mvcc_flushed_through_seq
             .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
@@ -33066,13 +33206,104 @@ impl OpenFs {
         Ok(Some((flushed, durable_through)))
     }
 
+    /// Flush all uncheckpointed metadata blocks from a deferred JBD2 batch to
+    /// their home locations, then reclaim the journal (`s_start=0`,
+    /// `needs_recovery=0`) and sync.
+    fn ext4_checkpoint_pending_jbd2_locked(
+        &self,
+        cx: &Cx,
+        journal: &mut Jbd2Writer,
+        deferred: &mut Ext4DeferredCheckpoint,
+    ) -> Result<(), FfsError> {
+        if !deferred.log_live && deferred.pending_blocks.is_empty() {
+            return Ok(());
+        }
+        let direct = ByteDeviceBlockAdapter {
+            dev: self.dev.as_ref(),
+            block_size: self.block_size(),
+        };
+        let sb_block = self.ext4_superblock_location().0;
+        let bpg_step = self
+            .ext4_superblock()
+            .map_or(1024_u64, |sb| u64::from(sb.blocks_per_group).max(1));
+        let mut hinted_blocks =
+            Vec::with_capacity(deferred.pending_blocks.len() + journal.segments().len() * 3 + 1);
+        hinted_blocks.push(sb_block);
+        hinted_blocks.extend(deferred.pending_blocks.keys().copied());
+        for seg in journal.segments() {
+            if seg.blocks > 0 {
+                let mut off = 0_u64;
+                while off < seg.blocks {
+                    hinted_blocks.push(BlockNumber(seg.start.0 + off));
+                    off = off.saturating_add(bpg_step);
+                }
+                hinted_blocks.push(BlockNumber(seg.start.0 + seg.blocks - 1));
+            }
+        }
+        let mut durability_guard = self.begin_durability_commit(
+            cx,
+            u64::from(journal.next_seq().saturating_sub(1)),
+            &hinted_blocks,
+        )?;
+        if !deferred.pending_blocks.is_empty()
+            && let Err((start, e)) =
+                Self::write_sorted_blocks_vectored(&direct, cx, &deferred.pending_blocks)
+        {
+            warn!(
+                target: "ffs::journal",
+                block = start.0,
+                error = %e,
+                "flush_boundary_checkpoint_write_failed"
+            );
+            return Err(FfsError::Io(std::io::Error::other(format!(
+                "jbd2 flush boundary checkpoint write failed at block {}: {e}",
+                start.0
+            ))));
+        }
+        if let Err(e) = self.dev.sync(cx) {
+            warn!(
+                target: "ffs::journal",
+                error = %e,
+                "flush_boundary_checkpoint_sync_failed"
+            );
+            return Err(FfsError::Io(std::io::Error::other(format!(
+                "jbd2 flush boundary checkpoint sync failed (checkpoint durability ambiguous; the journal still holds the committed copy): {e}"
+            ))));
+        }
+        journal.reset_after_checkpoint();
+        journal.mark_log_empty(cx, &direct).map_err(|e| {
+            FfsError::Io(std::io::Error::other(format!(
+                "jbd2 flush boundary could not mark the log empty: {e}"
+            )))
+        })?;
+        self.ext4_write_needs_recovery(cx, &direct, false)?;
+        durability_guard.arm_final_seal(cx)?;
+        if let Err(e) = self.dev.sync(cx) {
+            warn!(
+                target: "ffs::journal",
+                error = %e,
+                "flush_boundary_cleanup_sync_failed"
+            );
+            return Err(FfsError::Io(std::io::Error::other(format!(
+                "jbd2 flush boundary cleanup sync failed (checkpoint is durable; clean-state publication incomplete): {e}"
+            ))));
+        }
+        self.ext4_group_desc_cache.clear();
+        self.ext4_base_block_cache.clear();
+        self.jbd2_checkpointed_through_seq
+            .fetch_max(deferred.live_through.0, std::sync::atomic::Ordering::AcqRel);
+        deferred.pending_blocks.clear();
+        deferred.log_live = false;
+        Ok(())
+    }
+
     /// Coalesce contiguous runs from a sorted block map into zero-copy vectored
     /// writes (`pwritev`, batched at `IOV_MAX` in `FileByteDevice`) rather than
     /// issuing one scalar `pwrite` per block.
-    fn write_sorted_blocks_vectored(
+    fn write_sorted_blocks_vectored<T: AsRef<[u8]>>(
         direct: &impl BlockDevice,
         cx: &Cx,
-        writes: &BTreeMap<BlockNumber, Vec<u8>>,
+        writes: &BTreeMap<BlockNumber, T>,
     ) -> Result<(), (BlockNumber, FfsError)> {
         let mut run_start: Option<BlockNumber> = None;
         let mut run_next = 0_u64;
@@ -33091,7 +33322,7 @@ impl OpenFs {
             if run_start.is_none() {
                 run_start = Some(*block);
             }
-            run_chunks.push(data.as_slice());
+            run_chunks.push(data.as_ref());
             run_next = block.0.saturating_add(1);
         }
         if let Some(start) = run_start
@@ -33117,28 +33348,38 @@ impl OpenFs {
         writes: &mut BTreeMap<BlockNumber, Vec<u8>>,
     ) -> Result<(), FfsError> {
         let empty = BTreeMap::new();
-        self.ext4_journal_and_checkpoint_with_ordered(cx, journal, &empty, writes)
+        let mut no_deferred = Ext4DeferredCheckpoint::default();
+        self.ext4_journal_with_ordered_inner(
+            cx,
+            journal,
+            &mut no_deferred,
+            &empty,
+            writes,
+            CommitSeq(0),
+            false,
+        )?;
+        Ok(())
     }
 
     /// Execute an ext4 durability boundary with optional Phase-0 `data=ordered`
     /// regular-file payload writes followed by a JBD2 metadata transaction and
-    /// home checkpoint.
+    /// either deferred (`defer_checkpoint == true`, 2 barriers) or synchronous
+    /// (`defer_checkpoint == false`, 4 barriers) home checkpoint.
     ///
-    /// When `ordered_data` is empty (always true in `Ext4DataMode::Journal`),
-    /// this executes the exact `data=journal` protocol. When `ordered_data` is
-    /// non-empty (`Ext4DataMode::Ordered`), Phase 0 writes and syncs all
-    /// regular-file payload blocks to their home locations BEFORE JBD2 marks
-    /// the log live or commits the metadata transaction, guaranteeing that
-    /// replaying the metadata journal after any crash always finds durable data
-    /// blocks at the referenced extents.
-    #[allow(clippy::too_many_lines)]
-    fn ext4_journal_and_checkpoint_with_ordered(
+    /// Returns `Ok(true)` when home blocks and clean journal state (`s_start=0`,
+    /// `needs_recovery=0`) are durable, or `Ok(false)` when metadata remains
+    /// committed in the live JBD2 journal awaiting a later checkpoint.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn ext4_journal_with_ordered_inner(
         &self,
         cx: &Cx,
         journal: &mut Jbd2Writer,
+        deferred: &mut Ext4DeferredCheckpoint,
         ordered_data: &BTreeMap<BlockNumber, Vec<u8>>,
         writes: &mut BTreeMap<BlockNumber, Vec<u8>>,
-    ) -> Result<(), FfsError> {
+        durable_through: CommitSeq,
+        defer_checkpoint: bool,
+    ) -> Result<bool, FfsError> {
         let started =
             tracing::enabled!(target: "ffs::journal", tracing::Level::INFO).then(Instant::now);
         let bs = usize::try_from(self.block_size())
@@ -33156,14 +33397,6 @@ impl OpenFs {
             dev: self.dev.as_ref(),
             block_size: self.block_size(),
         };
-        // bd-cnmpm: kernel ext4 WIPES the journal on mount when the
-        // superblock's needs_recovery (INCOMPAT_RECOVER) flag is clear, and
-        // e2fsck / jbd2 only replay a journal whose `s_start` is non-zero. Both
-        // must therefore say "live" before the commit record is durable and
-        // "clean" only after the checkpoint is. The captured superblock copy
-        // (if this boundary changed the free totals) is patched too, so the
-        // checkpoint itself cannot clear the flag while home blocks are
-        // half-written.
         let (sb_block, sb_off) = self.ext4_superblock_location();
         let has_csum = self
             .ext4_superblock()
@@ -33181,19 +33414,37 @@ impl OpenFs {
                 txn.add_write(*block, data.clone());
             }
             // Reject an inadmissible transaction before changing even recovery
-            // metadata or writing Phase-0 ordered data blocks.
-            journal.preflight_transaction(&direct, &txn)?;
+            // metadata or writing Phase-0 ordered data blocks. If the ring is
+            // full because of an active deferred batch, checkpoint it first to
+            // reclaim the journal region and retry preflight.
+            match journal.preflight_transaction(&direct, &txn) {
+                Ok(()) => {}
+                Err(FfsError::NoSpace)
+                    if deferred.log_live || !deferred.pending_blocks.is_empty() =>
+                {
+                    self.ext4_checkpoint_pending_jbd2_locked(cx, journal, deferred)?;
+                    journal.preflight_transaction(&direct, &txn)?;
+                }
+                Err(err) => return Err(err),
+            }
             Some(txn)
         };
         let bpg_step = self
             .ext4_superblock()
             .map_or(1024_u64, |sb| u64::from(sb.blocks_per_group).max(1));
         let mut hinted_blocks = Vec::with_capacity(
-            ordered_data.len() + writes.len() + journal.segments().len() * 3 + 1,
+            ordered_data.len()
+                + writes.len()
+                + deferred.pending_blocks.len()
+                + journal.segments().len() * 3
+                + 1,
         );
         hinted_blocks.push(sb_block);
         hinted_blocks.extend(ordered_data.keys().copied());
         hinted_blocks.extend(writes.keys().copied());
+        if !defer_checkpoint {
+            hinted_blocks.extend(deferred.pending_blocks.keys().copied());
+        }
         for seg in journal.segments() {
             if seg.blocks > 0 {
                 let mut off = 0_u64;
@@ -33210,14 +33461,7 @@ impl OpenFs {
             &hinted_blocks,
         )?;
         // Phase 0 (data=ordered) — write regular-file data blocks directly to
-        // home locations BEFORE committing metadata to the JBD2 log. We do NOT
-        // issue a separate `self.dev.sync(cx)` here: when `txn` is `Some`,
-        // `Jbd2Writer::commit_transaction` issues the mandatory pre-commit-block
-        // `direct.sync(cx)?`, which durably flushes Phase-0 data writes,
-        // `needs_recovery=1`, `mark_log_live`, and the journal body in ONE
-        // barrier strictly before the JBD2 commit block is issued (matching
-        // Linux ext4 `data=ordered`). When `txn` is `None`, the ordered-data-only
-        // arm immediately issues `arm_final_seal` + `self.dev.sync(cx)?`.
+        // home locations BEFORE committing metadata to the JBD2 log.
         if !ordered_data.is_empty()
             && let Err((start, e)) = Self::write_sorted_blocks_vectored(&direct, cx, ordered_data)
         {
@@ -33235,6 +33479,10 @@ impl OpenFs {
         let Some(txn) = txn else {
             durability_guard.arm_final_seal(cx)?;
             self.dev.sync(cx)?;
+            drop(durability_guard);
+            if !defer_checkpoint && (deferred.log_live || !deferred.pending_blocks.is_empty()) {
+                self.ext4_checkpoint_pending_jbd2_locked(cx, journal, deferred)?;
+            }
             info!(
                 target: "ffs::journal",
                 ordered_data_blocks = ordered_data.len(),
@@ -33244,61 +33492,80 @@ impl OpenFs {
                 }),
                 "ext4_ordered_data_only_boundary_done"
             );
-            return Ok(());
+            return Ok(!deferred.log_live && deferred.pending_blocks.is_empty());
         };
-        self.ext4_write_needs_recovery(cx, &direct, true)?;
-        let journal_sequence = {
+        if !deferred.log_live {
+            self.ext4_write_needs_recovery(cx, &direct, true)?;
             journal.mark_log_live(cx, &direct).map_err(|e| {
                 FfsError::Io(std::io::Error::other(format!(
                     "jbd2 flush boundary could not mark the log live: {e}"
                 )))
             })?;
-            // Phase 1a — journal. The writer classifies its own failures: a
-            // preflight rejection (NoSpace, format) did no I/O and left the
-            // writer usable; a write-phase failure aborted the writer and may
-            // have left partial blocks. Only recovery resumes the latter.
-            let (sequence, _) = match journal.commit_transaction(cx, &direct, &txn) {
-                Ok(committed) => committed,
-                Err(e) => {
-                    warn!(
-                        target: "ffs::journal",
-                        error = %e,
-                        "flush_boundary_journal_write_failed"
-                    );
-                    return Err(FfsError::Io(std::io::Error::other(format!(
-                        "jbd2 flush boundary journal write failed: {e}"
-                    ))));
-                }
-            };
-            // Phase 1b — journal commit record durability. Ambiguous on
-            // failure: the commit record may or may not have reached storage.
-            // The writer is NOT aborted (its write phase completed); the
-            // caller's watermark does not advance, so the retry re-journals
-            // the same versions under fresh contiguous sequences — idempotent
-            // on replay (bd-rnzr5).
-            if let Err(e) = self.dev.sync(cx) {
+        }
+        // Phase 1a — journal descriptor + body + pre-commit barrier + commit block.
+        let (journal_sequence, _) = match journal.commit_transaction(cx, &direct, &txn) {
+            Ok(committed) => committed,
+            Err(e) => {
                 warn!(
                     target: "ffs::journal",
                     error = %e,
-                    "flush_boundary_journal_sync_failed"
+                    "flush_boundary_journal_write_failed"
                 );
                 return Err(FfsError::Io(std::io::Error::other(format!(
-                    "jbd2 flush boundary journal commit sync failed (commit record durability ambiguous): {e}"
+                    "jbd2 flush boundary journal write failed: {e}"
                 ))));
             }
-            #[cfg(test)]
-            if self
-                .jbd2_crash_after_commit_sync
-                .load(std::sync::atomic::Ordering::SeqCst)
-                || JBD2_CRASH_AFTER_COMMIT_SYNC_ON_THIS_THREAD.get()
-            {
-                return Err(FfsError::Io(std::io::Error::other(
-                    "test fault: crash after jbd2 commit sync, before checkpoint",
-                )));
+        };
+        if defer_checkpoint {
+            // Seal before Barrier #2 so sidecar-protected devices publish a
+            // self-consistent replayable JBD2 epoch without a cleanup barrier.
+            durability_guard.arm_final_seal(cx)?;
+        }
+        // Phase 1b — journal commit record durability.
+        if let Err(e) = self.dev.sync(cx) {
+            warn!(
+                target: "ffs::journal",
+                error = %e,
+                "flush_boundary_journal_sync_failed"
+            );
+            return Err(FfsError::Io(std::io::Error::other(format!(
+                "jbd2 flush boundary journal commit sync failed (commit record durability ambiguous): {e}"
+            ))));
+        }
+        if defer_checkpoint {
+            deferred.log_live = true;
+            deferred.live_through = deferred.live_through.max(durable_through);
+            for (block, bytes) in std::mem::take(writes) {
+                deferred.pending_blocks.insert(block, Arc::from(bytes));
             }
-            // Phase 2 — checkpoint to home locations, coalescing contiguous block
-            // runs into zero-copy vectored writes (`pwritev`, batched at IOV_MAX
-            // in `FileByteDevice`) rather than issuing one scalar pwrite per block.
+            info!(
+                target: "ffs::journal",
+                journal_sequence,
+                ordered_data_blocks = ordered_data.len(),
+                pending_checkpoint_blocks = deferred.pending_blocks.len(),
+                duration_us = started.map_or(0, |start| {
+                    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+                }),
+                "ext4_journal_deferred_commit_durable"
+            );
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if self
+            .jbd2_crash_after_commit_sync
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || JBD2_CRASH_AFTER_COMMIT_SYNC_ON_THIS_THREAD.get()
+        {
+            return Err(FfsError::Io(std::io::Error::other(
+                "test fault: crash after jbd2 commit sync, before checkpoint",
+            )));
+        }
+        // Phase 2 — checkpoint to home locations. If an earlier deferred batch
+        // was live, merge this transaction's blocks into `pending_blocks` so
+        // every committed block in the live journal reaches home before the
+        // log is marked empty.
+        let checkpoint_count = if deferred.pending_blocks.is_empty() {
+            let count = writes.len();
             if let Err((start, e)) = Self::write_sorted_blocks_vectored(&direct, cx, writes) {
                 warn!(
                     target: "ffs::journal",
@@ -33311,41 +33578,50 @@ impl OpenFs {
                     start.0
                 ))));
             }
-            if let Err(e) = self.dev.sync(cx) {
+            count
+        } else {
+            deferred.log_live = true;
+            deferred.live_through = deferred.live_through.max(durable_through);
+            for (block, bytes) in std::mem::take(writes) {
+                deferred.pending_blocks.insert(block, Arc::from(bytes));
+            }
+            let count = deferred.pending_blocks.len();
+            if let Err((start, e)) =
+                Self::write_sorted_blocks_vectored(&direct, cx, &deferred.pending_blocks)
+            {
                 warn!(
                     target: "ffs::journal",
+                    block = start.0,
                     error = %e,
-                    "flush_boundary_checkpoint_sync_failed"
+                    "flush_boundary_checkpoint_write_failed"
                 );
                 return Err(FfsError::Io(std::io::Error::other(format!(
-                    "jbd2 flush boundary checkpoint sync failed (checkpoint durability ambiguous; the journal still holds the committed copy): {e}"
+                    "jbd2 flush boundary checkpoint write failed at block {}: {e}",
+                    start.0
                 ))));
             }
-
-            // Phase 3 — the home copies are durable, so the region is reclaimable.
-            // Only correct because phase 2 completed; see `reset_after_checkpoint`.
-            journal.reset_after_checkpoint();
-            // bd-cnmpm: the log is empty again. Order matters: `s_start = 0`
-            // first, then clear needs_recovery — a crash between the two leaves
-            // "flag set, journal empty", which the kernel and e2fsck treat as
-            // nothing to replay. Replaying an already checkpointed transaction
-            // is idempotent until these writes land, but a protected byte device
-            // also needs the final sync below to publish matching protection.
-            journal.mark_log_empty(cx, &direct).map_err(|e| {
-                FfsError::Io(std::io::Error::other(format!(
-                    "jbd2 flush boundary could not mark the log empty: {e}"
-                )))
-            })?;
-            sequence
+            count
         };
+        if let Err(e) = self.dev.sync(cx) {
+            warn!(
+                target: "ffs::journal",
+                error = %e,
+                "flush_boundary_checkpoint_sync_failed"
+            );
+            return Err(FfsError::Io(std::io::Error::other(format!(
+                "jbd2 flush boundary checkpoint sync failed (checkpoint durability ambiguous; the journal still holds the committed copy): {e}"
+            ))));
+        }
+
+        // Phase 3 — home copies are durable, so reclaim the journal region.
+        journal.reset_after_checkpoint();
+        journal.mark_log_empty(cx, &direct).map_err(|e| {
+            FfsError::Io(std::io::Error::other(format!(
+                "jbd2 flush boundary could not mark the log empty: {e}"
+            )))
+        })?;
         self.ext4_write_needs_recovery(cx, &direct, false)?;
         durability_guard.arm_final_seal(cx)?;
-        // bd-7zjfh: both cleanup writes dirty the device after phase 2. A
-        // sidecar-backed device fences that new epoch until sync publishes its
-        // protection, so acknowledging here without this barrier leaves even
-        // successfully fsynced data inadmissible on an independent reopen.
-        // Failure leaves the caller's durability watermark unchanged; the
-        // durable checkpoint permits an idempotent retry of the same versions.
         if let Err(e) = self.dev.sync(cx) {
             warn!(
                 target: "ffs::journal",
@@ -33356,16 +33632,19 @@ impl OpenFs {
                 "jbd2 flush boundary cleanup sync failed (checkpoint is durable; clean-state publication incomplete): {e}"
             ))));
         }
+        deferred.pending_blocks.clear();
+        deferred.log_live = false;
+        deferred.live_through = deferred.live_through.max(durable_through);
         info!(
             target: "ffs::journal",
             journal_sequence,
-            checkpoint_blocks = writes.len(),
+            checkpoint_blocks = checkpoint_count,
             duration_us = started.map_or(0, |start| {
                 u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
             }),
             "ext4_journal_checkpoint_durable"
         );
-        Ok(())
+        Ok(true)
     }
 
     /// A closed gate certifies that live counts describe committed versions.
@@ -46340,7 +46619,7 @@ impl OpenFs {
         // single `dev.sync` below. A mount with no JBD2 writer attached takes the
         // unchanged direct path underneath.
         if let Some((flushed, durable_through)) =
-            self.ext4_flush_boundary_via_jbd2(cx, *flushed_through)?
+            self.ext4_flush_boundary_via_jbd2_inner(cx, *flushed_through, false)?
         {
             *flushed_through = (*flushed_through).max(durable_through);
             drop(flushed_through);
@@ -95263,6 +95542,264 @@ mod tests {
             syncs_used, 4,
             "data=ordered flush with metadata must coalesce Phase-0 into commit_transaction's barrier"
         );
+    }
+
+    /// `data=ordered` deferred JBD2 checkpointing on `fsync`:
+    /// 1. Consecutive `fsync()` calls each issue ONLY 2 device sync barriers
+    ///    (pre-commit barrier + commit-record barrier), matching Linux kernel
+    ///    JBD2, instead of 4 barriers.
+    /// 2. A sudden crash snapshot taken right after 4 consecutive `fsync()`
+    ///    calls (without unmount/checkpoint) leaves `needs_recovery=1` and
+    ///    `s_start != 0`, and real `e2fsck -fy` replays all 4 transactions in
+    ///    order, passes `e2fsck -fn`, and preserves every byte bit-identically.
+    /// 3. Clean unmount (`flush_mvcc_to_device`) checkpoints the pending batch
+    ///    to home blocks, clears `s_start=0` and `needs_recovery=0`, and passes
+    ///    `e2fsck -fn` with zero replay needed.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ext4_data_mode_ordered_fsync_defers_checkpoint_to_two_barriers_and_recovers_multi_txn_crash()
+    {
+        let cx = Cx::for_testing();
+        let Some((seed_fs, seed_dev, tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        let image_bytes = seed_dev.snapshot_bytes();
+        drop(seed_fs);
+
+        let crash_dev = CrashDevice::from_vec(image_bytes);
+        let opts = OpenOptions {
+            ext4_data_mode: Some(Ext4DataMode::Ordered),
+            ..OpenOptions::default()
+        };
+        let mut fs =
+            OpenFs::from_device(&cx, Box::new(crash_dev.clone()), &opts).expect("open ordered");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert!(
+            fs.attach_ext4_internal_jbd2_writer(&cx)
+                .expect("attach jbd2")
+        );
+        let segments = ext4_journal_segments_for_test(&fs, &cx).expect("journal segments");
+        let bs = usize::try_from(fs.block_size()).expect("block size fits");
+        let journal_sb = |image: &[u8]| {
+            let start = usize::try_from(segments[0].start.0).expect("block fits") * bs;
+            Jbd2Superblock::parse(&image[start..start + bs]).expect("journal superblock")
+        };
+        let recover_set = |image: &[u8]| {
+            let off = ffs_types::EXT4_SUPERBLOCK_OFFSET + 0x60;
+            let incompat = u32::from_le_bytes(image[off..off + 4].try_into().expect("4 bytes"));
+            incompat & ffs_ondisk::Ext4IncompatFeatures::RECOVER.0 != 0
+        };
+
+        let f1 = fs
+            .create(&cx, InodeNumber(2), OsStr::new("defer1.bin"), 0o644, 0, 0)
+            .expect("create defer1");
+        let f2 = fs
+            .create(&cx, InodeNumber(2), OsStr::new("defer2.bin"), 0o644, 0, 0)
+            .expect("create defer2");
+
+        let payloads: [(InodeNumber, u64, Vec<u8>); 4] = [
+            (f1.ino, 0, vec![0x11_u8; 4 * 4096]),
+            (f2.ino, 0, vec![0x22_u8; 20 * 4096]), // >16 blocks exercises fast O(meta) swap-split
+            (f1.ino, 4 * 4096, vec![0x33_u8; 4 * 4096]),
+            (f2.ino, 0, vec![0x44_u8; 20 * 4096]), // overwrite existing ordered blocks
+        ];
+
+        for (round, (ino, offset, data)) in payloads.iter().enumerate() {
+            fs.write(&cx, *ino, *offset, data).expect("write payload");
+            let syncs_before = crash_dev.sync_count();
+            fs.fsync(&cx, *ino, 0, false).expect("deferred fsync");
+            let syncs_used = crash_dev.sync_count() - syncs_before;
+            assert_eq!(
+                syncs_used, 2,
+                "deferred ordered fsync round {round} must use exactly 2 barriers (pre-commit + commit)"
+            );
+        }
+
+        // Snapshot immediately after the 4th fsync (sudden power loss, NO unmount).
+        let crashed = crash_dev.durable_bytes();
+        assert!(
+            recover_set(&crashed),
+            "crash image after deferred fsyncs must carry INCOMPAT_RECOVER"
+        );
+        assert_ne!(
+            journal_sb(&crashed).start_block,
+            0,
+            "crash image after deferred fsyncs must carry a live JBD2 log"
+        );
+
+        let crash_path = tmp.path().join("ordered_deferred_crash.ext4");
+        std::fs::write(&crash_path, &crashed).expect("write crash image");
+        let Ok(fix) = spawn_gated_output(
+            std::process::Command::new("e2fsck")
+                .args(["-fy", crash_path.to_str().expect("utf8 path")]),
+        ) else {
+            oracle_unavailable("e2fsck");
+            return;
+        };
+        let fix_out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&fix.stdout),
+            String::from_utf8_lossy(&fix.stderr)
+        );
+        assert!(
+            fix_out.to_ascii_lowercase().contains("recovering journal"),
+            "e2fsck must replay the multi-txn live JBD2 journal:\n{fix_out}"
+        );
+        assert!(
+            matches!(fix.status.code(), Some(0 | 1)),
+            "e2fsck -fy must succeed:\n{fix_out}"
+        );
+        let (clean, clean_out) = run_e2fsck(&crash_path).expect("e2fsck -fn");
+        assert!(clean, "e2fsck -fn must be clean after replay:\n{clean_out}");
+
+        let skip_opts = OpenOptions {
+            ext4_journal_replay_mode: Ext4JournalReplayMode::Skip,
+            ..OpenOptions::default()
+        };
+        let replayed = std::fs::read(&crash_path).expect("read replayed");
+        let post_replay =
+            OpenFs::from_device(&cx, Box::new(TestDevice::from_vec(replayed)), &skip_opts)
+                .expect("open replayed");
+        let r1 = post_replay
+            .lookup(&cx, InodeNumber(2), OsStr::new("defer1.bin"))
+            .expect("defer1 recovered");
+        let r2 = post_replay
+            .lookup(&cx, InodeNumber(2), OsStr::new("defer2.bin"))
+            .expect("defer2 recovered");
+        let mut expected_f1 = vec![0x11_u8; 4 * 4096];
+        expected_f1.extend_from_slice(&[0x33_u8; 4 * 4096]);
+        assert_eq!(
+            post_replay.read(&cx, r1.ino, 0, 8 * 4096).expect("read r1"),
+            expected_f1,
+            "multi-txn defer1 writes must survive crash replay bit-identically"
+        );
+        assert_eq!(
+            post_replay
+                .read(&cx, r2.ino, 0, 20 * 4096)
+                .expect("read r2"),
+            vec![0x44_u8; 20 * 4096],
+            "multi-txn defer2 overwrite must survive crash replay bit-identically"
+        );
+
+        // Now perform clean unmount checkpoint (`flush_mvcc_to_device`) even
+        // though zero new dirty blocks arrived since the 4th fsync.
+        fs.flush_mvcc_to_device(&cx)
+            .expect("clean unmount checkpoint");
+        let clean_img = crash_dev.durable_bytes();
+        assert!(
+            !recover_set(&clean_img),
+            "clean unmount checkpoint must clear INCOMPAT_RECOVER"
+        );
+        assert_eq!(
+            journal_sb(&clean_img).start_block,
+            0,
+            "clean unmount checkpoint must mark JBD2 log empty"
+        );
+        let clean_path = tmp.path().join("ordered_deferred_clean.ext4");
+        std::fs::write(&clean_path, &clean_img).expect("write clean image");
+        let (clean2, clean_out2) = run_e2fsck(&clean_path).expect("e2fsck -fn clean");
+        assert!(
+            clean2,
+            "e2fsck -fn must be clean after clean unmount checkpoint:\n{clean_out2}"
+        );
+        let post_clean =
+            OpenFs::from_device(&cx, Box::new(TestDevice::from_vec(clean_img)), &skip_opts)
+                .expect("open clean");
+        assert_eq!(
+            post_clean.read(&cx, f1.ino, 0, 8 * 4096).expect("read f1"),
+            expected_f1
+        );
+        assert_eq!(
+            post_clean.read(&cx, f2.ino, 0, 20 * 4096).expect("read f2"),
+            vec![0x44_u8; 20 * 4096]
+        );
+    }
+
+    /// Negative safety control for deferred JBD2 checkpointing: a block free
+    /// (`unlink`) following a deferred `fsync` must force a full synchronous
+    /// home checkpoint (merging the earlier deferred batch so no metadata is
+    /// lost) before re-arming 2-barrier deferred mode for subsequent fsyncs.
+    #[test]
+    fn ext4_data_mode_ordered_deferred_checkpoint_flushes_on_block_free_and_rearms() {
+        let cx = Cx::for_testing();
+        let Some((seed_fs, seed_dev, tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        let image_bytes = seed_dev.snapshot_bytes();
+        drop(seed_fs);
+
+        let crash_dev = CrashDevice::from_vec(image_bytes);
+        let opts = OpenOptions {
+            ext4_data_mode: Some(Ext4DataMode::Ordered),
+            ..OpenOptions::default()
+        };
+        let mut fs =
+            OpenFs::from_device(&cx, Box::new(crash_dev.clone()), &opts).expect("open ordered");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert!(
+            fs.attach_ext4_internal_jbd2_writer(&cx)
+                .expect("attach jbd2")
+        );
+
+        let keep = fs
+            .create(&cx, InodeNumber(2), OsStr::new("keep.bin"), 0o644, 0, 0)
+            .expect("create keep");
+        let doomed = fs
+            .create(&cx, InodeNumber(2), OsStr::new("doomed.bin"), 0o644, 0, 0)
+            .expect("create doomed");
+        fs.write(&cx, keep.ino, 0, &[0xAA_u8; 4096])
+            .expect("write keep");
+        fs.write(&cx, doomed.ino, 0, &[0xBB_u8; 4096])
+            .expect("write doomed");
+
+        // Deferred fsync leaves both files in the live JBD2 batch (2 barriers).
+        let s0 = crash_dev.sync_count();
+        fs.fsync(&cx, keep.ino, 0, false).expect("deferred fsync");
+        assert_eq!(crash_dev.sync_count() - s0, 2);
+        assert!(fs.jbd2_deferred_checkpoint.lock().log_live);
+
+        // Unlinking `doomed.bin` frees its data block -> next fsync must force
+        // a full synchronous checkpoint (4 barriers) and merge `keep.bin`'s
+        // earlier pending metadata so `keep.bin` lands at home too.
+        fs.unlink(&cx, InodeNumber(2), OsStr::new("doomed.bin"))
+            .expect("unlink doomed");
+        let s1 = crash_dev.sync_count();
+        fs.fsyncdir(&cx, InodeNumber(2), 0, false)
+            .expect("post-unlink fsyncdir");
+        assert_eq!(crash_dev.sync_count() - s1, 4);
+        assert!(!fs.jbd2_deferred_checkpoint.lock().log_live);
+        assert!(fs.jbd2_deferred_checkpoint.lock().pending_blocks.is_empty());
+
+        // Subsequent non-freeing write+fsync must re-arm 2-barrier deferred mode.
+        fs.write(&cx, keep.ino, 0, &[0xCC_u8; 4096])
+            .expect("overwrite keep");
+        let s2 = crash_dev.sync_count();
+        fs.fsync(&cx, keep.ino, 0, false)
+            .expect("re-armed deferred fsync");
+        assert_eq!(crash_dev.sync_count() - s2, 2);
+
+        fs.flush_mvcc_to_device(&cx).expect("final unmount flush");
+        let final_img = crash_dev.durable_bytes();
+        let path = tmp.path().join("ordered_deferred_free.ext4");
+        std::fs::write(&path, &final_img).expect("write image");
+        if let Some((clean, out)) = run_e2fsck(&path) {
+            assert!(clean, "e2fsck -fn must be clean:\n{out}");
+        }
+        let skip_opts = OpenOptions {
+            ext4_journal_replay_mode: Ext4JournalReplayMode::Skip,
+            ..OpenOptions::default()
+        };
+        let reopened =
+            OpenFs::from_device(&cx, Box::new(TestDevice::from_vec(final_img)), &skip_opts)
+                .expect("reopen");
+        assert_eq!(
+            reopened.read(&cx, keep.ino, 0, 4096).expect("read keep"),
+            vec![0xCC_u8; 4096]
+        );
+        assert!(matches!(
+            reopened.lookup(&cx, InodeNumber(2), OsStr::new("doomed.bin")),
+            Err(FfsError::NotFound(_))
+        ));
     }
 
     #[test]

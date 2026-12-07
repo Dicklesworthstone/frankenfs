@@ -10331,11 +10331,26 @@ fn open_filesystem_for_mount(image_path: &Path, options: &MountCmdOptions) -> Re
     Ok(open_fs)
 }
 
+/// Resolve ext4 JBD2 data journaling mode for FUSE mounts.
+///
+/// Mounted FUSE ext4 defaults to [`ffs_core::Ext4DataMode::Ordered`] (matching
+/// Linux kernel ext4's universal default `data=ordered`). Setting
+/// `FFS_EXT4_DATA_MODE=journal` explicitly selects full data journaling.
+fn resolve_mount_ext4_data_mode(raw: Option<&str>) -> ffs_core::Ext4DataMode {
+    match raw.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("journal") => ffs_core::Ext4DataMode::Journal,
+        _ => ffs_core::Ext4DataMode::Ordered,
+    }
+}
+
 fn build_mount_open_options(options: &MountCmdOptions) -> OpenOptions {
     OpenOptions {
         ext4_journal_replay_mode: ext4_mount_replay_mode(options.read_write),
         ext4_data_err_policy: options.ext4_data_err_policy,
         ext4_verify_journal_checksums: options.ext4_verify_journal_checksums,
+        ext4_data_mode: Some(resolve_mount_ext4_data_mode(
+            std::env::var("FFS_EXT4_DATA_MODE").ok().as_deref(),
+        )),
         mount_mode: options.mount_mode,
         mvcc_isolation: options.resolved_mvcc_isolation(),
         native_repair_max_working_bytes: options.native_repair_max_working_bytes,
@@ -18552,6 +18567,22 @@ mod tests {
         assert_eq!(
             open_options.btrfs_mount_selection,
             BtrfsMountSelection::DefaultRoot
+        );
+        assert_eq!(
+            resolve_mount_ext4_data_mode(None),
+            ffs_core::Ext4DataMode::Ordered
+        );
+        assert_eq!(
+            resolve_mount_ext4_data_mode(Some("ordered")),
+            ffs_core::Ext4DataMode::Ordered
+        );
+        assert_eq!(
+            resolve_mount_ext4_data_mode(Some("journal")),
+            ffs_core::Ext4DataMode::Journal
+        );
+        assert_eq!(
+            resolve_mount_ext4_data_mode(Some("  JOURNAL  ")),
+            ffs_core::Ext4DataMode::Journal
         );
     }
 
