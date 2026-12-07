@@ -1914,6 +1914,110 @@ struct Ext4AllocState {
     persist_ctx: PersistCtx,
 }
 
+/// Compact `Copy` snapshot of the mutable scalar fields of a [`GroupStats`].
+///
+/// `GroupStats` holds immutable layout coordinates and `OnceLock<Arc<[u32]>>`
+/// memoization caches that never roll back. Capturing only these scalar fields
+/// onto the stack (`SmallVec<[GroupMutableSnapshot; 16]>`) avoids heap
+/// allocating `Vec<GroupStats>` and cloning `Arc` refcounts on every ext4
+/// create, unlink, rename, or block allocation.
+#[derive(Clone, Copy)]
+struct GroupMutableSnapshot {
+    free_blocks: u32,
+    block_largest_free_run: Option<u32>,
+    free_inodes: u32,
+    inode_search_start: u32,
+    used_dirs: u32,
+    flags: u16,
+    block_bitmap_csum: u32,
+    inode_bitmap_csum: u32,
+    block_bitmap_uninit: bool,
+    inode_bitmap_uninit: bool,
+}
+
+impl GroupMutableSnapshot {
+    #[inline]
+    fn capture(group: &GroupStats) -> Self {
+        Self {
+            free_blocks: group.free_blocks,
+            block_largest_free_run: group.block_largest_free_run,
+            free_inodes: group.free_inodes,
+            inode_search_start: group.inode_search_start,
+            used_dirs: group.used_dirs,
+            flags: group.flags,
+            block_bitmap_csum: group.block_bitmap_csum,
+            inode_bitmap_csum: group.inode_bitmap_csum,
+            block_bitmap_uninit: group.block_bitmap_uninit(),
+            inode_bitmap_uninit: group.inode_bitmap_uninit(),
+        }
+    }
+
+    #[inline]
+    fn restore(self, group: &mut GroupStats) {
+        group.free_blocks = self.free_blocks;
+        group.block_largest_free_run = self.block_largest_free_run;
+        group.free_inodes = self.free_inodes;
+        group.inode_search_start = self.inode_search_start;
+        group.used_dirs = self.used_dirs;
+        group.flags = self.flags;
+        group.block_bitmap_csum = self.block_bitmap_csum;
+        group.inode_bitmap_csum = self.inode_bitmap_csum;
+    }
+}
+
+/// Panic-safe, zero-allocation RAII rollback guard for in-place mutations of
+/// `Ext4AllocState::groups` while the caller holds the exclusive allocator lock.
+struct Ext4GroupsRollbackGuard<'a> {
+    alloc: &'a mut Ext4AllocState,
+    saved: SmallVec<[GroupMutableSnapshot; 16]>,
+    committed: bool,
+}
+
+impl<'a> Ext4GroupsRollbackGuard<'a> {
+    #[inline]
+    fn new(alloc: &'a mut Ext4AllocState) -> Self {
+        let mut saved = SmallVec::with_capacity(alloc.groups.len());
+        for group in &alloc.groups {
+            saved.push(GroupMutableSnapshot::capture(group));
+        }
+        Self {
+            alloc,
+            saved,
+            committed: false,
+        }
+    }
+
+    #[inline]
+    fn saved(&self) -> &[GroupMutableSnapshot] {
+        &self.saved
+    }
+
+    #[inline]
+    fn alloc(&self) -> &Ext4AllocState {
+        self.alloc
+    }
+
+    #[inline]
+    fn alloc_mut(&mut self) -> &mut Ext4AllocState {
+        self.alloc
+    }
+
+    #[inline]
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Ext4GroupsRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            for (snapshot, group) in self.saved.iter().copied().zip(&mut self.alloc.groups) {
+                snapshot.restore(group);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "bhh0i_sharded_alloc")]
 struct Ext4BirthSpec<'a> {
     parent: InodeNumber,
@@ -30083,39 +30187,12 @@ impl OpenFs {
     /// with the transaction: callers must abort a scope after a failed operation.
     /// Only the sharded allocator needs filesystem state; the ordinary path
     /// operates entirely on the supplied allocation state and request scope.
-    fn with_ext4_block_counts<T>(
-        #[cfg(feature = "bhh0i_sharded_alloc")] fs: &Self,
-        #[cfg(not(feature = "bhh0i_sharded_alloc"))] _: &Self,
+    fn record_ext4_group_deltas(
         scope: &mut RequestScope,
-        alloc: &mut Ext4AllocState,
-        stage: impl FnOnce(&mut RequestScope, &mut Ext4AllocState) -> Result<T, FfsError>,
-    ) -> Result<T, FfsError> {
-        if scope.tx.is_none() || scope.ext4_accounting_active {
-            return stage(scope, alloc);
-        }
-        #[cfg(feature = "bhh0i_sharded_alloc")]
-        let groups = if let Some(sharded) = fs
-            .ext4_sharded_alloc
-            .as_ref()
-            .filter(|_| fs.bhh0i_sharded_ops_active())
-        {
-            sharded.birth_group_stats(&alloc.groups)?
-        } else {
-            alloc.groups.clone()
-        };
-        #[cfg(not(feature = "bhh0i_sharded_alloc"))]
-        let groups = alloc.groups.clone();
-        let mut private = Ext4AllocState {
-            geo: alloc.geo.clone(),
-            groups,
-            persist_ctx: alloc.persist_ctx.clone(),
-        };
-        Self::ext4_apply_scoped_block_counts(scope, &mut private.groups)?;
-        let before = private.groups.clone();
-        scope.ext4_accounting_active = true;
-        let result = stage(scope, &mut private);
-        scope.ext4_accounting_active = false;
-        for (idx, (before, after)) in before.iter().zip(&private.groups).enumerate() {
+        before: &[GroupMutableSnapshot],
+        after_groups: &[GroupStats],
+    ) -> Result<(), FfsError> {
+        for (idx, (before, after)) in before.iter().zip(after_groups).enumerate() {
             let delta = i64::from(after.free_blocks) - i64::from(before.free_blocks);
             if delta > 0 {
                 scope.ext4_had_block_frees = true;
@@ -30129,13 +30206,13 @@ impl OpenFs {
                         detail: "pending block-accounting delta overflow".into(),
                     })?;
             }
-            if !after.block_bitmap_uninit() && before.block_bitmap_uninit() {
+            if !after.block_bitmap_uninit() && before.block_bitmap_uninit {
                 scope.ext4_initialized_bitmaps.insert(idx);
             }
 
             let inodes_delta = i64::from(after.free_inodes) - i64::from(before.free_inodes);
             let dirs_delta = i64::from(after.used_dirs) - i64::from(before.used_dirs);
-            let inode_init = !after.inode_bitmap_uninit() && before.inode_bitmap_uninit();
+            let inode_init = !after.inode_bitmap_uninit() && before.inode_bitmap_uninit;
             let block_csum_xor = after.block_bitmap_csum ^ before.block_bitmap_csum;
             let inode_csum_xor = after.inode_bitmap_csum ^ before.inode_bitmap_csum;
             let search_changed = after.inode_search_start != before.inode_search_start;
@@ -30173,6 +30250,75 @@ impl OpenFs {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn with_ext4_block_counts<T>(
+        #[cfg(feature = "bhh0i_sharded_alloc")] fs: &Self,
+        #[cfg(not(feature = "bhh0i_sharded_alloc"))] _: &Self,
+        scope: &mut RequestScope,
+        alloc: &mut Ext4AllocState,
+        stage: impl FnOnce(&mut RequestScope, &mut Ext4AllocState) -> Result<T, FfsError>,
+    ) -> Result<T, FfsError> {
+        if scope.tx.is_none() || scope.ext4_accounting_active {
+            return stage(scope, alloc);
+        }
+        #[cfg(feature = "bhh0i_sharded_alloc")]
+        if let Some(sharded) = fs
+            .ext4_sharded_alloc
+            .as_ref()
+            .filter(|_| fs.bhh0i_sharded_ops_active())
+        {
+            let groups = sharded.birth_group_stats(&alloc.groups)?;
+            let mut private = Ext4AllocState {
+                geo: alloc.geo.clone(),
+                groups,
+                persist_ctx: alloc.persist_ctx.clone(),
+            };
+            Self::ext4_apply_scoped_block_counts(scope, &mut private.groups)?;
+            let before: SmallVec<[GroupMutableSnapshot; 16]> = private
+                .groups
+                .iter()
+                .map(GroupMutableSnapshot::capture)
+                .collect();
+            scope.ext4_accounting_active = true;
+            let result = stage(scope, &mut private);
+            scope.ext4_accounting_active = false;
+            Self::record_ext4_group_deltas(scope, &before, &private.groups)?;
+            return result;
+        }
+
+        // Fast non-sharded path: mutate `alloc.groups` in place under a
+        // stack-allocated rollback guard and unconditionally restore the
+        // pre-stage scalar counts on exit, eliminating 2x `Vec<GroupStats>` +
+        // `FsGeometry` + `PersistCtx` + `OnceLock<Arc>` clones per op.
+        let mut guard = Ext4GroupsRollbackGuard::new(alloc);
+        let has_prior_deltas = !scope.ext4_block_deltas.is_empty()
+            || !scope.ext4_initialized_bitmaps.is_empty()
+            || !scope.ext4_staged.group_deltas.is_empty();
+        let before_with_prior: SmallVec<[GroupMutableSnapshot; 16]> = if has_prior_deltas {
+            Self::ext4_apply_scoped_block_counts(scope, &mut guard.alloc_mut().groups)?;
+            guard
+                .alloc()
+                .groups
+                .iter()
+                .map(GroupMutableSnapshot::capture)
+                .collect()
+        } else {
+            SmallVec::new()
+        };
+        scope.ext4_accounting_active = true;
+        let result = stage(scope, guard.alloc_mut());
+        scope.ext4_accounting_active = false;
+        let before = if has_prior_deltas {
+            before_with_prior.as_slice()
+        } else {
+            guard.saved()
+        };
+        Self::record_ext4_group_deltas(scope, before, &guard.alloc().groups)?;
+        // Drop `guard` uncommitted so `alloc.groups` restores cleanly to its
+        // pre-stage live counts until `commit_scope_with_ext4_block_counts_locked`.
+        drop(guard);
         result
     }
 
@@ -30266,19 +30412,26 @@ impl OpenFs {
         let ordered_data = std::mem::take(&mut scope.ext4_ordered_data_blocks);
         let had_block_frees = std::mem::take(&mut scope.ext4_had_block_frees)
             || scope.ext4_block_deltas.values().any(|&delta| delta > 0);
-        let meta_blocks: Vec<BlockNumber> = scope.tx.as_ref().map_or_else(Vec::new, |tx| {
-            if ordered_data.is_empty() {
-                tx.write_set().keys().copied().collect()
-            } else {
-                let data_set: std::collections::BTreeSet<BlockNumber> =
-                    ordered_data.iter().copied().collect();
-                tx.write_set()
-                    .keys()
-                    .copied()
-                    .filter(|block| !data_set.contains(block))
-                    .collect()
-            }
-        });
+        let meta_blocks: SmallVec<[BlockNumber; 8]> =
+            scope.tx.as_ref().map_or_else(SmallVec::new, |tx| {
+                if ordered_data.is_empty() {
+                    tx.write_set().keys().copied().collect()
+                } else if ordered_data.len() <= 16 {
+                    tx.write_set()
+                        .keys()
+                        .copied()
+                        .filter(|block| !ordered_data.contains(block))
+                        .collect()
+                } else {
+                    let data_set: std::collections::BTreeSet<BlockNumber> =
+                        ordered_data.iter().copied().collect();
+                    tx.write_set()
+                        .keys()
+                        .copied()
+                        .filter(|block| !data_set.contains(block))
+                        .collect()
+                }
+            });
         let result = scope.commit_if_write(&self.mvcc_store);
         if let Ok(seq) = result
             && (!ordered_data.is_empty() || !meta_blocks.is_empty() || had_block_frees)
@@ -30336,7 +30489,7 @@ impl OpenFs {
 
     /// The caller holds allocator exclusion through bitmap/count publication.
     /// This also serves an SDK write that began its transaction under that lock.
-    #[allow(clippy::significant_drop_tightening)]
+    #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
     fn commit_scope_with_ext4_block_counts_locked(
         &self,
         scope: &mut RequestScope,
@@ -30362,40 +30515,53 @@ impl OpenFs {
             .as_ref()
             .filter(|_| self.bhh0i_sharded_ops_active());
         #[cfg(feature = "bhh0i_sharded_alloc")]
-        let mut updated = if let Some(sharded) = sharded {
-            sharded.birth_group_stats(&alloc.groups)?
+        let mut sharded_state = if let Some(sharded) = sharded {
+            let mut updated = sharded.birth_group_stats(&alloc.groups)?;
+            Self::ext4_apply_scoped_block_counts(scope, &mut updated)?;
+            let plan = sharded.prepare_birth_publication_with_retirements(
+                &alloc.groups,
+                updated.clone(),
+                Some(&|gidx| {
+                    scope
+                        .ext4_staged
+                        .group_deltas
+                        .get(&gidx)
+                        .map_or((0, 0), |d| (d.retired_inodes, d.retired_dirs))
+                }),
+            )?;
+            Some((sharded, plan))
         } else {
-            alloc.groups.clone()
+            None
+        };
+        #[cfg(feature = "bhh0i_sharded_alloc")]
+        let mut in_place_rollback = if sharded_state.is_none() {
+            let mut rollback = Ext4GroupsRollbackGuard::new(alloc);
+            Self::ext4_apply_scoped_block_counts(scope, &mut rollback.alloc_mut().groups)?;
+            Some(rollback)
+        } else {
+            None
         };
         #[cfg(not(feature = "bhh0i_sharded_alloc"))]
-        let mut updated = alloc.groups.clone();
-        Self::ext4_apply_scoped_block_counts(scope, &mut updated)?;
-        #[cfg(feature = "bhh0i_sharded_alloc")]
-        let publication = sharded
-            .map(|sharded| {
-                sharded.prepare_birth_publication_with_retirements(
-                    &alloc.groups,
-                    updated.clone(),
-                    Some(&|gidx| {
-                        scope
-                            .ext4_staged
-                            .group_deltas
-                            .get(&gidx)
-                            .map_or((0, 0), |d| (d.retired_inodes, d.retired_dirs))
-                    }),
-                )
-            })
-            .transpose()?;
+        let in_place_rollback = {
+            let mut rollback = Ext4GroupsRollbackGuard::new(alloc);
+            Self::ext4_apply_scoped_block_counts(scope, &mut rollback.alloc_mut().groups)?;
+            rollback
+        };
 
         // Serialize xattr cache invalidation across commit against concurrent
         // `ext4_cached_inode_xattr_entries` readers by locking unique shards in
         // ascending order; drop before `forget_ext4_inode_caches` which takes
         // its own shard lock.
-        let mut xattr_shards = std::collections::BTreeSet::new();
+        let mut xattr_shards: SmallVec<[usize; 4]> =
+            SmallVec::with_capacity(scope.ext4_staged.xattr_invalidate_inodes.len());
         for &ino in &scope.ext4_staged.xattr_invalidate_inodes {
-            xattr_shards.insert(ino.0.cache_shard() % FFS_CACHE_SHARDS);
+            xattr_shards.push(ino.0.cache_shard() % FFS_CACHE_SHARDS);
         }
-        let xattr_guards: Vec<_> = xattr_shards
+        if xattr_shards.len() > 1 {
+            xattr_shards.sort_unstable();
+            xattr_shards.dedup();
+        }
+        let xattr_guards: SmallVec<[_; 4]> = xattr_shards
             .into_iter()
             .map(|shard| self.ext4_xattr_cache_gates[shard].write())
             .collect();
@@ -30403,14 +30569,23 @@ impl OpenFs {
         let result = self.commit_scope_tx_with_ordered_tracking(scope);
         if result.is_ok() {
             #[cfg(feature = "bhh0i_sharded_alloc")]
-            if let Some((sharded, plan)) = sharded.zip(publication) {
-                let sharded_moved = plan.moves_sharded_counts();
-                updated = sharded.publish_birth(plan);
-                if sharded_moved {
-                    self.note_sharded_alloc_happened();
+            {
+                if let Some(rollback) = in_place_rollback.take() {
+                    rollback.commit();
+                } else {
+                    drop(in_place_rollback);
+                    if let Some((sharded, plan)) = sharded_state.take() {
+                        let sharded_moved = plan.moves_sharded_counts();
+                        let updated = sharded.publish_birth(plan);
+                        if sharded_moved {
+                            self.note_sharded_alloc_happened();
+                        }
+                        alloc.groups = updated;
+                    }
                 }
             }
-            alloc.groups = updated;
+            #[cfg(not(feature = "bhh0i_sharded_alloc"))]
+            in_place_rollback.commit();
             let old_head = self.ext4_read_orphan_head();
             if let Some(head) = scope.ext4_staged.orphan_head {
                 self.ext4_write_orphan_head(head);
@@ -34988,6 +35163,7 @@ impl OpenFs {
 
     /// Publish a complete named inode birth. All allocation statistics and
     /// reused-inode cache effects remain private until the transaction commits.
+    #[allow(clippy::too_many_lines)]
     fn ext4_birth_transaction(
         &self,
         cx: &Cx,
@@ -35034,18 +35210,65 @@ impl OpenFs {
                 .as_ref()
                 .filter(|_| self.bhh0i_sharded_ops_active());
             #[cfg(feature = "bhh0i_sharded_alloc")]
-            let groups = if let Some(sharded) = sharded {
-                sharded.birth_group_stats(&alloc.groups)?
-            } else {
-                alloc.groups.clone()
-            };
-            #[cfg(not(feature = "bhh0i_sharded_alloc"))]
-            let groups = alloc.groups.clone();
-            let mut working = Ext4AllocState {
-                geo: alloc.geo.clone(),
-                groups,
-                persist_ctx: alloc.persist_ctx.clone(),
-            };
+            if let Some(sharded) = sharded {
+                let groups = sharded.birth_group_stats(&alloc.groups)?;
+                let mut working = Ext4AllocState {
+                    geo: alloc.geo.clone(),
+                    groups,
+                    persist_ctx: alloc.persist_ctx.clone(),
+                };
+                let (mut txn, snapshot_dev) =
+                    RegisteredSnapshotBlockAdapter::begin(&block_dev, &self.mvcc_store);
+                let staged = {
+                    let dev = TransactionBlockAdapter {
+                        base: &snapshot_dev,
+                        tx: Mutex::new(&mut txn),
+                    };
+                    stage(&dev, &mut working, Self::now_timestamp())
+                };
+                let (ino, inode) = match staged {
+                    Ok(created) => created,
+                    Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
+                    Err(error) => return Err(error),
+                };
+                let plan =
+                    sharded.prepare_birth_publication(&alloc.groups, working.groups.clone())?;
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+                let txn_id = txn.id();
+                let write_blocks = if self.repair_flush_lifecycle.is_some() {
+                    txn.write_set().keys().copied().collect()
+                } else {
+                    Vec::new()
+                };
+                let had_block_frees = working
+                    .groups
+                    .iter()
+                    .zip(&alloc.groups)
+                    .any(|(after, before)| after.free_blocks > before.free_blocks);
+                let commit_seq =
+                    match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees) {
+                        Ok(seq) => seq,
+                        Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
+                        Err(error) => return Err(error),
+                    };
+                let sharded_moved = plan.moves_sharded_counts();
+                working.groups = sharded.publish_birth(plan);
+                if sharded_moved {
+                    self.note_sharded_alloc_happened();
+                }
+                alloc.groups = working.groups;
+                self.forget_ext4_inode_caches(ino);
+                drop(snapshot_dev);
+                drop(alloc);
+                self.prune_mvcc_after_commit_if_due(commit_seq);
+                self.notify_repair_flush_lifecycle_with_cx(cx, txn_id, &write_blocks)?;
+                return Ok(inode_to_attr(sb, ino, &inode));
+            }
+
+            // Fast non-sharded path: stage directly against `&mut alloc` under
+            // a stack-allocated rollback guard, avoiding per-create cloning of
+            // `Vec<GroupStats>`, `FsGeometry`, `PersistCtx`, and `OnceLock<Arc>`.
+            let mut rollback = Ext4GroupsRollbackGuard::new(&mut alloc);
             let (mut txn, snapshot_dev) =
                 RegisteredSnapshotBlockAdapter::begin(&block_dev, &self.mvcc_store);
             let staged = {
@@ -35053,19 +35276,13 @@ impl OpenFs {
                     base: &snapshot_dev,
                     tx: Mutex::new(&mut txn),
                 };
-                stage(&dev, &mut working, Self::now_timestamp())
+                stage(&dev, rollback.alloc_mut(), Self::now_timestamp())
             };
             let (ino, inode) = match staged {
                 Ok(created) => created,
                 Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
                 Err(error) => return Err(error),
             };
-            #[cfg(feature = "bhh0i_sharded_alloc")]
-            let publication = sharded
-                .map(|sharded| {
-                    sharded.prepare_birth_publication(&alloc.groups, working.groups.clone())
-                })
-                .transpose()?;
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
             let txn_id = txn.id();
             let write_blocks = if self.repair_flush_lifecycle.is_some() {
@@ -35073,10 +35290,11 @@ impl OpenFs {
             } else {
                 Vec::new()
             };
-            let had_block_frees = working
+            let had_block_frees = rollback
+                .alloc()
                 .groups
                 .iter()
-                .zip(&alloc.groups)
+                .zip(rollback.saved())
                 .any(|(after, before)| after.free_blocks > before.free_blocks);
             let commit_seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
             {
@@ -35084,15 +35302,7 @@ impl OpenFs {
                 Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
                 Err(error) => return Err(error),
             };
-            #[cfg(feature = "bhh0i_sharded_alloc")]
-            if let Some((sharded, plan)) = sharded.zip(publication) {
-                let sharded_moved = plan.moves_sharded_counts();
-                working.groups = sharded.publish_birth(plan);
-                if sharded_moved {
-                    self.note_sharded_alloc_happened();
-                }
-            }
-            alloc.groups = working.groups;
+            rollback.commit();
             self.forget_ext4_inode_caches(ino);
             drop(snapshot_dev);
             drop(alloc);
@@ -35101,6 +35311,53 @@ impl OpenFs {
             return Ok(inode_to_attr(sb, ino, &inode));
         }
         unreachable!("the final birth transaction attempt returns its result")
+    }
+
+    /// Return the sole physical block of a non-htree, non-casefold, non-inline,
+    /// extent-mapped 1-block linear directory directly from `inode.extent_bytes`
+    /// without issuing a device read or allocating a `Vec<Ext4Extent>`.
+    fn ext4_single_linear_dir_block(&self, inode: &Ext4Inode) -> Option<BlockNumber> {
+        const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
+        if inode.has_htree_index()
+            || (inode.flags & ffs_types::EXT4_CASEFOLD_FL) != 0
+            || Self::ext4_inode_uses_inline_data(inode)
+            || self.ext4_inode_block_map_is_indirect(inode)
+            || inode.size != u64::from(self.block_size())
+        {
+            return None;
+        }
+        let root = Self::extent_root(inode);
+        let magic = u16::from_le_bytes([root[0], root[1]]);
+        let entries = u16::from_le_bytes([root[2], root[3]]);
+        let max_entries = u16::from_le_bytes([root[4], root[5]]);
+        let depth = u16::from_le_bytes([root[6], root[7]]);
+        if magic != EXT4_EXTENT_MAGIC
+            || entries != 1
+            || entries > max_entries
+            || max_entries > 4
+            || depth != 0
+        {
+            return None;
+        }
+        let logical_block = u32::from_le_bytes([root[12], root[13], root[14], root[15]]);
+        let raw_len = u16::from_le_bytes([root[16], root[17]]);
+        if logical_block != 0 || raw_len != 1 {
+            return None;
+        }
+        let start_hi = u64::from(u16::from_le_bytes([root[18], root[19]]));
+        let start_lo = u64::from(u32::from_le_bytes([root[20], root[21], root[22], root[23]]));
+        let phys = start_lo | (start_hi << 32);
+        (phys != 0).then_some(BlockNumber(phys))
+    }
+
+    /// Whether [`Self::ext4_insert_dir_entry_from_device`] performs a single-pass
+    /// duplicate check during insertion for `inode`, allowing callers that roll
+    /// back cleanly on `Err(FfsError::Exists)` to skip a redundant pre-insert lookup.
+    fn ext4_insert_dedup_covers(&self, inode: &Ext4Inode) -> bool {
+        (inode.has_htree_index()
+            && inode.flags & ffs_types::EXT4_CASEFOLD_FL == 0
+            && Self::htree_create_dedup_enabled())
+            || self.ext4_single_linear_dir_block(inode).is_some()
     }
 
     /// Check the parent and duplicate name against the birth's exact view.
@@ -35122,10 +35379,7 @@ impl OpenFs {
         }
         Self::ext4_reject_immutable(&inode)?;
         self.ext4_validate_casefold_dir_name(&inode, name)?;
-        let insert_checks_duplicate = inode.has_htree_index()
-            && inode.flags & ffs_types::EXT4_CASEFOLD_FL == 0
-            && Self::htree_create_dedup_enabled();
-        if !insert_checks_duplicate
+        if !self.ext4_insert_dedup_covers(&inode)
             && self
                 .ext4_lookup_name_from_device(cx, dev, &inode, name)?
                 .is_some()
@@ -36321,11 +36575,6 @@ impl OpenFs {
         } else {
             parent_inode
         };
-        // Namespace composition can change mapping blocks and directory
-        // leaves before insertion. Use the transaction's exact view for
-        // both, rather than a current-view mapping or directory cache.
-        let extents = self.ext4_dir_extents_from_device(cx, dev, parent_inode)?;
-
         // Try adding to each existing block.
         let child_ino_u32 = u32::try_from(child_ino.0)
             .map_err(|_| FfsError::Format("inode number exceeds ext4 32-bit limit".into()))?;
@@ -36334,99 +36583,146 @@ impl OpenFs {
         let parent_generation = parent_inode.generation;
         let reserved_tail = self.ext4_dir_reserved_tail();
 
-        // bd-bhh0i: the injected `backend` param serves ALL of d's allocation —
-        // the in-place-insert parent write, the a/c growth calls, and the
-        // linear-grow append. Single-lock callers pass a byte-identical
-        // SingleLockDirAlloc; sharded births pass a StagedGroupDirAlloc.
-
-        // htree (dx-indexed) directories: logical block 0 is the dx_root,
-        // whose '..' rec_len slack hides the index. A linear add_entry would
-        // split that slack and overwrite the dx index (bd-wb4cd). Instead,
-        // route the entry to the hash-correct leaf — the same leaf
-        // htree_find_entry navigates to — so the index stays consistent and
-        // the dx_root is never linear-written.
-        match self.ext4_try_insert_existing(
-            cx,
-            dev,
-            parent,
-            parent_inode,
-            &extents,
-            name,
-            child_ino_u32,
-            parent_ino_u32,
-            parent_generation,
-            file_type,
-            reserved_tail,
-        )? {
-            DirInsertOutcome::Inserted => {
-                // Parent-inode update hoisted out of try_insert_existing:
-                // write it here (single-lock path) immediately after the
-                // entry block was persisted — byte-identical to before.
-                let mut parent_upd = parent_inode.clone();
-                ffs_inode::touch_mtime_ctime(&mut parent_upd, tstamp_secs, tstamp_nanos);
-                if file_type == Ext4FileType::Dir {
-                    parent_upd.links_count = Self::ext4_dir_link_inc(
-                        parent_upd.links_count,
-                        parent,
-                        parent_upd.flags & ffs_types::EXT4_INDEX_FL != 0,
-                    )?;
-                }
-                backend.dir_write_inode(cx, dev, parent, &parent_upd, csum_seed)?;
-                return Ok(());
-            }
-            DirInsertOutcome::NeedsGrowthHtree {
-                target_logical,
-                target_phys,
-                leaf,
-            } => {
-                // The hash-correct leaf is full: a leaf split is needed. The
-                // O(log N) fast path (bd-gauub) splits just this one leaf and
-                // inserts ONE dx_entry into the dx_root, instead of the O(dir)
-                // full rebuild — which makes rename (insert+remove at capacity)
-                // O(log N)/op instead of O(N^2). Only the single-level,
-                // dx-root-has-room, non-casefold case is handled incrementally;
-                // everything else falls back to the proven full rebuild, which
-                // stays correct by construction (e2fsck validates htree
-                // validity, not shape). casefold falls back because the split
-                // helper hashes the verbatim name (the rebuild re-hashes by the
-                // fold), so a fold-indexed dir must keep using the rebuild.
-                if self.ext4_split_htree_leaf_and_add(
-                    cx,
-                    dev,
-                    &mut *backend,
-                    parent,
-                    parent_inode,
-                    &extents,
-                    target_logical,
-                    target_phys,
-                    &leaf,
-                    name,
-                    child_ino_u32,
-                    file_type,
-                    csum_seed,
-                    tstamp_secs,
-                    tstamp_nanos,
-                )? == Some(())
-                {
+        // Single-block non-htree, non-casefold linear directories: perform
+        // duplicate rejection and insertion in ONE block read + ONE linear scan
+        // without allocating a `Vec<Ext4Extent>` or walking the extent tree.
+        let extents = if let Some(single_block) = self.ext4_single_linear_dir_block(parent_inode) {
+            let mut data = dev.read_block(cx, single_block)?.into_inner();
+            match ffs_dir::add_entry_reject_existing_tracked(
+                &mut data,
+                child_ino_u32,
+                name,
+                file_type,
+                reserved_tail,
+            ) {
+                Ok((_, edit)) => {
+                    self.stamp_ext4_dir_block_maybe_incremental(
+                        &mut data,
+                        parent_ino_u32,
+                        parent_generation,
+                        edit.as_ref(),
+                    );
+                    dev.write_block(cx, single_block, &data)?;
+                    let mut parent_upd = parent_inode.clone();
+                    ffs_inode::touch_mtime_ctime(&mut parent_upd, tstamp_secs, tstamp_nanos);
+                    if file_type == Ext4FileType::Dir {
+                        parent_upd.links_count = Self::ext4_dir_link_inc(
+                            parent_upd.links_count,
+                            parent,
+                            parent_upd.flags & ffs_types::EXT4_INDEX_FL != 0,
+                        )?;
+                    }
+                    backend.dir_write_inode(cx, dev, parent, &parent_upd, csum_seed)?;
                     return Ok(());
                 }
-                return self.ext4_rebuild_htree_dir(
-                    cx,
-                    dev,
-                    &mut *backend,
-                    parent,
-                    parent_inode,
-                    &extents,
-                    name,
-                    child_ino_u32,
-                    file_type,
-                    csum_seed,
-                    tstamp_secs,
-                    tstamp_nanos,
-                );
+                Err(FfsError::NoSpace) => vec![Ext4Extent {
+                    logical_block: 0,
+                    raw_len: 1,
+                    physical_start: single_block.0,
+                }],
+                Err(e) => return Err(e),
             }
-            DirInsertOutcome::NeedsGrowthLinear => {}
-        }
+        } else {
+            // Namespace composition can change mapping blocks and directory
+            // leaves before insertion. Use the transaction's exact view for
+            // both, rather than a current-view mapping or directory cache.
+            let extents = self.ext4_dir_extents_from_device(cx, dev, parent_inode)?;
+
+            // bd-bhh0i: the injected `backend` param serves ALL of d's allocation —
+            // the in-place-insert parent write, the a/c growth calls, and the
+            // linear-grow append. Single-lock callers pass a byte-identical
+            // SingleLockDirAlloc; sharded births pass a StagedGroupDirAlloc.
+
+            // htree (dx-indexed) directories: logical block 0 is the dx_root,
+            // whose '..' rec_len slack hides the index. A linear add_entry would
+            // split that slack and overwrite the dx index (bd-wb4cd). Instead,
+            // route the entry to the hash-correct leaf — the same leaf
+            // htree_find_entry navigates to — so the index stays consistent and
+            // the dx_root is never linear-written.
+            match self.ext4_try_insert_existing(
+                cx,
+                dev,
+                parent,
+                parent_inode,
+                &extents,
+                name,
+                child_ino_u32,
+                parent_ino_u32,
+                parent_generation,
+                file_type,
+                reserved_tail,
+            )? {
+                DirInsertOutcome::Inserted => {
+                    // Parent-inode update hoisted out of try_insert_existing:
+                    // write it here (single-lock path) immediately after the
+                    // entry block was persisted — byte-identical to before.
+                    let mut parent_upd = parent_inode.clone();
+                    ffs_inode::touch_mtime_ctime(&mut parent_upd, tstamp_secs, tstamp_nanos);
+                    if file_type == Ext4FileType::Dir {
+                        parent_upd.links_count = Self::ext4_dir_link_inc(
+                            parent_upd.links_count,
+                            parent,
+                            parent_upd.flags & ffs_types::EXT4_INDEX_FL != 0,
+                        )?;
+                    }
+                    backend.dir_write_inode(cx, dev, parent, &parent_upd, csum_seed)?;
+                    return Ok(());
+                }
+                DirInsertOutcome::NeedsGrowthHtree {
+                    target_logical,
+                    target_phys,
+                    leaf,
+                } => {
+                    // The hash-correct leaf is full: a leaf split is needed. The
+                    // O(log N) fast path (bd-gauub) splits just this one leaf and
+                    // inserts ONE dx_entry into the dx_root, instead of the O(dir)
+                    // full rebuild — which makes rename (insert+remove at capacity)
+                    // O(log N)/op instead of O(N^2). Only the single-level,
+                    // dx-root-has-room, non-casefold case is handled incrementally;
+                    // everything else falls back to the proven full rebuild, which
+                    // stays correct by construction (e2fsck validates htree
+                    // validity, not shape). casefold falls back because the split
+                    // helper hashes the verbatim name (the rebuild re-hashes by the
+                    // fold), so a fold-indexed dir must keep using the rebuild.
+                    if self.ext4_split_htree_leaf_and_add(
+                        cx,
+                        dev,
+                        &mut *backend,
+                        parent,
+                        parent_inode,
+                        &extents,
+                        target_logical,
+                        target_phys,
+                        &leaf,
+                        name,
+                        child_ino_u32,
+                        file_type,
+                        csum_seed,
+                        tstamp_secs,
+                        tstamp_nanos,
+                    )? == Some(())
+                    {
+                        return Ok(());
+                    }
+                    return self.ext4_rebuild_htree_dir(
+                        cx,
+                        dev,
+                        &mut *backend,
+                        parent,
+                        parent_inode,
+                        &extents,
+                        name,
+                        child_ino_u32,
+                        file_type,
+                        csum_seed,
+                        tstamp_secs,
+                        tstamp_nanos,
+                    );
+                }
+                DirInsertOutcome::NeedsGrowthLinear => {}
+            }
+            extents
+        };
 
         // All linear blocks are full. If the filesystem supports hash indexing
         // (dir_index), convert this directory to an htree now — like the kernel,
@@ -38487,10 +38783,7 @@ impl OpenFs {
             return Err(FfsError::NotDirectory);
         }
         self.ext4_validate_casefold_dir_name(&new_parent_inode, new_name)?;
-        let htree_dedup_covers = new_parent_inode.has_htree_index()
-            && new_parent_inode.flags & ffs_types::EXT4_CASEFOLD_FL == 0
-            && Self::htree_create_dedup_enabled();
-        if !htree_dedup_covers
+        if !self.ext4_insert_dedup_covers(&new_parent_inode)
             && self
                 .ext4_lookup_name_from_device(cx, tx_dev, &new_parent_inode, new_name)?
                 .is_some()
@@ -96196,6 +96489,174 @@ mod tests {
         assert_eq!(
             reopened.read(&cx, file.ino, 0, 4096).expect("read final"),
             vec![0x88_u8; 4096]
+        );
+    }
+
+    /// Verify the single-pass 1-block linear directory dedup fast path:
+    /// 1. Duplicate `create`, `mkdir`, and `link` against a 1-block linear
+    ///    directory return `FfsError::Exists` AND roll back any speculatively
+    ///    allocated inode/block/used_dirs counters via `Ext4GroupsRollbackGuard`.
+    /// 2. Duplicate `create` against a FULL 1-block linear directory STILL
+    ///    returns `FfsError::Exists` (never triggers growth with a duplicate),
+    ///    while a unique name cleanly triggers htree/linear growth and passes
+    ///    `e2fsck -fn`.
+    #[test]
+    fn ext4_single_block_linear_dir_duplicate_create_and_mkdir_roll_back_cleanly() {
+        let cx = Cx::for_testing();
+        let Some((mut fs, dev, tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        fs.enable_writes(&cx).expect("enable writes");
+        let root = InodeNumber(2);
+        let dir = fs
+            .mkdir(&cx, root, OsStr::new("linear1b"), 0o755, 0, 0)
+            .expect("mkdir linear1b");
+
+        let dir_inode = fs.read_inode(&cx, dir.ino).expect("read dir inode");
+        assert!(
+            fs.ext4_single_linear_dir_block(&dir_inode).is_some(),
+            "fresh 1-block ext4 directory must engage single-block linear fast path"
+        );
+
+        let alpha = fs
+            .create(&cx, dir.ino, OsStr::new("alpha.txt"), 0o644, 0, 0)
+            .expect("create alpha.txt");
+
+        let snapshot_counts = |fs: &OpenFs| -> Vec<(u32, u32, u32, u32, u32)> {
+            let alloc = fs.require_alloc_state().expect("alloc").read();
+            alloc
+                .groups
+                .iter()
+                .map(|g| {
+                    (
+                        g.free_blocks,
+                        g.free_inodes,
+                        g.used_dirs,
+                        g.block_bitmap_csum,
+                        g.inode_bitmap_csum,
+                    )
+                })
+                .collect()
+        };
+
+        let counts_before_dups = snapshot_counts(&fs);
+
+        // Duplicate create, mkdir, and hard-link must all fail with Exists and
+        // leave every GroupStats counter & bitmap checksum untouched.
+        let err = fs
+            .create(&cx, dir.ino, OsStr::new("alpha.txt"), 0o644, 0, 0)
+            .expect_err("duplicate create must return Exists");
+        assert!(matches!(err, FfsError::Exists), "got {err:?}");
+        assert_eq!(snapshot_counts(&fs), counts_before_dups);
+
+        let err = fs
+            .mkdir(&cx, dir.ino, OsStr::new("alpha.txt"), 0o755, 0, 0)
+            .expect_err("duplicate mkdir must return Exists");
+        assert!(matches!(err, FfsError::Exists), "got {err:?}");
+        assert_eq!(snapshot_counts(&fs), counts_before_dups);
+
+        let err = fs
+            .link(&cx, alpha.ino, dir.ino, OsStr::new("alpha.txt"))
+            .expect_err("duplicate link must return Exists");
+        assert!(matches!(err, FfsError::Exists), "got {err:?}");
+        assert_eq!(snapshot_counts(&fs), counts_before_dups);
+
+        // Fill the single 4 KiB block right up to capacity while staying 1-block
+        // linear, verify duplicate rejection still returns Exists even when full,
+        // then create one more unique file to cross into htree/multi-block growth.
+        let mut last_single_name = String::from("alpha.txt");
+        let mut grew = false;
+        for idx in 0..300_u32 {
+            let name = format!("entry_fill_name_{idx:04}_pad_1234567890.dat");
+            let before_inode = fs.read_inode(&cx, dir.ino).expect("read dir");
+            let was_single = fs.ext4_single_linear_dir_block(&before_inode).is_some();
+            if was_single {
+                // Probe duplicate on the shrinking/full single block.
+                let dup_err = fs
+                    .create(&cx, dir.ino, OsStr::new(&last_single_name), 0o644, 0, 0)
+                    .expect_err("duplicate while 1-block linear must return Exists");
+                assert!(matches!(dup_err, FfsError::Exists), "got {dup_err:?}");
+            }
+            fs.create(&cx, dir.ino, OsStr::new(&name), 0o644, 0, 0)
+                .expect("create unique fill file");
+            last_single_name = name;
+            let after_inode = fs.read_inode(&cx, dir.ino).expect("read dir after");
+            if was_single && fs.ext4_single_linear_dir_block(&after_inode).is_none() {
+                grew = true;
+                break;
+            }
+        }
+        assert!(
+            grew,
+            "directory must eventually outgrow its single linear block"
+        );
+
+        // Unlink and re-create a file to exercise `with_ext4_block_counts` +
+        // `commit_scope_with_ext4_block_counts_locked` in-place rollback/commit.
+        fs.unlink(&cx, dir.ino, OsStr::new("alpha.txt"))
+            .expect("unlink alpha.txt");
+        fs.create(&cx, dir.ino, OsStr::new("alpha_reborn.txt"), 0o644, 0, 0)
+            .expect("create alpha_reborn.txt");
+
+        fs.flush_mvcc_to_device(&cx).expect("flush ext4 to device");
+        let img = dev.snapshot_bytes();
+        let path = tmp.path().join("linear1b_dedup.ext4");
+        std::fs::write(&path, &img).expect("write image");
+        if let Some((clean, out)) = run_e2fsck(&path) {
+            assert!(clean, "e2fsck -fn must be clean:\n{out}");
+        }
+    }
+
+    /// Directly verify `Ext4GroupsRollbackGuard` restores all mutable group
+    /// counters on drop and preserves them in place when committed.
+    #[test]
+    fn ext4_groups_rollback_guard_restores_on_error_and_commits_in_place() {
+        let cx = Cx::for_testing();
+        let Some((mut fs, _dev, _tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        fs.enable_writes(&cx).expect("enable writes");
+        let alloc_mutex = fs.require_alloc_state().expect("alloc");
+        let mut alloc = alloc_mutex.write();
+        assert!(!alloc.groups.is_empty());
+
+        let orig_free_blocks = alloc.groups[0].free_blocks;
+        let orig_free_inodes = alloc.groups[0].free_inodes;
+        let orig_used_dirs = alloc.groups[0].used_dirs;
+        let orig_flags = alloc.groups[0].flags;
+        let orig_bcsum = alloc.groups[0].block_bitmap_csum;
+        let orig_icsum = alloc.groups[0].inode_bitmap_csum;
+        let orig_search = alloc.groups[0].inode_search_start;
+
+        // 1. Uncommitted guard restores every scalar field on drop.
+        {
+            let mut guard = Ext4GroupsRollbackGuard::new(&mut alloc);
+            let g0 = &mut guard.alloc_mut().groups[0];
+            g0.free_blocks = g0.free_blocks.saturating_sub(7);
+            g0.free_inodes = g0.free_inodes.saturating_sub(3);
+            g0.used_dirs = g0.used_dirs.saturating_add(1);
+            g0.flags ^= 0x0003;
+            g0.block_bitmap_csum ^= 0xDEAD_BEEF;
+            g0.inode_bitmap_csum ^= 0xCAFE_BABE;
+            g0.inode_search_start = g0.inode_search_start.wrapping_add(42);
+        }
+        assert_eq!(alloc.groups[0].free_blocks, orig_free_blocks);
+        assert_eq!(alloc.groups[0].free_inodes, orig_free_inodes);
+        assert_eq!(alloc.groups[0].used_dirs, orig_used_dirs);
+        assert_eq!(alloc.groups[0].flags, orig_flags);
+        assert_eq!(alloc.groups[0].block_bitmap_csum, orig_bcsum);
+        assert_eq!(alloc.groups[0].inode_bitmap_csum, orig_icsum);
+        assert_eq!(alloc.groups[0].inode_search_start, orig_search);
+
+        // 2. Committed guard retains the in-place mutations.
+        {
+            let mut guard = Ext4GroupsRollbackGuard::new(&mut alloc);
+            guard.alloc_mut().groups[0].inode_search_start = orig_search.wrapping_add(5);
+            guard.commit();
+        }
+        assert_eq!(
+            alloc.groups[0].inode_search_start,
+            orig_search.wrapping_add(5)
         );
     }
 
