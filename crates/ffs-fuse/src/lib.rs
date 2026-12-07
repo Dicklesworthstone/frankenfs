@@ -6148,24 +6148,51 @@ impl WriteSyncMode {
 /// Bounded queue capacity for the ioctl trace writer.  Sized so a busy
 /// dispatcher can buffer ~4k callbacks before backpressure forces drops; in
 /// practice the trace is only enabled by harness tests with low ioctl volume.
-/// Whether removal-side entry invalidations are issued (`FFS_FUSE_ENTRY_INVAL`).
+/// Whether standard VFS removal/rename handlers (`unlink`, `rmdir`, non-whiteout
+/// `rename`) send daemon-initiated `FUSE_NOTIFY_INVAL_ENTRY` reverse notifications
+/// (`FFS_FUSE_ENTRY_INVAL`).
 ///
-/// DEFAULT ON — an unlink/rmdir/rename-source removes a name whose dentry the
-/// kernel may still hold as a POSITIVE entry, and a stale positive is a wrong
-/// answer served for up to `ATTR_TTL`, not merely a slow one. The knob exists so
-/// the notification's cost is measurable in one ELF, not to make it optional.
+/// DEFAULT OFF (opt-in rollback via `FFS_FUSE_ENTRY_INVAL=1`). Linux FUSE
+/// (`fs/fuse/dir.c:fuse_unlink`, `fuse_rmdir`, `fuse_rename_common`) already calls
+/// `fuse_invalidate_entry_cache` on the affected dentries and the VFS immediately
+/// runs `d_delete`, `shrink_dcache_parent`, `d_move`, or `d_exchange` before the
+/// syscall returns to userspace. Sending a redundant async `FUSE_NOTIFY_INVAL_ENTRY`
+/// takes `inode_lock_nested(parent_dir, I_MUTEX_PARENT)` from the notifier thread
+/// and contends directly with subsequent mutations in the same directory.
 ///
-/// Reported on the mount knob line for the reason bd-087wt exists: a lever that
-/// the daemon does not self-report is unattestable, and the comparator's
-/// knob-divergence proof reads exactly that line.
+/// Measured live on bare-metal `hz4` (Linux 7.0.0-44-generic, 6-arm same-ELF A/B
+/// `run_1796683961_481881876_2050517` on `ext4 create-delete-storm`):
+/// `0.800423x [0.570379, 0.841183]` (`395.5/396.6 ms -> 327.7/317.0 ms`, `-18.6%`
+/// wall time, identical `64,003` lookups). Live kernel dcache coherence oracle on
+/// Linux 7.0.0-44-generic passed 9/9 checks (500 create/stat/unlink, 200
+/// mkdir/stat/rmdir, 200 rename-overwrite, 50 cross-dir rename+overwrite,
+/// `RENAME_NOREPLACE`+`RENAME_EXCHANGE`, open-file unlink, hardlink+unlink,
+/// 200 negative-dentry->create, symlink+unlink, `e2fsck -fn` clean).
+///
+/// Daemon-side `invalidate_readdirplus_entries()` ALWAYS runs unconditionally.
+/// Operations whose dentry state is NOT updated by kernel VFS (`RENAME_WHITEOUT`
+/// source whiteout creation and raw btrfs subvol/snapshot ioctls) call
+/// `notify_entry_invalidation_always` unconditionally regardless of this knob.
+///
+/// Reported on the mount knob line (`entry_inval=`) under the bd-087wt rule.
 #[must_use]
 pub fn entry_invalidation_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        std::env::var("FFS_FUSE_ENTRY_INVAL").map_or(true, |raw| {
-            let raw = raw.trim();
-            !(raw == "0" || raw.eq_ignore_ascii_case("false") || raw.eq_ignore_ascii_case("off"))
-        })
+        resolve_entry_invalidation(std::env::var("FFS_FUSE_ENTRY_INVAL").ok().as_deref())
+    })
+}
+
+/// The resolver behind [`entry_invalidation_enabled`], separated so the
+/// default itself is assertable in-process.
+fn resolve_entry_invalidation(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| {
+        let v = raw.trim();
+        !(v.is_empty()
+            || v == "0"
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("no"))
     })
 }
 
@@ -8585,7 +8612,14 @@ impl Filesystem for FrankenFuse {
         ) {
             Ok(()) => {
                 reply.ok();
-                self.notify_entry_invalidation(parent, name);
+                if flags & libc::RENAME_WHITEOUT != 0 {
+                    // RENAME_WHITEOUT leaves a newly created char-0/0 whiteout
+                    // inode at `(parent, name)` that kernel `d_move` did not
+                    // instantiate, so unconditionally invalidate the source name.
+                    self.notify_entry_invalidation_always(parent, name);
+                } else {
+                    self.notify_entry_invalidation(parent, name);
+                }
                 self.notify_entry_invalidation(newparent, newname);
                 self.notify_parent_invalidation(parent);
                 if newparent != parent {
@@ -9373,7 +9407,7 @@ impl FrankenFuse {
                     reply.error(libc::ENOENT);
                 } else {
                     if !negative_ttl.is_zero()
-                        && crate::entry_invalidation_enabled()
+                        && crate::create_entry_invalidation_enabled()
                         && let Some(notifier) = self.kernel_notifier()
                     {
                         notifier.remember_negative_entry(parent, name);
@@ -14119,6 +14153,114 @@ mod tests {
                 "FFS_FUSE_PARENT_INVAL={enabled:?} must opt back into kernel parent invalidation"
             );
         }
+    }
+
+    #[test]
+    fn entry_invalidation_defaults_off_preserves_local_cache_and_unconditional_paths() {
+        assert!(
+            !resolve_entry_invalidation(None),
+            "standard VFS unlink/rmdir/rename rely on kernel d_delete/d_move by default"
+        );
+        for disabled in ["", "  ", "0", "false", "FALSE", "off", "OFF", "no", "NO"] {
+            assert!(
+                !resolve_entry_invalidation(Some(disabled)),
+                "FFS_FUSE_ENTRY_INVAL={disabled:?} must keep entry invalidation off"
+            );
+        }
+        for enabled in ["1", "true", "TRUE", "on", "ON", "yes", "YES"] {
+            assert!(
+                resolve_entry_invalidation(Some(enabled)),
+                "FFS_FUSE_ENTRY_INVAL={enabled:?} must opt back into kernel entry invalidation"
+            );
+        }
+
+        let mut fuse = FrankenFuse::with_options(
+            Box::new(MinimalTestFs),
+            &MountOptions {
+                read_only: false,
+                ..MountOptions::default()
+            },
+        );
+        Arc::get_mut(&mut fuse.inner)
+            .expect("unshared test adapter")
+            .readdirplus_attr_memo = ReaddirplusAttrMemo::with_slots(8, true);
+        let (notifier, mut receiver) = KernelNotifyQueue::for_test();
+        *fuse
+            .inner
+            .kernel_notifier
+            .lock()
+            .expect("test notifier lock must not be poisoned") = Some(notifier);
+
+        // 1. Suppressed kernel entry invalidation still drops daemon-side
+        //    READDIRPLUS attr hand-offs and sends zero kernel notifications.
+        let cached_ino = InodeNumber(77);
+        let mut stale_attr = make_test_attr(FfsFileType::RegularFile, 128);
+        stale_attr.ino = cached_ino;
+        fuse.inner
+            .readdirplus_attr_memo
+            .remember(cached_ino, &stale_attr);
+        fuse.notify_entry_invalidation_with(1, OsStr::new("unlinked"), false);
+        assert!(
+            fuse.inner.readdirplus_attr_memo.take(cached_ino).is_none(),
+            "suppressing kernel entry invalidation must still clear readdirplus_attr_memo"
+        );
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Err(asupersync::channel::mpsc::RecvError::Empty)
+            ),
+            "suppressed entry invalidation must not enqueue a kernel notify"
+        );
+
+        // 2. Unconditional path (used by RENAME_WHITEOUT and raw btrfs ioctls)
+        //    ALWAYS enqueues a kernel notification even when default is OFF.
+        fuse.notify_entry_invalidation_always(42, OsStr::new("whiteout-or-subvol"));
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Ok(KernelNotification::Entry { parent: 42, name })
+                    if name == OsStr::new("whiteout-or-subvol")
+            ),
+            "notify_entry_invalidation_always must enqueue KernelNotification::Entry unconditionally"
+        );
+
+        // 3. Opt-in create invalidation (`FFS_FUSE_CREATE_INVAL=1`) works
+        //    independently of `entry_invalidation_enabled()` (default OFF):
+        //    unseen names do not notify, remembered negative hints notify once.
+        {
+            let guard = fuse
+                .inner
+                .kernel_notifier
+                .lock()
+                .expect("test notifier lock must not be poisoned");
+            guard
+                .as_ref()
+                .expect("notifier installed")
+                .remember_negative_entry(99, OsStr::new("was-negative"));
+        }
+        fuse.notify_created_entry_invalidation_with(99, OsStr::new("never-seen"), true);
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Err(asupersync::channel::mpsc::RecvError::Empty)
+            ),
+            "unseen create name must not notify even when create_inval is opted in"
+        );
+        fuse.notify_created_entry_invalidation_with(99, OsStr::new("was-negative"), true);
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Ok(KernelNotification::Entry { parent: 99, name })
+                    if name == OsStr::new("was-negative")
+            ),
+            "remembered negative hint must notify when create_inval is opted in"
+        );
+        // Hint was consumed, so a second call does not re-notify.
+        fuse.notify_created_entry_invalidation_with(99, OsStr::new("was-negative"), true);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(asupersync::channel::mpsc::RecvError::Empty)
+        ));
     }
 
     #[test]

@@ -283,20 +283,33 @@ impl FrankenFuse {
     }
 
     fn notify_entry_invalidation(&self, parent: u64, name: &OsStr) {
+        self.notify_entry_invalidation_with(parent, name, crate::entry_invalidation_enabled());
+    }
+
+    /// Unconditionally enqueue a kernel `FUSE_NOTIFY_INVAL_ENTRY` for namespace
+    /// mutations whose dentry state kernel VFS does not update automatically
+    /// (raw btrfs subvol/snapshot ioctls and `RENAME_WHITEOUT` source whiteouts).
+    fn notify_entry_invalidation_always(&self, parent: u64, name: &OsStr) {
+        self.notify_entry_invalidation_with(parent, name, true);
+    }
+
+    pub(crate) fn notify_entry_invalidation_with(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        kernel_inval_enabled: bool,
+    ) {
         // An entry invalidation names a parent/name, not the inode displaced by
         // a rename-over or removed by unlink. Drop every pending READDIRPLUS
-        // hand-off before the notifier early-return so this boundary is also
-        // correct in unit tests and before a live mount installs its notifier.
+        // hand-off before the early return so this boundary stays coherent in
+        // unit tests and whenever kernel reverse-invalidation is suppressed.
         self.inner.invalidate_readdirplus_entries();
+        if !kernel_inval_enabled {
+            return;
+        }
         let Some(notifier) = self.kernel_notifier() else {
             return;
         };
-        // bd-avg6f: default ON. Off only to MEASURE what bd-yu6jz's per-mutation
-        // notification costs; the readdirplus hand-off above is dropped either
-        // way, so the knob isolates the KERNEL notification and nothing else.
-        if !crate::entry_invalidation_enabled() {
-            return;
-        }
         // Queued, never issued here: this runs inside the request handler, and
         // the caller's syscall still holds the parent directory's inode lock
         // that `fuse_reverse_inval_entry` needs (bd-7s0p7).
@@ -304,22 +317,34 @@ impl FrankenFuse {
     }
 
     /// A successful create-like operation only needs to evict a negative dentry
-    /// when this mount previously installed that exact negative lookup reply.
+    /// when `FFS_FUSE_CREATE_INVAL=1` is opted in AND this mount previously
+    /// installed that exact negative lookup reply.
     ///
-    /// The hint is taken — and therefore forgotten — whether or not the
-    /// notification is sent, so `FFS_FUSE_CREATE_INVAL=0` suppresses the send
-    /// and nothing else. Leaving the hint behind would hand it to the later
-    /// `unlink`, which would then invalidate a name the kernel is about to drop
-    /// on its own, and the knob would measure a rerouting instead of a removal.
+    /// Under the default (`create_inval=false`), `lookup_impl` does not record
+    /// negative hints and this fast path avoids locking either `kernel_notifier`
+    /// or `negative_entries`.
     fn notify_created_entry_invalidation(&self, parent: u64, name: &OsStr) {
+        self.notify_created_entry_invalidation_with(
+            parent,
+            name,
+            crate::create_entry_invalidation_enabled(),
+        );
+    }
+
+    pub(crate) fn notify_created_entry_invalidation_with(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        create_inval_enabled: bool,
+    ) {
         self.inner.invalidate_readdirplus_entries();
+        if !create_inval_enabled {
+            return;
+        }
         let Some(notifier) = self.kernel_notifier() else {
             return;
         };
-        if !crate::entry_invalidation_enabled() || !notifier.take_negative_entry(parent, name) {
-            return;
-        }
-        if !crate::create_entry_invalidation_enabled() {
+        if !notifier.take_negative_entry(parent, name) {
             return;
         }
         notifier.entry(parent, name);
@@ -359,9 +384,6 @@ impl FrankenFuse {
         // and our own hand-off must have the same mutation boundary.
         self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
         self.inner.atime_fresh.forget(ino);
-        let Some(notifier) = self.kernel_notifier() else {
-            return;
-        };
         // bd-avg6f: gated so the measured ~17% of the create phase this costs can be
         // A/B'd from ONE ELF. Placed here rather than at the call sites because the
         // seven mutation-path callers and the one parent-directory caller all funnel
@@ -370,6 +392,9 @@ impl FrankenFuse {
         if !crate::inode_invalidation_enabled() {
             return;
         }
+        let Some(notifier) = self.kernel_notifier() else {
+            return;
+        };
         // Queued for the same reason as the entry case (bd-7s0p7): this is a
         // request-handler context, and `fuse_reverse_inval_inode` takes a lock
         // the caller has not released yet.
@@ -3324,8 +3349,9 @@ impl FrankenFuse {
                         let owned_name = OsString::from(String::from_utf8_lossy(name).into_owned());
                         #[cfg(not(unix))]
                         let name = owned_name.as_os_str();
-                        self.notify_entry_invalidation(ino, name);
-                        // Raw ioctl replies do not run kernel `fuse_dir_changed`.
+                        // Raw ioctl replies do not instantiate or evict dentries
+                        // and do not run kernel `fuse_dir_changed`.
+                        self.notify_entry_invalidation_always(ino, name);
                         self.notify_inode_invalidation(ino);
                         IoctlResult::Data(Vec::new())
                     }
@@ -3382,8 +3408,9 @@ impl FrankenFuse {
                             OsString::from(String::from_utf8_lossy(&name).into_owned());
                         #[cfg(not(unix))]
                         let name = owned_name.as_os_str();
-                        self.notify_entry_invalidation(parent.0, name);
-                        // Raw ioctl replies do not run kernel `fuse_dir_changed`.
+                        // Raw ioctl replies do not evict dentries and do not
+                        // run kernel `fuse_dir_changed`.
+                        self.notify_entry_invalidation_always(parent.0, name);
                         self.notify_inode_invalidation(parent.0);
                         IoctlResult::Data(Vec::new())
                     }
@@ -3590,8 +3617,9 @@ impl FrankenFuse {
                         let owned_name = OsString::from(String::from_utf8_lossy(name).into_owned());
                         #[cfg(not(unix))]
                         let name = owned_name.as_os_str();
-                        self.notify_entry_invalidation(ino, name);
-                        // Raw ioctl replies do not run kernel `fuse_dir_changed`.
+                        // Raw ioctl replies do not instantiate or evict dentries
+                        // and do not run kernel `fuse_dir_changed`.
+                        self.notify_entry_invalidation_always(ino, name);
                         self.notify_inode_invalidation(ino);
                         IoctlResult::Data(Vec::new())
                     }
