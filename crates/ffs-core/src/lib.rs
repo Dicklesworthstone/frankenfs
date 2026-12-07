@@ -1123,11 +1123,21 @@ impl Ext4OrderedTracker {
 /// per fsync instead of 4) while clean unmount, explicit `flush_mvcc_to_device`,
 /// journal-ring wrap, resident-block pressure, and block-free epochs flush
 /// `pending_blocks` to home locations and restore `s_start=0` / `needs_recovery=0`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Ext4DeferredCheckpoint {
     pending_blocks: BTreeMap<BlockNumber, Arc<[u8]>>,
     log_live: bool,
     live_through: CommitSeq,
+}
+
+impl Default for Ext4DeferredCheckpoint {
+    fn default() -> Self {
+        Self {
+            pending_blocks: BTreeMap::new(),
+            log_live: false,
+            live_through: CommitSeq(0),
+        }
+    }
 }
 
 // ── OpenFs API ──────────────────────────────────────────────────────────────
@@ -5777,6 +5787,10 @@ impl<'a> MetadataLogCaptureDevice<'a> {
 
     fn has_written(&self, block: BlockNumber) -> bool {
         self.writes.read().contains_key(&block)
+    }
+
+    fn has_prior(&self, block: BlockNumber) -> bool {
+        self.prior_index.contains_key(&block)
     }
 }
 
@@ -14318,10 +14332,12 @@ impl OpenFs {
         self.mvcc_store
             .ensure_extent_read_cache(&self.file_data_extent_cache);
         let result = self.mvcc_store.commit(txn);
-        if result.is_ok()
-            && let Some(stale) = view.as_mut()
-        {
-            **stale = true;
+        if let Ok(commit_seq) = &result {
+            self.raw_mvcc_commit_seq
+                .fetch_max(commit_seq.0, std::sync::atomic::Ordering::Release);
+            if let Some(stale) = view.as_mut() {
+                **stale = true;
+            }
         }
         // Release before pruning or invoking repair callbacks: both can enter
         // other filesystem boundaries. A callback error cannot restore freshness.
@@ -14331,8 +14347,6 @@ impl OpenFs {
 
         match &result {
             Ok(commit_seq) => {
-                self.raw_mvcc_commit_seq
-                    .fetch_max(commit_seq.0, std::sync::atomic::Ordering::Release);
                 info!(
                     target: "ffs::mvcc",
                     txn_id = txn_id.0,
@@ -14470,10 +14484,12 @@ impl OpenFs {
         self.mvcc_store
             .ensure_extent_read_cache(&self.file_data_extent_cache);
         let result = self.mvcc_store.commit_ssi(txn);
-        if result.is_ok()
-            && let Some(stale) = view.as_mut()
-        {
-            **stale = true;
+        if let Ok(commit_seq) = &result {
+            self.raw_mvcc_commit_seq
+                .fetch_max(commit_seq.0, std::sync::atomic::Ordering::Release);
+            if let Some(stale) = view.as_mut() {
+                **stale = true;
+            }
         }
         drop(view);
         drop(mutation);
@@ -14481,8 +14497,6 @@ impl OpenFs {
 
         match &result {
             Ok(commit_seq) => {
-                self.raw_mvcc_commit_seq
-                    .fetch_max(commit_seq.0, std::sync::atomic::Ordering::Release);
                 info!(
                     target: "ffs::mvcc",
                     txn_id = txn_id.0,
@@ -14696,9 +14710,15 @@ impl OpenFs {
                 self.mvcc_flushed_through_seq
                     .load(std::sync::atomic::Ordering::Acquire),
             );
+            let checkpointed_seq = CommitSeq(
+                self.jbd2_checkpointed_through_seq
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
             let ordered_meta_pending = {
                 let tracker = self.ext4_ordered_tracker.lock();
-                if tracker.last_block_free_seq > flushed_seq {
+                if tracker.last_block_free_seq > flushed_seq
+                    || tracker.last_block_free_seq > checkpointed_seq
+                {
                     // Epoch had block frees -> falls back to full journaling.
                     None
                 } else {
@@ -17430,6 +17450,8 @@ impl OpenFs {
                 "after JBD2 visibility phase",
             )
         })?;
+        self.raw_mvcc_commit_seq
+            .fetch_max(commit_seq.0, std::sync::atomic::Ordering::Release);
         if !write_blocks.is_empty() {
             self.file_data_extent_cache.invalidate_blocks(&write_blocks);
         }
@@ -33074,16 +33096,23 @@ impl OpenFs {
                     (BTreeMap::new(), had_frees)
                 } else {
                     let is_ordered = |block: BlockNumber| -> bool {
-                        tracker.data_blocks.get(&block).is_some_and(|&data_seq| {
-                            data_seq > flushed_through
-                                && data_seq <= durable_through
-                                && tracker
-                                    .must_journal_blocks
-                                    .get(&block)
-                                    .is_none_or(|&meta_seq| meta_seq <= flushed_through)
-                                && (no_untracked_commits
-                                    || self.mvcc_store.latest_commit_seq(block) == data_seq)
-                        })
+                        // Never write a block directly to home as unjournaled
+                        // `ordered_data` while an older version of that same
+                        // block is still live in the uncheckpointed JBD2 log
+                        // (`prior_index`), or crash replay / later checkpoint
+                        // would revert the block back to the older journaled
+                        // version.
+                        !capture.has_prior(block)
+                            && tracker.data_blocks.get(&block).is_some_and(|&data_seq| {
+                                data_seq > flushed_through
+                                    && data_seq <= durable_through
+                                    && tracker
+                                        .must_journal_blocks
+                                        .get(&block)
+                                        .is_none_or(|&meta_seq| meta_seq <= flushed_through)
+                                    && (no_untracked_commits
+                                        || self.mvcc_store.latest_commit_seq(block) == data_seq)
+                            })
                     };
                     // When the bulk of the boundary is regular-file payload
                     // (e.g., 16,384 data blocks vs 1 inode block on a 64 MiB
@@ -33567,6 +33596,14 @@ impl OpenFs {
         let checkpoint_count = if deferred.pending_blocks.is_empty() {
             let count = writes.len();
             if let Err((start, e)) = Self::write_sorted_blocks_vectored(&direct, cx, writes) {
+                // Phase 1b already made the JBD2 commit durable; record the
+                // uncheckpointed blocks so a retry knows the log is live and
+                // checkpoints them to home before reclaiming the journal.
+                deferred.log_live = true;
+                deferred.live_through = deferred.live_through.max(durable_through);
+                for (block, bytes) in std::mem::take(writes) {
+                    deferred.pending_blocks.insert(block, Arc::from(bytes));
+                }
                 warn!(
                     target: "ffs::journal",
                     block = start.0,
@@ -33603,6 +33640,13 @@ impl OpenFs {
             count
         };
         if let Err(e) = self.dev.sync(cx) {
+            if deferred.pending_blocks.is_empty() && !writes.is_empty() {
+                deferred.log_live = true;
+                deferred.live_through = deferred.live_through.max(durable_through);
+                for (block, bytes) in std::mem::take(writes) {
+                    deferred.pending_blocks.insert(block, Arc::from(bytes));
+                }
+            }
             warn!(
                 target: "ffs::journal",
                 error = %e,
@@ -34549,6 +34593,7 @@ impl OpenFs {
             return Err(errno(libc::EOPNOTSUPP));
         }
         let _journal = self.jbd2_writer.as_ref().map(|journal| journal.lock());
+        let deferred = self.jbd2_deferred_checkpoint.lock();
         let current_dev = self.block_device_adapter();
         let bs = u64::from(geo.block_size);
         let bs_usize = usize::try_from(geo.block_size)
@@ -34592,6 +34637,13 @@ impl OpenFs {
                     ByteOffset(stats.block_bitmap_block.0.saturating_mul(bs)),
                     &mut durable_buf,
                 )?;
+                // Any block still marked allocated in an uncheckpointed live
+                // JBD2 bitmap must not be discarded before checkpointing.
+                if let Some(pending_bm) = deferred.pending_blocks.get(&stats.block_bitmap_block) {
+                    for (dst, &src) in durable_buf.iter_mut().zip(pending_bm.iter()) {
+                        *dst |= src;
+                    }
+                }
                 &durable_buf
             };
             let group_start = first_data + group * per_group;
@@ -56638,8 +56690,16 @@ impl OpenFs {
                 self.mvcc_flushed_through_seq
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            let has_unflushed_frees =
-                self.ext4_ordered_tracker.lock().last_block_free_seq > flushed_seq;
+            let checkpointed_seq = if self.jbd2_writer.is_some() {
+                CommitSeq(
+                    self.jbd2_checkpointed_through_seq
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+            } else {
+                flushed_seq
+            };
+            let last_free = self.ext4_ordered_tracker.lock().last_block_free_seq;
+            let has_unflushed_frees = last_free > flushed_seq || last_free > checkpointed_seq;
             if has_unflushed_frees {
                 let _ = self.flush_mvcc_to_device(cx)?;
             }
@@ -95800,6 +95860,150 @@ mod tests {
             reopened.lookup(&cx, InodeNumber(2), OsStr::new("doomed.bin")),
             Err(FfsError::NotFound(_))
         ));
+    }
+
+    /// Adversarial regression for deferred JBD2 checkpointing: if a data block
+    /// was journaled into the live uncheckpointed JBD2 batch (e.g., partial
+    /// truncate zeroing via `setattr`) and is then overwritten by regular
+    /// `write()` + deferred `fsync()`, it MUST be journaled rather than written
+    /// as unjournaled `ordered_data`, so neither crash replay (`e2fsck -fy`) nor
+    /// subsequent unmount checkpoint (`flush_mvcc_to_device`) reverts the block
+    /// back to the stale journaled version.
+    #[test]
+    fn ext4_data_mode_ordered_deferred_reoverwritten_journaled_data_block_never_reverts() {
+        let cx = Cx::for_testing();
+        let Some((seed_fs, seed_dev, tmp)) = open_writable_ext4_mkfs_with_device(64) else {
+            return;
+        };
+        let image_bytes = seed_dev.snapshot_bytes();
+        drop(seed_fs);
+
+        let crash_dev = CrashDevice::from_vec(image_bytes);
+        let opts = OpenOptions {
+            ext4_data_mode: Some(Ext4DataMode::Ordered),
+            ..OpenOptions::default()
+        };
+        let mut fs =
+            OpenFs::from_device(&cx, Box::new(crash_dev.clone()), &opts).expect("open ordered");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert!(
+            fs.attach_ext4_internal_jbd2_writer(&cx)
+                .expect("attach jbd2")
+        );
+
+        let file = fs
+            .create(&cx, InodeNumber(2), OsStr::new("overlap.bin"), 0o644, 0, 0)
+            .expect("create overlap.bin");
+        fs.write(&cx, file.ino, 0, &[0x11_u8; 4096])
+            .expect("initial write");
+        let data_block = {
+            let tracker = fs.ext4_ordered_tracker.lock();
+            assert_eq!(tracker.data_blocks.len(), 1);
+            *tracker
+                .data_blocks
+                .keys()
+                .next()
+                .expect("single data block")
+        };
+        fs.flush_mvcc_to_device(&cx).expect("baseline checkpoint");
+
+        // Txn #1 (deferred): partial-block truncate zeros the tail without
+        // freeing any block, so `data_block` is journaled in the live JBD2
+        // batch and enters `deferred.pending_blocks`.
+        fs.setattr(
+            &cx,
+            file.ino,
+            &SetAttrRequest {
+                size: Some(2048),
+                ..SetAttrRequest::default()
+            },
+        )
+        .expect("partial truncate to 2048");
+        let s1 = crash_dev.sync_count();
+        fs.fsync(&cx, file.ino, 0, false)
+            .expect("deferred fsync after partial truncate");
+        assert_eq!(crash_dev.sync_count() - s1, 2);
+        {
+            let deferred = fs.jbd2_deferred_checkpoint.lock();
+            assert!(deferred.log_live, "txn #1 must remain deferred in JBD2");
+            assert!(
+                deferred.pending_blocks.contains_key(&data_block),
+                "precondition: partial truncate must place data block {data_block:?} into deferred.pending_blocks"
+            );
+        }
+
+        // Txn #2 (deferred): regular `write()` overwrites the SAME `data_block`
+        // with `[0x77; 4096]`. Because `data_block` is still in the live
+        // uncheckpointed JBD2 journal, `fsync()` MUST supersede it inside JBD2
+        // rather than writing it directly as unjournaled `ordered_data`.
+        fs.write(&cx, file.ino, 0, &[0x77_u8; 4096])
+            .expect("re-overwrite same data block");
+        let s2 = crash_dev.sync_count();
+        fs.fsync(&cx, file.ino, 0, false)
+            .expect("deferred fsync after re-overwrite");
+        assert_eq!(crash_dev.sync_count() - s2, 2);
+
+        // 1. Sudden power loss before unmount: `e2fsck -fy` replay must yield `[0x77; 4096]`.
+        let crashed = crash_dev.durable_bytes();
+        let crash_path = tmp.path().join("ordered_overlap_crash.ext4");
+        std::fs::write(&crash_path, &crashed).expect("write crash image");
+        let Ok(fix) = spawn_gated_output(
+            std::process::Command::new("e2fsck")
+                .args(["-fy", crash_path.to_str().expect("utf8 path")]),
+        ) else {
+            oracle_unavailable("e2fsck");
+            return;
+        };
+        let fix_out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&fix.stdout),
+            String::from_utf8_lossy(&fix.stderr)
+        );
+        assert!(
+            matches!(fix.status.code(), Some(0 | 1)),
+            "e2fsck -fy must succeed:\n{fix_out}"
+        );
+        let (clean_crash, clean_crash_out) = run_e2fsck(&crash_path).expect("e2fsck -fn");
+        assert!(
+            clean_crash,
+            "e2fsck -fn after replay must be clean:\n{clean_crash_out}"
+        );
+        let skip_opts = OpenOptions {
+            ext4_journal_replay_mode: Ext4JournalReplayMode::Skip,
+            ..OpenOptions::default()
+        };
+        let replayed = std::fs::read(&crash_path).expect("read replayed");
+        let post_replay =
+            OpenFs::from_device(&cx, Box::new(TestDevice::from_vec(replayed)), &skip_opts)
+                .expect("open replayed");
+        assert_eq!(
+            post_replay
+                .read(&cx, file.ino, 0, 4096)
+                .expect("read after crash replay"),
+            vec![0x77_u8; 4096],
+            "crash replay must NOT revert re-overwritten block to stale txn #1 journal bytes"
+        );
+
+        // 2. Clean unmount checkpoint: home blocks must ALSO carry `[0x77; 4096]`.
+        fs.flush_mvcc_to_device(&cx).expect("unmount checkpoint");
+        let clean_img = crash_dev.durable_bytes();
+        let clean_path = tmp.path().join("ordered_overlap_clean.ext4");
+        std::fs::write(&clean_path, &clean_img).expect("write clean image");
+        let (clean_unmount, clean_unmount_out) = run_e2fsck(&clean_path).expect("e2fsck -fn");
+        assert!(
+            clean_unmount,
+            "e2fsck -fn after unmount checkpoint must be clean:\n{clean_unmount_out}"
+        );
+        let post_clean =
+            OpenFs::from_device(&cx, Box::new(TestDevice::from_vec(clean_img)), &skip_opts)
+                .expect("open clean");
+        assert_eq!(
+            post_clean
+                .read(&cx, file.ino, 0, 4096)
+                .expect("read after unmount checkpoint"),
+            vec![0x77_u8; 4096],
+            "unmount checkpoint must NOT overwrite home block with stale txn #1 pending bytes"
+        );
     }
 
     #[test]

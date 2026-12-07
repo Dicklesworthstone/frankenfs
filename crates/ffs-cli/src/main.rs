@@ -18569,19 +18569,19 @@ mod tests {
             BtrfsMountSelection::DefaultRoot
         );
         assert_eq!(
-            resolve_mount_ext4_data_mode(None),
+            super::resolve_mount_ext4_data_mode(None),
             ffs_core::Ext4DataMode::Ordered
         );
         assert_eq!(
-            resolve_mount_ext4_data_mode(Some("ordered")),
+            super::resolve_mount_ext4_data_mode(Some("ordered")),
             ffs_core::Ext4DataMode::Ordered
         );
         assert_eq!(
-            resolve_mount_ext4_data_mode(Some("journal")),
+            super::resolve_mount_ext4_data_mode(Some("journal")),
             ffs_core::Ext4DataMode::Journal
         );
         assert_eq!(
-            resolve_mount_ext4_data_mode(Some("  JOURNAL  ")),
+            super::resolve_mount_ext4_data_mode(Some("  JOURNAL  ")),
             ffs_core::Ext4DataMode::Journal
         );
     }
