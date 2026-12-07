@@ -1326,7 +1326,10 @@ pub fn posix_acl_enabled() -> bool {
 fn posix_acl_capability_from_value(value: Option<&str>) -> u64 {
     let disabled = value.is_some_and(|value| {
         let value = value.trim();
-        value == "0" || value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("off")
+        value == "0"
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("off")
+            || value.eq_ignore_ascii_case("no")
     });
     if disabled { 0 } else { POSIX_ACL_CAPABILITY }
 }
@@ -2282,7 +2285,7 @@ fn readdirplus_capabilities_from_env() -> u64 {
 }
 const MAX_PENDING_READAHEAD_ENTRIES: usize = 64;
 const MAX_ACCESS_PREDICTOR_ENTRIES: usize = 4096;
-const MAX_READONLY_XATTR_CACHE_ENTRIES: usize = 32;
+const MAX_READONLY_XATTR_CACHE_ENTRIES: usize = 512;
 const MAX_READONLY_XATTR_CACHE_VALUE_BYTES: usize = 64 * 1024;
 const BACKPRESSURE_THROTTLE_DELAY: Duration = Duration::from_millis(5);
 const BACKPRESSURE_SLEEP_CHECK_INTERVAL: Duration = Duration::from_millis(10);
@@ -4032,50 +4035,53 @@ impl ReadaheadManager {
 /// extending that assumption to read-write mounts.
 #[derive(Debug, Default)]
 struct ReadonlyXattrCache {
-    state: Mutex<ReadonlyXattrCacheState>,
+    state: parking_lot::Mutex<ReadonlyXattrCacheState>,
+    value_count: AtomicUsize,
+    list_count: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
 struct ReadonlyXattrCacheState {
-    values: Vec<ReadonlyXattrValue>,
-    lists: Vec<ReadonlyXattrList>,
-}
-
-#[derive(Debug)]
-struct ReadonlyXattrValue {
-    ino: InodeNumber,
-    name: String,
-    value: CachedXattrValue,
+    values: FastU64Map<Vec<(Arc<str>, CachedXattrValue)>>,
+    value_order: std::collections::VecDeque<(u64, Arc<str>)>,
+    lists: FastU64Map<Arc<[u8]>>,
+    list_order: std::collections::VecDeque<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CachedXattrValue {
     Missing,
-    Present(Vec<u8>),
+    Present(Arc<[u8]>),
 }
 
-#[derive(Debug)]
-struct ReadonlyXattrList {
-    ino: InodeNumber,
-    payload: Vec<u8>,
+enum XattrValueBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl std::ops::Deref for XattrValueBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
 }
 
 impl ReadonlyXattrCache {
     fn value(&self, ino: InodeNumber, name: &str) -> Option<CachedXattrValue> {
-        let guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                warn!("ReadonlyXattrCache state lock poisoned in value, recovering");
-                poisoned.into_inner()
-            }
-        };
-        let value = guard
-            .values
-            .iter()
-            .find(|entry| entry.ino == ino && entry.name == name)
-            .map(|entry| entry.value.clone());
-        drop(guard);
-        value
+        if ino.0 == 0 || self.value_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let guard = self.state.lock();
+        guard.values.get(&ino.0).and_then(|entries| {
+            entries
+                .iter()
+                .find(|(cached_name, _)| cached_name.as_ref() == name)
+                .map(|(_, value)| value.clone())
+        })
     }
 
     fn remember_value(&self, ino: InodeNumber, name: &str, value: Option<&[u8]>) {
@@ -4087,49 +4093,49 @@ impl ReadonlyXattrCache {
         }
 
         let value = value.map_or(CachedXattrValue::Missing, |value| {
-            CachedXattrValue::Present(value.to_vec())
+            CachedXattrValue::Present(Arc::from(value))
         });
 
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                warn!("ReadonlyXattrCache state lock poisoned in remember_value, recovering");
-                poisoned.into_inner()
-            }
-        };
-        if let Some(entry) = guard
-            .values
-            .iter_mut()
-            .find(|entry| entry.ino == ino && entry.name == name)
+        let mut guard = self.state.lock();
+        if let Some(entries) = guard.values.get_mut(&ino.0)
+            && let Some((_, existing)) = entries
+                .iter_mut()
+                .find(|(cached_name, _)| cached_name.as_ref() == name)
         {
-            entry.value = value;
+            *existing = value;
             return;
         }
-        if guard.values.len() == MAX_READONLY_XATTR_CACHE_ENTRIES {
-            let _ = guard.values.remove(0);
+        if guard.value_order.len() == MAX_READONLY_XATTR_CACHE_ENTRIES
+            && let Some((evict_ino, evict_name)) = guard.value_order.pop_front()
+            && let Some(entries) = guard.values.get_mut(&evict_ino)
+        {
+            if let Some(pos) = entries
+                .iter()
+                .position(|(cached_name, _)| cached_name.as_ref() == evict_name.as_ref())
+            {
+                entries.swap_remove(pos);
+            }
+            if entries.is_empty() {
+                guard.values.remove(&evict_ino);
+            }
         }
-        guard.values.push(ReadonlyXattrValue {
-            ino,
-            name: name.to_owned(),
-            value,
-        });
+        let key_name: Arc<str> = Arc::from(name);
+        guard
+            .values
+            .entry(ino.0)
+            .or_default()
+            .push((Arc::clone(&key_name), value));
+        guard.value_order.push_back((ino.0, key_name));
+        self.value_count
+            .store(guard.value_order.len(), Ordering::Release);
     }
 
-    fn list_payload(&self, ino: InodeNumber) -> Option<Vec<u8>> {
-        let guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                warn!("ReadonlyXattrCache state lock poisoned in list_payload, recovering");
-                poisoned.into_inner()
-            }
-        };
-        let payload = guard
-            .lists
-            .iter()
-            .find(|entry| entry.ino == ino)
-            .map(|entry| entry.payload.clone());
-        drop(guard);
-        payload
+    fn list_payload(&self, ino: InodeNumber) -> Option<Arc<[u8]>> {
+        if ino.0 == 0 || self.list_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let guard = self.state.lock();
+        guard.lists.get(&ino.0).cloned()
     }
 
     fn remember_list_payload(&self, ino: InodeNumber, payload: &[u8]) {
@@ -4137,27 +4143,21 @@ impl ReadonlyXattrCache {
             return;
         }
 
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                warn!(
-                    "ReadonlyXattrCache state lock poisoned in remember_list_payload, recovering"
-                );
-                poisoned.into_inner()
-            }
-        };
-        if let Some(entry) = guard.lists.iter_mut().find(|entry| entry.ino == ino) {
-            entry.payload.clear();
-            entry.payload.extend_from_slice(payload);
+        let payload: Arc<[u8]> = Arc::from(payload);
+        let mut guard = self.state.lock();
+        if let Some(existing) = guard.lists.get_mut(&ino.0) {
+            *existing = payload;
             return;
         }
-        if guard.lists.len() == MAX_READONLY_XATTR_CACHE_ENTRIES {
-            let _ = guard.lists.remove(0);
+        if guard.list_order.len() == MAX_READONLY_XATTR_CACHE_ENTRIES
+            && let Some(evict_ino) = guard.list_order.pop_front()
+        {
+            guard.lists.remove(&evict_ino);
         }
-        guard.lists.push(ReadonlyXattrList {
-            ino,
-            payload: payload.to_vec(),
-        });
+        guard.lists.insert(ino.0, payload);
+        guard.list_order.push_back(ino.0);
+        self.list_count
+            .store(guard.list_order.len(), Ordering::Release);
     }
 }
 
@@ -7207,7 +7207,11 @@ impl FrankenFuse {
     /// Behaviour is unchanged by construction: `cx` was only ever read by the
     /// `with_request_scope` call below, which is exactly the branch that still
     /// builds one.
-    fn getxattr_value(&self, ino: InodeNumber, name: &str) -> ffs_error::Result<Option<Vec<u8>>> {
+    fn getxattr_value_bytes(
+        &self,
+        ino: InodeNumber,
+        name: &str,
+    ) -> ffs_error::Result<Option<XattrValueBytes>> {
         // Deliberately NOT gated on `read_only` (bd-yu6jz). It used to be, which
         // disabled the memo on exactly the mounts the worst ratios are measured on
         // — the bead's own note reads "a read-write mount (memos disabled) counted
@@ -7264,7 +7268,7 @@ impl FrankenFuse {
             trace!(ino = ino.0, name, "getxattr answered from read-only cache");
             return Ok(match value {
                 CachedXattrValue::Missing => None,
-                CachedXattrValue::Present(value) => Some(value),
+                CachedXattrValue::Present(value) => Some(XattrValueBytes::Shared(value)),
             });
         }
 
@@ -7281,7 +7285,13 @@ impl FrankenFuse {
                 .readonly_xattr_cache
                 .remember_value(ino, name, value.as_deref());
         }
-        Ok(value)
+        Ok(value.map(XattrValueBytes::Owned))
+    }
+
+    #[cfg(test)]
+    fn getxattr_value(&self, ino: InodeNumber, name: &str) -> ffs_error::Result<Option<Vec<u8>>> {
+        self.getxattr_value_bytes(ino, name)
+            .map(|opt| opt.map(|bytes| bytes.to_vec()))
     }
 }
 
@@ -7381,13 +7391,15 @@ impl Filesystem for FrankenFuse {
         // semantics while avoiding Linux FUSE's uncached `ACL_DONT_CACHE`
         // getxattr("system.posix_acl_access") crossings on non-owner path walks.
         let posix_acl_absent = self.inner.posix_acl_absent;
+        let posix_acl_env = std::env::var("FFS_FUSE_POSIX_ACL").ok();
         let posix_acl = resolve_mount_posix_acl_capability(
             self.inner.ops.supports_posix_acl(),
-            std::env::var("FFS_FUSE_POSIX_ACL").ok().as_deref(),
+            posix_acl_env.as_deref(),
             self.inner.read_only,
             posix_acl_absent,
         );
         if posix_acl == 0
+            && posix_acl_env.is_none()
             && self.inner.ops.supports_posix_acl()
             && self.inner.read_only
             && posix_acl_absent
@@ -8092,9 +8104,9 @@ impl Filesystem for FrankenFuse {
             size,
             "fuse getxattr from kernel"
         );
-        // No `Cx` here: `getxattr_value` builds one only if its caches miss, which
-        // on a warm mount is ~0% of probes (bd-yu6jz).
-        match self.getxattr_value(InodeNumber(ino), name) {
+        // No `Cx` here: `getxattr_value_bytes` builds one only if its caches miss,
+        // which on a warm mount is ~0% of probes (bd-yu6jz).
+        match self.getxattr_value_bytes(InodeNumber(ino), name) {
             Ok(Some(value)) => Self::reply_xattr_payload(size, &value, reply),
             Ok(None) => reply.error(Self::missing_xattr_errno()),
             Err(e) => {
@@ -9321,45 +9333,55 @@ impl FrankenFuse {
                             .load(std::sync::atomic::Ordering::Relaxed),
                         visible,
                     );
-                    let mut conflict_entry: Option<(u64, u64)> = None;
-                    let scope_result =
-                        self.with_request_scope(&cx, RequestOp::Getattr, |cx, scope| {
-                            let mut attrs = Vec::with_capacity(bound);
-                            for (index, entry) in entries.iter().take(bound).enumerate() {
-                                let attr = {
-                                    let _t =
-                                        crossings::OpsTimer::start(crossings::CrossingOp::Getattr);
-                                    self.inner.ops.getattr(cx, scope, entry.ino)
-                                };
-                                match attr {
-                                    Ok(attr) => attrs.push(Ok(attr)),
-                                    Err(error) => {
-                                        if index == 0
-                                            && matches!(&error, FfsError::MvccConflict { .. })
-                                        {
-                                            conflict_entry = Some((entry.ino.0, entry.offset));
-                                            return Err(error);
+                    let batch_bound = entries
+                        .iter()
+                        .take(bound)
+                        .take_while(|entry| i64::try_from(entry.offset).is_ok())
+                        .count();
+                    if batch_bound > 0 {
+                        let mut conflict_entry: Option<(u64, u64)> = None;
+                        let scope_result =
+                            self.with_request_scope(&cx, RequestOp::Getattr, |cx, scope| {
+                                conflict_entry = None;
+                                let mut attrs = Vec::with_capacity(batch_bound);
+                                for (index, entry) in entries.iter().take(batch_bound).enumerate() {
+                                    let attr = {
+                                        let _t = crossings::OpsTimer::start(
+                                            crossings::CrossingOp::Getattr,
+                                        );
+                                        self.inner.ops.getattr(cx, scope, entry.ino)
+                                    };
+                                    match attr {
+                                        Ok(attr) => attrs.push(Ok(attr)),
+                                        Err(error) => {
+                                            if index == 0
+                                                && matches!(&error, FfsError::MvccConflict { .. })
+                                            {
+                                                conflict_entry = Some((entry.ino.0, entry.offset));
+                                                return Err(error);
+                                            }
+                                            attrs.push(Err(error));
+                                            break;
                                         }
-                                        attrs.push(Err(error));
-                                        break;
                                     }
                                 }
+                                Ok(attrs)
+                            });
+                        match scope_result {
+                            Ok(attrs) => fetched_inline = Some(attrs.into_iter()),
+                            Err(error) => {
+                                let (err_ino, err_offset) =
+                                    conflict_entry.unwrap_or((ino, fs_offset));
+                                let errno = FuseErrorContext {
+                                    error: &error,
+                                    operation: "readdirplus",
+                                    ino: err_ino,
+                                    offset: Some(err_offset),
+                                }
+                                .log_and_errno();
+                                reply.error(errno);
+                                return;
                             }
-                            Ok(attrs)
-                        });
-                    match scope_result {
-                        Ok(attrs) => fetched_inline = Some(attrs.into_iter()),
-                        Err(error) => {
-                            let (err_ino, err_offset) = conflict_entry.unwrap_or((ino, fs_offset));
-                            let errno = FuseErrorContext {
-                                error: &error,
-                                operation: "readdirplus",
-                                ino: err_ino,
-                                offset: Some(err_offset),
-                            }
-                            .log_and_errno();
-                            reply.error(errno);
-                            return;
                         }
                     }
                 }
@@ -16231,9 +16253,13 @@ mod tests {
             resolve_mount_posix_acl_capability(true, None, false, true),
             fuse_consts::FUSE_POSIX_ACL
         );
-        // Explicit env=0 disables even on writable mounts.
+        // Explicit env=0 / env=no disables even on writable mounts.
         assert_eq!(
             resolve_mount_posix_acl_capability(true, Some("0"), false, false),
+            0
+        );
+        assert_eq!(
+            resolve_mount_posix_acl_capability(true, Some("no"), false, false),
             0
         );
         // Backends without POSIX ACL support never negotiate it even if env=1.
@@ -17766,18 +17792,46 @@ mod tests {
 
         assert_eq!(
             cache.value(ino, "user.color"),
-            Some(CachedXattrValue::Present(b"blue".to_vec()))
+            Some(CachedXattrValue::Present(Arc::from(&b"blue"[..])))
         );
         assert_eq!(
             cache.value(ino, "user.absent"),
             Some(CachedXattrValue::Missing)
         );
         assert_eq!(
-            cache.list_payload(ino),
-            Some(b"user.color\0user.absent\0".to_vec())
+            cache.list_payload(ino).as_deref(),
+            Some(&b"user.color\0user.absent\0"[..])
         );
         assert_eq!(cache.value(InodeNumber(0), "user.color"), None);
         assert_eq!(cache.list_payload(InodeNumber(0)), None);
+
+        // Updating an existing entry replaces its value without growing capacity.
+        cache.remember_value(ino, "user.color", Some(b"green"));
+        assert_eq!(
+            cache.value(ino, "user.color"),
+            Some(CachedXattrValue::Present(Arc::from(&b"green"[..])))
+        );
+
+        // Filling past `MAX_READONLY_XATTR_CACHE_ENTRIES` evicts oldest entries
+        // in FIFO order while retaining recent ones.
+        for idx in 1..=(MAX_READONLY_XATTR_CACHE_ENTRIES as u64 + 4) {
+            let target = InodeNumber(10_000 + idx);
+            cache.remember_value(target, "user.seq", Some(&idx.to_le_bytes()));
+            cache.remember_list_payload(target, b"user.seq\0");
+        }
+        assert_eq!(cache.value(ino, "user.color"), None);
+        assert_eq!(cache.list_payload(ino), None);
+        let newest = InodeNumber(10_000 + MAX_READONLY_XATTR_CACHE_ENTRIES as u64 + 4);
+        assert_eq!(
+            cache.value(newest, "user.seq"),
+            Some(CachedXattrValue::Present(Arc::from(
+                &(MAX_READONLY_XATTR_CACHE_ENTRIES as u64 + 4).to_le_bytes()[..]
+            )))
+        );
+        assert_eq!(
+            cache.list_payload(newest).as_deref(),
+            Some(&b"user.seq\0"[..])
+        );
     }
 
     fn existing_file_mountpoint() -> PathBuf {

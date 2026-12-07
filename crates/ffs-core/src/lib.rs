@@ -3688,6 +3688,12 @@ pub struct OpenFs {
     /// non-empty, avoiding mutex acquisition on directories without subvolume links.
     btrfs_subvol_links_active: AtomicBool,
     btrfs_nested_enabled: bool,
+    /// Cached read-only result of `FsOps::posix_acl_presence` (`0` = uncached,
+    /// `1` = `ProvenAbsent`, `2` = `Present`). Populated and consulted only
+    /// while `!self.is_writable()`, and cleared on `enable_writes` / reload, so
+    /// CLI knob self-reporting and `FrankenFuse::with_mount_scope` share one
+    /// mount-time scan instead of walking the filesystem twice.
+    ro_posix_acl_presence_cache: std::sync::atomic::AtomicU8,
     /// Raw block publication cannot update the captured chunk map, tree-log
     /// overlay, allocator and every semantic cache atomically. Such publication
     /// invalidates this view and all nested views until the image is reopened.
@@ -9424,6 +9430,7 @@ impl OpenFs {
             btrfs_nested_has_entries: AtomicBool::new(false),
             btrfs_subvol_links_active: AtomicBool::new(false),
             btrfs_nested_enabled: true,
+            ro_posix_acl_presence_cache: std::sync::atomic::AtomicU8::new(0),
             btrfs_semantic_view_stale,
             dir_name_index: (0..DIR_NAME_INDEX_SHARDS)
                 .map(|_| Mutex::new(None))
@@ -9747,6 +9754,7 @@ impl OpenFs {
         );
 
         self.btrfs_fs_tree_root_cache.lock().clear();
+        self.ro_posix_acl_presence_cache.store(0, Ordering::Release);
         self.btrfs_fs_tree_root_fast.store(0, Ordering::Relaxed);
         self.btrfs_verified_dir_inode.store(0, Ordering::Relaxed);
         self.btrfs_parsed_node_cache.clear();
@@ -15904,6 +15912,7 @@ impl OpenFs {
                 }
             }
         }
+        self.ro_posix_acl_presence_cache.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -48692,6 +48701,7 @@ impl OpenFs {
         // shortfall is a prediction; refusing the transaction on a prediction
         // turns a maybe into a certainty. The allocator's own `NoSpace` stays the
         // authority and `alloc_no_space_*` (c77d122d) reports why.
+        let mut cached_live_chunks: Option<Vec<BtrfsChunkEntry>> = None;
         'grow: {
             if !self.btrfs_grow_chunks_enabled() {
                 break 'grow;
@@ -48715,6 +48725,46 @@ impl OpenFs {
                         break 'grow;
                     }
                 };
+            let policy = ffs_btrfs::ChunkSizePolicy::default();
+            // O(1) headroom fast-path: `nodes_len()` is a strict upper bound on
+            // each tree's live DAG node count, and every FST item pairs with a
+            // larger extent/block-group item in `extent_tree`. When metadata
+            // clearly fits under this conservative upper bound, data is above
+            // its low-water mark, and chunk/dev trees are clean, skip building
+            // 6 throwaway DAGs and the speculative FST estimation tree.
+            let subvol_nodes_upper: u64 = subvol_trees.iter().fold(0_u64, |acc, (_, tree)| {
+                acc.saturating_add(u64::try_from(tree.nodes_len()).unwrap_or(u64::MAX))
+            });
+            let extent_nodes_upper =
+                u64::try_from(alloc.extent_alloc.extent_tree().nodes_len()).unwrap_or(u64::MAX);
+            let overhead_upper = u64::try_from(alloc.chunk_tree.nodes_len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(alloc.dev_tree.nodes_len()).unwrap_or(u64::MAX))
+                .saturating_add(20);
+            let fst_upper = extent_nodes_upper.saturating_mul(2).saturating_add(16);
+            let pre_extent_upper = u64::try_from(node_count)
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(alloc.csum_tree.nodes_len()).unwrap_or(u64::MAX))
+                .saturating_add(subvol_nodes_upper)
+                .saturating_add(overhead_upper)
+                .saturating_add(fst_upper)
+                .saturating_add(extent_nodes_upper)
+                .saturating_add(u64::try_from(alloc.root_tree.nodes_len()).unwrap_or(u64::MAX))
+                .saturating_add(10);
+            let demand_upper = pre_extent_upper
+                .saturating_add(pre_extent_upper / 64)
+                .saturating_add(12);
+            let meta_definitely_fits = alloc
+                .extent_alloc
+                .commit_metadata_shortfall(demand_upper, u64::from(nodesize))
+                .is_none();
+            let data_low_water = (device.total_bytes / 16)
+                .min(policy.target(ffs_btrfs::ChunkKind::Data, device.total_bytes));
+            let data_have = alloc.extent_alloc.allocatable_bytes(BTRFS_BLOCK_GROUP_DATA);
+            if meta_definitely_fits && data_have >= data_low_water && !alloc.chunk_trees_dirty {
+                break 'grow;
+            }
+
             // The map the planner places against, read back from the tree so a
             // chunk allocated earlier in THIS loop is visible when the next one
             // is placed. The mount-time list would not show it, and placing
@@ -48739,114 +48789,116 @@ impl OpenFs {
                         break 'grow;
                     }
                 };
-            // The commit's own trees PLUS the chunk and device trees a growing
-            // commit also rewrites — without the second term a chunk allocation
-            // can require a chunk allocation.
-            // Plus the free-space-tree nodes when a FREE_SPACE_TREE is present
-            // (bd-l68g8 / bd-gedye).
-            let fst_overhead = if alloc
-                .root_tree
-                .get(&BtrfsKey {
-                    objectid: ffs_btrfs::BTRFS_FREE_SPACE_TREE_OBJECTID,
-                    item_type: BTRFS_ITEM_ROOT_ITEM,
-                    offset: 0,
-                })
-                .is_some()
-            {
-                btrfs_free_space::estimated_nodes(cx, &alloc.extent_alloc, nodesize, new_gen)
-                    .unwrap_or(1)
-            } else {
-                0
-            };
-            let fs_alloc_nodes = alloc.written_tree_blocks.get(&fs_root).map_or_else(
-                || u64::try_from(node_count).unwrap_or(u64::MAX),
-                |retained| {
-                    let count = dag
-                        .blocks_with_levels()
-                        .filter(|(block, _)| !retained.contains_key(block))
-                        .count();
-                    u64::try_from(count).unwrap_or(u64::MAX)
-                },
-            );
-            let csum_nodes = WriteDependencyDag::from_cow_tree(&alloc.csum_tree, new_gen)
-                .map_or(0, |d| u64::try_from(d.node_count()).unwrap_or(u64::MAX));
-            let mut subvol_nodes = 0_u64;
-            for (_, subvol_tree) in subvol_trees {
-                let n = WriteDependencyDag::from_cow_tree(subvol_tree, new_gen)
-                    .map_or(0, |d| u64::try_from(d.node_count()).unwrap_or(u64::MAX));
-                subvol_nodes = subvol_nodes.saturating_add(n);
-            }
-            let extent_base_nodes =
-                WriteDependencyDag::from_cow_tree(alloc.extent_alloc.extent_tree(), new_gen)
-                    .map_or(0, |d| u64::try_from(d.node_count()).unwrap_or(u64::MAX));
-            let root_base_nodes = WriteDependencyDag::from_cow_tree(&alloc.root_tree, new_gen)
-                .map_or(0, |d| u64::try_from(d.node_count()).unwrap_or(u64::MAX))
-                .saturating_add(u64::from(alloc.root_tree.root_level()))
-                .saturating_add(2);
-            let pre_extent_nodes = fs_alloc_nodes
-                .saturating_add(csum_nodes)
-                .saturating_add(subvol_nodes)
-                .saturating_add(overhead)
-                .saturating_add(fst_overhead)
-                .saturating_add(extent_base_nodes)
-                .saturating_add(root_base_nodes);
-            let extent_split_slack = (pre_extent_nodes / 64)
-                .saturating_add(u64::from(alloc.extent_alloc.extent_tree().root_level()))
-                .saturating_add(4);
-            let demand = pre_extent_nodes.saturating_add(extent_split_slack);
-            let policy = ffs_btrfs::ChunkSizePolicy::default();
             let mut grown = 0_u32;
-            while grown < BTRFS_MAX_CHUNKS_PER_COMMIT {
-                let plan = match ffs_btrfs::plan_growth_for_commit(
-                    &alloc.extent_alloc,
-                    &chunks,
-                    demand,
-                    u64::from(nodesize),
-                    &device,
-                    &policy,
-                ) {
-                    Ok(Some(plan)) => plan,
-                    Ok(None) => break,
-                    Err(e) => {
-                        warn!(
-                            target: "ffs::btrfs::alloc",
-                            error = ?e,
-                            demand,
-                            grown,
-                            "growth_could_not_satisfy_the_commit"
-                        );
+            let mut demand = 0_u64;
+            if !meta_definitely_fits {
+                // The commit's own trees PLUS the chunk and device trees a growing
+                // commit also rewrites — without the second term a chunk allocation
+                // can require a chunk allocation.
+                // Plus the free-space-tree nodes when a FREE_SPACE_TREE is present
+                // (bd-l68g8 / bd-gedye).
+                let fst_overhead = if alloc
+                    .root_tree
+                    .get(&BtrfsKey {
+                        objectid: ffs_btrfs::BTRFS_FREE_SPACE_TREE_OBJECTID,
+                        item_type: BTRFS_ITEM_ROOT_ITEM,
+                        offset: 0,
+                    })
+                    .is_some()
+                {
+                    btrfs_free_space::estimated_nodes(cx, &alloc.extent_alloc, nodesize, new_gen)
+                        .unwrap_or(1)
+                } else {
+                    0
+                };
+                let fs_alloc_nodes = alloc.written_tree_blocks.get(&fs_root).map_or_else(
+                    || u64::try_from(node_count).unwrap_or(u64::MAX),
+                    |retained| {
+                        let count = dag
+                            .blocks_with_levels()
+                            .filter(|(block, _)| !retained.contains_key(block))
+                            .count();
+                        u64::try_from(count).unwrap_or(u64::MAX)
+                    },
+                );
+                let csum_nodes = WriteDependencyDag::from_cow_tree(&alloc.csum_tree, new_gen)
+                    .map_or(0, |d| u64::try_from(d.node_count()).unwrap_or(u64::MAX));
+                let mut subvol_nodes = 0_u64;
+                for (_, subvol_tree) in subvol_trees {
+                    let n = WriteDependencyDag::from_cow_tree(subvol_tree, new_gen)
+                        .map_or(0, |d| u64::try_from(d.node_count()).unwrap_or(u64::MAX));
+                    subvol_nodes = subvol_nodes.saturating_add(n);
+                }
+                let extent_base_nodes =
+                    WriteDependencyDag::from_cow_tree(alloc.extent_alloc.extent_tree(), new_gen)
+                        .map_or(0, |d| u64::try_from(d.node_count()).unwrap_or(u64::MAX));
+                let root_base_nodes = WriteDependencyDag::from_cow_tree(&alloc.root_tree, new_gen)
+                    .map_or(0, |d| u64::try_from(d.node_count()).unwrap_or(u64::MAX))
+                    .saturating_add(u64::from(alloc.root_tree.root_level()))
+                    .saturating_add(2);
+                let pre_extent_nodes = fs_alloc_nodes
+                    .saturating_add(csum_nodes)
+                    .saturating_add(subvol_nodes)
+                    .saturating_add(overhead)
+                    .saturating_add(fst_overhead)
+                    .saturating_add(extent_base_nodes)
+                    .saturating_add(root_base_nodes);
+                let extent_split_slack = (pre_extent_nodes / 64)
+                    .saturating_add(u64::from(alloc.extent_alloc.extent_tree().root_level()))
+                    .saturating_add(4);
+                demand = pre_extent_nodes.saturating_add(extent_split_slack);
+                while grown < BTRFS_MAX_CHUNKS_PER_COMMIT {
+                    let plan = match ffs_btrfs::plan_growth_for_commit(
+                        &alloc.extent_alloc,
+                        &chunks,
+                        demand,
+                        u64::from(nodesize),
+                        &device,
+                        &policy,
+                    ) {
+                        Ok(Some(plan)) => plan,
+                        Ok(None) => break,
+                        Err(e) => {
+                            warn!(
+                                target: "ffs::btrfs::alloc",
+                                error = ?e,
+                                demand,
+                                grown,
+                                "growth_could_not_satisfy_the_commit"
+                            );
+                            break;
+                        }
+                    };
+                    let bytes_used_after = plan.dev_bytes_used_after;
+                    let new_chunk = plan.chunk.clone();
+                    // Reborrow ONCE and split the fields off that: three separate
+                    // `&mut alloc.field` expressions would each call `deref_mut` on
+                    // the guard, which is three mutable borrows of the same value.
+                    let state = &mut *alloc;
+                    let applied = ffs_btrfs::apply_chunk_allocation(
+                        &plan,
+                        &mut state.chunk_tree,
+                        &mut state.dev_tree,
+                        &mut state.extent_alloc,
+                        None,
+                    );
+                    if let Err(e) = applied {
+                        warn!(target: "ffs::btrfs::alloc", error = ?e, "growth_apply_refused");
                         break;
                     }
-                };
-                let bytes_used_after = plan.dev_bytes_used_after;
-                let new_chunk = plan.chunk.clone();
-                // Reborrow ONCE and split the fields off that: three separate
-                // `&mut alloc.field` expressions would each call `deref_mut` on
-                // the guard, which is three mutable borrows of the same value.
-                let state = &mut *alloc;
-                let applied = ffs_btrfs::apply_chunk_allocation(
-                    &plan,
-                    &mut state.chunk_tree,
-                    &mut state.dev_tree,
-                    &mut state.extent_alloc,
-                    None,
-                );
-                if let Err(e) = applied {
-                    warn!(target: "ffs::btrfs::alloc", error = ?e, "growth_apply_refused");
-                    break;
+                    state.chunk_trees_dirty = true;
+                    device.bytes_used = bytes_used_after;
+                    chunks.push(new_chunk);
+                    grown = grown.saturating_add(1);
                 }
-                state.chunk_trees_dirty = true;
-                device.bytes_used = bytes_used_after;
-                chunks.push(new_chunk);
-                grown = grown.saturating_add(1);
-            }
-            if grown >= BTRFS_MAX_CHUNKS_PER_COMMIT {
-                warn!(
-                    target: "ffs::btrfs::alloc",
-                    grown,
-                    demand,
-                    "growth_hit_the_per_commit_chunk_cap"
-                );
+                if grown >= BTRFS_MAX_CHUNKS_PER_COMMIT {
+                    warn!(
+                        target: "ffs::btrfs::alloc",
+                        grown,
+                        demand,
+                        "growth_hit_the_per_commit_chunk_cap"
+                    );
+                }
             }
 
             // ── DATA space (bd-cjqhh) ───────────────────────────────────────
@@ -48861,8 +48913,6 @@ impl OpenFs {
             // `policy.target(ChunkKind::Data, total)`, which on a 1 GiB device is
             // the whole device, so it grew on every commit.
             {
-                let data_low_water = (device.total_bytes / 16)
-                    .min(policy.target(ffs_btrfs::ChunkKind::Data, device.total_bytes));
                 let data_have = alloc.extent_alloc.allocatable_bytes(BTRFS_BLOCK_GROUP_DATA);
                 if data_have < data_low_water {
                     let shortfall = data_low_water - data_have;
@@ -48960,6 +49010,7 @@ impl OpenFs {
                                         .map_err(|e| parse_to_ffs_error(&e))?;
                                 }
                             }
+                            let new_chunk = plan.chunk.clone();
                             let state = &mut *alloc;
                             match ffs_btrfs::apply_chunk_allocation(
                                 &plan,
@@ -48969,6 +49020,7 @@ impl OpenFs {
                                 Some(&mut sb_with_array),
                             ) {
                                 Ok(()) => {
+                                    chunks.push(new_chunk);
                                     info!(
                                         target: "ffs::btrfs::alloc",
                                         shortfall,
@@ -49009,6 +49061,7 @@ impl OpenFs {
                     "grew_the_filesystem_to_fit_the_commit"
                 );
             }
+            cached_live_chunks = Some(chunks);
         }
 
         // Chunk growth rewrites both allocation trees wholesale. Retire their
@@ -49140,15 +49193,17 @@ impl OpenFs {
         // agree with the geometry this very commit is about to persist. Falls back
         // to the context if the tree cannot be parsed or is empty, so a filesystem
         // this code cannot describe behaves exactly as before.
-        let chunks_for_writeback: Vec<_> =
-            match ffs_btrfs::chunk_entries_from_chunk_tree(&alloc.chunk_tree) {
+        let chunks_for_writeback: Vec<_> = match cached_live_chunks {
+            Some(live) if !live.is_empty() => live,
+            _ => match ffs_btrfs::chunk_entries_from_chunk_tree(&alloc.chunk_tree) {
                 Ok(live) if !live.is_empty() => live,
                 _ => self
                     .btrfs_context()
                     .ok_or_else(|| FfsError::Format("no btrfs context for writeback".into()))?
                     .chunks
                     .clone(),
-            };
+            },
+        };
 
         let resolve_physical = |logical: u64| -> Result<u64, BtrfsMutationError> {
             let mapping = map_logical_to_physical(&chunks_for_writeback, logical)
@@ -49934,10 +49989,17 @@ impl OpenFs {
         // bytes_used, so a net-new data extent no longer trips "block group used
         // N but extent items used M". Another same-size in-place update.
         let recomputed_bytes_used: Option<u64> = Some(
-            alloc
-                .extent_alloc
-                .sync_block_group_accounting()
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?,
+            if let Some(bytes_used) = prepared_fst
+                .as_ref()
+                .and_then(|prepared| prepared.recomputed_bytes_used)
+            {
+                bytes_used
+            } else {
+                alloc
+                    .extent_alloc
+                    .sync_block_group_accounting()
+                    .map_err(|e| btrfs_mutation_to_ffs(&e))?
+            },
         );
 
         // Build WriteDependencyDag for extent_tree
@@ -52028,20 +52090,77 @@ impl OpenFs {
             item_type: u8::MAX,
             offset: u64::MAX,
         };
-        let child_items = alloc
-            .fs_tree
-            .range(&child_lo, &child_hi)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
         let inode_key = BtrfsKey {
             objectid: child_oid,
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        let victim_data = child_items
-            .iter()
-            .find_map(|(k, data)| (*k == inode_key).then_some(data.as_slice()))
-            .ok_or_else(|| FfsError::NotFound(format!("btrfs inode {child_oid}")))?;
-        let victim_inode = parse_inode_item(victim_data).map_err(|e| parse_to_ffs_error(&e))?;
+        let classic_key = BtrfsKey {
+            objectid: child_oid,
+            item_type: BTRFS_ITEM_INODE_REF,
+            offset: parent_oid,
+        };
+        let extref_key = Self::btrfs_inode_extref_key(child_oid, parent_oid, name);
+
+        let mut total_items: usize = 0;
+        let mut victim_inode: Option<ffs_error::Result<BtrfsInodeItem>> = None;
+        let mut has_dir_index = false;
+        let mut has_classic_ref = false;
+        let mut classic_ref_entries: usize = 0;
+        let mut found_ref: Option<(BtrfsKey, u64)> = None;
+        let mut ref_err: Option<FfsError> = None;
+        let mut extent_err: Option<FfsError> = None;
+
+        // Zero-allocation range scan over all items for `child_oid`, preserving
+        // exact error-reporting precedence (NotFound/Parse -> EPERM -> ENOTEMPTY
+        // -> backref corruption/missing -> nlink underflow -> EXTENT_DATA parse).
+        alloc
+            .fs_tree
+            .range_until(&child_lo, &child_hi, |k, data| {
+                total_items += 1;
+                if *k == inode_key {
+                    victim_inode = Some(parse_inode_item(data).map_err(|e| parse_to_ffs_error(&e)));
+                } else if expect_dir && k.item_type == BTRFS_ITEM_DIR_INDEX {
+                    has_dir_index = true;
+                } else if *k == classic_key || *k == extref_key {
+                    if *k == classic_key {
+                        has_classic_ref = true;
+                    }
+                    if ref_err.is_none() {
+                        match Self::btrfs_parse_inode_backrefs(k, data) {
+                            Ok(entries) => {
+                                if *k == classic_key {
+                                    classic_ref_entries = entries.len();
+                                }
+                                for entry in entries {
+                                    if entry.parent_oid == parent_oid
+                                        && entry.name == name
+                                        && found_ref.replace((*k, entry.index)).is_some()
+                                    {
+                                        ref_err = Some(FfsError::Corruption {
+                                            block: 0,
+                                            detail: format!(
+                                                "duplicate classic and extended inode reference for child {child_oid}"
+                                            ),
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => ref_err = Some(err),
+                        }
+                    }
+                } else if k.item_type == BTRFS_ITEM_EXTENT_DATA && extent_err.is_none() {
+                    if let Err(e) = parse_extent_data(data) {
+                        extent_err = Some(parse_to_ffs_error(&e));
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            })
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+
+        let victim_inode = victim_inode
+            .ok_or_else(|| FfsError::NotFound(format!("btrfs inode {child_oid}")))??;
 
         // Immutable and append-only files/dirs cannot be deleted: the kernel's
         // may_delete returns EPERM, before the dir-empty (ENOTEMPTY) check
@@ -52051,39 +52170,12 @@ impl OpenFs {
         }
 
         // If removing a directory, verify it's empty (no DIR_INDEX entries).
-        if expect_dir
-            && child_items
-                .iter()
-                .any(|(k, _)| k.item_type == BTRFS_ITEM_DIR_INDEX)
-        {
+        if expect_dir && has_dir_index {
             return Err(FfsError::NotEmpty);
         }
 
-        // Resolve the INODE_REF / INODE_EXTREF back-pointer from the single
-        // range scan, preserving duplicate classic+extref corruption detection.
-        let classic_key = BtrfsKey {
-            objectid: child_oid,
-            item_type: BTRFS_ITEM_INODE_REF,
-            offset: parent_oid,
-        };
-        let extref_key = Self::btrfs_inode_extref_key(child_oid, parent_oid, name);
-        let mut found_ref = None;
-        for key in [classic_key, extref_key] {
-            if let Some((_, payload)) = child_items.iter().find(|(k, _)| *k == key) {
-                for entry in Self::btrfs_parse_inode_backrefs(&key, payload)? {
-                    if entry.parent_oid == parent_oid
-                        && entry.name == name
-                        && found_ref.replace((key, entry.index)).is_some()
-                    {
-                        return Err(FfsError::Corruption {
-                            block: 0,
-                            detail: format!(
-                                "duplicate classic and extended inode reference for child {child_oid}"
-                            ),
-                        });
-                    }
-                }
-            }
+        if let Some(err) = ref_err {
+            return Err(err);
         }
         let (_, dir_index) =
             found_ref.ok_or_else(|| Self::btrfs_missing_inode_ref(child_oid, parent_oid, name))?;
@@ -52093,17 +52185,13 @@ impl OpenFs {
         // not change for a removed subdirectory (bd-egyf6).
         let _ = Self::btrfs_checked_nlink_delta(victim_inode.nlink, child_oid, -1)?;
 
-        if victim_inode.nlink <= 1 {
-            for (k, data) in &child_items {
-                if k.item_type == BTRFS_ITEM_EXTENT_DATA {
-                    let _ = parse_extent_data(data).map_err(|e| parse_to_ffs_error(&e))?;
-                }
-            }
+        if victim_inode.nlink <= 1
+            && let Some(err) = extent_err
+        {
+            return Err(err);
         }
 
-        let is_simple_two_item = child_items.len() == 2
-            && child_items.iter().any(|(k, _)| *k == inode_key)
-            && child_items.iter().any(|(k, _)| *k == classic_key);
+        let is_simple_two_item = total_items == 2 && has_classic_ref && classic_ref_entries == 1;
         Ok((victim_inode, dir_index, is_simple_two_item))
     }
 
@@ -53122,8 +53210,11 @@ impl OpenFs {
         let (secs, nanos) = Self::btrfs_now_timestamp();
         let mut alloc = alloc_mutex.write();
         self.btrfs_require_directory_inode(&alloc, parent_oid)?;
-        let mut alloc =
-            BtrfsNamespaceTransaction::begin(self, &mut alloc, [parent_oid, parent_oid], None);
+        let mut alloc = BtrfsNamespaceTransaction::begin_fs_tree_only(
+            self,
+            &mut alloc,
+            [parent_oid, parent_oid],
+        );
         let new_oid = self.btrfs_take_next_objectid(&mut alloc);
         let mut inode = BtrfsInodeItem {
             generation: alloc.generation,
@@ -136285,6 +136376,21 @@ pub(crate) mod scrub;\n";
             if writable {
                 fs.enable_writes(&cx).expect("enable writes");
             }
+            // Fresh-eyes regression: a mounted btrfs subvolume with attached
+            // nested subvolumes (`ROOT_REF`) must NEVER falsely claim
+            // `XattrPresence::ProvenAbsent` for xattrs or POSIX ACLs, because
+            // lookup/getxattr/listxattr transparently traverse into nested
+            // subvolumes that may carry xattrs or POSIX ACLs.
+            assert_eq!(
+                FsOps::xattr_presence(&fs, &cx),
+                vfs::XattrPresence::Unknown,
+                "{label}: mounted subvolume with nested subvolumes must fail closed on xattr_presence"
+            );
+            assert_eq!(
+                FsOps::posix_acl_presence(&fs, &cx),
+                vfs::XattrPresence::Unknown,
+                "{label}: mounted subvolume with nested subvolumes must fail closed on posix_acl_presence"
+            );
             let mut view = std::collections::BTreeMap::new();
             walk(&cx, &fs, InodeNumber(1), "", &mut view);
             assert_eq!(

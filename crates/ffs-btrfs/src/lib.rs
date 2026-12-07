@@ -4047,7 +4047,7 @@ impl InMemoryCowBtrfsTree {
     pub fn subtree_min_key(&self, block: u64) -> Result<Option<BtrfsKey>, BtrfsMutationError> {
         let mut current = block;
         loop {
-            match self.node_snapshot(current)? {
+            match self.node_ref(current)? {
                 BtrfsCowNode::Leaf { items } => return Ok(items.first().map(|item| item.key)),
                 BtrfsCowNode::Internal { children, .. } => match children.first() {
                     Some(&first) => current = first,
@@ -4055,6 +4055,14 @@ impl InMemoryCowBtrfsTree {
                 },
             }
         }
+    }
+
+    /// O(1) upper bound on the number of live tree blocks reachable from
+    /// [`Self::root_block`] (`self.nodes.len()` includes any 1-generation
+    /// retired nodes, so it is always `>= WriteDependencyDag::from_cow_tree(...).node_count()`).
+    #[must_use]
+    pub fn nodes_len(&self) -> usize {
+        self.nodes.len()
     }
 
     /// Current root block identifier.
@@ -4139,7 +4147,7 @@ impl InMemoryCowBtrfsTree {
         Ok(())
     }
 
-    fn node_ref(&self, block: u64) -> Result<&BtrfsCowNode, BtrfsMutationError> {
+    pub(crate) fn node_ref(&self, block: u64) -> Result<&BtrfsCowNode, BtrfsMutationError> {
         self.nodes
             .get(&block)
             .ok_or(BtrfsMutationError::MissingNode(block))

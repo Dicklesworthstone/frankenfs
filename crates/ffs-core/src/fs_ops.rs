@@ -600,10 +600,67 @@ impl OpenFs {
     /// because the answer gates a switch that cannot be un-thrown for the life
     /// of a FUSE connection.
     ///
-    /// Note what is NOT checked: subvolumes other than the mounted one. This
-    /// walks the fs tree this mount serves, which is exactly the scope the
-    /// suppression applies to -- the kernel's `no_getxattr` is per connection,
-    /// and a connection serves one subvolume.
+    /// Note on nested subvolumes: when [`Self::btrfs_nested_enabled`] is true,
+    /// this mount transparently traverses into nested subvolumes reachable via
+    /// `BTRFS_ITEM_ROOT_REF` entries in the root tree and routes `getxattr` /
+    /// `listxattr` into them. Before returning [`XattrPresence::ProvenAbsent`],
+    /// we therefore verify the mounted subvolume has zero `ROOT_REF` children;
+    /// if any nested subvolume is attached (or the root tree cannot be probed),
+    /// we fail closed to [`XattrPresence::Unknown`] so xattrs inside nested
+    /// subvolumes are never suppressed.
+    fn btrfs_mounted_subvol_has_nested_root_refs_in_alloc(
+        alloc: &BtrfsAllocState,
+        subvol: u64,
+    ) -> Result<bool, FfsError> {
+        let lo = BtrfsKey {
+            objectid: subvol,
+            item_type: BTRFS_ITEM_ROOT_REF,
+            offset: 0,
+        };
+        let hi = BtrfsKey {
+            objectid: subvol,
+            item_type: BTRFS_ITEM_ROOT_REF,
+            offset: u64::MAX,
+        };
+        let mut found = false;
+        alloc
+            .root_tree
+            .range_until(&lo, &hi, |key, _| {
+                if key.objectid == subvol && key.item_type == BTRFS_ITEM_ROOT_REF {
+                    found = true;
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        Ok(found)
+    }
+
+    fn btrfs_mounted_subvol_has_nested_root_refs(
+        &self,
+        cx: &Cx,
+        subvol: u64,
+    ) -> Result<bool, FfsError> {
+        let Some(sb) = self.btrfs_superblock() else {
+            return Err(FfsError::Format("not a btrfs filesystem".into()));
+        };
+        let lo = BtrfsKey {
+            objectid: subvol,
+            item_type: BTRFS_ITEM_ROOT_REF,
+            offset: 0,
+        };
+        let hi = BtrfsKey {
+            objectid: subvol,
+            item_type: BTRFS_ITEM_ROOT_REF + 1,
+            offset: 0,
+        };
+        Ok(self
+            .walk_btrfs_tree_range(cx, sb.root, lo, hi)?
+            .iter()
+            .any(|item| item.key.objectid == subvol && item.key.item_type == BTRFS_ITEM_ROOT_REF))
+    }
+
     fn btrfs_scan_for_any_xattr(&self, cx: &Cx) -> XattrPresence {
         // True streaming DFS: read ONE node at a time and stop at the first
         // `XATTR_ITEM` or as soon as `XATTR_SCAN_BTRFS_NODE_LIMIT` is exceeded.
@@ -665,11 +722,21 @@ impl OpenFs {
             {
                 return XattrPresence::Unknown;
             }
-            return if found {
-                XattrPresence::Present
-            } else {
-                XattrPresence::ProvenAbsent
-            };
+            if found {
+                return XattrPresence::Present;
+            }
+            if self.btrfs_nested_enabled
+                && !matches!(
+                    Self::btrfs_mounted_subvol_has_nested_root_refs_in_alloc(
+                        &alloc,
+                        alloc.fs_root_objectid,
+                    ),
+                    Ok(false)
+                )
+            {
+                return XattrPresence::Unknown;
+            }
+            return XattrPresence::ProvenAbsent;
         }
         let subvol = self
             .btrfs_context()
@@ -715,6 +782,14 @@ impl OpenFs {
                     }
                 }
             }
+        }
+        if self.btrfs_nested_enabled
+            && !matches!(
+                self.btrfs_mounted_subvol_has_nested_root_refs(cx, subvol),
+                Ok(false)
+            )
+        {
+            return XattrPresence::Unknown;
         }
         XattrPresence::ProvenAbsent
     }
@@ -800,11 +875,21 @@ impl OpenFs {
             {
                 return XattrPresence::Unknown;
             }
-            return if found {
-                XattrPresence::Present
-            } else {
-                XattrPresence::ProvenAbsent
-            };
+            if found {
+                return XattrPresence::Present;
+            }
+            if self.btrfs_nested_enabled
+                && !matches!(
+                    Self::btrfs_mounted_subvol_has_nested_root_refs_in_alloc(
+                        &alloc,
+                        alloc.fs_root_objectid,
+                    ),
+                    Ok(false)
+                )
+            {
+                return XattrPresence::Unknown;
+            }
+            return XattrPresence::ProvenAbsent;
         }
         let subvol = self
             .btrfs_context()
@@ -856,6 +941,14 @@ impl OpenFs {
                     }
                 }
             }
+        }
+        if self.btrfs_nested_enabled
+            && !matches!(
+                self.btrfs_mounted_subvol_has_nested_root_refs(cx, subvol),
+                Ok(false)
+            )
+        {
+            return XattrPresence::Unknown;
         }
         XattrPresence::ProvenAbsent
     }
@@ -1192,13 +1285,39 @@ impl FsOps for OpenFs {
     }
 
     fn posix_acl_presence(&self, cx: &Cx) -> XattrPresence {
+        const CACHE_PROVEN_ABSENT: u8 = 1;
+        const CACHE_PRESENT: u8 = 2;
+
         let Ok(_view) = self.btrfs_semantic_view_guard() else {
             return XattrPresence::Unknown;
         };
-        match &self.flavor {
+        let is_read_only = !self.is_writable();
+        if is_read_only {
+            match self
+                .ro_posix_acl_presence_cache
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                CACHE_PROVEN_ABSENT => return XattrPresence::ProvenAbsent,
+                CACHE_PRESENT => return XattrPresence::Present,
+                _ => {}
+            }
+        }
+        let presence = match &self.flavor {
             FsFlavor::Ext4(_) => self.ext4_scan_for_any_posix_acl(cx),
             FsFlavor::Btrfs(_) => self.btrfs_scan_for_any_posix_acl(cx),
+        };
+        if is_read_only {
+            match presence {
+                XattrPresence::ProvenAbsent => self
+                    .ro_posix_acl_presence_cache
+                    .store(CACHE_PROVEN_ABSENT, std::sync::atomic::Ordering::Release),
+                XattrPresence::Present => self
+                    .ro_posix_acl_presence_cache
+                    .store(CACHE_PRESENT, std::sync::atomic::Ordering::Release),
+                XattrPresence::Unknown => {}
+            }
         }
+        presence
     }
 
     /// Resolve many inodes, visiting them in INODE ORDER regardless of the order

@@ -89,12 +89,13 @@ impl WriteDependencyDag {
             return Ok(());
         }
 
-        let node = tree.node_snapshot(block)?;
+        let node = tree.node_ref(block)?;
         // Leaves are always level 0; internal nodes carry the depth passed down
-        // from the root (root = root_level, each child one less). Keep the
-        // separate DAG and recursion child vectors; the moved-child variant was
-        // measured slower in bd-xmh5g.400's gauntlet bench.
-        let (node_level, children) = match &node {
+        // from the root (root = root_level, each child one less). Borrow the
+        // node via `node_ref` so DAG construction never deep-clones leaf item
+        // payloads, while keeping separate DAG and recursion child vectors
+        // (the moved-child variant was measured slower in bd-xmh5g.400's bench).
+        let (node_level, children) = match node {
             BtrfsCowNode::Leaf { .. } => (0, Vec::new()),
             BtrfsCowNode::Internal { children, .. } => (level, children.clone()),
         };
@@ -1003,10 +1004,10 @@ impl DiskWritebackContext {
         block: u64,
         level: u8,
     ) -> Result<Vec<u8>, BtrfsMutationError> {
-        let node = tree.node_snapshot(block)?;
+        let node = tree.node_ref(block)?;
         let bytenr = self.serialization_bytenr(block)?;
 
-        let (child_generations, child_bytenrs, child_min_keys) = match &node {
+        let (child_generations, child_bytenrs, child_min_keys) = match node {
             BtrfsCowNode::Leaf { .. } => (Vec::new(), Vec::new(), Vec::new()),
             BtrfsCowNode::Internal { children, .. } => {
                 // bd-42gtq: each child's OWN on-disk generation, which is this

@@ -67,6 +67,8 @@ pub struct FreeSpaceTreeCow {
     // Position in child-before-parent order, never an ephemeral in-memory id.
     pool: Vec<u64>,
     tree: Option<InMemoryCowBtrfsTree>,
+    order: Vec<(u64, u8)>,
+    recomputed_bytes_used: Option<u64>,
     settled: bool,
 }
 
@@ -76,6 +78,8 @@ impl FreeSpaceTreeCow {
             nodesize,
             pool: Vec::new(),
             tree: None,
+            order: Vec::new(),
+            recomputed_bytes_used: None,
             settled: false,
         }
     }
@@ -90,6 +94,7 @@ impl FreeSpaceTreeCow {
         generation: u64,
     ) -> Result<bool> {
         self.settled = false;
+        self.recomputed_bytes_used = None;
         checkpoint(cx)?;
         // The running used_bytes can still charge just-retired nodes. Calling
         // free_space_extents alone would turn that stale charge into an
@@ -97,7 +102,7 @@ impl FreeSpaceTreeCow {
         // Recompute accounting from the live keys before deriving free ranges.
         // These updates keep BLOCK_GROUP_ITEM lengths/keys unchanged; the outer
         // loop's positional node pools remain valid despite CoW id changes.
-        let (_, groups) = allocator
+        let (recomputed_bytes_used, groups) = allocator
             .sync_accounting_and_free_space()
             .map_err(|error| btrfs_mutation_to_ffs(&error))?;
         let tree = build_tree(cx, &groups, self.nodesize)?;
@@ -138,13 +143,15 @@ impl FreeSpaceTreeCow {
         }
         checkpoint(cx)?;
         self.tree = Some(tree);
+        self.order = order;
+        self.recomputed_bytes_used = (!changed).then_some(recomputed_bytes_used);
         self.settled = !changed;
         Ok(changed)
     }
 
     /// Called only after the outer extent/root/free-space fixpoint converges.
     /// The caller must not allocate or retire another extent after this point.
-    pub fn finish(self, generation: u64) -> Result<PreparedFreeSpaceTree> {
+    pub fn finish(self, _generation: u64) -> Result<PreparedFreeSpaceTree> {
         if !self.settled {
             return Err(FfsError::Format(
                 "free-space tree reservations are not settled".into(),
@@ -153,9 +160,7 @@ impl FreeSpaceTreeCow {
         let tree = self
             .tree
             .ok_or_else(|| FfsError::Format("missing free-space tree".into()))?;
-        let order = WriteDependencyDag::from_cow_tree(&tree, generation)
-            .map_err(|error| btrfs_mutation_to_ffs(&error))?
-            .reverse_topological_order_with_levels();
+        let order = self.order;
         if order.len() != self.pool.len() || order.is_empty() {
             return Err(FfsError::Format(
                 "free-space tree reservation count changed".into(),
@@ -170,6 +175,7 @@ impl FreeSpaceTreeCow {
             tree,
             order,
             addresses,
+            recomputed_bytes_used: self.recomputed_bytes_used,
             nodesize: self.nodesize,
         })
     }
@@ -179,6 +185,7 @@ pub struct PreparedFreeSpaceTree {
     pub tree: InMemoryCowBtrfsTree,
     pub order: Vec<(u64, u8)>,
     pub addresses: BTreeMap<u64, u64>,
+    pub recomputed_bytes_used: Option<u64>,
     nodesize: u32,
 }
 
