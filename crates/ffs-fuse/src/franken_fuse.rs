@@ -324,24 +324,17 @@ impl FrankenFuse {
         notifier.entry(parent, name);
     }
 
-    /// Drop a cached inode's attributes after a successful mutation.
+    /// Invalidate a PARENT DIRECTORY's cached attributes after a standard VFS
+    /// mutation inside it (bd-ltx9e).
     ///
-    /// Positive entry and attribute TTLs are valid only while the metadata is
-    /// unchanged. The kernel can keep a prior reply for up to `ATTR_TTL`, so a
-    /// committed mutation must actively evict it rather than waiting for that
-    /// timeout to elapse.
-    /// Invalidate a PARENT DIRECTORY's cached attributes after a mutation inside it
-    /// (bd-ltx9e).
-    ///
-    /// Split from [`Self::notify_inode_invalidation`] because the two have different
-    /// cost and different semantics. This one fires on every create, unlink, mkdir,
-    /// rmdir, rename, link and symlink, and the storm census puts the resulting
-    /// revalidation at the top of the profile: `getattr` 3.147 per create+unlink pair,
-    /// 28% of all requests, on a workload that never asks for attributes itself.
-    ///
-    /// Suppressing it means a `stat` of the directory can report an mtime/ctime up to
-    /// ATTR_TTL stale. That is a real semantic change, so the default is ON (shipping
-    /// behaviour) and `FFS_FUSE_PARENT_INVAL=0` is the A/B switch.
+    /// Split from [`Self::notify_inode_invalidation`] because standard VFS
+    /// directory ops (`create`, `mknod`, `mkdir`, `symlink`, `unlink`, `rmdir`,
+    /// `rename`, `link`) already trigger Linux's `fuse_dir_changed(dir)`
+    /// (`FUSE_STATX_MODDIR = STATX_MTIME | STATX_CTIME | STATX_BLOCKS |
+    /// STATX_SIZE | STATX_NLINK`). Daemon-side caches are always cleared here;
+    /// kernel reverse-invalidation defaults OFF and can be re-enabled via
+    /// `FFS_FUSE_PARENT_INVAL=1`. Raw ioctl mutations that add/remove directory
+    /// entries call [`Self::notify_inode_invalidation`] directly.
     fn notify_parent_invalidation(&self, parent: u64) {
         self.notify_parent_invalidation_with(parent, crate::parent_invalidation_enabled());
     }
@@ -1308,6 +1301,15 @@ impl FrankenFuse {
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             return mode;
+        }
+        // When the mount proved zero xattrs exist anywhere and no `setxattr` has
+        // disarmed the fast-path yet, no directory can carry a default ACL.
+        if self
+            .inner
+            .xattr_empty_fast_path
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return mode & !umask;
         }
         let default_acl =
             self.inner
@@ -3312,7 +3314,8 @@ impl FrankenFuse {
                         #[cfg(not(unix))]
                         let name = owned_name.as_os_str();
                         self.notify_entry_invalidation(ino, name);
-                        self.notify_parent_invalidation(ino);
+                        // Raw ioctl replies do not run kernel `fuse_dir_changed`.
+                        self.notify_inode_invalidation(ino);
                         IoctlResult::Data(Vec::new())
                     }
                     Err(error) => IoctlResult::Error(error.to_errno()),
@@ -3369,7 +3372,8 @@ impl FrankenFuse {
                         #[cfg(not(unix))]
                         let name = owned_name.as_os_str();
                         self.notify_entry_invalidation(parent.0, name);
-                        self.notify_parent_invalidation(parent.0);
+                        // Raw ioctl replies do not run kernel `fuse_dir_changed`.
+                        self.notify_inode_invalidation(parent.0);
                         IoctlResult::Data(Vec::new())
                     }
                     Err(error) => IoctlResult::Error(error.to_errno()),
@@ -3576,7 +3580,8 @@ impl FrankenFuse {
                         #[cfg(not(unix))]
                         let name = owned_name.as_os_str();
                         self.notify_entry_invalidation(ino, name);
-                        self.notify_parent_invalidation(ino);
+                        // Raw ioctl replies do not run kernel `fuse_dir_changed`.
+                        self.notify_inode_invalidation(ino);
                         IoctlResult::Data(Vec::new())
                     }
                     Err(error) => IoctlResult::Error(error.to_errno()),

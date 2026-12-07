@@ -6438,21 +6438,42 @@ impl KernelNotifyQueue {
     }
 }
 
-/// bd-ltx9e: should a mutation inside a directory invalidate that DIRECTORY's cached
-/// attributes?
+/// bd-ltx9e: should a standard VFS mutation inside a directory (`create`, `mknod`,
+/// `mkdir`, `symlink`, `unlink`, `rmdir`, `rename`, `link`) send a daemon-initiated
+/// `FUSE_NOTIFY_INVAL_INODE` for that parent directory?
 ///
-/// Default ON (shipping behaviour). `FFS_FUSE_PARENT_INVAL=0` turns it off for an A/B from
-/// a single ELF. Measured cost of leaving it on: `getattr` 3.147 per create+unlink pair on
-/// the storm, 28% of every request that workload issues.
+/// DEFAULT OFF. Linux FUSE (`fs/fuse/dir.c:fuse_dir_changed`) already invalidates
+/// `FUSE_STATX_MODDIR` (`STATX_MTIME | STATX_CTIME | STATX_BLOCKS | STATX_SIZE |
+/// STATX_NLINK`) and bumps `i_version` on every standard VFS directory mutation while
+/// intentionally keeping `mode`/`uid`/`gid` valid so subsequent permission checks avoid
+/// redundant `FUSE_GETATTR` round trips. Sending a full `FUSE_NOTIFY_INVAL_INODE(parent)`
+/// from the daemon defeats that fine-grained invalidation, adding 1.000 notify enqueue +
+/// kernel `i_rwsem` contention per mutation and extra `FUSE_GETATTR` crossings
+/// (measured live on bare-metal `hz4` Linux 7.0.0 6-arm same-ELF A/B: `0.733652x` / `-26.6%`
+/// on `ext4 create-delete-storm` and `0.789219x` / `-21.1%` on `btrfs create-delete-storm`,
+/// with fresh parent `mtime`/`ctime` verified across `create`, `mkdir`, `link`, `symlink`,
+/// and cross-directory `rename`). Daemon-side caches (`readdirplus_attr_memo` and
+/// `atime_fresh`) are always cleared unconditionally, and raw ioctl directory mutations
+/// (`BTRFS_IOC_SUBVOL_CREATE`/`SNAP_CREATE`/`SNAP_DESTROY`) call
+/// `notify_inode_invalidation` directly since the kernel does not invoke `fuse_dir_changed`
+/// for ioctls.
+///
+/// `FFS_FUSE_PARENT_INVAL=1` restores daemon-initiated parent-directory invalidation.
+#[must_use]
 pub fn parent_invalidation_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("FFS_FUSE_PARENT_INVAL")
-            .ok()
-            .is_none_or(|raw| {
-                let v = raw.trim();
-                !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
-            })
+        resolve_parent_invalidation(std::env::var("FFS_FUSE_PARENT_INVAL").ok().as_deref())
+    })
+}
+
+/// The resolver behind [`parent_invalidation_enabled`], separated so the
+/// default itself is assertable in-process.
+fn resolve_parent_invalidation(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| {
+        let v = raw.trim();
+        !v.is_empty()
+            && !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
     })
 }
 
@@ -13904,6 +13925,26 @@ mod tests {
             !fuse.inner.atime_fresh.is_fresh(parent.0),
             "suppressing kernel parent invalidation must still clear daemon-side atime_fresh"
         );
+    }
+
+    #[test]
+    fn parent_invalidation_defaults_off_and_honors_override_bd_ltx9e() {
+        assert!(
+            !resolve_parent_invalidation(None),
+            "standard VFS directory mutations rely on kernel fuse_dir_changed by default"
+        );
+        for disabled in ["", "  ", "0", "false", "FALSE", "no", "NO"] {
+            assert!(
+                !resolve_parent_invalidation(Some(disabled)),
+                "FFS_FUSE_PARENT_INVAL={disabled:?} must keep parent invalidation off"
+            );
+        }
+        for enabled in ["1", "true", "TRUE", "yes", "YES"] {
+            assert!(
+                resolve_parent_invalidation(Some(enabled)),
+                "FFS_FUSE_PARENT_INVAL={enabled:?} must opt back into kernel parent invalidation"
+            );
+        }
     }
 
     #[test]
@@ -34612,6 +34653,13 @@ AllowOther"#;
             fs.is_xattr_empty_fast_path_active(),
             "ProvenAbsent filesystem must arm xattr_empty_fast_path automatically"
         );
+        fs.inner.dont_mask.store(true, Ordering::Release);
+        let cx = Cx::for_testing();
+        assert_eq!(
+            fs.create_mode(&cx, 1, 0o666, 0o022),
+            0o644,
+            "create_mode must apply umask directly while xattr_empty_fast_path is active"
+        );
         assert_eq!(
             fs.getxattr_value(InodeNumber(99), SECURITY_CAPABILITY_XATTR)
                 .expect("getxattr_value"),
@@ -34645,6 +34693,12 @@ AllowOther"#;
             Some(b"unexpected-format-read".to_vec())
         );
         assert_eq!(getxattr_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fs.create_mode(&cx, 1, 0o666, 0o022),
+            0o666,
+            "after disarm, create_mode must consult ops.getxattr and honor default ACL"
+        );
+        assert_eq!(getxattr_calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]
