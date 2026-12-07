@@ -6472,8 +6472,10 @@ pub fn parent_invalidation_enabled() -> bool {
 fn resolve_parent_invalidation(raw: Option<&str>) -> bool {
     raw.is_some_and(|raw| {
         let v = raw.trim();
-        !v.is_empty()
-            && !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
+        !(v.is_empty()
+            || v == "0"
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no"))
     })
 }
 

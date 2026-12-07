@@ -86027,7 +86027,7 @@ mod tests {
             Arc::new(Mutex::new(victims.iter().map(|ino| ino.0).collect()));
         let oracle_set = Arc::clone(&pinned_set);
         fs.install_open_handle_oracle(Arc::new(move |ino| {
-            u64::from(oracle_set.lock().contains(&ino.0))
+            u64::from(oracle_set.lock().expect("lock oracle set").contains(&ino.0))
         }));
         for i in 0..victims.len() {
             let name = format!("fifo-orphan-{i:02}");
@@ -86045,7 +86045,10 @@ mod tests {
         // Finalize the first 8 in FIFO order (tail-first — worst case for O(N) walk),
         // exercising the O(1) predecessor hint map.
         for &victim in &victims[..8] {
-            pinned_set.lock().remove(&victim.0);
+            pinned_set
+                .lock()
+                .expect("lock pinned set")
+                .remove(&victim.0);
             assert!(
                 fs.finalize_unlinked_inode_public(&cx, victim)
                     .expect("fifo finalize with hint"),
@@ -86061,7 +86064,10 @@ mod tests {
         fs.ext4_orphan_prev_clear();
         assert!(fs.ext4_orphan_prev.lock().is_empty());
         for &victim in &victims[8..] {
-            pinned_set.lock().remove(&victim.0);
+            pinned_set
+                .lock()
+                .expect("lock pinned set")
+                .remove(&victim.0);
             assert!(
                 fs.finalize_unlinked_inode_public(&cx, victim)
                     .expect("finalize via fallback walk"),
