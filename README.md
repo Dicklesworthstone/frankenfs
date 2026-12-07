@@ -589,6 +589,16 @@ the final link is removed. These operations require complete ordinary
 base-record metadata; coupled DOS aliases, extension-record catalogs and
 transformed streams retain their existing refusal boundaries.
 
+Mounted creates and mutations use the current operation time. DATA writes and
+truncation update mtime and ctime, including changes through a named stream;
+namespace changes update the affected directory times. Explicit `setattr`
+atime/mtime values are preserved while ctime records when the change happened,
+even when the requested values equal the previous values. Empty writes to
+ordinary DATA streams preserve timestamps. File timestamp copies and enabled
+USN events publish through the same native log transaction as the mutation.
+Full-volume deletion updates the
+parent times without allocating another directory-index cluster.
+
 Named streams on an existing ordinary file use `file:stream` or
 `file:stream:$DATA`. Creation refuses an existing stream alias according to the
 volume's native `$UpCase` table. Removal reclaims that stream's allocation and
@@ -832,6 +842,37 @@ unsupported metadata remain refused. `--no-replace` refuses any existing
 destination, including another hard link to the source. The existing
 `--expected-record` and `--expected-sequence` pair can bind the requested source
 identity; volume `--offset` and `--length` bounds apply to replacement as well.
+
+## ZFS: restore a dataset's latest snapshot
+
+`ffs-zfs tx-rollback` restores a ZPL filesystem head to its latest named snapshot
+in one native TXG. Files, directory entries, attributes and file contents return
+to the saved state. The dataset keeps its identity and current properties; the
+target snapshot, its holds and clones, and child datasets remain available.
+
+```bash
+ffs-zfs tx-rollback pool.img checkpoint --dataset data \
+  --pool-guid "$POOL_GUID" --label 0 --slot "$SLOT" \
+  --offline-image --allow-write
+```
+
+Supply the current committed uberblock slot and every required pool member, using
+`--member` for additional images. The existing `--offset` and `--length` options
+bound partition access. The committed JSON response includes the new TXG, its
+published slot and a native commit token; use that new slot for subsequent edits.
+
+The named snapshot must be the most recent snapshot of the selected dataset.
+Older targets and bookmarks newer than the target are refused without destroying
+them. Current quotas and reservations remain in force. The transaction validates
+saved and current block ownership before reclaiming head-exclusive allocations,
+restores snapshot-sharing accounting, and preserves checkpoint-protected blocks.
+Encrypted datasets require their loaded keys to validate the private ZPL state.
+
+This command uses the explicitly admitted offline writer. ZVOLs, pending unlinked
+objects, asynchronous destruction or pool-free queues, nonempty ZIL headers,
+extended bookmark/deadlist ownership forms and
+embedded-data rollback remain outside its admitted profile. Unsupported or
+inconsistent state is rejected before backing writes.
 
 ## ZFS: offline hard links
 

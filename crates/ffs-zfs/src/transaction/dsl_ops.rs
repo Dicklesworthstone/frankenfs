@@ -1,5 +1,5 @@
 //! Native ZFS DSL lifecycle transactions: snapshots (`create_snapshot`,
-//! `destroy_snapshot`, `rename_snapshot`), datasets & clones (`create_dataset`,
+//! `destroy_snapshot`, `rename_snapshot`, `rollback_dataset`), datasets & clones (`create_dataset`,
 //! `create_clone`, `rename_dataset`, `destroy_dataset`), holds (`hold_snapshot`,
 //! `release_snapshot`, `list_holds`), bookmarks (`create_bookmark`,
 //! `destroy_bookmark`, `list_bookmarks`), and dataset properties / quotas /
@@ -22,6 +22,7 @@ use ffs_ondisk::zfs_dmu::{
 };
 use ffs_ondisk::zfs_zap::Entry as RawZapEntry;
 use ffs_ondisk::zfs_zap::names::NamePolicy as ZapNamePolicy;
+use ffs_ondisk::zfs_zpl::acl::NativeAcl;
 use ffs_ondisk::zfs_zpl::{Kind, Metadata, SaRegistry, Timestamp, encode_directory_reference};
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
@@ -121,6 +122,10 @@ pub(super) enum DslMutation {
         snap_name: Vec<u8>,
         defer: bool,
     },
+    RollbackDataset {
+        dataset: Vec<Vec<u8>>,
+        snap_name: Vec<u8>,
+    },
     RenameSnapshot {
         dataset: Vec<Vec<u8>>,
         old_snap_name: Vec<u8>,
@@ -192,6 +197,7 @@ impl DslMutation {
         match self {
             Self::CreateSnapshot { .. } => "create_snapshot",
             Self::DestroySnapshot { .. } => "destroy_snapshot",
+            Self::RollbackDataset { .. } => "rollback_dataset",
             Self::RenameSnapshot { .. } => "rename_snapshot",
             Self::HoldSnapshot { .. } => "hold_snapshot",
             Self::ReleaseSnapshot { .. } => "release_snapshot",
@@ -878,7 +884,7 @@ pub(super) fn free_mos_object_completely(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn flatten_bpobj_recursive(
     cx: &Cx,
     mos: &mut Objects,
@@ -889,9 +895,16 @@ fn flatten_bpobj_recursive(
     empty_bpobj_id: Option<u64>,
     visited: &mut BTreeSet<u64>,
     order: Endian,
+    rollback: bool,
+    depth: usize,
     out_bps: &mut Vec<BlockPointer>,
 ) -> Result<()> {
     checkpoint(cx)?;
+    if rollback && (depth > 64 || visited.len() > 65_536) {
+        return Err(unsupported(
+            "rollback bpobj nesting exceeds validation budget",
+        ));
+    }
     if bpobj_id == 0 || Some(bpobj_id) == empty_bpobj_id {
         return Ok(());
     }
@@ -907,6 +920,11 @@ fn flatten_bpobj_recursive(
         bpobj_id,
         order,
     )?;
+    if rollback && (dn.order() != order || dn.spill().is_some()) {
+        return Err(unsupported(
+            "rollback requires native-order bpobj containers without spills",
+        ));
+    }
     if dn.object_type() != DMU_OT_BPOBJ
         || dn.bonus_type() != DMU_OT_BPOBJ_HDR
         || dn.bonus().len() < 16
@@ -914,6 +932,14 @@ fn flatten_bpobj_recursive(
         return Err(corrupt("invalid DMU_OT_BPOBJ dnode"));
     }
     let count = order.u64(dn.bonus(), 0).map_err(|e| parse_err(&e))?;
+    if rollback {
+        if count > 1_000_000 || out_bps.len() as u64 > 1_000_000 - count {
+            return Err(unsupported("rollback exceeds deadlist validation budget"));
+        }
+        if dn.bonus().len() >= 56 && order.u64(dn.bonus(), 48).map_err(|e| parse_err(&e))? != 0 {
+            return Err(unsupported("rollback cannot consume bpobj freed records"));
+        }
+    }
     let byte_len = usize::try_from(
         count
             .checked_mul(128)
@@ -924,6 +950,11 @@ fn flatten_bpobj_recursive(
         let raw = read_dnode_prefix(cx, mos, &dn, ceiling, byte_len)?;
         for chunk in raw.as_chunks::<128>().0 {
             let bp = BlockPointer::parse(chunk, dn.order()).map_err(|e| parse_err(&e))?;
+            if rollback && (bp.embedded() || bp.hole()) {
+                return Err(unsupported(
+                    "rollback requires physical-only deadlist entries",
+                ));
+            }
             if !bp.hole() && !bp.embedded() {
                 out_bps.push(bp);
             }
@@ -932,6 +963,11 @@ fn flatten_bpobj_recursive(
     if dn.bonus().len() >= 48 {
         let subobjs_id = order.u64(dn.bonus(), 32).map_err(|e| parse_err(&e))?;
         let num_subobjs = order.u64(dn.bonus(), 40).map_err(|e| parse_err(&e))?;
+        if rollback && ((subobjs_id == 0) != (num_subobjs == 0) || num_subobjs > 1_000_000) {
+            return Err(unsupported(
+                "rollback requires bounded complete bpobj subobjects",
+            ));
+        }
         if subobjs_id != 0 && num_subobjs > 0 {
             let (sub_dn, sub_ceil) = read_staged_or_committed_dnode(
                 cx,
@@ -944,6 +980,11 @@ fn flatten_bpobj_recursive(
             )?;
             if sub_dn.object_type() != DMU_OT_BPOBJ_SUBOBJ {
                 return Err(corrupt("bpo_subobjs is not DMU_OT_BPOBJ_SUBOBJ"));
+            }
+            if rollback && (sub_dn.order() != order || sub_dn.spill().is_some()) {
+                return Err(unsupported(
+                    "rollback requires native-order bpobj subobject containers",
+                ));
             }
             let sub_bytes = usize::try_from(
                 num_subobjs
@@ -964,6 +1005,8 @@ fn flatten_bpobj_recursive(
                     empty_bpobj_id,
                     visited,
                     order,
+                    rollback,
+                    depth + 1,
                     out_bps,
                 )?;
             }
@@ -984,6 +1027,31 @@ fn flatten_deadlist_bps(
     empty_bpobj_id: Option<u64>,
     order: Endian,
 ) -> Result<(BTreeSet<u64>, Vec<BlockPointer>)> {
+    flatten_deadlist_bps_with_policy(
+        cx,
+        mos,
+        mos_meta,
+        mos_ceiling,
+        mos_dirty_dnodes,
+        deadlist_obj,
+        empty_bpobj_id,
+        order,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_deadlist_bps_with_policy(
+    cx: &Cx,
+    mos: &mut Objects,
+    mos_meta: &Dnode,
+    mos_ceiling: u64,
+    mos_dirty_dnodes: &BTreeMap<u64, Vec<u8>>,
+    deadlist_obj: u64,
+    empty_bpobj_id: Option<u64>,
+    order: Endian,
+    rollback: bool,
+) -> Result<(BTreeSet<u64>, Vec<BlockPointer>)> {
     let mut keys = BTreeSet::new();
     keys.insert(0);
     let mut bps = Vec::new();
@@ -999,6 +1067,11 @@ fn flatten_deadlist_bps(
         deadlist_obj,
         order,
     )?;
+    if rollback && (dl_dn.order() != order || dl_dn.spill().is_some()) {
+        return Err(unsupported(
+            "rollback requires native-order deadlist containers without spills",
+        ));
+    }
     let mut visited = BTreeSet::new();
     match dl_dn.object_type() {
         DMU_OT_BPOBJ => {
@@ -1012,10 +1085,15 @@ fn flatten_deadlist_bps(
                 empty_bpobj_id,
                 &mut visited,
                 order,
+                rollback,
+                0,
                 &mut bps,
             )?;
         }
         DMU_OT_DEADLIST => {
+            if rollback && (dl_dn.bonus_type() != DMU_OT_DEADLIST_HDR || dl_dn.bonus().len() < 24) {
+                return Err(corrupt("rollback deadlist has an invalid native header"));
+            }
             for row in mos.zap_values(cx, deadlist_obj)? {
                 let text = std::str::from_utf8(&row.name)
                     .map_err(|_| corrupt("non-UTF8 mintxg key in dsl_deadlist"))?;
@@ -1033,6 +1111,8 @@ fn flatten_deadlist_bps(
                     empty_bpobj_id,
                     &mut visited,
                     order,
+                    rollback,
+                    0,
                     &mut bps,
                 )?;
             }
@@ -1431,6 +1511,33 @@ pub(super) fn walk_objectset_above_txg(
     alloc: &mut PoolSpaceAllocator,
     new_txg: u64,
 ) -> Result<(SpaceDelta, bool)> {
+    walk_objectset_with_visitor(
+        cx,
+        mos,
+        os_bp,
+        os_ceiling,
+        crypto_info,
+        min_exclusive_birth,
+        mode,
+        alloc,
+        new_txg,
+        &mut |_| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn walk_objectset_with_visitor(
+    cx: &Cx,
+    mos: &mut Objects,
+    os_bp: &BlockPointer,
+    os_ceiling: u64,
+    crypto_info: Option<&ZfsDatasetCryptoInfo>,
+    min_exclusive_birth: u64,
+    mode: ObjectSetWalkMode,
+    alloc: &mut PoolSpaceAllocator,
+    new_txg: u64,
+    visit: &mut dyn FnMut(&BlockPointer) -> Result<()>,
+) -> Result<(SpaceDelta, bool)> {
     checkpoint(cx)?;
     if os_bp.hole() || os_bp.birth() <= min_exclusive_birth {
         return Ok((SpaceDelta::default(), false));
@@ -1457,6 +1564,7 @@ pub(super) fn walk_objectset_above_txg(
     let mut os_view =
         mos.open_objectset_view_with_crypto(os.meta.clone(), os_bp.birth(), mos.txg, view_crypto);
     let mut total = SpaceDelta::from_bp(os_bp)?;
+    visit(os_bp)?;
     if mode == ObjectSetWalkMode::FreeToAllocator {
         alloc.free_block_dvas(os_bp, new_txg)?;
     }
@@ -1481,6 +1589,7 @@ pub(super) fn walk_objectset_above_txg(
                 alloc,
                 new_txg,
                 &mut total,
+                visit,
             )?;
         }
     }
@@ -1500,6 +1609,7 @@ pub(super) fn walk_objectset_above_txg(
         new_txg,
         &mut total,
         &mut meta_table_blocks,
+        visit,
     )?;
 
     let slots_per_blk = DNODE_BLOCK_BYTES / DNODE_BYTES;
@@ -1529,6 +1639,7 @@ pub(super) fn walk_objectset_above_txg(
                     alloc,
                     new_txg,
                     &mut total,
+                    visit,
                 )?;
             }
             slot += nslots;
@@ -1549,15 +1660,18 @@ fn walk_dnode_bps_above_txg(
     alloc: &mut PoolSpaceAllocator,
     new_txg: u64,
     total: &mut SpaceDelta,
+    visit: &mut dyn FnMut(&BlockPointer) -> Result<()>,
 ) -> Result<()> {
     if let Some(sbp) = dnode.spill()
         && !sbp.hole()
-        && !sbp.embedded()
         && sbp.birth() > min_exclusive_birth
     {
-        total.add_assign(SpaceDelta::from_bp(sbp)?)?;
-        if mode == ObjectSetWalkMode::FreeToAllocator {
-            alloc.free_block_dvas(sbp, new_txg)?;
+        visit(sbp)?;
+        if !sbp.embedded() {
+            total.add_assign(SpaceDelta::from_bp(sbp)?)?;
+            if mode == ObjectSetWalkMode::FreeToAllocator {
+                alloc.free_block_dvas(sbp, new_txg)?;
+            }
         }
     }
     let root_level = dnode.levels().saturating_sub(1);
@@ -1575,6 +1689,7 @@ fn walk_dnode_bps_above_txg(
             alloc,
             new_txg,
             total,
+            visit,
         )?;
     }
     Ok(())
@@ -1594,6 +1709,7 @@ fn walk_bp_subtree_above_txg(
     alloc: &mut PoolSpaceAllocator,
     new_txg: u64,
     total: &mut SpaceDelta,
+    visit: &mut dyn FnMut(&BlockPointer) -> Result<()>,
 ) -> Result<()> {
     checkpoint(cx)?;
     if bp.hole() || bp.birth() <= min_exclusive_birth {
@@ -1619,10 +1735,12 @@ fn walk_bp_subtree_above_txg(
                     alloc,
                     new_txg,
                     total,
+                    visit,
                 )?;
             }
         }
     }
+    visit(bp)?;
     if !bp.embedded() {
         total.add_assign(SpaceDelta::from_bp(bp)?)?;
         if mode == ObjectSetWalkMode::FreeToAllocator {
@@ -1644,6 +1762,7 @@ fn walk_meta_dnode_above_txg(
     new_txg: u64,
     total: &mut SpaceDelta,
     out_l0_blocks: &mut Vec<(u64, u64)>,
+    visit: &mut dyn FnMut(&BlockPointer) -> Result<()>,
 ) -> Result<()> {
     let root_level = meta_dn.levels().saturating_sub(1);
     let span = 1_u64 << ((u32::from(meta_dn.indirect_shift()) - 7) * u32::from(root_level));
@@ -1662,6 +1781,7 @@ fn walk_meta_dnode_above_txg(
             new_txg,
             total,
             out_l0_blocks,
+            visit,
         )?;
     }
     Ok(())
@@ -1682,6 +1802,7 @@ fn walk_meta_bp_above_txg(
     new_txg: u64,
     total: &mut SpaceDelta,
     out_l0_blocks: &mut Vec<(u64, u64)>,
+    visit: &mut dyn FnMut(&BlockPointer) -> Result<()>,
 ) -> Result<()> {
     checkpoint(cx)?;
     if bp.hole() || bp.birth() <= min_exclusive_birth {
@@ -1714,10 +1835,12 @@ fn walk_meta_bp_above_txg(
                     new_txg,
                     total,
                     out_l0_blocks,
+                    visit,
                 )?;
             }
         }
     }
+    visit(bp)?;
     if !bp.embedded() {
         total.add_assign(SpaceDelta::from_bp(bp)?)?;
         if mode == ObjectSetWalkMode::FreeToAllocator {
@@ -2060,6 +2183,7 @@ pub(super) fn require_filesystem_parent(
 pub(super) fn stage_dsl_mutation(
     cx: &Cx,
     mos: &mut Objects,
+    mos_root: &BlockPointer,
     mutation: &DslMutation,
     mos_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
     features: &mut MosFeatureState,
@@ -2103,6 +2227,23 @@ pub(super) fn stage_dsl_mutation(
                 dataset,
                 snap_name,
                 *defer,
+                mos_dirty_dnodes,
+                features,
+                empty_bpobj_id,
+                alloc,
+                order,
+                new_txg,
+                staged_writes,
+            )?,
+            new_root_key: None,
+        }),
+        DslMutation::RollbackDataset { dataset, snap_name } => Ok(DslStageResult {
+            value: stage_rollback_dataset(
+                cx,
+                mos,
+                mos_root,
+                dataset,
+                snap_name,
                 mos_dirty_dnodes,
                 features,
                 empty_bpobj_id,
@@ -2356,6 +2497,1095 @@ pub(super) fn stage_dsl_mutation(
             new_root_key: None,
         }),
     }
+}
+
+/// Remap deadlists, receive-resume state and extended bookmark accounting need
+/// additional native ownership transactions before their roots can be replaced.
+fn require_rollback_dataset_metadata(rows: &[RawZapEntry], allow_bookmarks: bool) -> Result<()> {
+    for row in rows {
+        let is_feature = DATASET_BLOCK_FEATURES
+            .iter()
+            .any(|feature| row.name == feature.as_bytes());
+        if !is_feature
+            && row.name != DSL_DATASET_IVSET_GUID
+            && !(allow_bookmarks && row.name == b"com.delphix:bookmarks")
+        {
+            return Err(unsupported(format!(
+                "rollback cannot preserve native dataset metadata {}",
+                String::from_utf8_lossy(&row.name)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate private ZPL state before replacing its ObjectSet. An unclaimed ZIL
+/// tail owns storage even without replay records; both roots must have an empty
+/// log header until rollback can transfer and clear native log-tail ownership.
+fn rollback_objectset_profile(
+    cx: &Cx,
+    mos: &mut Objects,
+    bp: &BlockPointer,
+    ceiling: u64,
+    crypto_info: Option<&ZfsDatasetCryptoInfo>,
+) -> Result<bool> {
+    if bp.hole() || bp.protected() != crypto_info.is_some() {
+        return Err(unsupported(
+            "rollback requires an initialized ObjectSet with matching encryption metadata",
+        ));
+    }
+    let (verify_key, view_crypto) = if let Some(info) = crypto_info {
+        let key = mos
+            .keyring()
+            .get(info.encryption_root_ddobj)
+            .ok_or(FfsError::PermissionDenied)?;
+        (
+            Some(key),
+            Some(Arc::new(DatasetCryptoContext {
+                info: info.clone(),
+                raw_scrub_only: false,
+            })),
+        )
+    } else {
+        (None, None)
+    };
+    let (raw, order, _) =
+        mos.read_dataset_objset_block_raw(cx, bp, ceiling, verify_key.as_deref(), false)?;
+    let os = ObjectSet::parse(&raw, order).map_err(|e| parse_err(&e))?;
+    if os.kind != 2 {
+        return Err(unsupported("rollback currently requires a ZPL filesystem"));
+    }
+    let zil = raw
+        .get(512..704)
+        .ok_or_else(|| corrupt("rollback ObjectSet lacks a complete ZIL header"))?;
+    if zil.iter().any(|byte| *byte != 0) {
+        return Err(reject_busy(
+            "rollback requires empty ZIL headers, including no preallocated log tail",
+        ));
+    }
+    let has_projectused = os
+        .embedded_dnode(OBJSET_PROJECTUSED_OFFSET, order)
+        .map_err(|e| parse_err(&e))?
+        .is_some();
+    let mut view = mos.open_objectset_view_with_crypto(os.meta, bp.birth(), mos.txg, view_crypto);
+    if view.object(cx, 1)?.object_type() != DMU_OT_MASTER_NODE {
+        return Err(corrupt("rollback ObjectSet lacks a ZPL master node"));
+    }
+    let master = view.zap_values(cx, 1)?;
+    if !matches!(zap_required_u64(&master, b"VERSION")?, 4 | 5) {
+        return Err(unsupported(
+            "rollback requires supported native ZPL version 4 or 5",
+        ));
+    }
+    if let Some(queue) = zap_optional_u64(&master, b"DELETE_QUEUE")?.filter(|id| *id != 0) {
+        if view.object(cx, queue)?.object_type() != DMU_OT_UNLINKED_SET {
+            return Err(corrupt("rollback ObjectSet has an invalid unlinked set"));
+        }
+        if !view.zap_values(cx, queue)?.is_empty() {
+            return Err(reject_busy(
+                "rollback requires an empty unlinked set on both current and saved roots",
+            ));
+        }
+    }
+    Ok(has_projectused)
+}
+
+/// Prove saved + head-exclusive == current-head + retired using block-pointer
+/// identities and real allocation maps. Native bpobjs clear checksum and fill
+/// words; accept that exact native form or an intact matching pointer, while
+/// requiring every DVA, property and birth word to match the saved tree.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn validate_rollback_space(
+    cx: &Cx,
+    mos: &mut Objects,
+    head: &Dnode,
+    head_ceiling: u64,
+    snapshot: &Dnode,
+    snapshot_ceiling: u64,
+    crypto_info: Option<&ZfsDatasetCryptoInfo>,
+    retired_bps: &[BlockPointer],
+    alloc: &PoolSpaceAllocator,
+    new_txg: u64,
+) -> Result<SpaceDelta> {
+    const MAX_ROLLBACK_BLOCKS: usize = 1_000_000;
+    let order = head.order();
+    let head_bp = BlockPointer::parse(&head.bonus()[128..256], order).map_err(|e| parse_err(&e))?;
+    let snapshot_bp =
+        BlockPointer::parse(&snapshot.bonus()[128..256], order).map_err(|e| parse_err(&e))?;
+    let snapshot_txg = order.u64(snapshot.bonus(), 56).map_err(|e| parse_err(&e))?;
+    let mut saved_allocations = alloc.clone();
+    let mut head_allocations = alloc.clone();
+    // Only these discarded validators disable checkpoint deferral. The
+    // publication allocator retains checkpoint-protected allocations.
+    saved_allocations.checkpoint_txg = 0;
+    head_allocations.checkpoint_txg = 0;
+    let identity = |bp: &BlockPointer| {
+        let raw = bp.encode(Endian::Little);
+        let mut address = [0_u8; 88];
+        let mut verification = [0_u8; 40];
+        address.copy_from_slice(&raw[..88]);
+        verification.copy_from_slice(&raw[88..]);
+        (address, verification)
+    };
+    let mut identities = BTreeMap::new();
+    let mut record = |bp: &BlockPointer| -> Result<()> {
+        if bp.embedded() {
+            return Err(unsupported(
+                "rollback requires non-embedded dataset block accounting",
+            ));
+        }
+        if identities.len() >= MAX_ROLLBACK_BLOCKS {
+            return Err(unsupported(
+                "rollback exceeds block ownership validation budget",
+            ));
+        }
+        let (address, verification) = identity(bp);
+        if identities.insert(address, verification).is_some() {
+            return Err(corrupt(
+                "rollback saved/exclusive blocks have duplicate ownership",
+            ));
+        }
+        Ok(())
+    };
+    let (saved, _) = walk_objectset_with_visitor(
+        cx,
+        mos,
+        &snapshot_bp,
+        snapshot_ceiling,
+        crypto_info,
+        0,
+        ObjectSetWalkMode::FreeToAllocator,
+        &mut saved_allocations,
+        new_txg,
+        &mut record,
+    )?;
+    let (freed, _) = walk_objectset_with_visitor(
+        cx,
+        mos,
+        &head_bp,
+        head_ceiling,
+        crypto_info,
+        snapshot_txg,
+        ObjectSetWalkMode::FreeToAllocator,
+        &mut saved_allocations,
+        new_txg,
+        &mut record,
+    )?;
+    let mut consume = |bp: &BlockPointer| -> Result<()> {
+        if bp.embedded() {
+            return Err(unsupported(
+                "rollback requires non-embedded dataset block accounting",
+            ));
+        }
+        let (address, verification) = identity(bp);
+        if identities.remove(&address) != Some(verification) {
+            return Err(corrupt(
+                "rollback head/deadlist block identity does not belong to the saved partition",
+            ));
+        }
+        Ok(())
+    };
+    let (current, _) = walk_objectset_with_visitor(
+        cx,
+        mos,
+        &head_bp,
+        head_ceiling,
+        crypto_info,
+        0,
+        ObjectSetWalkMode::FreeToAllocator,
+        &mut head_allocations,
+        new_txg,
+        &mut consume,
+    )?;
+    let mut retired = SpaceDelta::default();
+    for bp in retired_bps {
+        checkpoint(cx)?;
+        if bp.hole() || bp.embedded() || bp.birth() == 0 || bp.birth() > snapshot_txg {
+            return Err(corrupt(
+                "rollback head deadlist contains a non-snapshot block",
+            ));
+        }
+        let (address, verification) = identity(bp);
+        let saved_verification = identities.remove(&address).ok_or_else(|| {
+            corrupt("rollback deadlist block does not belong to the saved snapshot")
+        })?;
+        if verification != saved_verification && verification.iter().any(|byte| *byte != 0) {
+            return Err(corrupt(
+                "rollback deadlist checksum/fill differs from both saved and native bpobj forms",
+            ));
+        }
+        retired.add_assign(head_allocations.free_block_dvas(bp, new_txg)?)?;
+    }
+    if !identities.is_empty() {
+        return Err(corrupt(
+            "rollback head deadlist omits saved snapshot blocks",
+        ));
+    }
+    for (saved_map, head_map) in saved_allocations
+        .metaslabs
+        .iter()
+        .zip(&head_allocations.metaslabs)
+    {
+        if !saved_map.final_map.ranges().eq(head_map.final_map.ranges()) {
+            return Err(corrupt(
+                "rollback head and deadlist do not partition the saved snapshot allocations",
+            ));
+        }
+    }
+    for (node, space) in [(head, current), (snapshot, saved)] {
+        for (offset, measured) in [(72, space.dsize), (80, space.comp), (88, space.uncomp)] {
+            if order.u64(node.bonus(), offset).map_err(|e| parse_err(&e))? != measured {
+                return Err(corrupt(
+                    "rollback dataset space counters differ from its allocations",
+                ));
+            }
+        }
+    }
+    if freed.dsize != order.u64(head.bonus(), 96).map_err(|e| parse_err(&e))? {
+        return Err(corrupt(
+            "rollback head unique bytes differ from its exclusive allocations",
+        ));
+    }
+    for (live, released, restored, target) in [
+        (current.dsize, freed.dsize, retired.dsize, saved.dsize),
+        (current.comp, freed.comp, retired.comp, saved.comp),
+        (current.uncomp, freed.uncomp, retired.uncomp, saved.uncomp),
+    ] {
+        if i128::from(live) - i128::from(released) + i128::from(restored) != i128::from(target) {
+            return Err(corrupt(
+                "rollback live/deadlist/snapshot space does not conserve bytes",
+            ));
+        }
+    }
+    Ok(freed)
+}
+
+/// Collect every MOS object that destroying this deadlist would reclaim. The
+/// native global empty bpobj is the only deliberately shared container.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn rollback_deadlist_containers(
+    cx: &Cx,
+    mos: &mut Objects,
+    object: u64,
+    empty_bpobj: Option<u64>,
+    depth: usize,
+    containers: &mut BTreeSet<u64>,
+) -> Result<()> {
+    checkpoint(cx)?;
+    if object == 0 || Some(object) == empty_bpobj {
+        return Ok(());
+    }
+    if depth > 64 || containers.len() >= 65_536 {
+        return Err(unsupported(
+            "rollback deadlist container graph exceeds validation budget",
+        ));
+    }
+    if !containers.insert(object) {
+        return Err(corrupt(
+            "rollback deadlist contains repeated container ownership",
+        ));
+    }
+    let dn = mos.object(cx, object)?;
+    let order = dn.order();
+    match dn.object_type() {
+        DMU_OT_DEADLIST => {
+            if dn.bonus_type() != DMU_OT_DEADLIST_HDR || dn.bonus().len() < 24 {
+                return Err(corrupt(
+                    "rollback ownership scan found an invalid deadlist header",
+                ));
+            }
+            for row in mos.zap_values(cx, object)? {
+                rollback_deadlist_containers(
+                    cx,
+                    mos,
+                    row.scalar().map_err(|e| parse_err(&e))?,
+                    empty_bpobj,
+                    depth + 1,
+                    containers,
+                )?;
+            }
+        }
+        DMU_OT_BPOBJ => {
+            if dn.bonus_type() != DMU_OT_BPOBJ_HDR || dn.bonus().len() < 16 {
+                return Err(corrupt(
+                    "rollback ownership scan found an invalid bpobj header",
+                ));
+            }
+            if dn.bonus().len() >= 48 {
+                let subobject = order.u64(dn.bonus(), 32).map_err(|e| parse_err(&e))?;
+                let count = order.u64(dn.bonus(), 40).map_err(|e| parse_err(&e))?;
+                if subobject == 0 && count != 0 {
+                    return Err(corrupt("rollback bpobj subobject list is missing"));
+                }
+                if count > 1_000_000 {
+                    return Err(unsupported(
+                        "rollback bpobj subobject list exceeds validation budget",
+                    ));
+                }
+                if subobject != 0 {
+                    if containers.len() >= 65_536 || !containers.insert(subobject) {
+                        return Err(corrupt(
+                            "rollback deadlist repeats a bpobj subobject container",
+                        ));
+                    }
+                    let (sub_dn, sub_ceiling) = mos.object_with_ceiling(cx, subobject)?;
+                    if sub_dn.object_type() != DMU_OT_BPOBJ_SUBOBJ {
+                        return Err(corrupt("rollback bpobj subobject list has the wrong type"));
+                    }
+                    let bytes = usize::try_from(count * 8)
+                        .map_err(|_| unsupported("rollback bpobj subobject list exceeds usize"))?;
+                    if bytes != 0 {
+                        let raw = read_dnode_prefix(cx, mos, &sub_dn, sub_ceiling, bytes)?;
+                        for item in raw.as_chunks::<8>().0 {
+                            let child = sub_dn.order().u64(item, 0).map_err(|e| parse_err(&e))?;
+                            rollback_deadlist_containers(
+                                cx,
+                                mos,
+                                child,
+                                empty_bpobj,
+                                depth + 1,
+                                containers,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(unsupported(format!(
+                "rollback ownership scan found deadlist type {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct RollbackRetainedRoot {
+    pointer: BlockPointer,
+    ceiling: u64,
+    directory: u64,
+}
+
+/// A namespace walk omits hidden receive staging heads. Inspect the raw MOS
+/// dnode table so every native DSL dataset, snapshot and clone origin remains
+/// an owner, regardless of whether it is currently exposed by a catalog. Return
+/// a discarded allocation map with all MOS blocks claimed, so dataset-block
+/// validation also rejects physical aliases between ZPL and MOS metadata.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn validate_rollback_container_ownership(
+    cx: &Cx,
+    mos: &mut Objects,
+    mos_root: &BlockPointer,
+    head_object: u64,
+    deadlist: u64,
+    empty_bpobj: Option<u64>,
+    alloc: &PoolSpaceAllocator,
+    new_txg: u64,
+) -> Result<(PoolSpaceAllocator, Vec<RollbackRetainedRoot>)> {
+    let mut reclaimed = BTreeSet::new();
+    rollback_deadlist_containers(cx, mos, deadlist, empty_bpobj, 0, &mut reclaimed)?;
+    for row in mos.zap_values(cx, 1)? {
+        if row.name == b"bptree_obj" && row.scalar().map_err(|e| parse_err(&e))? != 0 {
+            return Err(unsupported(
+                "rollback requires a drained asynchronous-destroy tree",
+            ));
+        }
+        if matches!(
+            row.name.as_slice(),
+            b"sync_bplist" | b"free_bpobj" | b"com.delphix:obsolete_bpobj"
+        ) {
+            let mut retained = BTreeSet::new();
+            rollback_deadlist_containers(
+                cx,
+                mos,
+                row.scalar().map_err(|e| parse_err(&e))?,
+                empty_bpobj,
+                0,
+                &mut retained,
+            )?;
+            if !reclaimed.is_disjoint(&retained) {
+                return Err(corrupt(
+                    "rollback deadlist container is also owned by the pool",
+                ));
+            }
+            for object in retained {
+                let node = mos.object(cx, object)?;
+                if node.object_type() == DMU_OT_BPOBJ {
+                    let pending = node
+                        .order()
+                        .u64(node.bonus(), 0)
+                        .map_err(|e| parse_err(&e))?;
+                    let freed = if node.bonus().len() >= 56 {
+                        node.order()
+                            .u64(node.bonus(), 48)
+                            .map_err(|e| parse_err(&e))?
+                    } else {
+                        0
+                    };
+                    if pending != 0 || freed != 0 {
+                        return Err(unsupported("rollback requires drained pool bpobj payloads"));
+                    }
+                }
+            }
+        }
+    }
+    // Distinct MOS object numbers can still corruptly alias the same DVAs.
+    // Claim every MOS metadata allocation once in a discarded allocator, then
+    // let the saved/head proof claim its ZPL blocks against the remaining map.
+    let mut allocation_proof = alloc.clone();
+    allocation_proof.checkpoint_txg = 0;
+    allocation_proof.free_block_dvas(mos_root, new_txg)?;
+    let meta = mos.meta_dnode().clone();
+    let ceiling = mos.root_birth_txg();
+    let mut table_blocks = Vec::new();
+    let mut visited_blocks = 0_u64;
+    let mut visit = |_: &BlockPointer| {
+        visited_blocks += 1;
+        if visited_blocks > 65_536 {
+            return Err(unsupported(
+                "rollback MOS ownership scan exceeds validation budget",
+            ));
+        }
+        Ok(())
+    };
+    walk_meta_dnode_above_txg(
+        cx,
+        mos,
+        &meta,
+        ceiling,
+        0,
+        ObjectSetWalkMode::FreeToAllocator,
+        &mut allocation_proof,
+        new_txg,
+        &mut SpaceDelta::default(),
+        &mut table_blocks,
+        &mut visit,
+    )?;
+    let slots_per_block = DNODE_BLOCK_BYTES / DNODE_BYTES;
+    let mut traversed_containers = 0_usize;
+    let mut retained_roots = Vec::new();
+    for (block, birth) in table_blocks {
+        checkpoint(cx)?;
+        let Some((raw, order, _)) = mos.object_data_block(cx, &meta, ceiling, block)? else {
+            return Err(corrupt("rollback MOS ownership scan lost a dnode block"));
+        };
+        let mut slot = 0;
+        while slot < slots_per_block {
+            let at = slot * DNODE_BYTES;
+            if raw[at] == 0 {
+                slot += 1;
+                continue;
+            }
+            let slots = usize::from(raw[at + 12]) + 1;
+            let object = block
+                .checked_mul(slots_per_block as u64)
+                .and_then(|id| id.checked_add(slot as u64))
+                .ok_or_else(|| corrupt("rollback MOS object number overflow"))?;
+            let dn = dnode_at(&raw, slot, order)
+                .map_err(|e| parse_err(&e))?
+                .ok_or_else(|| corrupt("rollback MOS ownership scan lost a live dnode"))?;
+            walk_dnode_bps_above_txg(
+                cx,
+                mos,
+                &dn,
+                birth,
+                0,
+                ObjectSetWalkMode::FreeToAllocator,
+                &mut allocation_proof,
+                new_txg,
+                &mut SpaceDelta::default(),
+                &mut visit,
+            )?;
+            if object != head_object && dn.bonus_type() == DMU_OT_DSL_DATASET {
+                let pointer = BlockPointer::parse(
+                    dn.bonus().get(128..256).ok_or_else(|| {
+                        corrupt("rollback retained dataset lacks its ObjectSet pointer")
+                    })?,
+                    dn.order(),
+                )
+                .map_err(|e| parse_err(&e))?;
+                if !pointer.hole() {
+                    if retained_roots.len() >= 65_536 {
+                        return Err(unsupported(
+                            "rollback retained-root scan exceeds validation budget",
+                        ));
+                    }
+                    retained_roots.push(RollbackRetainedRoot {
+                        pointer,
+                        ceiling: birth,
+                        directory: dn.order().u64(dn.bonus(), 0).map_err(|e| parse_err(&e))?,
+                    });
+                }
+                let root = dn.order().u64(dn.bonus(), 64).map_err(|e| parse_err(&e))?;
+                let mut retained = BTreeSet::new();
+                rollback_deadlist_containers(cx, mos, root, empty_bpobj, 0, &mut retained)?;
+                if dn.object_type() == DMU_OTN_ZAP_METADATA {
+                    for row in mos.zap_values(cx, object)? {
+                        if row.name == b"com.delphix:remap_deadlist" {
+                            rollback_deadlist_containers(
+                                cx,
+                                mos,
+                                row.scalar().map_err(|e| parse_err(&e))?,
+                                empty_bpobj,
+                                0,
+                                &mut retained,
+                            )?;
+                        }
+                    }
+                }
+                if !reclaimed.is_disjoint(&retained) {
+                    return Err(corrupt(
+                        "rollback deadlist container is also owned by another dataset or snapshot",
+                    ));
+                }
+                traversed_containers = traversed_containers
+                    .checked_add(retained.len())
+                    .ok_or_else(|| corrupt("rollback deadlist ownership scan overflow"))?;
+                if traversed_containers > 1_000_000 {
+                    return Err(unsupported(
+                        "rollback deadlist ownership scan exceeds validation budget",
+                    ));
+                }
+            }
+            slot += slots;
+        }
+    }
+    Ok((allocation_proof, retained_roots))
+}
+
+/// Snapshot and clone sharing is legitimate across roots, so each retained
+/// root gets its own allocation copy. None may own MOS metadata or a newer
+/// current-head block that this rollback will reclaim.
+fn validate_rollback_retained_roots(
+    cx: &Cx,
+    mos: &mut Objects,
+    roots: &[RollbackRetainedRoot],
+    allocation_proof: &PoolSpaceAllocator,
+    new_txg: u64,
+) -> Result<()> {
+    let mut crypto_by_directory = BTreeMap::new();
+    let mut visited_blocks = 0_u64;
+    for root in roots {
+        checkpoint(cx)?;
+        let (raw, _, _) =
+            mos.read_dataset_objset_block_raw(cx, &root.pointer, root.ceiling, None, true)?;
+        let zil = raw
+            .get(512..704)
+            .ok_or_else(|| corrupt("rollback retained ObjectSet lacks a complete ZIL header"))?;
+        if zil.iter().any(|byte| *byte != 0) {
+            return Err(unsupported(
+                "rollback cannot prove retained ObjectSet ownership with nonempty ZIL headers",
+            ));
+        }
+        let crypto = if root.pointer.protected() {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                crypto_by_directory.entry(root.directory)
+            {
+                let info = mos
+                    .dataset_crypto_info_for_dir(cx, root.directory)?
+                    .ok_or_else(|| {
+                        corrupt("rollback retained encrypted ObjectSet lacks key metadata")
+                    })?;
+                entry.insert(info);
+            }
+            crypto_by_directory.get(&root.directory)
+        } else {
+            None
+        };
+        let mut claimed = allocation_proof.clone();
+        walk_objectset_with_visitor(
+            cx,
+            mos,
+            &root.pointer,
+            root.ceiling,
+            crypto,
+            0,
+            ObjectSetWalkMode::FreeToAllocator,
+            &mut claimed,
+            new_txg,
+            &mut |_| {
+                visited_blocks += 1;
+                if visited_blocks > 1_000_000 {
+                    return Err(unsupported(
+                        "rollback retained block scan exceeds validation budget",
+                    ));
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Restore one head without changing its DSL identity or catalog links. Every
+/// allocation, feature and accounting update stays in the unpublished TXG draft.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn stage_rollback_dataset(
+    cx: &Cx,
+    mos: &mut Objects,
+    mos_root: &BlockPointer,
+    dataset: &[Vec<u8>],
+    snap_name: &[u8],
+    mos_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
+    features: &mut MosFeatureState,
+    empty_bpobj_id: Option<u64>,
+    alloc: &mut PoolSpaceAllocator,
+    order: Endian,
+    new_txg: u64,
+    staged_writes: &mut Vec<StagedBlockWrite>,
+) -> Result<u64> {
+    validate_dsl_component(snap_name, true)?;
+    let (dir_obj, head_obj, pool_guid) = resolve_dataset_ids(cx, mos, dataset)?;
+    let mos_meta = mos.meta_dnode().clone();
+    let mos_ceiling = mos.root_birth_txg();
+    let (head_dn, head_ceil) = mos.object_with_ceiling(cx, head_obj)?;
+    let (dir_dn, _) = mos.object_with_ceiling(cx, dir_obj)?;
+    if head_dn.order() != order || dir_dn.order() != order || head_dn.spill().is_some() {
+        return Err(unsupported(
+            "rollback requires head and directory metadata in MOS byte order without head spills",
+        ));
+    }
+    let mut ancestor = dir_obj;
+    let mut ancestors = BTreeSet::new();
+    while ancestor != 0 {
+        checkpoint(cx)?;
+        if !ancestors.insert(ancestor) {
+            return Err(corrupt("cycle in rollback directory ancestry"));
+        }
+        let node = mos.object(cx, ancestor)?;
+        if node.order() != order
+            || node.spill().is_some()
+            || node.bonus_type() != DMU_OT_DSL_DIR
+            || node.bonus().len() < 152
+        {
+            return Err(unsupported(
+                "rollback requires native-order directory ancestry without spills",
+            ));
+        }
+        ancestor = order.u64(node.bonus(), 16).map_err(|e| parse_err(&e))?;
+    }
+    if head_dn.bonus_type() != DMU_OT_DSL_DATASET
+        || !matches!(
+            head_dn.object_type(),
+            DMU_OT_DSL_DATASET | DMU_OTN_ZAP_METADATA
+        )
+        || head_dn.bonus().len() < 280
+        || dir_dn.bonus_type() != DMU_OT_DSL_DIR
+        || dir_dn.bonus().len() < 152
+        || order.u64(head_dn.bonus(), 0).map_err(|e| parse_err(&e))? != dir_obj
+        || order.u64(dir_dn.bonus(), 8).map_err(|e| parse_err(&e))? != head_obj
+        || order.u64(head_dn.bonus(), 24).map_err(|e| parse_err(&e))? != 0
+    {
+        return Err(corrupt(
+            "rollback target has inconsistent head/directory metadata",
+        ));
+    }
+    if dir_dn.object_type() == DMU_OTN_ZAP_METADATA {
+        for row in mos.zap_values(cx, dir_obj)? {
+            if row.name != DSL_DIR_CRYPTO_KEY_OBJ
+                && row.name != b"com.joyent:filesystem_count"
+                && row.name != b"com.joyent:snapshot_count"
+            {
+                return Err(unsupported(format!(
+                    "rollback cannot preserve native directory metadata {}",
+                    String::from_utf8_lossy(&row.name)
+                )));
+            }
+        }
+    } else if dir_dn.object_type() != DMU_OT_DSL_DIR {
+        return Err(corrupt(
+            "rollback target has an invalid directory object type",
+        ));
+    }
+    let snapmap = order.u64(head_dn.bonus(), 32).map_err(|e| parse_err(&e))?;
+    if snapmap == 0 {
+        return Err(corrupt("rollback head lacks its snapshot catalog"));
+    }
+    let snapshots = mos.zap_values_with_names(cx, snapmap, ZapNamePolicy::AsciiUppercase)?;
+    let snap_obj = snapshots
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(snap_name))
+        .ok_or_else(|| FfsError::NotFound("ZFS rollback snapshot".into()))?
+        .scalar()
+        .map_err(|e| parse_err(&e))?;
+    if snap_obj != order.u64(head_dn.bonus(), 8).map_err(|e| parse_err(&e))? {
+        return Err(FfsError::RequestRejected {
+            errno: libc::EEXIST,
+            detail: "rollback requires the most recent snapshot; newer snapshots remain".into(),
+        });
+    }
+    let (snap_dn, snap_ceil) = mos.object_with_ceiling(cx, snap_obj)?;
+    if snap_dn.order() != order || snap_dn.spill().is_some() {
+        return Err(unsupported(
+            "rollback requires snapshot metadata in MOS byte order without spills",
+        ));
+    }
+    if snap_dn.bonus_type() != DMU_OT_DSL_DATASET
+        || !matches!(
+            snap_dn.object_type(),
+            DMU_OT_DSL_DATASET | DMU_OTN_ZAP_METADATA
+        )
+        || snap_dn.bonus().len() < 280
+        || order.u64(snap_dn.bonus(), 0).map_err(|e| parse_err(&e))? != dir_obj
+        || order.u64(snap_dn.bonus(), 24).map_err(|e| parse_err(&e))? != head_obj
+        || order.u64(snap_dn.bonus(), 32).map_err(|e| parse_err(&e))? != 0
+    {
+        return Err(corrupt(
+            "rollback snapshot has inconsistent ownership or successor",
+        ));
+    }
+    let snap_txg = order.u64(snap_dn.bonus(), 56).map_err(|e| parse_err(&e))?;
+    if snap_txg == 0
+        || snap_txg >= new_txg
+        || order.u64(head_dn.bonus(), 16).map_err(|e| parse_err(&e))? != snap_txg
+    {
+        return Err(corrupt(
+            "rollback snapshot creation TXG does not match the head",
+        ));
+    }
+    let head_flags = order.u64(head_dn.bonus(), 120).map_err(|e| parse_err(&e))?;
+    let snap_flags = order.u64(snap_dn.bonus(), 120).map_err(|e| parse_err(&e))?;
+    // Native flags: NOPROMOTE=2, UNIQUE_ACCURATE=4, DEFER_DESTROY=8,
+    // CI_DATASET=1<<16. Keep the head's identity flags and case semantics.
+    if head_flags & !0x1_0006 != 0
+        || snap_flags & !0x1_000E != 0
+        || (head_flags ^ snap_flags) & 0x1_0002 != 0
+    {
+        return Err(unsupported(
+            "rollback requires consistent native dataset flags",
+        ));
+    }
+    let mut head_entries = dataset_feature_entries(cx, mos, head_obj, &head_dn, features)?;
+    let snap_entries = dataset_feature_entries(cx, mos, snap_obj, &snap_dn, features)?;
+    require_rollback_dataset_metadata(&head_entries, true)?;
+    require_rollback_dataset_metadata(&snap_entries, false)?;
+    let head_features = dataset_block_feature_owners(&head_entries, features)?;
+    let snap_features = dataset_block_feature_owners(&snap_entries, features)?;
+    if let Some(bookmarks) =
+        zap_optional_u64(&head_entries, b"com.delphix:bookmarks")?.filter(|id| *id != 0)
+    {
+        for row in mos.zap_values_with_names(cx, bookmarks, ZapNamePolicy::AsciiUppercase)? {
+            if row.integer_bytes != 8 || row.values.len() != 3 {
+                return Err(unsupported(
+                    "rollback requires v1 bookmarks without extended freed-block accounting",
+                ));
+            }
+            if row.values[1] > snap_txg {
+                return Err(FfsError::RequestRejected {
+                    errno: libc::EEXIST,
+                    detail: "rollback requires removing bookmarks newer than the target snapshot"
+                        .into(),
+                });
+            }
+        }
+    }
+
+    let head_bp =
+        BlockPointer::parse(&head_dn.bonus()[128..256], order).map_err(|e| parse_err(&e))?;
+    let snap_bp =
+        BlockPointer::parse(&snap_dn.bonus()[128..256], order).map_err(|e| parse_err(&e))?;
+    if snap_bp.birth() > snap_txg {
+        return Err(corrupt(
+            "rollback snapshot references a root born after its creation",
+        ));
+    }
+    let crypto = mos.dataset_crypto_info(cx, dataset)?;
+    let head_project = rollback_objectset_profile(cx, mos, &head_bp, head_ceil, crypto.as_ref())?;
+    let snap_project = rollback_objectset_profile(cx, mos, &snap_bp, snap_ceil, crypto.as_ref())?;
+    if head_project != snap_project {
+        return Err(unsupported(
+            "rollback cannot change embedded project-accounting ownership",
+        ));
+    }
+
+    let props_obj = order.u64(dir_dn.bonus(), 80).map_err(|e| parse_err(&e))?;
+    let properties = if props_obj == 0 {
+        Vec::new()
+    } else {
+        mos.zap_values(cx, props_obj)?
+    };
+    let snap_ref = order.u64(snap_dn.bonus(), 72).map_err(|e| parse_err(&e))?;
+    if let Some(limit) = effective_local_numeric_prop(&properties, "refquota")?
+        && limit != 0
+        && snap_ref > limit
+    {
+        return Err(reject_edquot(
+            "rollback snapshot exceeds the current refquota",
+        ));
+    }
+    let old_unique = order.u64(head_dn.bonus(), 96).map_err(|e| parse_err(&e))?;
+    let refreservation = effective_local_numeric_prop(&properties, "refreservation")?.unwrap_or(0);
+    let refrsrv_add = refreservation.min(old_unique);
+    if refrsrv_add > alloc.total_free_bytes() {
+        return Err(FfsError::NoSpace);
+    }
+    let old_deadlist = order.u64(head_dn.bonus(), 64).map_err(|e| parse_err(&e))?;
+    let (mintxgs, retired_bps) = flatten_deadlist_bps_with_policy(
+        cx,
+        mos,
+        &mos_meta,
+        mos_ceiling,
+        mos_dirty_dnodes,
+        old_deadlist,
+        empty_bpobj_id,
+        order,
+        true,
+    )?;
+    let (mut allocation_proof, retained_roots) = validate_rollback_container_ownership(
+        cx,
+        mos,
+        mos_root,
+        head_obj,
+        old_deadlist,
+        empty_bpobj_id,
+        alloc,
+        new_txg,
+    )?;
+    let freed = validate_rollback_space(
+        cx,
+        mos,
+        &head_dn,
+        head_ceil,
+        &snap_dn,
+        snap_ceil,
+        crypto.as_ref(),
+        &retired_bps,
+        &allocation_proof,
+        new_txg,
+    )?;
+    let (exclusive, _) = walk_objectset_above_txg(
+        cx,
+        mos,
+        &head_bp,
+        head_ceil,
+        crypto.as_ref(),
+        snap_txg,
+        ObjectSetWalkMode::FreeToAllocator,
+        &mut allocation_proof,
+        new_txg,
+    )?;
+    if exclusive != freed {
+        return Err(corrupt(
+            "rollback exclusive allocation proof changed during validation",
+        ));
+    }
+    validate_rollback_retained_roots(cx, mos, &retained_roots, &allocation_proof, new_txg)?;
+    let origin = order.u64(dir_dn.bonus(), 24).map_err(|e| parse_err(&e))?;
+    let origin_txg = if origin == 0 {
+        0
+    } else {
+        let origin_dn = mos.object(cx, origin)?;
+        if origin_dn.order() != order {
+            return Err(unsupported(
+                "rollback requires native-order clone-origin metadata",
+            ));
+        }
+        order
+            .u64(origin_dn.bonus(), 56)
+            .map_err(|e| parse_err(&e))?
+    };
+    if origin_txg > snap_txg {
+        return Err(corrupt("rollback snapshot predates the clone origin"));
+    }
+    let mut owned_retired = 0_u64;
+    for bp in &retired_bps {
+        if bp.birth() > origin_txg {
+            owned_retired = owned_retired
+                .checked_add(SpaceDelta::from_bp(bp)?.dsize)
+                .ok_or_else(|| corrupt("rollback retained space overflow"))?;
+        }
+    }
+
+    // Deadlist payloads become live again. Reclaim only newer head blocks and
+    // the old deadlist containers, preserving all snapshots and clone origins.
+    let (reclaimed, _) = walk_objectset_above_txg(
+        cx,
+        mos,
+        &head_bp,
+        head_ceil,
+        crypto.as_ref(),
+        snap_txg,
+        ObjectSetWalkMode::FreeToAllocator,
+        alloc,
+        new_txg,
+    )?;
+    if reclaimed != freed {
+        return Err(corrupt("rollback allocation walk changed during staging"));
+    }
+    free_deadlist_containers(
+        cx,
+        mos,
+        &mos_meta,
+        mos_ceiling,
+        mos_dirty_dnodes,
+        features,
+        alloc,
+        old_deadlist,
+        empty_bpobj_id,
+        order,
+        new_txg,
+    )?;
+    let new_deadlist = allocate_fresh_deadlist(
+        cx,
+        mos,
+        &mos_meta,
+        mos_ceiling,
+        mos_dirty_dnodes,
+        features,
+        alloc,
+        empty_bpobj_id,
+        &mintxgs,
+        &[],
+        order,
+        new_txg,
+        staged_writes,
+    )?;
+    // Native clone-swap restores exact per-dataset feature ownership. Preserve
+    // head bookmarks and use a fresh nonce domain for subsequent encrypted COW.
+    for feature in &head_features {
+        if !snap_features.contains(feature) {
+            features.decrement_read(feature)?;
+        }
+    }
+    for feature in &snap_features {
+        if !head_features.contains(feature) {
+            features.increment_read(feature, new_txg)?;
+        }
+    }
+    head_entries.retain(|entry| {
+        !DATASET_BLOCK_FEATURES
+            .iter()
+            .any(|feature| entry.name == feature.as_bytes())
+    });
+    head_entries.extend(
+        snap_entries
+            .iter()
+            .filter(|entry| {
+                DATASET_BLOCK_FEATURES
+                    .iter()
+                    .any(|feature| entry.name == feature.as_bytes())
+            })
+            .cloned(),
+    );
+    if crypto.is_some() {
+        let old_ivset = zap_optional_u64(&head_entries, DSL_DATASET_IVSET_GUID)?;
+        let snapshot_ivset = zap_optional_u64(&snap_entries, DSL_DATASET_IVSET_GUID)?;
+        let mut next_ivset = derive_unique_guid(pool_guid, new_txg, head_obj, 15);
+        while Some(next_ivset) == old_ivset || Some(next_ivset) == snapshot_ivset {
+            next_ivset = next_ivset.wrapping_add(1).max(1);
+        }
+        head_entries.retain(|entry| entry.name != DSL_DATASET_IVSET_GUID);
+        head_entries.push(RawZapEntry {
+            name: DSL_DATASET_IVSET_GUID.to_vec(),
+            integer_bytes: 8,
+            values: vec![next_ivset],
+            collision: 0,
+        });
+    }
+    let mut head_bonus = head_dn.bonus().to_vec();
+    head_bonus[64..72].copy_from_slice(&order.encode(new_deadlist));
+    head_bonus[72..96].copy_from_slice(&snap_dn.bonus()[72..96]);
+    head_bonus[96..104].copy_from_slice(&order.encode(0));
+    head_bonus[120..128].copy_from_slice(&order.encode(head_flags | DS_FLAG_UNIQUE_ACCURATE));
+    head_bonus[128..256].copy_from_slice(&snap_dn.bonus()[128..256]);
+    if head_dn.object_type() == DMU_OTN_ZAP_METADATA || !head_entries.is_empty() {
+        if head_dn.object_type() != DMU_OTN_ZAP_METADATA {
+            features.increment_read(EXTENSIBLE_DATASET_FEATURE, new_txg)?;
+        }
+        write_zap_dnode_in_mos(
+            cx,
+            mos,
+            &mos_meta,
+            mos_ceiling,
+            mos_dirty_dnodes,
+            alloc,
+            head_obj,
+            Some((&head_dn, head_ceil)),
+            DMU_OTN_ZAP_METADATA,
+            DMU_OT_DSL_DATASET,
+            head_bonus,
+            &head_entries,
+            0,
+            false,
+            order,
+            new_txg,
+            staged_writes,
+        )?;
+    } else {
+        let mut updated_head = head_dn;
+        updated_head
+            .set_bonus_and_spill(DMU_OT_DSL_DATASET, head_bonus, None)
+            .map_err(|e| parse_err(&e))?;
+        put_dnode_in_table(
+            cx,
+            mos,
+            &mos_meta,
+            mos_ceiling,
+            mos_dirty_dnodes,
+            head_obj,
+            &updated_head,
+        )?;
+    }
+    // Every target-snapshot block is shared with its head again. Older
+    // snapshots' deadlists and uniqueness remain unchanged.
+    let mut snap_bonus = snap_dn.bonus().to_vec();
+    snap_bonus[96..104].copy_from_slice(&order.encode(0));
+    snap_bonus[120..128].copy_from_slice(&order.encode(snap_flags | DS_FLAG_UNIQUE_ACCURATE));
+    let mut updated_snap = snap_dn;
+    updated_snap
+        .set_bonus_and_spill(DMU_OT_DSL_DATASET, snap_bonus, None)
+        .map_err(|e| parse_err(&e))?;
+    put_dnode_in_table(
+        cx,
+        mos,
+        &mos_meta,
+        mos_ceiling,
+        mos_dirty_dnodes,
+        snap_obj,
+        &updated_snap,
+    )?;
+    propagate_dsl_dir_space_delta(
+        cx,
+        mos,
+        &mos_meta,
+        mos_ceiling,
+        mos_dirty_dnodes,
+        dir_obj,
+        i128::from(owned_retired) - i128::from(freed.dsize),
+        -i128::from(owned_retired),
+        0,
+        0,
+        i128::from(refrsrv_add),
+        -i128::from(freed.comp),
+        -i128::from(freed.uncomp),
+        order,
+    )?;
+    // No reclaimed MOS container or feature ZAP may alias the restored tree.
+    let mut restored_allocations = alloc.clone();
+    restored_allocations.checkpoint_txg = 0;
+    walk_objectset_above_txg(
+        cx,
+        mos,
+        &snap_bp,
+        snap_ceil,
+        crypto.as_ref(),
+        0,
+        ObjectSetWalkMode::FreeToAllocator,
+        &mut restored_allocations,
+        new_txg,
+    )?;
+    enforce_pool_reservations_for_growth(
+        cx,
+        mos,
+        mos_dirty_dnodes,
+        0,
+        0,
+        0,
+        0,
+        alloc.total_free_bytes(),
+        order,
+    )?;
+    Ok(head_obj)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3919,7 +5149,8 @@ fn stage_create_bookmark(
     bm_entries.push(RawZapEntry {
         name: bookmark_name.to_vec(),
         integer_bytes: 8,
-        values: vec![src_txg, src_time, src_guid],
+        // Native zfs_bookmark_phys_t v1: GUID, creation TXG, creation time.
+        values: vec![src_guid, src_txg, src_time],
         collision: 0,
     });
     if existing_bm_dn.is_none() {
@@ -4145,9 +5376,9 @@ fn read_bookmarks_on_head(
         }
         out.push(ZfsBookmarkInfo {
             name: String::from_utf8_lossy(&row.name).into_owned(),
-            creation_txg: row.values[0],
-            creation_time: row.values[1],
-            guid: row.values[2],
+            creation_txg: row.values[1],
+            creation_time: row.values[2],
+            guid: row.values[0],
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -4278,6 +5509,30 @@ fn build_fresh_zpl_objectset(
     let p_root_id = zap_required_u64(&p_master, b"ROOT")?;
     let zpl_version = zap_required_u64(&p_master, b"VERSION")?;
     let (p_root_dn, _) = p_view.object_with_ceiling(cx, p_root_id)?;
+    let p_sa_master = zap_optional_u64(&p_master, b"SA_ATTRS")?.filter(|&v| v != 0);
+    if p_sa_master.is_some() && zpl_version < 5 {
+        return Err(corrupt("SA registry on a pre-SA ZPL version"));
+    }
+    if write_crypto.is_some() && p_sa_master.is_none() {
+        return Err(unsupported(
+            "encrypted child creation requires an SA-enabled ZPL parent",
+        ));
+    }
+
+    let root_meta = Metadata {
+        kind: Kind::Directory,
+        mode: 0o040_755,
+        size: 2,
+        parent: 3,
+        links: 2,
+        generation: new_txg.max(1),
+        flags: ZFS_ACL_TRIVIAL | ZFS_NO_EXECS_DENIED,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        times: [timestamp; 4],
+        inline_symlink: None,
+    };
 
     let min_blk = (1_usize << alloc.ashift).max(512);
     let mut zpl_born = SpaceDelta::default();
@@ -4381,8 +5636,9 @@ fn build_fresh_zpl_objectset(
         Ok(used)
     };
 
-    // 2. Copy SA schema (`SA_MASTER = 8`, `REGISTRY = 9`, `LAYOUTS = 10`) if ZPL v5.
-    let mut sa_registry = None;
+    // 2. Build the root bonus before staging its SA schema (`SA_MASTER = 8`,
+    // `REGISTRY = 9`, `LAYOUTS = 10`). An SA-enabled filesystem may still have
+    // a legacy root, including a freshly created pool with empty schema ZAPs.
     let mut master_entries = vec![
         RawZapEntry {
             name: b"VERSION".to_vec(),
@@ -4422,14 +5678,54 @@ fn build_fresh_zpl_objectset(
         },
     ];
 
-    if let Some(p_sa_master) = zap_optional_u64(&p_master, b"SA_ATTRS")?.filter(|&v| v != 0) {
+    let (root_btype, root_bonus) = if let Some(p_sa_master) = p_sa_master {
         let sa_rows = p_view.zap_values(cx, p_sa_master)?;
         let reg_obj = zap_required_u64(&sa_rows, b"REGISTRY")?;
         let lay_obj = zap_required_u64(&sa_rows, b"LAYOUTS")?;
-        let reg_entries = p_view.zap_values(cx, reg_obj)?;
-        let lay_entries = p_view.zap_values(cx, lay_obj)?;
-        sa_registry =
-            Some(SaRegistry::from_zaps(&reg_entries, &lay_entries).map_err(|e| parse_err(&e))?);
+        let mut reg_entries = p_view.zap_values(cx, reg_obj)?;
+        let mut lay_entries = p_view.zap_values(cx, lay_obj)?;
+        let mut registry =
+            SaRegistry::from_zaps(&reg_entries, &lay_entries).map_err(|e| parse_err(&e))?;
+        let root_bonus = match p_root_dn.bonus_type() {
+            DMU_OT_SA => registry
+                .encode_new_from_template(p_root_dn.bonus(), &root_meta)
+                .map_err(|e| parse_err(&e))?,
+            super::dmu_cow::DMU_OT_ZNODE => {
+                let parent_meta = Metadata::legacy(p_root_dn.bonus(), p_root_dn.order())
+                    .map_err(|e| parse_err(&e))?;
+                if p_root_dn.spill().is_some()
+                    || parent_meta.kind != Kind::Directory
+                    || parent_meta.parent != p_root_id
+                {
+                    return Err(corrupt("legacy ZPL ROOT is not a self-parented directory"));
+                }
+                // Native empty layout 1 supplies byte order without treating
+                // a legacy znode as an SA buffer. Register the new complete
+                // core/ACL layout in the child's schema, leaving its parent
+                // unchanged. SA bonuses remain encrypted on encrypted children.
+                let empty_sa_header = match order {
+                    Endian::Little => [0x5a, 0x50, 0x2f, 0, 1, 4, 0, 0],
+                    Endian::Big => [0, 0x2f, 0x50, 0x5a, 4, 1, 0, 0],
+                };
+                let (bonus, spill) = registry
+                    .encode_new_with_acl(
+                        &mut reg_entries,
+                        &mut lay_entries,
+                        &empty_sa_header,
+                        &root_meta,
+                        None,
+                        &NativeAcl::trivial(root_meta.mode, true),
+                        DNODE_BYTES - 64 - 128,
+                        DNODE_BYTES - 64 - 256,
+                    )
+                    .map_err(|e| parse_err(&e))?;
+                if spill.is_some() {
+                    return Err(unsupported("fresh ZPL root ACL requires spill storage"));
+                }
+                bonus
+            }
+            _ => return Err(unsupported("unknown parent ZPL root bonus representation")),
+        };
 
         let _ = write_zpl_zap(
             8,
@@ -4480,7 +5776,19 @@ fn build_fresh_zpl_objectset(
             values: vec![8],
             collision: 0,
         });
-    }
+        (DMU_OT_SA, root_bonus)
+    } else {
+        if p_root_dn.bonus_type() != super::dmu_cow::DMU_OT_ZNODE {
+            return Err(corrupt("non-legacy ZPL root lacks an SA registry"));
+        }
+        let _ = encode_directory_reference(3, Kind::Directory).map_err(|e| parse_err(&e))?;
+        (
+            super::dmu_cow::DMU_OT_ZNODE,
+            root_meta
+                .encode_legacy(None, order)
+                .map_err(|e| parse_err(&e))?,
+        )
+    };
 
     // 3. Object 1 (`MASTER_NODE`) and Object 2 (`DELETE_QUEUE`).
     let _ = write_zpl_zap(
@@ -4505,35 +5813,6 @@ fn build_fresh_zpl_objectset(
     )?;
 
     // 4. Object 3 (`ROOT` directory, mode `0o40755`, self-parented `parent = 3`).
-    let root_meta = Metadata {
-        kind: Kind::Directory,
-        mode: 0o040_755,
-        size: 2,
-        parent: 3,
-        links: 2,
-        generation: new_txg.max(1),
-        flags: ZFS_ACL_TRIVIAL | ZFS_NO_EXECS_DENIED,
-        uid: 0,
-        gid: 0,
-        rdev: 0,
-        times: [timestamp; 4],
-        inline_symlink: None,
-    };
-    let (root_btype, root_bonus) = if let Some(ref reg) = sa_registry {
-        (
-            DMU_OT_SA,
-            reg.encode_new_from_template(p_root_dn.bonus(), &root_meta)
-                .map_err(|e| parse_err(&e))?,
-        )
-    } else {
-        let _ = encode_directory_reference(3, Kind::Directory).map_err(|e| parse_err(&e))?;
-        (
-            super::dmu_cow::DMU_OT_ZNODE,
-            root_meta
-                .encode_legacy(None, order)
-                .map_err(|e| parse_err(&e))?,
-        )
-    };
     let root_used = write_zpl_zap(
         3,
         DMU_OT_DIRECTORY_CONTENTS,

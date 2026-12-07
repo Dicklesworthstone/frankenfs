@@ -2245,6 +2245,28 @@ impl ZfsTransactionEngine {
         )
     }
 
+    /// Restore a filesystem head to its latest named snapshot in one atomic TXG,
+    /// returning the existing head MOS object ID.
+    ///
+    /// Dataset identity, properties, child datasets, snapshots, holds and clones
+    /// remain intact. Newer snapshots or bookmarks and unsupported ownership
+    /// metadata are refused before writes. Encrypted datasets require loaded
+    /// keys to validate the current and saved private ZPL state.
+    pub fn rollback_dataset(
+        &mut self,
+        cx: &Cx,
+        dataset_components: &[Vec<u8>],
+        snap_name: &[u8],
+    ) -> ZfsTxOutcome<u64> {
+        self.execute_dsl_txg(
+            cx,
+            &DslMutation::RollbackDataset {
+                dataset: dataset_components.to_vec(),
+                snap_name: snap_name.to_vec(),
+            },
+        )
+    }
+
     /// Destroy `dataset@snap_name` (or mark `DS_FLAG_DEFER_DESTROY` when `defer == true`
     /// and holds or clones remain), returning the snapshot MOS object ID.
     pub fn destroy_snapshot(
@@ -2898,6 +2920,7 @@ impl ZfsTransactionEngine {
     fn execute_dsl_txg(&mut self, cx: &Cx, mutation: &DslMutation) -> ZfsTxOutcome<u64> {
         let empty_bpobj_id = self.empty_bpobj_id;
         let order = self.order;
+        let mos_root = self.current_uberblock.root.clone();
         let outcome = self.execute_staged_txg_typed(
             cx,
             mutation.op_name(),
@@ -2905,6 +2928,7 @@ impl ZfsTransactionEngine {
                 let staged = stage_dsl_mutation(
                     cx,
                     mos,
+                    &mos_root,
                     mutation,
                     mos_dirty_dnodes,
                     draft_features,

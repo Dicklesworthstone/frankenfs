@@ -162,6 +162,305 @@ fn read_zpl_bytes(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn fresh_pool_legacy_root_initializes_plain_and_encrypted_child_sa_schemas() {
+    use ffs_ondisk::zfs::crypto::ZioEncrypt;
+    use ffs_zfs::{ZfsEncryptionCreateOptions, ZfsKeyMaterial};
+
+    let cx = Cx::for_testing();
+    let pool_guid = 0x5A15_0000_0000_0001;
+    let device = FaultableMemberDevice::new(vec![0; 16 * 1024 * 1024]);
+    let created = create_pool_on_devices(
+        &cx,
+        vec![Box::new(device.clone())],
+        &ZfsPoolCreateSpec::single_leaf("fresh_sa", pool_guid),
+    )
+    .unwrap();
+    let mut engine = open_engine_on_devices(
+        &cx,
+        std::slice::from_ref(&device),
+        default_write_opts(pool_guid, created.initial_slot),
+    )
+    .unwrap();
+    let parent_nodes: Vec<_> = [3, 4, 5]
+        .into_iter()
+        .map(|object| {
+            native_zpl_file_dnode(&cx, &engine, &device, &[], object)
+                .encode()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        native_zpl_file_dnode(&cx, &engine, &device, &[], 5).bonus_type(),
+        17,
+        "real pool creation must exercise the legacy-root/SA-schema combination"
+    );
+    let timestamp = Timestamp {
+        seconds: 1_736_500_001,
+        nanos: 19,
+    };
+    let plain = vec![b"plain".to_vec()];
+    let vault = vec![b"vault".to_vec()];
+    let key = ZfsKeyMaterial::Raw([0x7B; 32]);
+    engine
+        .create_dataset(&cx, &[], b"plain", &[], timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .create_encrypted_dataset(
+            &cx,
+            &[],
+            b"vault",
+            &[],
+            &ZfsEncryptionCreateOptions {
+                suite: ZioEncrypt::Aes256Gcm,
+                key_material: Some(key.clone()),
+                keylocation: Some(b"prompt".to_vec()),
+                pbkdf2_iters: None,
+                extra_entropy: b"fresh-pool-sa-root".to_vec(),
+            },
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    let plain_root = native_zpl_file_dnode(&cx, &engine, &device, &plain, 3);
+    assert_eq!(plain_root.bonus_type(), 44);
+    assert_eq!(&plain_root.bonus()[..4], &[0x5a, 0x50, 0x2f, 0]);
+    assert!(u16::from_le_bytes(plain_root.bonus()[4..6].try_into().unwrap()) & 1023 >= 2);
+    for (object, kind) in [(8, 45), (9, 46), (10, 47)] {
+        assert_eq!(
+            native_zpl_file_dnode(&cx, &engine, &device, &plain, object).object_type(),
+            kind
+        );
+    }
+
+    let slot = engine.committed_slot();
+    drop(engine);
+    let durable = device.fresh_from_durable();
+    let mut reopened = open_engine_on_devices(
+        &cx,
+        std::slice::from_ref(&durable),
+        default_write_opts(pool_guid, slot),
+    )
+    .unwrap();
+    assert!(matches!(
+        reopened.open_read_objects(&cx).unwrap().zpl(&cx, &vault),
+        Err(FfsError::PermissionDenied)
+    ));
+    let before = durable.durable_snapshot();
+    let writes = durable.write_calls();
+    assert!(
+        reopened
+            .load_key(&cx, &vault, &ZfsKeyMaterial::Raw([0x7C; 32]))
+            .is_err()
+    );
+    assert!(matches!(
+        reopened.open_read_objects(&cx).unwrap().zpl(&cx, &vault),
+        Err(FfsError::PermissionDenied)
+    ));
+    reopened.load_key(&cx, &vault, &key).unwrap();
+    assert_eq!(durable.write_calls(), writes);
+    assert_eq!(durable.durable_snapshot(), before);
+
+    let mut files = Vec::new();
+    for (dataset, payload) in [
+        (&plain, b"fresh plain child data".as_slice()),
+        (&vault, b"fresh encrypted child data".as_slice()),
+    ] {
+        // Opening from durable bytes reconstructs the actual registration and
+        // layout ZAPs; an unpersisted new layout cannot decode this SA root.
+        let mut mos = reopened.open_read_objects(&cx).unwrap();
+        let mut zpl = mos.zpl(&cx, dataset).unwrap();
+        assert_eq!(zpl.version, 5);
+        let root = zpl.root;
+        let metadata = zpl.stat(&cx, root).unwrap().0;
+        assert_eq!(metadata.kind, Kind::Directory);
+        assert_eq!(metadata.mode, 0o040_755);
+        assert_eq!(
+            (metadata.parent, metadata.links, metadata.size),
+            (root, 2, 2)
+        );
+        assert_eq!((metadata.uid, metadata.gid), (0, 0));
+        assert_eq!(metadata.times, [timestamp; 4]);
+        let (file, _) = reopened
+            .create_file(
+                &cx,
+                dataset,
+                root,
+                b"after-reopen",
+                0o600,
+                1000,
+                1000,
+                timestamp,
+                ZfsDataChecksum::Sha256,
+            )
+            .into_result()
+            .unwrap();
+        reopened
+            .write_file_data(
+                &cx,
+                dataset,
+                file,
+                0,
+                payload,
+                timestamp,
+                ZfsDataChecksum::Sha256,
+            )
+            .into_result()
+            .unwrap();
+        files.push((dataset.clone(), file, payload.to_vec()));
+    }
+
+    let slot = reopened.committed_slot();
+    drop(reopened);
+    let durable = durable.fresh_from_durable();
+    let reopened = open_engine_on_devices(
+        &cx,
+        std::slice::from_ref(&durable),
+        default_write_opts(pool_guid, slot),
+    )
+    .unwrap();
+    reopened.load_key(&cx, &vault, &key).unwrap();
+    let mut mos = reopened.open_read_objects(&cx).unwrap();
+    for (dataset, file, expected) in files {
+        let mut zpl = mos.zpl(&cx, &dataset).unwrap();
+        assert_eq!(zpl.resolve(&cx, b"/after-reopen").unwrap(), file);
+        assert_eq!(
+            zpl.read(&cx, file, 0, expected.len() + 1).unwrap(),
+            expected
+        );
+        assert!(zpl.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
+    }
+    assert!(mos.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
+    let allocation = mos.allocation(&cx, AllocationLimits::default()).unwrap();
+    assert_eq!(
+        allocation.allocated_bytes + allocation.free_bytes,
+        allocation.mapped_bytes
+    );
+    for (object, before) in [3, 4, 5].into_iter().zip(parent_nodes) {
+        assert_eq!(
+            native_zpl_file_dnode(&cx, &reopened, &durable, &[], object)
+                .encode()
+                .unwrap(),
+            before,
+            "child creation must preserve the parent's empty SA schema and legacy root"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn encrypted_child_without_sa_schema_refuses_before_writes_and_legacy_creation_still_works() {
+    use ffs_ondisk::zfs::crypto::ZioEncrypt;
+    use ffs_zfs::{ZfsEncryptionCreateOptions, ZfsKeyMaterial};
+
+    let cx = Cx::for_testing();
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            zpl_version: 4,
+            additional_read_features: vec![
+                (b"com.datto:encryption", 0),
+                (b"com.datto:bookmark_v2", 0),
+            ],
+            additional_write_features: vec![(b"com.delphix:bookmarks", 0)],
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let parent = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_736_500_002,
+        nanos: 0,
+    };
+    let before = devices[0].durable_snapshot();
+    let writes = devices[0].write_calls();
+    let outcome = engine.create_encrypted_dataset(
+        &cx,
+        &parent,
+        b"vault",
+        &[],
+        &ZfsEncryptionCreateOptions {
+            suite: ZioEncrypt::Aes256Gcm,
+            key_material: Some(ZfsKeyMaterial::Raw([0x7B; 32])),
+            keylocation: Some(b"prompt".to_vec()),
+            pbkdf2_iters: None,
+            extra_entropy: b"legacy-parent-encryption-refusal".to_vec(),
+        },
+        timestamp,
+    );
+    assert!(
+        matches!(outcome, ZfsTxOutcome::NotCommitted(FfsError::UnsupportedFeature(ref detail))
+            if detail.contains("SA-enabled ZPL parent")),
+        "{outcome:?}"
+    );
+    assert_eq!(devices[0].write_calls(), writes);
+    assert_eq!(devices[0].durable_snapshot(), before);
+    assert!(!engine.requires_recovery());
+    engine
+        .create_dataset(&cx, &parent, b"legacy", &[], timestamp)
+        .into_result()
+        .unwrap();
+    let dataset = [b"data".to_vec(), b"legacy".to_vec()];
+    let root = engine
+        .open_read_objects(&cx)
+        .unwrap()
+        .zpl(&cx, &dataset)
+        .unwrap()
+        .root;
+    assert_eq!(
+        native_zpl_file_dnode(&cx, &engine, &devices[0], &dataset, root).bonus_type(),
+        17
+    );
+    let (file, _) = engine
+        .create_file(
+            &cx,
+            &dataset,
+            root,
+            b"kept",
+            0o644,
+            0,
+            0,
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            file,
+            0,
+            b"legacy child remains writable",
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    let slot = engine.committed_slot();
+    drop(engine);
+    let durable = devices[0].fresh_from_durable();
+    let reopened = open_engine_on_devices(
+        &cx,
+        std::slice::from_ref(&durable),
+        default_write_opts(POOL_GUID, slot),
+    )
+    .unwrap();
+    let mut mos = reopened.open_read_objects(&cx).unwrap();
+    assert_eq!(
+        read_zpl_bytes(&cx, &mut mos, &dataset, b"/kept", 64).unwrap(),
+        b"legacy child remains writable"
+    );
+    assert!(
+        mos.zpl(&cx, &dataset)
+            .unwrap()
+            .scrub(&cx, ScrubLimits::default())
+            .unwrap()
+            .is_clean()
+    );
+}
+
+#[test]
 fn pool_create_export_import_and_strict_foreign_hostid_mmp_refusal() {
     let cx = Cx::for_testing();
     let pool_guid = 0x1100_2200_3300_4400_u64;

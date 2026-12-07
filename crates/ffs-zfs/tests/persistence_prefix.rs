@@ -81,6 +81,30 @@ enum DeadlistMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackDeadlistFixture {
+    Full,
+    Native,
+    RetainedRoot,
+    BadChecksum,
+    Missing,
+    Duplicate,
+    Embedded,
+    Freed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackContainerAlias {
+    Separate,
+    Direct,
+    Nested,
+    SharedSubobjects,
+    Physical,
+    RetainedData,
+    RetainedMosRoot,
+    PoolSyncRoot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuxiliaryOwnership {
     XattrDirectory,
     CapabilityXattr,
@@ -155,6 +179,8 @@ struct PoolFixtureSpec {
     owner_quota_entries: BTreeMap<u64, Vec<(&'static [u8], u64)>>,
     owner_usage_overrides: Vec<(usize, &'static [u8], Option<u64>)>,
     deadlist_mode: DeadlistMode,
+    rollback_deadlist: Option<RollbackDeadlistFixture>,
+    rollback_container_alias: Option<RollbackContainerAlias>,
     preallocate_nearly_full: bool,
     pool_state: u64,
     multihost_label: bool,
@@ -212,6 +238,8 @@ impl Default for PoolFixtureSpec {
             owner_quota_entries: BTreeMap::new(),
             owner_usage_overrides: Vec::new(),
             deadlist_mode: DeadlistMode::None,
+            rollback_deadlist: None,
+            rollback_container_alias: None,
             preallocate_nearly_full: false,
             pool_state: 1,
             multihost_label: false,
@@ -2259,6 +2287,33 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
         data_birth,
         order,
     );
+    // A single COW of the ObjectSet root gives rollback a real retired block,
+    // with all child blocks shared. Fault variants alter only the deadlist
+    // description; allocation maps and saved/current trees remain unchanged.
+    let old_root_space = DatasetSpaceTotals {
+        dsize: bp_allocated_bytes(&data_os_bp),
+        comp: data_os_bp.physical_bytes() as u64,
+        uncomp: data_os_bp.physical_bytes() as u64,
+    };
+    let (data_head_bp, data_dir_space, data_unique) = if spec.rollback_deadlist.is_some() {
+        assert_eq!(spec.deadlist_mode, DeadlistMode::Bpobj);
+        let address = data_os_bp.regular_dvas().unwrap()[0].offset;
+        let logical = ffs_ondisk::zfs::decompress(
+            &arena.blocks[&address][..data_os_bp.physical_bytes()],
+            data_os_bp.compression(),
+            data_os_bp.logical_bytes(),
+        )
+        .unwrap();
+        let pointer = arena.alloc_block(&logical, DMU_OT_OBJSET, 0, INITIAL_TXG - 1, order);
+        assert_eq!(bp_allocated_bytes(&pointer), old_root_space.dsize);
+        (
+            pointer,
+            data_ref_bytes.sum(old_root_space),
+            old_root_space.dsize,
+        )
+    } else {
+        (data_os_bp.clone(), data_ref_bytes, data_ref_bytes.dsize)
+    };
 
     // 2. Build MOS dnode table blocks (`sm_base_id = 40`, up to 3 inline 16 KiB blocks = 96 objects).
     let sm_base_id = 40_usize;
@@ -2477,7 +2532,7 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
             order,
         ),
     );
-    let origin_snap_bonus = encode_dsl_dataset_bonus(
+    let mut origin_snap_bonus = encode_dsl_dataset_bonus(
         24,
         0,
         0,
@@ -2492,6 +2547,20 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
         &origin_hole_bp,
         order,
     );
+    if spec.rollback_deadlist == Some(RollbackDeadlistFixture::RetainedRoot) {
+        // The hidden origin retains the current head's newer root. All target
+        // head/snapshot/deadlist counts remain identical to the Full control.
+        origin_snap_bonus[128..256].copy_from_slice(&data_head_bp.encode(order));
+        for (offset, value) in [
+            (72, data_ref_bytes.dsize),
+            (80, data_ref_bytes.comp),
+            (88, data_ref_bytes.uncomp),
+            (96, 0),
+            (120, 4),
+        ] {
+            origin_snap_bonus[offset..offset + 8].copy_from_slice(&order.encode(value));
+        }
+    }
     set_mos(
         &mut mos_tables,
         26,
@@ -2502,7 +2571,7 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
     let (prev_snap_obj, prev_snap_txg, snapnames_entries, deadlist_obj) = match spec.deadlist_mode {
         DeadlistMode::None => (26_u64, 1_u64, Vec::new(), 38_u64),
         DeadlistMode::Bpobj => {
-            let snap_bonus = encode_dsl_dataset_bonus(
+            let mut snap_bonus = encode_dsl_dataset_bonus(
                 17,
                 26,
                 1,
@@ -2517,18 +2586,166 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
                 &data_os_bp,
                 order,
             );
+            if spec.rollback_deadlist.is_some() {
+                snap_bonus[96..104].copy_from_slice(&order.encode(old_root_space.dsize));
+                snap_bonus[120..128].copy_from_slice(&order.encode(4));
+            }
+            if let Some(profile) = spec.rollback_container_alias {
+                assert!(spec.rollback_deadlist.is_none());
+                let retained_root = if profile == RollbackContainerAlias::Direct {
+                    23
+                } else {
+                    38
+                };
+                snap_bonus[64..72].copy_from_slice(&order.encode(retained_root));
+                // Both roots retain exactly the same ObjectSet in these profiles.
+                snap_bonus[96..104].copy_from_slice(&order.encode(0));
+                snap_bonus[120..128].copy_from_slice(&order.encode(4));
+            }
             set_mos(
                 &mut mos_tables,
                 21,
                 &make_dnode(16, 512, Vec::new(), 16, snap_bonus, None, 0, order),
             );
-            // Deadlist object 23 (`DMU_OT_BPOBJ = 5`, bonus `DMU_OT_BPOBJ_HDR = 6` 48B)
+            let mut deadlist_bonus = vec![0_u8; 48];
+            let mut deadlist_pointers = Vec::new();
+            if let Some(profile) = spec.rollback_deadlist {
+                let mut raw = data_os_bp.encode(order);
+                match profile {
+                    RollbackDeadlistFixture::Native | RollbackDeadlistFixture::Freed => {
+                        // OpenZFS bpobj_enqueue drops non-dedup checksum/fill.
+                        raw[88..128].fill(0);
+                    }
+                    RollbackDeadlistFixture::BadChecksum => raw[96] ^= 1,
+                    RollbackDeadlistFixture::Embedded => {
+                        raw.fill(0);
+                        raw[48..56].copy_from_slice(&order.encode((1_u64 << 39) | (19 << 48)));
+                        raw[80..88].copy_from_slice(&order.encode(SNAP_TXG));
+                    }
+                    _ => {}
+                }
+                let count = match profile {
+                    RollbackDeadlistFixture::Missing => 0,
+                    RollbackDeadlistFixture::Duplicate => 2,
+                    _ => 1,
+                };
+                let mut payload = vec![0_u8; 4096];
+                for index in 0..count {
+                    payload[index * 128..(index + 1) * 128].copy_from_slice(&raw);
+                }
+                for (offset, value) in [
+                    (0, count as u64),
+                    (8, old_root_space.dsize * count as u64),
+                    (16, old_root_space.comp * count as u64),
+                    (24, old_root_space.uncomp * count as u64),
+                ] {
+                    deadlist_bonus[offset..offset + 8].copy_from_slice(&order.encode(value));
+                }
+                if profile == RollbackDeadlistFixture::Freed {
+                    deadlist_bonus.resize(56, 0);
+                    deadlist_bonus[48..56].copy_from_slice(&order.encode(1));
+                }
+                deadlist_pointers.push(arena.alloc_block(&payload, 5, 0, INITIAL_TXG, order));
+            }
+            if let Some(profile) = spec.rollback_container_alias {
+                match profile {
+                    RollbackContainerAlias::Direct => {}
+                    RollbackContainerAlias::RetainedData
+                    | RollbackContainerAlias::RetainedMosRoot
+                    | RollbackContainerAlias::PoolSyncRoot => {
+                        if profile == RollbackContainerAlias::RetainedData {
+                            // Empty bpobj data is not read, but freeing its DVA
+                            // would destroy the unrelated root dataset.
+                            deadlist_pointers.push(root_os_bp.clone());
+                        }
+                        // RetainedMosRoot receives its pointer once the root
+                        // allocation offset has been reserved below.
+                        set_mos(
+                            &mut mos_tables,
+                            38,
+                            &make_dnode(5, 4096, Vec::new(), 6, vec![0_u8; 48], None, 0, order),
+                        );
+                    }
+                    RollbackContainerAlias::Separate | RollbackContainerAlias::Physical => {
+                        let payload = vec![0_u8; 4096];
+                        let head_block = arena.alloc_block(&payload, 5, 0, INITIAL_TXG, order);
+                        let retained_block = if profile == RollbackContainerAlias::Physical {
+                            head_block.clone()
+                        } else {
+                            arena.alloc_block(&payload, 5, 0, INITIAL_TXG, order)
+                        };
+                        deadlist_pointers.push(head_block);
+                        set_mos(
+                            &mut mos_tables,
+                            38,
+                            &make_dnode(
+                                5,
+                                4096,
+                                vec![retained_block],
+                                6,
+                                vec![0_u8; 48],
+                                None,
+                                0,
+                                order,
+                            ),
+                        );
+                    }
+                    RollbackContainerAlias::Nested | RollbackContainerAlias::SharedSubobjects => {
+                        let child = if profile == RollbackContainerAlias::Nested {
+                            23
+                        } else {
+                            13
+                        };
+                        // SharedSubobjects isolates array39; global empty13 remains shareable.
+                        let mut payload = vec![0_u8; 4096];
+                        payload[..8].copy_from_slice(&order.encode(child));
+                        let pointer = arena.alloc_block(&payload, 53, 0, INITIAL_TXG, order);
+                        set_mos(
+                            &mut mos_tables,
+                            39,
+                            &make_dnode(53, 4096, vec![pointer], 0, Vec::new(), None, 0, order),
+                        );
+                        let mut retained_bonus = vec![0_u8; 48];
+                        retained_bonus[32..40].copy_from_slice(&order.encode(39));
+                        retained_bonus[40..48].copy_from_slice(&order.encode(1));
+                        if profile == RollbackContainerAlias::SharedSubobjects {
+                            deadlist_bonus.clone_from(&retained_bonus);
+                        }
+                        set_mos(
+                            &mut mos_tables,
+                            38,
+                            &make_dnode(5, 4096, Vec::new(), 6, retained_bonus, None, 0, order),
+                        );
+                    }
+                }
+            }
+            // Deadlist object 23 (`DMU_OT_BPOBJ = 5`, bonus `DMU_OT_BPOBJ_HDR = 6`).
             set_mos(
                 &mut mos_tables,
                 23,
-                &make_dnode(5, 4096, Vec::new(), 6, vec![0_u8; 48], None, 0, order),
+                &make_dnode(
+                    5,
+                    4096,
+                    deadlist_pointers,
+                    6,
+                    deadlist_bonus,
+                    None,
+                    0,
+                    order,
+                ),
             );
-            (21, SNAP_TXG, vec![(b"before".as_slice(), 21_u64)], 23)
+            let head_deadlist =
+                if spec.rollback_container_alias == Some(RollbackContainerAlias::PoolSyncRoot) {
+                    7
+                } else {
+                    23
+                };
+            (
+                21,
+                SNAP_TXG,
+                vec![(b"before".as_slice(), 21_u64)],
+                head_deadlist,
+            )
         }
         DeadlistMode::NativeDeadlist => {
             let snap_bonus = encode_dsl_dataset_bonus(
@@ -2614,7 +2831,7 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
     );
 
     // Object 18: `data` head `DSL_DATASET`
-    let data_ds_bonus = encode_dsl_dataset_bonus(
+    let mut data_ds_bonus = encode_dsl_dataset_bonus(
         17,
         prev_snap_obj,
         prev_snap_txg,
@@ -2626,9 +2843,18 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
         data_ref_bytes,
         0xABCD_0018,
         0,
-        &data_os_bp,
+        &data_head_bp,
         order,
     );
+    if spec.rollback_deadlist.is_some() {
+        data_ds_bonus[96..104].copy_from_slice(&order.encode(data_unique));
+        data_ds_bonus[120..128].copy_from_slice(&order.encode(4));
+    }
+    if spec.rollback_container_alias.is_some() {
+        assert_eq!(spec.deadlist_mode, DeadlistMode::Bpobj);
+        data_ds_bonus[96..104].copy_from_slice(&order.encode(0));
+        data_ds_bonus[120..128].copy_from_slice(&order.encode(4));
+    }
     let data_head = if spec.data_head_features.is_empty() {
         make_dnode(16, 512, Vec::new(), 16, data_ds_bonus, None, 0, order)
     } else {
@@ -2648,9 +2874,9 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
     set_mos(&mut mos_tables, 18, &data_head);
 
     // Object 17: `data` `DSL_DIR` & Object 2: root `DSL_DIR`
-    let data_dir_bonus = encode_dsl_dir_bonus(18, 2, 26, 19, 20, data_ref_bytes, order);
+    let data_dir_bonus = encode_dsl_dir_bonus(18, 2, 26, 19, 20, data_dir_space, order);
     let root_dir_bonus =
-        encode_dsl_dir_bonus(3, 0, 26, 15, 16, root_ref_bytes.sum(data_ref_bytes), order);
+        encode_dsl_dir_bonus(3, 0, 26, 15, 16, root_ref_bytes.sum(data_dir_space), order);
     for (id, bonus) in [(2, root_dir_bonus), (17, data_dir_bonus)] {
         let node = if let Some([filesystems, snapshots]) = spec.dsl_counts.get(&id) {
             let bytes = mzap(
@@ -2700,10 +2926,14 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
         ),
     );
 
-    let empty_bpobj_refcount = match spec.deadlist_mode {
-        DeadlistMode::None => 1,
-        DeadlistMode::Bpobj => 2,
-        DeadlistMode::NativeDeadlist => 3,
+    let empty_bpobj_refcount = match spec.rollback_container_alias {
+        Some(RollbackContainerAlias::SharedSubobjects) => 3,
+        Some(_) => 1,
+        None => match spec.deadlist_mode {
+            DeadlistMode::None => 1,
+            DeadlistMode::Bpobj => 2,
+            DeadlistMode::NativeDeadlist => 3,
+        },
     };
     let initial_allocated_spacemaps = if spec.preallocate_nearly_full {
         num_slabs as u64
@@ -2968,6 +3198,49 @@ fn build_clean_zfs_pool(spec: &PoolFixtureSpec) -> BuiltPool {
             mos_root_off..(mos_root_off + mos_root_alloc_bytes),
         )
         .unwrap();
+
+    if spec.rollback_container_alias == Some(RollbackContainerAlias::RetainedMosRoot) {
+        // A zero-entry retained bpobj never reads this payload. Its ordinary
+        // Fletcher4 descriptor uses a placeholder checksum to avoid a checksum
+        // cycle through the MOS table and root; the test requires the duplicate
+        // allocation error, so a checksum rejection cannot satisfy this case.
+        // The live Uberblock's actual root pointer still has a valid checksum.
+        // Only the new root claim catches this alias: publication otherwise
+        // retires the MOS root once and leaves this retained pointer dangling.
+        let placeholder = vec![0_u8; mos_root_lsize];
+        let alias = BlockPointer::new_regular(&RegularBlockSpec {
+            dvas: &[Dva {
+                vdev: 0,
+                offset: mos_root_off,
+                allocated_bytes: mos_root_alloc_bytes,
+                gang: false,
+            }],
+            logical_bytes: mos_root_lsize,
+            physical: &placeholder,
+            compression: 2,
+            checksum_type: 7,
+            object_type: 5,
+            level: 0,
+            payload_order: order,
+            birth: INITIAL_TXG,
+            fill: 1,
+        })
+        .unwrap();
+        set_mos(
+            &mut mos_tables,
+            38,
+            &make_dnode(
+                5,
+                mos_root_lsize,
+                vec![alias],
+                6,
+                vec![0_u8; 48],
+                None,
+                0,
+                order,
+            ),
+        );
+    }
 
     if spec.preallocate_nearly_full {
         // Leave only 4 KiB free in the entire pool so aCOW TXG deterministically hits `NoSpace`!
@@ -10769,6 +11042,1621 @@ fn dsl_dataset_snapshot_clone_hold_bookmark_defer_destroy_and_reclamation() {
     let _ = mos
         .allocation(&cx, AllocationLimits::default())
         .expect("clean allocation audit after full DSL lifecycle");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dsl_rollback_restores_namespace_metadata_accounting_and_preserves_clones() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_000,
+        nanos: 17,
+    };
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            image_bytes: 32 * 1024 * 1024,
+            project_accounting: true,
+            user_accounting: true,
+            sa_project_id: Some(42),
+            data_properties: vec![(b"recordsize", 4096), (b"compression", 2)],
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            additional_write_features: vec![
+                (b"org.zfsonlinux:project_quota", 1),
+                (b"com.delphix:bookmarks", 0),
+            ],
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let older = vec![0x31; 16 * 1024];
+    let saved = vec![0x52; 64 * 1024];
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            &older,
+            timestamp,
+            ZfsDataChecksum::Sha256,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .create_snapshot(&cx, &dataset, b"older", timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .hold_snapshot(&cx, &dataset, b"older", b"keep", timestamp)
+        .into_result()
+        .unwrap();
+    let old_clone = [b"data".to_vec(), b"old-clone".to_vec()];
+    engine
+        .create_clone(
+            &cx,
+            &dataset,
+            b"older",
+            &dataset,
+            b"old-clone",
+            &[],
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            &saved,
+            timestamp,
+            ZfsDataChecksum::Sha256,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .set_posix_attributes(
+            &cx,
+            &dataset,
+            4,
+            &ffs_zfs::ZfsPosixSetAttr {
+                mode: Some(0o640),
+                uid: Some(1100),
+                gid: Some(1200),
+                ..ffs_zfs::ZfsPosixSetAttr::default()
+            },
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .set_xattr(
+            &cx,
+            &dataset,
+            4,
+            "user.saved",
+            b"snapshot attribute",
+            ffs_zfs::ZfsXattrSetMode::Create,
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    let (snapshot, _) = engine
+        .create_snapshot(&cx, &dataset, b"target", timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .hold_snapshot(&cx, &dataset, b"target", b"keep", timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .create_bookmark(&cx, &dataset, b"anchor", b"target", false)
+        .into_result()
+        .unwrap();
+    let target_clone = [b"data".to_vec(), b"target-clone".to_vec()];
+    engine
+        .create_clone(
+            &cx,
+            &dataset,
+            b"target",
+            &dataset,
+            b"target-clone",
+            &[],
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    let saved_head = engine
+        .open_read_objects(&cx)
+        .unwrap()
+        .object(&cx, 18)
+        .unwrap();
+    let saved_owner_counters = native_accounting_snapshot(&cx, &engine, &devices[0]).1;
+    let saved_metadata = file_range_head(&cx, &engine).stat(&cx, 4).unwrap().0;
+
+    let child = [b"data".to_vec(), b"child".to_vec()];
+    engine
+        .create_dataset(&cx, &dataset, b"child", &[], timestamp)
+        .into_result()
+        .unwrap();
+    let (child_file, _) = engine
+        .create_file(
+            &cx,
+            &child,
+            3,
+            b"independent",
+            0o600,
+            0,
+            0,
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .write_file_data(
+            &cx,
+            &child,
+            child_file,
+            0,
+            b"child survives",
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .truncate_file(&cx, &dataset, 4, 99, timestamp, ZfsDataChecksum::Fletcher4)
+        .into_result()
+        .unwrap();
+    engine
+        .set_xattr(
+            &cx,
+            &dataset,
+            4,
+            "user.saved",
+            b"discarded attribute",
+            ffs_zfs::ZfsXattrSetMode::Replace,
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .set_posix_attributes(
+            &cx,
+            &dataset,
+            4,
+            &ffs_zfs::ZfsPosixSetAttr {
+                mode: Some(0o600),
+                uid: Some(2200),
+                gid: Some(2300),
+                ..ffs_zfs::ZfsPosixSetAttr::default()
+            },
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .unlink_entry(&cx, &dataset, 2, b"keep.bin", false, timestamp)
+        .into_result()
+        .unwrap();
+    let (late, _) = engine
+        .create_file(
+            &cx,
+            &dataset,
+            2,
+            b"late",
+            0o600,
+            2200,
+            2300,
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            late,
+            0,
+            &vec![0xE3; 128 * 1024],
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .set_property(
+            &cx,
+            &dataset,
+            "atime",
+            ffs_zfs::ZfsPropertySetValue::Number(0),
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .set_property(
+            &cx,
+            &dataset,
+            "refreservation",
+            ffs_zfs::ZfsPropertySetValue::Number(256 * 1024),
+        )
+        .into_result()
+        .unwrap();
+    let old_clone_bytes = vec![0xA1; older.len()];
+    let target_clone_bytes = vec![0xA2; saved.len()];
+    for (clone, bytes) in [
+        (&old_clone, &old_clone_bytes),
+        (&target_clone, &target_clone_bytes),
+    ] {
+        engine
+            .write_file_data(
+                &cx,
+                clone,
+                4,
+                0,
+                bytes,
+                timestamp,
+                ZfsDataChecksum::Fletcher4,
+            )
+            .into_result()
+            .unwrap();
+    }
+    assert_ne!(
+        native_accounting_snapshot(&cx, &engine, &devices[0]).1,
+        saved_owner_counters
+    );
+    let free_before = engine.free_bytes();
+    let (head, token) = engine
+        .rollback_dataset(&cx, &dataset, b"TARGET")
+        .into_result()
+        .unwrap();
+    assert_eq!(head, 18);
+    assert!(engine.free_bytes() > free_before);
+    assert_eq!(
+        native_accounting_snapshot(&cx, &engine, &devices[0]).1,
+        saved_owner_counters
+    );
+    let mut mos = engine.open_read_objects(&cx).unwrap();
+    let restored_head = mos.object(&cx, head).unwrap();
+    assert_eq!(
+        &restored_head.bonus()[104..120],
+        &saved_head.bonus()[104..120]
+    );
+    assert_eq!(
+        &restored_head.bonus()[128..256],
+        &saved_head.bonus()[128..256]
+    );
+    assert_eq!(
+        restored_head
+            .order()
+            .u64(restored_head.bonus(), 96)
+            .unwrap(),
+        0
+    );
+    let saved_snapshot = mos.object(&cx, snapshot).unwrap();
+    assert_eq!(
+        saved_snapshot
+            .order()
+            .u64(saved_snapshot.bonus(), 96)
+            .unwrap(),
+        0
+    );
+    let properties = mos
+        .properties(
+            &cx,
+            &dataset,
+            None,
+            &["atime".to_owned(), "refreservation".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(
+        properties.values[0].value,
+        Some(ffs_zfs::reader::dmu::properties::PropertyValue::Number(0))
+    );
+    assert_eq!(
+        properties.values[1].value,
+        Some(ffs_zfs::reader::dmu::properties::PropertyValue::Number(
+            256 * 1024
+        ))
+    );
+    let mut restored = mos.zpl(&cx, &dataset).unwrap();
+    assert_eq!(restored.read(&cx, 4, 0, saved.len() + 1).unwrap(), saved);
+    assert_eq!(restored.resolve(&cx, b"/keep.bin").unwrap(), 5);
+    assert!(restored.resolve(&cx, b"/late").is_err());
+    assert_eq!(
+        restored.getxattr(&cx, 4, "user.saved").unwrap().as_deref(),
+        Some(b"snapshot attribute".as_slice())
+    );
+    let restored_metadata = restored.stat(&cx, 4).unwrap().0;
+    assert_eq!(
+        (
+            restored_metadata.mode,
+            restored_metadata.uid,
+            restored_metadata.gid,
+            restored_metadata.times
+        ),
+        (
+            saved_metadata.mode,
+            saved_metadata.uid,
+            saved_metadata.gid,
+            saved_metadata.times
+        )
+    );
+    assert_eq!(
+        mos.zpl_snapshot(&cx, &dataset, b"older")
+            .unwrap()
+            .read(&cx, 4, 0, older.len() + 1)
+            .unwrap(),
+        older
+    );
+    assert_eq!(
+        mos.zpl_snapshot(&cx, &dataset, b"target")
+            .unwrap()
+            .read(&cx, 4, 0, saved.len() + 1)
+            .unwrap(),
+        saved
+    );
+    assert_eq!(
+        mos.zpl(&cx, &old_clone)
+            .unwrap()
+            .read(&cx, 4, 0, old_clone_bytes.len() + 1)
+            .unwrap(),
+        old_clone_bytes
+    );
+    assert_eq!(
+        mos.zpl(&cx, &target_clone)
+            .unwrap()
+            .read(&cx, 4, 0, target_clone_bytes.len() + 1)
+            .unwrap(),
+        target_clone_bytes
+    );
+    assert_eq!(
+        mos.zpl(&cx, &child)
+            .unwrap()
+            .read(&cx, child_file, 0, 64)
+            .unwrap(),
+        b"child survives"
+    );
+    drop(mos);
+    assert_eq!(engine.list_holds(&cx, &dataset, b"older").unwrap().len(), 1);
+    assert_eq!(
+        engine.list_holds(&cx, &dataset, b"target").unwrap().len(),
+        1
+    );
+    assert_eq!(engine.list_bookmarks(&cx, &dataset).unwrap().len(), 1);
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(token.published_slot()));
+
+    // A clone's own rollback must charge only blocks born after its origin.
+    engine
+        .create_snapshot(&cx, &target_clone, b"own", timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .write_file_data(
+            &cx,
+            &target_clone,
+            4,
+            0,
+            &vec![0xB3; saved.len()],
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .rollback_dataset(&cx, &target_clone, b"own")
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        engine
+            .open_read_objects(&cx)
+            .unwrap()
+            .zpl(&cx, &target_clone)
+            .unwrap()
+            .read(&cx, 4, 0, target_clone_bytes.len())
+            .unwrap(),
+        target_clone_bytes
+    );
+    engine
+        .destroy_snapshot(&cx, &target_clone, b"own", false)
+        .into_result()
+        .unwrap();
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            b"after rollback",
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    for clone in [&old_clone, &target_clone] {
+        engine.destroy_dataset(&cx, clone).into_result().unwrap();
+    }
+    for name in [b"target".as_slice(), b"older".as_slice()] {
+        engine
+            .release_snapshot(&cx, &dataset, name, b"keep")
+            .into_result()
+            .unwrap();
+        engine
+            .destroy_snapshot(&cx, &dataset, name, false)
+            .into_result()
+            .unwrap();
+    }
+    assert_eq!(
+        &file_range_head(&cx, &engine).read(&cx, 4, 0, 14).unwrap(),
+        b"after rollback"
+    );
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(engine.committed_slot()));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dsl_rollback_refuses_newer_history_and_refquota_before_writes() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_001,
+        nanos: 0,
+    };
+    for zpl_version in [4, 5] {
+        let (mut engine, devices) = file_range_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                zpl_version,
+                deadlist_mode: DeadlistMode::Bpobj,
+                data_properties: vec![(b"compression", 2), (b"recordsize", 4096)],
+                additional_write_features: vec![(b"com.delphix:bookmarks", 0)],
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let original = vec![0x6B; 128 * 1024];
+        engine
+            .write_file_data(
+                &cx,
+                &dataset,
+                4,
+                0,
+                &original,
+                timestamp,
+                ZfsDataChecksum::Fletcher4,
+            )
+            .into_result()
+            .unwrap();
+        engine
+            .create_snapshot(&cx, &dataset, b"older", timestamp)
+            .into_result()
+            .unwrap();
+        engine
+            .create_snapshot(&cx, &dataset, b"newer", timestamp)
+            .into_result()
+            .unwrap();
+        assert_native_write_refused(&mut engine, &devices, libc::EEXIST, |writer| {
+            writer.rollback_dataset(&cx, &dataset, b"older")
+        });
+        assert_native_write_refused(&mut engine, &devices, libc::ENOENT, |writer| {
+            writer.rollback_dataset(&cx, &dataset, b"missing")
+        });
+        assert_native_write_refused(&mut engine, &devices, libc::EINVAL, |writer| {
+            writer.rollback_dataset(&cx, &dataset, b"")
+        });
+        engine
+            .create_bookmark(&cx, &dataset, b"newer-bookmark", b"newer", false)
+            .into_result()
+            .unwrap();
+        engine
+            .destroy_snapshot(&cx, &dataset, b"newer", false)
+            .into_result()
+            .unwrap();
+        assert_native_write_refused(&mut engine, &devices, libc::EEXIST, |writer| {
+            writer.rollback_dataset(&cx, &dataset, b"older")
+        });
+        engine
+            .destroy_bookmark(&cx, &dataset, b"newer-bookmark")
+            .into_result()
+            .unwrap();
+        engine
+            .truncate_file(&cx, &dataset, 4, 0, timestamp, ZfsDataChecksum::Fletcher4)
+            .into_result()
+            .unwrap();
+        let head = engine
+            .open_read_objects(&cx)
+            .unwrap()
+            .object(&cx, 18)
+            .unwrap();
+        let quota = head.order().u64(head.bonus(), 72).unwrap() + 8192;
+        engine
+            .set_property(
+                &cx,
+                &dataset,
+                "refquota",
+                ffs_zfs::ZfsPropertySetValue::Number(quota),
+            )
+            .into_result()
+            .unwrap();
+        assert_native_write_refused(&mut engine, &devices, libc::EDQUOT, |writer| {
+            writer.rollback_dataset(&cx, &dataset, b"older")
+        });
+        engine
+            .inherit_property(&cx, &dataset, "refquota")
+            .into_result()
+            .unwrap();
+        engine
+            .rollback_dataset(&cx, &dataset, b"older")
+            .into_result()
+            .unwrap();
+        assert_eq!(
+            file_range_head(&cx, &engine)
+                .read(&cx, 4, 0, original.len() + 1)
+                .unwrap(),
+            original
+        );
+        assert_pool_scrub_and_allocation_clean(
+            &cx,
+            &devices,
+            POOL_GUID,
+            Some(engine.committed_slot()),
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dsl_rollback_refuses_log_tails_unlinked_roots_and_unknown_ownership() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_002,
+        nanos: 0,
+    };
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    engine
+        .create_snapshot(&cx, &dataset, b"base", timestamp)
+        .into_result()
+        .unwrap();
+    let identity = ZfsUnlinkedObject {
+        object: 4,
+        generation: file_range_head(&cx, &engine)
+            .stat(&cx, 4)
+            .unwrap()
+            .0
+            .generation,
+    };
+    engine
+        .unlink_open_file(&cx, &dataset, 2, b"hello.txt", identity, timestamp)
+        .into_result()
+        .unwrap();
+    assert_native_write_refused(&mut engine, &devices, libc::EBUSY, |writer| {
+        writer.rollback_dataset(&cx, &dataset, b"base")
+    });
+    engine
+        .create_snapshot(&cx, &dataset, b"queued", timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .reap_unlinked_file(&cx, &dataset, identity)
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        engine.pending_unlinks(&cx, &dataset).unwrap(),
+        [] as [ZfsUnlinkedObject; 0]
+    );
+    assert_native_write_refused(&mut engine, &devices, libc::EBUSY, |writer| {
+        writer.rollback_dataset(&cx, &dataset, b"queued")
+    });
+    engine
+        .destroy_snapshot(&cx, &dataset, b"queued", false)
+        .into_result()
+        .unwrap();
+    engine
+        .rollback_dataset(&cx, &dataset, b"base")
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        file_range_head(&cx, &engine)
+            .resolve(&cx, b"/hello.txt")
+            .unwrap(),
+        4
+    );
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(engine.committed_slot()));
+
+    let (mut tail_engine, tail_devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            zil_tail: ZilTailFixture::UnwrittenTail,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    tail_engine
+        .create_snapshot(&cx, &dataset, b"tail", timestamp)
+        .into_result()
+        .unwrap();
+    assert_native_write_refused(&mut tail_engine, &tail_devices, libc::EBUSY, |writer| {
+        writer.rollback_dataset(&cx, &dataset, b"tail")
+    });
+
+    let (mut extended, extended_devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            data_head_features: vec![(b"com.delphix:remap_deadlist", 0)],
+            ..PoolFixtureSpec::default()
+        },
+    );
+    extended
+        .create_snapshot(&cx, &dataset, b"base", timestamp)
+        .into_result()
+        .unwrap();
+    assert_native_write_refused(
+        &mut extended,
+        &extended_devices,
+        libc::EOPNOTSUPP,
+        |writer| writer.rollback_dataset(&cx, &dataset, b"base"),
+    );
+}
+
+#[test]
+fn dsl_rollback_refreservation_requires_existing_free_headroom() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_003,
+        nanos: 0,
+    };
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            data_properties: vec![(b"compression", 2)],
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    engine
+        .create_snapshot(&cx, &dataset, b"small", timestamp)
+        .into_result()
+        .unwrap();
+    // The 16 MiB image has only two 4 MiB metaslabs after labels and alignment.
+    // Consume most of the actual free space while retaining enough for COW
+    // metadata; an 8 MiB payload alone would exhaust the whole native pool.
+    let payload_bytes = usize::try_from(engine.free_bytes() / 4 * 3).unwrap();
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            &vec![0x6C; payload_bytes],
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .expect("write must leave room for snapshot-preserving COW metadata");
+    let head = engine
+        .open_read_objects(&cx)
+        .unwrap()
+        .object(&cx, 18)
+        .unwrap();
+    let unique = head.order().u64(head.bonus(), 96).unwrap();
+    assert!(unique > engine.free_bytes());
+    engine
+        .set_property(
+            &cx,
+            &dataset,
+            "refreservation",
+            ffs_zfs::ZfsPropertySetValue::Number(unique),
+        )
+        .into_result()
+        .unwrap();
+    assert_native_write_refused(&mut engine, &devices, libc::ENOSPC, |writer| {
+        writer.rollback_dataset(&cx, &dataset, b"small")
+    });
+    engine
+        .inherit_property(&cx, &dataset, "refreservation")
+        .into_result()
+        .unwrap();
+    engine
+        .rollback_dataset(&cx, &dataset, b"small")
+        .into_result()
+        .unwrap();
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(engine.committed_slot()));
+}
+
+#[test]
+fn dsl_rollback_validates_native_deadlist_identity_and_actual_ownership() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_004,
+        nanos: 0,
+    };
+    for (profile, refused) in [
+        (RollbackDeadlistFixture::Full, None),
+        (RollbackDeadlistFixture::Native, None),
+        (RollbackDeadlistFixture::RetainedRoot, Some(libc::EIO)),
+        (RollbackDeadlistFixture::BadChecksum, Some(libc::EIO)),
+        (RollbackDeadlistFixture::Missing, Some(libc::EIO)),
+        (RollbackDeadlistFixture::Duplicate, Some(libc::EIO)),
+        (RollbackDeadlistFixture::Embedded, Some(libc::EOPNOTSUPP)),
+        (RollbackDeadlistFixture::Freed, Some(libc::EOPNOTSUPP)),
+    ] {
+        let (mut engine, devices) = file_range_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                deadlist_mode: DeadlistMode::Bpobj,
+                rollback_deadlist: Some(profile),
+                ..PoolFixtureSpec::default()
+            },
+        );
+        if profile == RollbackDeadlistFixture::RetainedRoot {
+            let mut mos = engine.open_read_objects(&cx).unwrap();
+            let head = mos.object(&cx, 18).unwrap();
+            let origin = mos.object(&cx, 26).unwrap();
+            let saved = mos.object(&cx, 21).unwrap();
+            assert_eq!(&origin.bonus()[128..256], &head.bonus()[128..256]);
+            assert_ne!(&saved.bonus()[128..256], &head.bonus()[128..256]);
+            assert_ne!(head.order().u64(head.bonus(), 96).unwrap(), 0);
+        }
+        if let Some(errno) = refused {
+            assert_native_write_refused(&mut engine, &devices, errno, |writer| {
+                writer.rollback_dataset(&cx, &dataset, b"before")
+            });
+        } else {
+            let snapshot = engine
+                .open_read_objects(&cx)
+                .unwrap()
+                .object(&cx, 21)
+                .unwrap();
+            engine
+                .rollback_dataset(&cx, &dataset, b"before")
+                .into_result()
+                .unwrap();
+            let head = engine
+                .open_read_objects(&cx)
+                .unwrap()
+                .object(&cx, 18)
+                .unwrap();
+            assert_eq!(&head.bonus()[128..256], &snapshot.bonus()[128..256]);
+            engine
+                .write_file_data(
+                    &cx,
+                    &dataset,
+                    4,
+                    0,
+                    b"post-native-rollback",
+                    timestamp,
+                    ZfsDataChecksum::Fletcher4,
+                )
+                .into_result()
+                .unwrap();
+            engine
+                .destroy_snapshot(&cx, &dataset, b"before", false)
+                .into_result()
+                .unwrap();
+            assert_pool_scrub_and_allocation_clean(
+                &cx,
+                &devices,
+                POOL_GUID,
+                Some(engine.committed_slot()),
+            );
+        }
+    }
+}
+
+#[test]
+fn dsl_bookmarks_use_native_guid_txg_time_order_for_rollback_history() {
+    use ffs_ondisk::zfs_zap::FatHeader;
+    use ffs_ondisk::zfs_zap::names::NamePolicy;
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_005,
+        nanos: 0,
+    };
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            additional_write_features: vec![(b"com.delphix:bookmarks", 0)],
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let (snapshot, token) = engine
+        .create_snapshot(&cx, &dataset, b"saved", timestamp)
+        .into_result()
+        .unwrap();
+    let snap_node = engine
+        .open_read_objects(&cx)
+        .unwrap()
+        .object(&cx, snapshot)
+        .unwrap();
+    let expected = [
+        snap_node.order().u64(snap_node.bonus(), 112).unwrap(),
+        token.committed_txg(),
+        timestamp.seconds.cast_unsigned(),
+    ];
+    let (bookmarks, _) = engine
+        .create_bookmark(&cx, &dataset, b"native", b"saved", false)
+        .into_result()
+        .unwrap();
+    engine
+        .create_bookmark(&cx, &dataset, b"copy", b"native", true)
+        .into_result()
+        .unwrap();
+    // Read the native integer arrays independently of the bookmark decoder.
+    // Generic ZAP enumeration intentionally rejects this owner's uppercase
+    // normalization contract, so opt into it in the on-disk parser explicitly.
+    let mut mos = engine.open_read_objects(&cx).unwrap();
+    let node = mos.object(&cx, bookmarks).unwrap();
+    assert_eq!(node.levels(), 1);
+    let block_bytes = node.data_bytes();
+    let order = node.pointers()[0].payload_order();
+    let raw = mos.read(&cx, bookmarks, 0, block_bytes).unwrap();
+    let header =
+        FatHeader::parse_with_names(&raw, order, node.max_block(), NamePolicy::AsciiUppercase)
+            .unwrap();
+    assert_eq!(header.normflags(), 2);
+    assert_eq!(header.table_blocks(), 0..0);
+    let table = header.embedded_table(&raw, order).unwrap();
+    let mut rows = Vec::new();
+    for route in header.routes(&table, node.max_block()).unwrap() {
+        let raw = mos
+            .read(
+                &cx,
+                bookmarks,
+                route.block * block_bytes as u64,
+                block_bytes,
+            )
+            .unwrap();
+        let order = node.pointers()[usize::try_from(route.block).unwrap()].payload_order();
+        rows.extend(header.leaf(&raw, order, route).unwrap());
+    }
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.integer_bytes, 8);
+        assert_eq!(row.values, expected, "native zfs_bookmark_phys_t v1 layout");
+    }
+    for bookmark in engine.list_bookmarks(&cx, &dataset).unwrap() {
+        assert_eq!(
+            [bookmark.guid, bookmark.creation_txg, bookmark.creation_time],
+            expected
+        );
+    }
+    engine
+        .rollback_dataset(&cx, &dataset, b"saved")
+        .into_result()
+        .unwrap();
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(engine.committed_slot()));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dsl_rollback_restores_feature_ownership_and_reactivates_retained_properties() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_006,
+        nanos: 0,
+    };
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            image_bytes: 32 * 1024 * 1024,
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            data_properties: vec![(b"recordsize", 4096), (b"compression", 2)],
+            additional_read_features: vec![
+                (b"org.open-zfs:large_blocks", 0),
+                (b"org.illumos:sha512", 0),
+                (b"org.freebsd:zstd_compress", 0),
+            ],
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let (saved, _) = engine
+        .create_snapshot(&cx, &dataset, b"small", timestamp)
+        .into_result()
+        .unwrap();
+    for (name, value) in [
+        ("recordsize", 262_144),
+        ("checksum", 11),
+        ("compression", 16),
+    ] {
+        engine
+            .set_property(
+                &cx,
+                &dataset,
+                name,
+                ffs_zfs::ZfsPropertySetValue::Number(value),
+            )
+            .into_result()
+            .unwrap();
+    }
+    let bytes = vec![0x63; 300 * 1024];
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            &bytes,
+            timestamp,
+            ZfsDataChecksum::Inherit,
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(&dsl_block_feature_counts(&cx, &engine)[..2], &[1, 1]);
+    engine
+        .rollback_dataset(&cx, &dataset, b"small")
+        .into_result()
+        .unwrap();
+    assert_eq!(&dsl_block_feature_counts(&cx, &engine)[..2], &[0, 0]);
+    let mut mos = engine.open_read_objects(&cx).unwrap();
+    assert_eq!(
+        mos.zap(&cx, 10)
+            .unwrap()
+            .iter()
+            .find(|row| row.name == b"org.freebsd:zstd_compress")
+            .unwrap()
+            .value,
+        0
+    );
+    let head = mos.object(&cx, 18).unwrap();
+    let snapshot = mos.object(&cx, saved).unwrap();
+    assert_eq!(&head.bonus()[128..256], &snapshot.bonus()[128..256]);
+    drop(mos);
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            &bytes,
+            timestamp,
+            ZfsDataChecksum::Inherit,
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(&dsl_block_feature_counts(&cx, &engine)[..2], &[1, 1]);
+    engine
+        .create_snapshot(&cx, &dataset, b"large", timestamp)
+        .into_result()
+        .unwrap();
+    assert_eq!(&dsl_block_feature_counts(&cx, &engine)[..2], &[2, 2]);
+    engine
+        .truncate_file(&cx, &dataset, 4, 0, timestamp, ZfsDataChecksum::Fletcher4)
+        .into_result()
+        .unwrap();
+    engine
+        .rollback_dataset(&cx, &dataset, b"large")
+        .into_result()
+        .unwrap();
+    assert_eq!(&dsl_block_feature_counts(&cx, &engine)[..2], &[2, 2]);
+    assert_eq!(
+        file_range_head(&cx, &engine)
+            .read(&cx, 4, 0, bytes.len() + 1)
+            .unwrap(),
+        bytes
+    );
+    engine
+        .destroy_snapshot(&cx, &dataset, b"large", false)
+        .into_result()
+        .unwrap();
+    assert_eq!(&dsl_block_feature_counts(&cx, &engine)[..2], &[1, 1]);
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(engine.committed_slot()));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dsl_rollback_encrypted_roots_preserve_keys_and_snapshot_ivsets() {
+    use ffs_ondisk::zfs::crypto::{DSL_DATASET_IVSET_GUID, ZioEncrypt};
+    use ffs_zfs::{ZfsEncryptionCreateOptions, ZfsKeyMaterial};
+
+    let cx = Cx::for_testing();
+    let parent = [b"data".to_vec()];
+    let dataset = [b"data".to_vec(), b"vault".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_007,
+        nanos: 0,
+    };
+    for suite in [ZioEncrypt::Aes256Gcm, ZioEncrypt::Aes256Ccm] {
+        let (mut engine, devices) = file_range_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                image_bytes: 32 * 1024 * 1024,
+                ashift: 12,
+                additional_read_features: vec![
+                    (b"com.datto:encryption", 0),
+                    (b"com.datto:bookmark_v2", 0),
+                ],
+                additional_write_features: vec![(b"com.delphix:bookmarks", 0)],
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let material = ZfsKeyMaterial::Raw([0x43; 32]);
+        let (head_id, _) = engine
+            .create_encrypted_dataset(
+                &cx,
+                &parent,
+                b"vault",
+                &[],
+                &ZfsEncryptionCreateOptions {
+                    suite,
+                    key_material: Some(material.clone()),
+                    keylocation: Some(b"prompt".to_vec()),
+                    pbkdf2_iters: None,
+                    extra_entropy: b"native-snapshot-rollback".to_vec(),
+                },
+                timestamp,
+            )
+            .into_result()
+            .unwrap();
+        let (file, _) = engine
+            .create_file(
+                &cx,
+                &dataset,
+                3,
+                b"secret",
+                0o600,
+                1000,
+                1000,
+                timestamp,
+                ZfsDataChecksum::Sha256,
+            )
+            .into_result()
+            .unwrap();
+        let original = vec![0x71; 8192];
+        engine
+            .write_file_data(
+                &cx,
+                &dataset,
+                file,
+                0,
+                &original,
+                timestamp,
+                ZfsDataChecksum::Sha256,
+            )
+            .into_result()
+            .unwrap();
+        let (snapshot_id, _) = engine
+            .create_snapshot(&cx, &dataset, b"saved", timestamp)
+            .into_result()
+            .unwrap();
+        let crypto_before = engine.dataset_crypto_info(&cx, &dataset).unwrap().unwrap();
+        let mut mos = engine.open_read_objects(&cx).unwrap();
+        let snapshot_ivset = mos
+            .zap(&cx, snapshot_id)
+            .unwrap()
+            .iter()
+            .find(|row| row.name == DSL_DATASET_IVSET_GUID)
+            .unwrap()
+            .value;
+        let old_head_ivset = mos
+            .zap(&cx, head_id)
+            .unwrap()
+            .iter()
+            .find(|row| row.name == DSL_DATASET_IVSET_GUID)
+            .unwrap()
+            .value;
+        let old_head = mos.object(&cx, head_id).unwrap();
+        drop(mos);
+        engine
+            .write_file_data(
+                &cx,
+                &dataset,
+                file,
+                0,
+                &vec![0x82; original.len()],
+                timestamp,
+                ZfsDataChecksum::Sha256,
+            )
+            .into_result()
+            .unwrap();
+        assert!(
+            engine
+                .keyring()
+                .unload_key(crypto_before.encryption_root_ddobj)
+                .unwrap()
+        );
+        assert_native_write_refused(&mut engine, &devices, libc::EACCES, |writer| {
+            writer.rollback_dataset(&cx, &dataset, b"saved")
+        });
+        engine.load_key(&cx, &dataset, &material).unwrap();
+        engine
+            .rollback_dataset(&cx, &dataset, b"saved")
+            .into_result()
+            .unwrap();
+        assert_eq!(
+            engine.dataset_crypto_info(&cx, &dataset).unwrap().unwrap(),
+            crypto_before
+        );
+        let mut mos = engine.open_read_objects(&cx).unwrap();
+        let new_head = mos.object(&cx, head_id).unwrap();
+        assert_eq!(&new_head.bonus()[104..120], &old_head.bonus()[104..120]);
+        assert_eq!(&new_head.bonus()[128..256], &old_head.bonus()[128..256]);
+        let new_ivset = mos
+            .zap(&cx, head_id)
+            .unwrap()
+            .iter()
+            .find(|row| row.name == DSL_DATASET_IVSET_GUID)
+            .unwrap()
+            .value;
+        assert_ne!(new_ivset, old_head_ivset);
+        assert_ne!(new_ivset, snapshot_ivset);
+        assert_eq!(
+            mos.zap(&cx, snapshot_id)
+                .unwrap()
+                .iter()
+                .find(|row| row.name == DSL_DATASET_IVSET_GUID)
+                .unwrap()
+                .value,
+            snapshot_ivset
+        );
+        assert_eq!(
+            mos.zpl(&cx, &dataset)
+                .unwrap()
+                .read(&cx, file, 0, original.len() + 1)
+                .unwrap(),
+            original
+        );
+        drop(mos);
+        let changed = vec![0x93; original.len()];
+        engine
+            .write_file_data(
+                &cx,
+                &dataset,
+                file,
+                0,
+                &changed,
+                timestamp,
+                ZfsDataChecksum::Sha256,
+            )
+            .into_result()
+            .unwrap();
+        let slot = engine.committed_slot();
+        drop(engine);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened =
+            open_engine_on_devices(&cx, &durable, default_write_opts(POOL_GUID, slot)).unwrap();
+        reopened.load_key(&cx, &dataset, &material).unwrap();
+        let mut mos = reopened.open_read_objects(&cx).unwrap();
+        assert_eq!(
+            mos.zpl(&cx, &dataset)
+                .unwrap()
+                .read(&cx, file, 0, changed.len() + 1)
+                .unwrap(),
+            changed
+        );
+        assert_eq!(
+            mos.zpl_snapshot(&cx, &dataset, b"saved")
+                .unwrap()
+                .read(&cx, file, 0, original.len() + 1)
+                .unwrap(),
+            original
+        );
+        assert!(
+            mos.zpl(&cx, &dataset)
+                .unwrap()
+                .scrub(&cx, ScrubLimits::default())
+                .unwrap()
+                .is_clean()
+        );
+        assert_pool_scrub_and_allocation_clean(&cx, &durable, POOL_GUID, Some(slot));
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dsl_rollback_preserves_checkpoint_world_through_reopen_and_discard() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_008,
+        nanos: 0,
+    };
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            data_properties: vec![(b"compression", 2)],
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let saved = vec![0x41; 8192];
+    let checkpoint_bytes = vec![0x52; 64 * 1024];
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            &saved,
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .create_snapshot(&cx, &dataset, b"saved", timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            &checkpoint_bytes,
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    let checkpoint_txg = engine.committed_txg();
+    engine.checkpoint_create(&cx).into_result().unwrap();
+    let checkpoint_before = engine.checkpoint_status(&cx).unwrap().unwrap();
+    engine
+        .rollback_dataset(&cx, &dataset, b"saved")
+        .into_result()
+        .unwrap();
+    let checkpoint_after = engine.checkpoint_status(&cx).unwrap().unwrap();
+    assert_eq!(checkpoint_after.checkpoint_txg, checkpoint_txg);
+    assert!(checkpoint_after.deferred_free_bytes > checkpoint_before.deferred_free_bytes);
+    assert_eq!(
+        file_range_head(&cx, &engine)
+            .read(&cx, 4, 0, saved.len() + 1)
+            .unwrap(),
+        saved
+    );
+    let slot = engine.committed_slot();
+    let rewound_device = devices[0].fresh_from_durable();
+    let leaf = Leaf::from_device(
+        &cx,
+        Box::new(rewound_device.clone()),
+        0,
+        rewound_device.len_bytes(),
+    )
+    .unwrap();
+    let (rewind, rewind_token) = ZfsTransactionEngine::import_rewind_to_checkpoint(
+        &cx,
+        vec![leaf],
+        default_write_opts(POOL_GUID, slot),
+    )
+    .unwrap()
+    .into_result()
+    .unwrap();
+    assert_eq!(rewind.rewound_to_txg, checkpoint_txg);
+    let rewound = open_engine_on_devices(
+        &cx,
+        &[rewound_device],
+        default_write_opts(POOL_GUID, rewind_token.published_slot()),
+    )
+    .unwrap();
+    assert_eq!(
+        file_range_head(&cx, &rewound)
+            .read(&cx, 4, 0, checkpoint_bytes.len() + 1)
+            .unwrap(),
+        checkpoint_bytes
+    );
+    drop(engine);
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let mut reopened =
+        open_engine_on_devices(&cx, &durable, default_write_opts(POOL_GUID, slot)).unwrap();
+    assert_eq!(
+        reopened.checkpoint_status(&cx).unwrap().unwrap(),
+        checkpoint_after
+    );
+    reopened.checkpoint_discard(&cx).into_result().unwrap();
+    assert!(reopened.checkpoint_status(&cx).unwrap().is_none());
+    reopened
+        .write_file_data(
+            &cx,
+            &dataset,
+            4,
+            0,
+            b"after discard",
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    reopened
+        .destroy_snapshot(&cx, &dataset, b"saved", false)
+        .into_result()
+        .unwrap();
+    assert_pool_scrub_and_allocation_clean(
+        &cx,
+        &durable,
+        POOL_GUID,
+        Some(reopened.committed_slot()),
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dsl_rollback_persistence_cuts_and_failed_final_flush_reopen_exact_worlds() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let timestamp = Timestamp {
+        seconds: 1_741_000_009,
+        nanos: 0,
+    };
+    let saved = vec![0x36; 8192];
+    let divergent = vec![0x47; 96 * 1024];
+    let (mut seed, seed_devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            data_properties: vec![(b"compression", 2), (b"recordsize", 4096)],
+            user_accounting: true,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    seed.write_file_data(
+        &cx,
+        &dataset,
+        4,
+        0,
+        &saved,
+        timestamp,
+        ZfsDataChecksum::Fletcher4,
+    )
+    .into_result()
+    .unwrap();
+    seed.create_snapshot(&cx, &dataset, b"saved", timestamp)
+        .into_result()
+        .unwrap();
+    seed.write_file_data(
+        &cx,
+        &dataset,
+        4,
+        0,
+        &divergent,
+        timestamp,
+        ZfsDataChecksum::Fletcher4,
+    )
+    .into_result()
+    .unwrap();
+    let pre_slot = seed.committed_slot();
+    let pre_txg = seed.committed_txg();
+    let initial: Vec<_> = seed_devices
+        .iter()
+        .map(FaultableMemberDevice::durable_snapshot)
+        .collect();
+    drop(seed);
+    drop(seed_devices);
+
+    for stage in 0..8_u8 {
+        let devices: Vec<_> = initial
+            .iter()
+            .cloned()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut engine =
+            open_engine_on_devices(&cx, &devices, default_write_opts(POOL_GUID, pre_slot)).unwrap();
+        let tripped = Arc::new(AtomicBool::new(false));
+        let hook_tripped = Arc::clone(&tripped);
+        let failing_device = devices[0].clone();
+        engine.with_fault_hook(move |event| {
+            if stage == 7
+                && matches!(
+                    event.stage,
+                    ZfsPersistenceStage::UberblockBarrier {
+                        member_index: 0,
+                        wave: 2
+                    }
+                )
+            {
+                let mut state = failing_device.state.lock().unwrap();
+                state.fault = DeviceFault::FailSyncOnCall {
+                    sync_index: state.sync_calls,
+                };
+                hook_tripped.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            let cut = matches!(
+                (stage, event.stage),
+                (0, ZfsPersistenceStage::DatasetMetadataWrite { .. })
+                    | (1, ZfsPersistenceStage::DatasetMetadataBarrier { .. })
+                    | (2, ZfsPersistenceStage::MosSpaceMapBarrier { .. })
+                    | (3, ZfsPersistenceStage::MosRootBarrier { .. })
+                    | (4, ZfsPersistenceStage::UberblockBarrier { wave: 1, .. })
+                    | (5, ZfsPersistenceStage::UberblockWrite { label: 2, .. })
+                    | (6, ZfsPersistenceStage::BeforeAcknowledge)
+            );
+            if cut {
+                hook_tripped.store(true, Ordering::SeqCst);
+                Err(FfsError::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        let outcome = engine.rollback_dataset(&cx, &dataset, b"saved");
+        assert!(
+            tripped.load(Ordering::SeqCst),
+            "rollback missed persistence stage {stage}"
+        );
+        let target_slot = match outcome {
+            ZfsTxOutcome::NotCommitted(FfsError::Cancelled) if stage < 4 => None,
+            ZfsTxOutcome::Uncertain {
+                target_txg,
+                target_slot,
+                reason,
+            } if (4..=5).contains(&stage) || stage == 7 => {
+                assert_eq!(target_txg, pre_txg + 1);
+                assert!(engine.requires_recovery());
+                if stage == 7 {
+                    assert!(
+                        matches!(reason, FfsError::Io(_)),
+                        "real final sync failure: {reason:?}"
+                    );
+                }
+                Some(target_slot)
+            }
+            ZfsTxOutcome::Committed { value, token } if stage == 6 => {
+                assert_eq!(value, 18);
+                assert_eq!(token.committed_txg(), pre_txg + 1);
+                Some(token.published_slot())
+            }
+            other => panic!("unexpected rollback outcome at stage {stage}: {other:?}"),
+        };
+        if engine.requires_recovery() {
+            engine.clear_fault_hook();
+            let writes: Vec<_> = devices
+                .iter()
+                .map(|device| {
+                    let state = device.state.lock().unwrap();
+                    (state.write_calls, state.sync_calls)
+                })
+                .collect();
+            assert!(matches!(
+                engine.rollback_dataset(&cx, &dataset, b"saved"),
+                ZfsTxOutcome::NotCommitted(_)
+            ));
+            for (device, expected) in devices.iter().zip(writes) {
+                let state = device.state.lock().unwrap();
+                assert_eq!((state.write_calls, state.sync_calls), expected);
+            }
+        }
+        drop(engine);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        if stage == 4 {
+            let mut absent = default_write_opts(POOL_GUID, target_slot.unwrap());
+            absent.reconcile_torn_uberblocks = true;
+            assert!(open_engine_on_devices(&cx, &durable, absent).is_err());
+        }
+        let published = stage >= 5;
+        let slot = if published {
+            target_slot.unwrap()
+        } else {
+            pre_slot
+        };
+        let mut options = default_write_opts(POOL_GUID, slot);
+        options.reconcile_torn_uberblocks = matches!(stage, 4 | 5 | 7);
+        let mut reopened = open_engine_on_devices(&cx, &durable, options).unwrap();
+        assert_eq!(reopened.committed_txg(), pre_txg + u64::from(published));
+        let expected = if published { &saved } else { &divergent };
+        let mut head = file_range_head(&cx, &reopened);
+        assert_eq!(
+            head.read(&cx, 4, 0, divergent.len() + 1).unwrap(),
+            *expected
+        );
+        assert_eq!(
+            head.open_snapshot(&cx, b"saved")
+                .unwrap()
+                .read(&cx, 4, 0, divergent.len() + 1)
+                .unwrap(),
+            saved
+        );
+        assert_pool_scrub_and_allocation_clean(&cx, &durable, POOL_GUID, Some(slot));
+        // Recovered allocation ownership must also support subsequent changes
+        // and snapshot destruction; readable bytes alone cannot establish it.
+        reopened
+            .write_file_data(
+                &cx,
+                &dataset,
+                4,
+                0,
+                b"after recovery",
+                timestamp,
+                ZfsDataChecksum::Fletcher4,
+            )
+            .into_result()
+            .unwrap();
+        reopened
+            .destroy_snapshot(&cx, &dataset, b"saved", false)
+            .into_result()
+            .unwrap();
+        assert_pool_scrub_and_allocation_clean(
+            &cx,
+            &durable,
+            POOL_GUID,
+            Some(reopened.committed_slot()),
+        );
+    }
+}
+
+#[test]
+fn dsl_rollback_preserves_exclusive_deadlist_containers_and_refuses_aliases() {
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    for profile in [
+        RollbackContainerAlias::Separate,
+        RollbackContainerAlias::Direct,
+        RollbackContainerAlias::Nested,
+        RollbackContainerAlias::SharedSubobjects,
+        RollbackContainerAlias::Physical,
+        RollbackContainerAlias::RetainedData,
+        RollbackContainerAlias::RetainedMosRoot,
+        RollbackContainerAlias::PoolSyncRoot,
+    ] {
+        let (mut engine, devices) = file_range_fixture(
+            &cx,
+            &PoolFixtureSpec {
+                deadlist_mode: DeadlistMode::Bpobj,
+                rollback_container_alias: Some(profile),
+                ..PoolFixtureSpec::default()
+            },
+        );
+        let mut mos = engine.open_read_objects(&cx).unwrap();
+        for object in [18, 21] {
+            let node = mos.object(&cx, object).unwrap();
+            assert_eq!(node.order().u64(node.bonus(), 96).unwrap(), 0);
+        }
+        let head = mos.object(&cx, 18).unwrap();
+        let saved = mos.object(&cx, 21).unwrap();
+        assert_eq!(&head.bonus()[128..256], &saved.bonus()[128..256]);
+        drop(mos);
+        if profile == RollbackContainerAlias::Separate {
+            let (_, token) = engine
+                .rollback_dataset(&cx, &dataset, b"before")
+                .into_result()
+                .expect("separate native containers must remain supported");
+            let mut mos = engine.open_read_objects(&cx).unwrap();
+            assert_eq!(mos.object(&cx, 38).unwrap().object_type(), 5);
+            assert_pool_scrub_and_allocation_clean(
+                &cx,
+                &devices,
+                POOL_GUID,
+                Some(token.published_slot()),
+            );
+        } else {
+            assert_native_write_refused(&mut engine, &devices, libc::EIO, |writer| {
+                let outcome = writer.rollback_dataset(&cx, &dataset, b"before");
+                if profile == RollbackContainerAlias::RetainedMosRoot {
+                    assert!(
+                        matches!(&outcome, ZfsTxOutcome::NotCommitted(FfsError::Corruption { detail, .. })
+                            if detail.contains("space-map free includes unallocated space")),
+                        "MOS-root alias must fail its allocation claim before reading its empty payload: {outcome:?}"
+                    );
+                }
+                outcome
+            });
+        }
+    }
 }
 
 fn dsl_block_feature_counts(cx: &Cx, engine: &ZfsTransactionEngine) -> [u64; 3] {

@@ -193,6 +193,37 @@ pub(super) fn too_large_edit() -> FfsError {
     }
 }
 
+/// Preserve the plain stream editor's preference for promoting DATA before
+/// introducing an extension FILE solely to grow an existing base attribute.
+fn prefer_resident_stream(
+    catalog: &EditableCatalog,
+    name: &[u16],
+    new_size: usize,
+) -> Result<bool> {
+    if catalog.old_base_raw.is_empty() || !catalog.old_extensions.is_empty() {
+        return Ok(true);
+    }
+    let restored = restore_record(&catalog.old_base_raw, b"FILE").map_err(|err| parse_err(&err))?;
+    if find_attr_offset_in_restored(&restored, ATTRIBUTE_LIST, &[])?.is_some() {
+        return Ok(true);
+    }
+    let Some((_, old_attribute_bytes)) = find_attr_offset_in_restored(&restored, DATA, name)?
+    else {
+        return Ok(true);
+    };
+    let used = u32::from_le_bytes(
+        restored[24..28]
+            .try_into()
+            .map_err(|_| corrupt(0, "FILE used bytes"))?,
+    ) as usize;
+    let value_offset = (24 + name.len() * 2).next_multiple_of(8);
+    let new_attribute_bytes = (value_offset + new_size).next_multiple_of(8);
+    Ok(used
+        .checked_sub(old_attribute_bytes)
+        .and_then(|other| other.checked_add(new_attribute_bytes))
+        .is_some_and(|total| total <= restored.len()))
+}
+
 /// Select native `FILE_NAME` namespace flag (`3 = WIN32_AND_DOS`, `1 = WIN32`, `0 = POSIX`).
 pub(super) fn choose_ntfs_namespace(name: &[u16]) -> u8 {
     let has_posix_only = name
@@ -2997,7 +3028,7 @@ impl NtfsTransactionEngine {
         }
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_stream_write(
         &self,
         cx: &Cx,
@@ -3008,6 +3039,48 @@ impl NtfsTransactionEngine {
         create_stream_if_missing: bool,
         now_ticks: u64,
         digest: [u8; 32],
+    ) -> Result<PreparedTxPlan<u64>> {
+        match self.plan_stream_write_with_resident_policy(
+            cx,
+            target_ref,
+            stream_utf16,
+            offset,
+            data,
+            create_stream_if_missing,
+            now_ticks,
+            digest,
+            true,
+        ) {
+            // Promotion can consume space needed by parent $I30 or USN COW.
+            // Discard the complete private workspace before retrying the old
+            // resident-extension policy, with the same clock and identity.
+            Err(FfsError::NoSpace) => self.plan_stream_write_with_resident_policy(
+                cx,
+                target_ref,
+                stream_utf16,
+                offset,
+                data,
+                create_stream_if_missing,
+                now_ticks,
+                digest,
+                false,
+            ),
+            result => result,
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn plan_stream_write_with_resident_policy(
+        &self,
+        cx: &Cx,
+        target_ref: NtfsReference,
+        stream_utf16: &[u16],
+        offset: u64,
+        data: &[u8],
+        create_stream_if_missing: bool,
+        now_ticks: u64,
+        digest: [u8; 32],
+        prefer_base_record: bool,
     ) -> Result<PreparedTxPlan<u64>> {
         checkpoint(cx)?;
         if data.len() as u64 > MAX_FILE_EDIT_BYTES
@@ -3175,6 +3248,9 @@ impl NtfsTransactionEngine {
         } else if !old_sparse
             && new_size <= MAX_RESIDENT_DATA_PAYLOAD as u64
             && matches!(&cur_stream.storage, EditableStreamStorage::Resident(_))
+            && (!prefer_base_record
+                || wof_materialized
+                || prefer_resident_stream(&cat_ro, stream_utf16, new_size as usize)?)
         {
             let mut buf = read_editable_stream_prefix(self, cx, &cur_stream, 0, new_size as usize)?;
             if !data.is_empty() {
@@ -3343,9 +3419,9 @@ impl NtfsTransactionEngine {
             reason |= USN_REASON_STREAM_CHANGE;
         }
         ws.push_usn_event_for_catalog(&usn_snapshot, reason, now_ticks);
-        if stream_utf16.is_empty() {
-            ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
-        }
+        // ADS data has its own length, but all streams share the FILE's
+        // timestamps. Synchronize names using the unnamed stream's sizes.
+        ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
 
         ws.finalize(self, cx, "write_stream_at", digest, new_size)
     }
@@ -3383,7 +3459,7 @@ impl NtfsTransactionEngine {
         }
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_stream_truncate(
         &self,
         cx: &Cx,
@@ -3393,6 +3469,40 @@ impl NtfsTransactionEngine {
         now_ticks: u64,
         digest: [u8; 32],
     ) -> Result<PreparedTxPlan<()>> {
+        match self.plan_stream_truncate_with_resident_policy(
+            cx,
+            target_ref,
+            stream_utf16,
+            new_size,
+            now_ticks,
+            digest,
+            true,
+        ) {
+            // Retry planning only: no payload, log or metadata was published.
+            Err(FfsError::NoSpace) => self.plan_stream_truncate_with_resident_policy(
+                cx,
+                target_ref,
+                stream_utf16,
+                new_size,
+                now_ticks,
+                digest,
+                false,
+            ),
+            result => result,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_stream_truncate_with_resident_policy(
+        &self,
+        cx: &Cx,
+        target_ref: NtfsReference,
+        stream_utf16: &[u16],
+        new_size: u64,
+        now_ticks: u64,
+        digest: [u8; 32],
+        prefer_base_record: bool,
+    ) -> Result<PreparedTxPlan<()>> {
         let mut ws = TxWorkspace::load(self, cx)?;
         if !self.stage_stream_truncate(
             cx,
@@ -3401,6 +3511,7 @@ impl NtfsTransactionEngine {
             stream_utf16,
             new_size,
             now_ticks,
+            prefer_base_record,
         )? {
             // An unchanged length retains its WAL token without rewriting the
             // FILE or allocation, including on full volumes.
@@ -3429,6 +3540,7 @@ impl NtfsTransactionEngine {
         stream_utf16: &[u16],
         new_size: u64,
         now_ticks: u64,
+        prefer_base_record: bool,
     ) -> Result<bool> {
         checkpoint(cx)?;
         let cb = u64::from(self.geometry.cluster_bytes());
@@ -3507,9 +3619,15 @@ impl NtfsTransactionEngine {
             return Err(too_large_edit());
         }
 
+        let resident = !sparse
+            && !compressed
+            && new_size <= MAX_RESIDENT_DATA_PAYLOAD as u64
+            && (!prefer_base_record
+                || wof_materialized
+                || prefer_resident_stream(&cat_ro, stream_utf16, new_size as usize)?);
         let updated_storage = match cur_stream.storage {
             EditableStreamStorage::Resident(ref old_bytes) => {
-                if new_size <= MAX_RESIDENT_DATA_PAYLOAD as u64 {
+                if resident {
                     let mut next = old_bytes.clone();
                     next.resize(new_size as usize, 0);
                     EditableStreamStorage::Resident(next)
@@ -3592,7 +3710,7 @@ impl NtfsTransactionEngine {
                 data_bytes: old_sz,
                 initialized_bytes: old_init,
             } => {
-                if !sparse && new_size <= MAX_RESIDENT_DATA_PAYLOAD as u64 {
+                if resident {
                     let prefix =
                         read_editable_stream_prefix(self, cx, &cur_stream, 0, new_size as usize)?;
                     ws.free_clusters_deferred(&physical_spans_of_runs(runs));
@@ -3710,9 +3828,7 @@ impl NtfsTransactionEngine {
         };
         let reason = stream_data_change_reason(!stream_utf16.is_empty(), old_size, new_size, false);
         ws.push_usn_event_for_catalog(&usn_snapshot, reason, now_ticks);
-        if stream_utf16.is_empty() {
-            ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
-        }
+        ws.sync_target_into_parent_dirs(self, cx, target_ref)?;
         Ok(true)
     }
 
@@ -4191,7 +4307,9 @@ impl NtfsTransactionEngine {
         let final_plan = match plan_res {
             Ok(plan) => Ok(plan),
             Err(FfsError::NoSpace) => self
-                .plan_unlink_zero_cluster_fallback(cx, digest, parent_ref, name_utf16, expect_dir)
+                .plan_unlink_zero_cluster_fallback(
+                    cx, digest, parent_ref, name_utf16, expect_dir, now_ticks,
+                )
                 .map_err(|_| FfsError::NoSpace),
             Err(err) => Err(err),
         };
@@ -4202,6 +4320,7 @@ impl NtfsTransactionEngine {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn plan_unlink_zero_cluster_fallback(
         &self,
         cx: &Cx,
@@ -4209,6 +4328,7 @@ impl NtfsTransactionEngine {
         parent_ref: NtfsReference,
         name_utf16: &[u16],
         expect_dir: Option<bool>,
+        now_ticks: u64,
     ) -> Result<PreparedTxPlan<(NtfsReference, u32)>> {
         validate_ntfs_component_utf16(name_utf16)?;
         let mut ws = TxWorkspace::load(self, cx)?;
@@ -4282,13 +4402,58 @@ impl NtfsTransactionEngine {
             &matched.file_name.name,
         )?;
         ws.mutation_specs.extend(del_plan.log_specs);
-        if del_plan.updated_dir_raw != parent_cat.old_base_raw {
-            ws.target_writes.push(TargetWriteKind::MftRecord {
-                runs: ws.mft_runs.clone(),
-                record_no: parent_no,
-                raw_protected: del_plan.updated_dir_raw,
-            });
-        }
+        // A full volume must still publish the parent's namespace-change
+        // timestamps. Patch the existing resident value through the native log
+        // instead of rebuilding its $I30 tree and requiring COW clusters.
+        let parent_restored =
+            restore_record(&del_plan.updated_dir_raw, b"FILE").map_err(|err| parse_err(&err))?;
+        let (std_at, _) = find_attr_offset_in_restored(&parent_restored, 0x10, &[])?
+            .ok_or_else(|| corrupt(0, "parent lacks STANDARD_INFORMATION"))?;
+        let value_offset = usize::from(u16::from_le_bytes([
+            parent_restored[std_at + 20],
+            parent_restored[std_at + 21],
+        ]));
+        let attribute_offset =
+            u16::try_from(value_offset + 8).map_err(|_| corrupt(0, "parent timestamp offset"))?;
+        let record_offset =
+            u16::try_from(std_at).map_err(|_| corrupt(0, "parent standard-info offset"))?;
+        let old_times = parent_restored
+            .get(std_at + value_offset + 8..std_at + value_offset + 24)
+            .ok_or_else(|| corrupt(0, "short parent STANDARD_INFORMATION"))?
+            .to_vec();
+        let new_times = [now_ticks.to_le_bytes(), now_ticks.to_le_bytes()].concat();
+        let FileEditResult::Applied(updated_parent) = apply_file_edit(
+            &del_plan.updated_dir_raw,
+            parent_no,
+            RecoveryPass::Undo,
+            &FileEdit {
+                operation: FileOperation::UpdateResident { resize: false },
+                record_offset,
+                attribute_offset,
+                data: &new_times,
+            },
+        )
+        .map_err(|err| parse_err(&err))?
+        else {
+            return Err(corrupt(0, "parent timestamp update already applied"));
+        };
+        ws.mutation_specs.push(NtfsClientUpdateSpec {
+            redo_op: NtfsLogOp::UpdateResidentValue,
+            undo_op: NtfsLogOp::UpdateResidentValue,
+            target_attribute: ws.mft_attr_slot,
+            record_offset,
+            attribute_offset,
+            cluster_block_offset: p_cbo,
+            target_vcn: p_vcn,
+            target_lcns: p_lcns,
+            redo_data: new_times,
+            undo_data: old_times,
+        });
+        ws.target_writes.push(TargetWriteKind::MftRecord {
+            runs: ws.mft_runs.clone(),
+            record_no: parent_no,
+            raw_protected: updated_parent,
+        });
         if !del_plan.updated_indx_blocks.is_empty() {
             let (a0_runs, _, _) = extract_plain_nonresident_stream(
                 &self.geometry,
@@ -4305,6 +4470,17 @@ impl NtfsTransactionEngine {
             }
         }
 
+        // The allocation-free directory path must not silently omit an active
+        // change journal. Finalization either persists this event with deletion
+        // or refuses before any publication if the journal needs COW space.
+        ws.push_usn_event_explicit(
+            target_ref,
+            parent_ref,
+            USN_REASON_FILE_DELETE | USN_REASON_CLOSE,
+            target_ro.std_flags(),
+            now_ticks,
+            matched.file_name.name,
+        );
         ws.deallocate_entire_catalog(self, cx, target_ref.record)?;
         ws.finalize(
             self,
@@ -4783,7 +4959,7 @@ impl NtfsTransactionEngine {
             self.stage_security_descriptor(cx, &mut ws, target_ref, security, now_ticks)?;
         }
         if let Some(size) = attributes.size {
-            self.stage_stream_truncate(cx, &mut ws, target_ref, &[], size, now_ticks)?;
+            self.stage_stream_truncate(cx, &mut ws, target_ref, &[], size, now_ticks, false)?;
         }
         // Apply explicit metadata last: resizing sets automatic mtime, but an
         // explicit caller-supplied value belongs to the same final transaction.
