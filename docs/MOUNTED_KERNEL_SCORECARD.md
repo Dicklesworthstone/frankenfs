@@ -307,12 +307,17 @@ while the ext4 arm of the identical invocation completed.
 
 Producing the row needs a quiet window and a v3+PGO build; it is measurement work, tracked
 under the perf umbrella (`bd-o6iiw`), and it is explicitly NOT claimed here. *(Diagnostic
-2026-12-06 `hz4` symmetric-loop run on official PGO `f79a3c1b8`, ELF `397316f0…`, 48p × 1,
-64 MiB + fsync, 1024 MiB image: `run_1796567221_566116988_1813011` completed cleanly with 4/4
-`btrfs check --readonly` and 64 MiB byte-exact parity `pass` at `1.032644x` — ours `271.085 ms`
-vs kernel btrfs `243.216 ms` — but was refused `BLOCKED_NULL` + `CONTENDED` due to `sda4` SSD
-I/O jitter `mean_device_io_fraction=0.9004`, corroborating `bd-w5ok5`; remains UNMEASURED until
-an admitted run lands.)*
+2026-12-06/07 `hz4` symmetric `--fuse-transport loop` runs on official PGO, non-root `ubuntu`
+`uid=1000`, no loaded `auditctl` rules, 64 MiB overwrite + fsync, 1024 MiB image: (1) `f79a3c1b8`
+ELF `397316f0…`, 48p × 1, `run_1796567221_566116988_1813011` completed cleanly with 4/4 `btrfs
+check --readonly` and 64 MiB byte-exact parity `pass` at `1.032644x` — ours `271.085 ms` vs
+kernel btrfs `243.216 ms`, refused `BLOCKED_NULL`/`CONTENDED`, `mean_device_io=0.9004`; (2)
+`6f75d9a66` ELF `afcea13aaffb…`, 32p × 1, `run_1796647230_332002514_1815838` completed cleanly
+with 4/4 `btrfs check --readonly` and 64 MiB byte-exact parity `pass` at `1.182515x`
+`[0.965661, 1.511782]` — ours `287.215 ms` / `222.8 MiB/s` vs kernel btrfs `256.200 ms` /
+`249.8 MiB/s`, `mut_cnt=2,603–2,604` proving zero redundant `kill_suidgid` `Setattr` scopes via
+`97cbe5a63`, refused `BLOCKED_NULL`/`CONTENDED`, `mean_device_io=0.9804`, corroborating
+`bd-w5ok5`; remains UNMEASURED until an admitted run lands.)*
 
 ## One sentence per row
 
@@ -423,7 +428,7 @@ transcription. **Every future row must carry both**; `scripts/perf_ledger_prefli
 | Parallel metadata writes, 512 creates | **10.327 ms** (`hz4` 2026-12-07 PGO `6d788801…` loop diag `run_1796631960`); hist 29.30 ms | **32.387 ms** (`hz4` 2026-12-07 PGO `6d788801…` loop diag `3.0390x`, `getxattr=58,404`; down `1.43x` from `d6a4c6ed…` `46.32 ms`); hist 42.31 ms |
 | Warm stat, 2,000 calls | **3.716 / 3.694 ms** (`hz4` 2026-12-06/07 PGO `397316f0…` w1/w2, non-root `uid=1000`, no audit rules); hist **4.532 / 4.502 ms** (runs 1/2, 2026-08-08; was 4.42 ms) | **4.078 / 4.064 ms** (`hz4` 2026-12-06/07 PGO `397316f0…` w1 `1.0953x` / w2 `1.0984x`, `0.28%` spread, `getxattr=0`); hist **21.893 / 21.891 ms** (runs 1/2; was 21.30 ms) |
 | Xattr get/list report, 2,000 five-call reports | **33.147 / 33.056 ms** (`hz4` 2026-12-06/07 PGO `ae883541…` non-root `uid=1000` w1 admitted `run_1796569121` / w2 diag `run_1796632859`); hist ⛔ **not recorded** | **133.031 / 133.811 ms** (`hz4` 2026-12-06/07 PGO `ae883541…` non-root `uid=1000` w1 `4.0183x` / w2 `4.0480x`, `0.74%` spread, `624,006` getxattr; down `1.78x` from pre-`posix_acl_presence` `237.160 ms` / `7.1975x`); hist ⛔ **not recorded** |
-| Bulk durable write, 64 × 1 MiB + fsync | 77.31 ms | 225.31 ms |
+| Bulk durable write, 64 × 1 MiB + fsync | **227.733 ms** (`hz4` 2026-12-07 PGO `afcea13a…` loop diag `run_1796647722`, `ext_load=clear 0.00%`, `sda4` `mean_io=0.8615`); hist 77.31 ms | **730.677 ms** (`hz4` 2026-12-07 PGO `afcea13a…` loop diag `3.4553x`, `mut_cnt=2,603`, `BLOCKED_NULL`, 4/4 `e2fsck` & 64 MiB parity clean); hist 225.31 ms |
 
 **The xattr row is the one that got away.** It was banked with its ratio only, and its
 report was deleted with the rest of the comparator scratch (`bd-v0igv`) before this
