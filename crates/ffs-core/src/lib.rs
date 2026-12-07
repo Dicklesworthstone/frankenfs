@@ -3409,6 +3409,12 @@ pub struct OpenFs {
     /// the allocation lock and walking the on-disk orphan list each time.
     /// Orphans from an earlier mount are mount-time recovery's, not this set's.
     ext4_pending_orphans: Mutex<rustc_hash::FxHashSet<u64>>,
+    /// Predecessor hint map (`orphan_ino -> predecessor_ino`, `0` for list head)
+    /// for O(1) runtime orphan-list splicing in [`Self::ext4_stage_unorphan_inode`],
+    /// eliminating the O(N) singly-linked on-disk walk when many pinned unlinks
+    /// finalize in FIFO order. Verified against on-disk `predecessor.dtime == ino`
+    /// before splicing; misses/mismatches fall back to the full cycle-checked walk.
+    ext4_orphan_prev: Mutex<rustc_hash::FxHashMap<u32, u32>>,
     /// Lock-free count of in-flight ext4 orphan stagings plus resident entries
     /// in [`Self::ext4_pending_orphans`]. Incremented with a `SeqCst` fence
     /// BEFORE reading `ext4_open_handle_count` on unlink/rename/tmpfile, so
@@ -7232,7 +7238,9 @@ impl Ext4StagedInodeRetirement<'_> {
             self.fs.note_sharded_alloc_happened();
         }
         if let Some(head) = self.orphan_head {
+            let old_head = self.fs.ext4_read_orphan_head();
             self.fs.ext4_write_orphan_head(head);
+            self.fs.ext4_orphan_prev_record_push(head, old_head);
             self.fs.ext4_pending_orphans_insert(self.ino.0);
         }
         drop(self.orphan_activity_token);
@@ -9366,6 +9374,7 @@ impl OpenFs {
             ext4_orphan_recovery_error: None,
             ext4_open_handle_oracle: std::sync::OnceLock::new(),
             ext4_pending_orphans: Mutex::new(rustc_hash::FxHashSet::default()),
+            ext4_orphan_prev: Mutex::new(rustc_hash::FxHashMap::default()),
             ext4_orphan_activity: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             btrfs_pending_orphans: Mutex::new(rustc_hash::FxHashSet::default()),
             ext4_orphan_head: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -10889,6 +10898,31 @@ impl OpenFs {
         }
     }
 
+    fn ext4_orphan_prev_record_push(&self, new_head: u32, old_head: u32) {
+        let mut prev = self.ext4_orphan_prev.lock();
+        prev.insert(new_head, 0);
+        if old_head != 0 && old_head != new_head {
+            prev.insert(old_head, new_head);
+        }
+    }
+
+    fn ext4_orphan_prev_record_remove(
+        &self,
+        removed: u32,
+        spliced_prev: Option<u32>,
+        victim_next: u32,
+    ) {
+        let mut prev = self.ext4_orphan_prev.lock();
+        prev.remove(&removed);
+        if victim_next != 0 {
+            prev.insert(victim_next, spliced_prev.unwrap_or(0));
+        }
+    }
+
+    fn ext4_orphan_prev_clear(&self) {
+        self.ext4_orphan_prev.lock().clear();
+    }
+
     /// Stage a new orphan's inode body and next link. The allocation lock
     /// serializes orphan-list changes; the returned head and pending-orphan
     /// membership belong to the caller only after successful publication.
@@ -11348,7 +11382,9 @@ impl OpenFs {
                 }
             }
             alloc.groups = working.groups;
+            let old_head = self.ext4_read_orphan_head();
             self.ext4_write_orphan_head(head);
+            self.ext4_orphan_prev_record_push(head, old_head);
             self.ext4_pending_orphans_insert(ino.0);
             drop(orphan_token);
             self.forget_ext4_inode_caches(ino);
@@ -11363,8 +11399,9 @@ impl OpenFs {
 
     /// Stage removal of a named or reclaimed inode from the orphan list.
     /// The caller holds the allocation lock and supplies its publication
-    /// transaction's device. A returned head must be installed, and the pending
-    /// orphan removed, only after that transaction commits successfully.
+    /// transaction's device. Returns `(new_head, spliced_predecessor)` so the
+    /// caller can install any new head and update [`Self::ext4_orphan_prev`]
+    /// only after the transaction commits successfully.
     #[allow(clippy::too_many_arguments)]
     fn ext4_stage_unorphan_inode(
         &self,
@@ -11373,15 +11410,51 @@ impl OpenFs {
         ino: InodeNumber,
         victim_next: u32,
         head_override: Option<u32>,
+        use_prev_hint: bool,
         geo: &FsGeometry,
         groups: &[GroupStats],
         csum_seed: u32,
-    ) -> ffs_error::Result<Option<u32>> {
+    ) -> ffs_error::Result<(Option<u32>, Option<u32>)> {
         let ino_u32 = u32::try_from(ino.0).map_err(|_| FfsError::Corruption {
             block: 0,
             detail: format!("unorphan: inode {ino} exceeds the ext4 32-bit inode range"),
         })?;
-        let mut prev = None;
+        // O(1) fast path for runtime-pushed orphans: verify the cached
+        // predecessor's on-disk `i_dtime == ino_u32` directly instead of
+        // walking the entire singly-linked on-disk orphan list from `head`.
+        if use_prev_hint
+            && head_override.is_none()
+            && victim_next <= geo.total_inodes
+            && victim_next != ino_u32
+        {
+            let head = self.ext4_read_orphan_head();
+            if head == ino_u32 {
+                return Ok((Some(victim_next), None));
+            }
+            if let Some(prev_u32) = self.ext4_orphan_prev.lock().get(&ino_u32).copied()
+                && prev_u32 != 0
+                && prev_u32 != ino_u32
+                && prev_u32 != victim_next
+                && prev_u32 <= geo.total_inodes
+            {
+                let predecessor = InodeNumber(u64::from(prev_u32));
+                let mut pred_inode = ffs_inode::read_inode(cx, dev, geo, groups, predecessor)?;
+                if pred_inode.links_count == 0 && pred_inode.dtime == ino_u32 {
+                    pred_inode.dtime = victim_next;
+                    ffs_inode::write_inode(
+                        cx,
+                        dev,
+                        geo,
+                        groups,
+                        predecessor,
+                        &pred_inode,
+                        csum_seed,
+                    )?;
+                    return Ok((None, Some(prev_u32)));
+                }
+            }
+        }
+        let mut prev: Option<(InodeNumber, Ext4Inode)> = None;
         let mut next = head_override.unwrap_or_else(|| self.ext4_read_orphan_head());
         let mut visited = BTreeSet::new();
         while next != 0 && next != ino_u32 {
@@ -11395,7 +11468,7 @@ impl OpenFs {
             let predecessor = InodeNumber(u64::from(next));
             let inode = ffs_inode::read_inode(cx, dev, geo, groups, predecessor)?;
             next = inode.dtime;
-            prev = Some(predecessor);
+            prev = Some((predecessor, inode));
         }
         if next != ino_u32
             || victim_next > geo.total_inodes
@@ -11408,14 +11481,12 @@ impl OpenFs {
             });
         }
         match prev {
-            None => Ok(Some(victim_next)),
-            Some(predecessor) => {
-                // Preserve any fields this same publication already changed,
-                // including another inode sharing the predecessor's table block.
-                let mut inode = ffs_inode::read_inode(cx, dev, geo, groups, predecessor)?;
+            None => Ok((Some(victim_next), None)),
+            Some((predecessor, mut inode)) => {
                 inode.dtime = victim_next;
                 ffs_inode::write_inode(cx, dev, geo, groups, predecessor, &inode, csum_seed)?;
-                Ok(None)
+                let prev_u32 = u32::try_from(predecessor.0).ok();
+                Ok((None, prev_u32))
             }
         }
     }
@@ -30171,8 +30242,24 @@ impl OpenFs {
                 }
             }
             alloc.groups = updated;
+            let old_head = self.ext4_read_orphan_head();
             if let Some(head) = scope.ext4_staged.orphan_head {
                 self.ext4_write_orphan_head(head);
+            }
+            if !scope.ext4_staged.pending_orphans_remove.is_empty()
+                || scope.ext4_staged.pending_orphans_add.len() > 1
+            {
+                self.ext4_orphan_prev_clear();
+            } else if let Some(head) = scope.ext4_staged.orphan_head
+                && scope.ext4_staged.pending_orphans_add.len() == 1
+                && scope
+                    .ext4_staged
+                    .pending_orphans_add
+                    .contains(&u64::from(head))
+            {
+                self.ext4_orphan_prev_record_push(head, old_head);
+            } else if scope.ext4_staged.orphan_head.is_some() {
+                self.ext4_orphan_prev_clear();
             }
             if !scope.ext4_staged.pending_orphans_add.is_empty()
                 || !scope.ext4_staged.pending_orphans_remove.is_empty()
@@ -37452,14 +37539,25 @@ impl OpenFs {
                     if Some(block) == dx_root_phys {
                         continue;
                     }
-                    let mut data = tx_dev.read_block(cx, block)?.as_slice().to_vec();
+                    let block_buf = tx_dev.read_block(cx, block)?;
+                    let slice = block_buf.as_slice();
                     let stored_casefold = if casefold {
-                        lookup_in_dir_block_casefold(&data, alloc.geo.block_size, name)
+                        match lookup_in_dir_block_casefold(slice, alloc.geo.block_size, name)
                             .map_err(|e| parse_to_ffs_error(&e))?
-                            .map(|entry| entry.name)
+                        {
+                            Some(entry) => Some(entry.name),
+                            None => continue,
+                        }
                     } else {
+                        if lookup_in_dir_block(slice, alloc.geo.block_size, name)
+                            .map_err(|e| parse_to_ffs_error(&e))?
+                            .is_none()
+                        {
+                            continue;
+                        }
                         None
                     };
+                    let mut data = slice.to_vec();
                     let removal = if casefold {
                         if let Some(stored) = stored_casefold.as_deref() {
                             ffs_dir::remove_entry_take_inode_tracked(
@@ -37785,20 +37883,21 @@ impl OpenFs {
                     Self::now_timestamp().0,
                     false,
                 )?;
-                let head = self.ext4_stage_unorphan_inode(
+                let (head, spliced_prev) = self.ext4_stage_unorphan_inode(
                     cx,
                     &tx_dev,
                     ino,
                     next_after,
                     None,
+                    true,
                     &working.geo,
                     &working.groups,
                     csum_seed,
                 )?;
                 cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-                Ok((retirement, head))
+                Ok((retirement, head, spliced_prev, next_after))
             })();
-            let (retirement, new_head) = match staged {
+            let (retirement, new_head, spliced_prev, victim_next) = match staged {
                 Ok(staged) => staged,
                 Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
                 Err(error) => return Err(error),
@@ -37824,6 +37923,9 @@ impl OpenFs {
             retirement.publish();
             if let Some(head) = new_head {
                 self.ext4_write_orphan_head(head);
+            }
+            if let Ok(ino_u32) = u32::try_from(ino.0) {
+                self.ext4_orphan_prev_record_remove(ino_u32, spliced_prev, victim_next);
             }
             self.ext4_pending_orphans_remove(ino.0);
             drop(snapshot_dev);
@@ -37974,12 +38076,13 @@ impl OpenFs {
             tstamp_nanos,
         )?;
         if was_orphan {
-            let new_head = self.ext4_stage_unorphan_inode(
+            let (new_head, _) = self.ext4_stage_unorphan_inode(
                 cx,
                 tx_dev,
                 ino,
                 src_inode.dtime,
                 scope.ext4_staged.orphan_head,
+                scope.ext4_staged.pending_orphans_remove.is_empty(),
                 &alloc.geo,
                 &alloc.groups,
                 csum_seed,
@@ -48627,6 +48730,15 @@ impl OpenFs {
         // root. The existing retirement pass pins before deleting, so even a
         // fully persisted but unacknowledged superblock remains readable until
         // its replacement's final sync succeeds. Unrelated subvolumes stay put.
+        let fst_root_key = BtrfsKey {
+            objectid: ffs_btrfs::BTRFS_FREE_SPACE_TREE_OBJECTID,
+            item_type: BTRFS_ITEM_ROOT_ITEM,
+            offset: 0,
+        };
+        let fst_root_data = alloc.root_tree.get(&fst_root_key);
+        if fst_root_data.is_some() {
+            purged_roots.push(ffs_btrfs::BTRFS_FREE_SPACE_TREE_OBJECTID);
+        }
         purged_roots.extend(subvol_trees.iter().map(|(root, _)| *root));
         alloc
             .extent_alloc
@@ -48797,15 +48909,7 @@ impl OpenFs {
                 // can require a chunk allocation.
                 // Plus the free-space-tree nodes when a FREE_SPACE_TREE is present
                 // (bd-l68g8 / bd-gedye).
-                let fst_overhead = if alloc
-                    .root_tree
-                    .get(&BtrfsKey {
-                        objectid: ffs_btrfs::BTRFS_FREE_SPACE_TREE_OBJECTID,
-                        item_type: BTRFS_ITEM_ROOT_ITEM,
-                        offset: 0,
-                    })
-                    .is_some()
-                {
+                let fst_overhead = if fst_root_data.is_some() {
                     btrfs_free_space::estimated_nodes(cx, &alloc.extent_alloc, nodesize, new_gen)
                         .unwrap_or(1)
                 } else {
@@ -49220,17 +49324,23 @@ impl OpenFs {
         // stripe leaves the second copy at an older generation, so any fallback
         // read (kernel or ours) of that copy sees a stale, transid-mismatched
         // node and DUP redundancy silently disappears.
-        // The executor callback accepts only BtrfsMutationError. Retain an
-        // actual device failure separately so that boundary does not erase its
-        // errno or cancellation origin. Planner/serialization failures still
-        // use the ordinary mutation-error mapping.
-        let device_write_error = std::cell::Cell::new(None);
-        let map_writeback_error = |error: BtrfsMutationError| {
-            device_write_error
-                .take()
-                .unwrap_or_else(|| btrfs_mutation_to_ffs(&error))
-        };
-        let write_mirrored = |logical: u64, bytes: &[u8]| -> Result<(), BtrfsMutationError> {
+        //
+        // Queue all pre-barrier COW tree nodes (sharing one serialized `Vec<u8>`
+        // across DUP stripes with zero copy) and flush them sorted by physical
+        // offset via `write_vectored_all_at` right before the barrier, turning
+        // 10–24 alternating stripe-0/stripe-1 `pwrite`s into ~2 sequential
+        // vectored writes per commit.
+        struct PendingStripeWrite {
+            physical: u64,
+            devid: u64,
+            payload_idx: usize,
+        }
+        let pending_payloads: std::cell::RefCell<Vec<Vec<u8>>> =
+            std::cell::RefCell::new(Vec::new());
+        let pending_stripe_writes: std::cell::RefCell<Vec<PendingStripeWrite>> =
+            std::cell::RefCell::new(Vec::new());
+        let map_writeback_error = |error: BtrfsMutationError| btrfs_mutation_to_ffs(&error);
+        let write_mirrored = |logical: u64, bytes: Vec<u8>| -> Result<(), BtrfsMutationError> {
             let mapping = ffs_ondisk::map_logical_to_stripes(&chunks_for_writeback, logical)
                 .map_err(|_| {
                     BtrfsMutationError::InvalidConfig("chunk map lookup failed for writeback")
@@ -49246,13 +49356,60 @@ impl OpenFs {
                     "writeback supports only Single/DUP chunks",
                 ));
             }
+            let mut payloads = pending_payloads.borrow_mut();
+            let payload_idx = payloads.len();
+            payloads.push(bytes);
+            drop(payloads);
+            let mut queued = pending_stripe_writes.borrow_mut();
             for stripe in &mapping.stripes {
+                queued.push(PendingStripeWrite {
+                    physical: stripe.physical,
+                    devid: stripe.devid,
+                    payload_idx,
+                });
+            }
+            Ok(())
+        };
+        let flush_pending_stripes = || -> ffs_error::Result<()> {
+            let mut queued = std::mem::take(&mut *pending_stripe_writes.borrow_mut());
+            let payloads = std::mem::take(&mut *pending_payloads.borrow_mut());
+            if queued.is_empty() {
+                return Ok(());
+            }
+            queued.sort_by_key(|entry| (entry.devid, entry.physical));
+            let mut run_start = 0_u64;
+            let mut run_end = 0_u64;
+            let mut run_devid = 0_u64;
+            let mut run_slices: Vec<&[u8]> = Vec::new();
+            for entry in queued {
+                let slice = payloads[entry.payload_idx].as_slice();
+                let len = u64::try_from(slice.len())
+                    .map_err(|_| FfsError::Format("btrfs node size overflows u64".into()))?;
+                let contiguous =
+                    !run_slices.is_empty() && entry.devid == run_devid && entry.physical == run_end;
+                if !contiguous {
+                    if !run_slices.is_empty() {
+                        self.dev
+                            .write_vectored_all_at(cx, ByteOffset(run_start), &run_slices)
+                            .inspect_err(|_| {
+                                self.record_btrfs_dev_stat(run_devid, BTRFS_DEV_STAT_WRITE_ERRS);
+                            })?;
+                        run_slices.clear();
+                    }
+                    run_start = entry.physical;
+                    run_end = entry.physical;
+                    run_devid = entry.devid;
+                }
+                run_slices.push(slice);
+                run_end = run_end.checked_add(len).ok_or_else(|| {
+                    FfsError::Format("btrfs write physical offset overflow".into())
+                })?;
+            }
+            if !run_slices.is_empty() {
                 self.dev
-                    .write_all_at(cx, ByteOffset(stripe.physical), bytes)
-                    .map_err(|error| {
-                        self.record_btrfs_dev_stat(stripe.devid, BTRFS_DEV_STAT_WRITE_ERRS);
-                        device_write_error.set(Some(error));
-                        BtrfsMutationError::InvalidConfig("disk write failed")
+                    .write_vectored_all_at(cx, ByteOffset(run_start), &run_slices)
+                    .inspect_err(|_| {
+                        self.record_btrfs_dev_stat(run_devid, BTRFS_DEV_STAT_WRITE_ERRS);
                     })?;
             }
             Ok(())
@@ -49273,7 +49430,7 @@ impl OpenFs {
             let node_bytes = serialized.len() as u64;
 
             let logical = disk_ctx.block_to_bytenr(block);
-            write_mirrored(logical, &serialized)?;
+            write_mirrored(logical, serialized)?;
 
             bytes_written = bytes_written.saturating_add(node_bytes);
             nodes_written = nodes_written.saturating_add(1);
@@ -49432,7 +49589,7 @@ impl OpenFs {
                 let serialized = csum_disk_ctx.serialize_node(&alloc.csum_tree, block, level)?;
                 let node_bytes = serialized.len() as u64;
                 let logical = csum_disk_ctx.block_to_bytenr(block);
-                write_mirrored(logical, &serialized)?;
+                write_mirrored(logical, serialized)?;
                 bytes_written = bytes_written.saturating_add(node_bytes);
                 nodes_written = nodes_written.saturating_add(1);
                 Ok(())
@@ -49544,7 +49701,7 @@ impl OpenFs {
                 let serialized = subvol_disk_ctx.serialize_node(subvol_tree, block, level)?;
                 let node_bytes = serialized.len() as u64;
                 let logical = subvol_disk_ctx.block_to_bytenr(block);
-                write_mirrored(logical, &serialized)?;
+                write_mirrored(logical, serialized)?;
                 bytes_written = bytes_written.saturating_add(node_bytes);
                 nodes_written = nodes_written.saturating_add(1);
                 Ok(())
@@ -49627,19 +49784,10 @@ impl OpenFs {
         //
         // The generation both the FST ROOT_ITEM and its blocks will carry (bd-73bi2).
         let fst_generation = new_gen;
-        let fst_root_key = BtrfsKey {
-            objectid: ffs_btrfs::BTRFS_FREE_SPACE_TREE_OBJECTID,
-            item_type: BTRFS_ITEM_ROOT_ITEM,
-            offset: 0,
-        };
-        let mut fst_plan = if let Some(fst_root_data) = alloc.root_tree.get(&fst_root_key) {
+        let mut fst_plan = if let Some(fst_root_data) = fst_root_data {
             ffs_btrfs::parse_root_item(&fst_root_data).map_err(|e| {
                 FfsError::Parse(format!("FREE_SPACE_TREE ROOT_ITEM parse failed: {e}"))
             })?;
-            alloc
-                .extent_alloc
-                .remove_metadata_items_owned_by_roots(&[ffs_btrfs::BTRFS_FREE_SPACE_TREE_OBJECTID])
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             Some(btrfs_free_space::FreeSpaceTreeCow::new(nodesize))
         } else {
             None
@@ -49759,7 +49907,7 @@ impl OpenFs {
                             dev_disk_ctx.serialize_node(&alloc.dev_tree, block, level)?;
                         let node_bytes = serialized.len() as u64;
                         let logical = dev_disk_ctx.block_to_bytenr(block);
-                        write_mirrored(logical, &serialized)?;
+                        write_mirrored(logical, serialized)?;
                         bytes_written = bytes_written.saturating_add(node_bytes);
                         nodes_written = nodes_written.saturating_add(1);
                         Ok(())
@@ -49843,7 +49991,7 @@ impl OpenFs {
                             chunk_disk_ctx.serialize_node(&alloc.chunk_tree, block, level)?;
                         let node_bytes = serialized.len() as u64;
                         let logical = chunk_disk_ctx.block_to_bytenr(block);
-                        write_mirrored(logical, &serialized)?;
+                        write_mirrored(logical, serialized)?;
                         bytes_written = bytes_written.saturating_add(node_bytes);
                         nodes_written = nodes_written.saturating_add(1);
                         Ok(())
@@ -50046,7 +50194,7 @@ impl OpenFs {
                 extent_disk_ctx.serialize_node(alloc.extent_alloc.extent_tree(), block, level)?;
             let node_bytes = serialized.len() as u64;
             let logical = extent_disk_ctx.block_to_bytenr(block);
-            write_mirrored(logical, &serialized)?;
+            write_mirrored(logical, serialized)?;
             bytes_written = bytes_written.saturating_add(node_bytes);
             nodes_written = nodes_written.saturating_add(1);
             Ok(())
@@ -50140,7 +50288,7 @@ impl OpenFs {
             let serialized = root_disk_ctx.serialize_node(&alloc.root_tree, block, level)?;
             let node_bytes = serialized.len() as u64;
             let logical = root_disk_ctx.block_to_bytenr(block);
-            write_mirrored(logical, &serialized)?;
+            write_mirrored(logical, serialized)?;
             bytes_written = bytes_written.saturating_add(node_bytes);
             nodes_written = nodes_written.saturating_add(1);
             Ok(())
@@ -50181,6 +50329,7 @@ impl OpenFs {
         let mut commit_barrier_pending = if btrfs_commit_fst_early() {
             true
         } else {
+            flush_pending_stripes()?;
             self.dev.sync(cx).inspect_err(|_| {
                 self.record_btrfs_dev_stat(self.btrfs_primary_devid(), BTRFS_DEV_STAT_FLUSH_ERRS);
             })?;
@@ -50242,17 +50391,16 @@ impl OpenFs {
                     .map_err(|e| btrfs_mutation_to_ffs(&e))?;
                 let node_bytes = serialized.len() as u64;
                 let logical = fst_ctx.block_to_bytenr(block);
-                write_mirrored(logical, &serialized).map_err(|e| {
-                    device_write_error.take().unwrap_or_else(|| {
-                        FfsError::Io(std::io::Error::other(format!(
-                            "free-space tree write failed: {e}"
-                        )))
-                    })
+                write_mirrored(logical, serialized).map_err(|e| {
+                    FfsError::Io(std::io::Error::other(format!(
+                        "free-space tree write failed: {e}"
+                    )))
                 })?;
                 bytes_written = bytes_written.saturating_add(node_bytes);
                 nodes_written = nodes_written.saturating_add(1);
             }
             fst_committed = true;
+            flush_pending_stripes()?;
             // Under `btrfs_commit_fst_early` this is the deferred barrier from
             // above, now covering MVCC data blocks, tree nodes, AND the FST
             // nodes in one flush; otherwise it is the second of three.
@@ -50268,6 +50416,7 @@ impl OpenFs {
         // FST, or one too large to rewrite) the deferred barrier fires here,
         // still ahead of both.
         if commit_barrier_pending {
+            flush_pending_stripes()?;
             self.dev.sync(cx).inspect_err(|_| {
                 self.record_btrfs_dev_stat(self.btrfs_primary_devid(), BTRFS_DEV_STAT_FLUSH_ERRS);
             })?;
@@ -50279,7 +50428,7 @@ impl OpenFs {
         // commit is not a cost worth trading for the guarantee, and it is what
         // pins the deferral for the paths that skip the free-space-tree write.
         assert!(
-            !commit_barrier_pending,
+            !commit_barrier_pending && pending_stripe_writes.borrow().is_empty(),
             "btrfs commit reached the superblock with its write set unflushed"
         );
         *mvcc_flushed_guard = (*mvcc_flushed_guard).max(mvcc_durable_through);
@@ -50288,9 +50437,10 @@ impl OpenFs {
         // Every DEV_ITEM's bytes_used as this commit leaves the chunk tree; the
         // superblock's embedded copy of its own device item is patched from it
         // below.
-        let dev_bytes_used: Vec<(u64, u64)> = alloc
+        let mut dev_bytes_used: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
+        alloc
             .chunk_tree
-            .range(
+            .range_until(
                 &BtrfsKey {
                     objectid: ffs_ondisk::btrfs::BTRFS_DEV_ITEMS_OBJECTID,
                     item_type: ffs_ondisk::btrfs::BTRFS_DEV_ITEM_KEY,
@@ -50301,15 +50451,14 @@ impl OpenFs {
                     item_type: ffs_ondisk::btrfs::BTRFS_DEV_ITEM_KEY,
                     offset: u64::MAX,
                 },
+                |key, data| {
+                    if let Ok(dev) = ffs_ondisk::parse_dev_item(data) {
+                        dev_bytes_used.push((key.offset, dev.bytes_used));
+                    }
+                    std::ops::ControlFlow::Continue(())
+                },
             )
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .into_iter()
-            .filter_map(|(key, data)| {
-                ffs_ondisk::parse_dev_item(&data)
-                    .ok()
-                    .map(|dev| (key.offset, dev.bytes_used))
-            })
-            .collect();
+            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
 
         // The allocator lock stays held through the superblock write
         // (bd-x4h1q): released here, another commit could interleave, and a
@@ -50330,7 +50479,7 @@ impl OpenFs {
         if let Some(prepared_fst) = &prepared_fst {
             let fst_addr = prepared_fst.root_bytenr()?;
             let physical = resolve_physical(fst_addr).map_err(|e| btrfs_mutation_to_ffs(&e))?;
-            let mut header = vec![0u8; ffs_btrfs::BTRFS_HEADER_SIZE];
+            let mut header = [0u8; ffs_btrfs::BTRFS_HEADER_SIZE];
             self.dev
                 .read_exact_at(cx, ByteOffset(physical), &mut header)
                 .map_err(|e| {
@@ -50364,7 +50513,7 @@ impl OpenFs {
         // the four fields that the new transaction actually changes
         // (root, root_level, generation, chunk_root_generation) and
         // recomputes the checksum.
-        let mut sb_bytes = vec![0u8; 4096];
+        let mut sb_bytes = [0u8; 4096];
         self.dev
             .read_exact_at(
                 cx,
@@ -85855,6 +86004,80 @@ mod tests {
         ));
         assert_eq!(fs.current_snapshot(), before);
         assert_eq!(fs.mvcc_active_snapshot_count(), 0);
+    }
+
+    #[test]
+    fn ext4_orphan_fifo_finalize_uses_o1_predecessor_hint_and_falls_back_cleanly() {
+        let Some((fs, dev, tmp)) = open_writable_ext4_mkfs_with_device(16) else {
+            oracle_unavailable("ext4 image formatter");
+            return;
+        };
+        let cx = Cx::for_testing();
+        let root = InodeNumber(2);
+        let mut victims = Vec::new();
+        for i in 0..16_usize {
+            let name = format!("fifo-orphan-{i:02}");
+            let ino = fs
+                .create(&cx, root, OsStr::new(&name), 0o644, 0, 0)
+                .expect("create victim")
+                .ino;
+            victims.push(ino);
+        }
+        let pinned_set: Arc<Mutex<rustc_hash::FxHashSet<u64>>> =
+            Arc::new(Mutex::new(victims.iter().map(|ino| ino.0).collect()));
+        let oracle_set = Arc::clone(&pinned_set);
+        fs.install_open_handle_oracle(Arc::new(move |ino| {
+            u64::from(oracle_set.lock().contains(&ino.0))
+        }));
+        for i in 0..victims.len() {
+            let name = format!("fifo-orphan-{i:02}");
+            fs.unlink(&cx, root, OsStr::new(&name))
+                .expect("pinned unlink");
+        }
+        assert_eq!(fs.ext4_pending_orphans.lock().len(), 16);
+        assert_eq!(fs.ext4_orphan_prev.lock().len(), 16);
+        assert_eq!(
+            u64::from(fs.ext4_read_orphan_head()),
+            victims[15].0,
+            "LIFO head must be the most recently unlinked inode"
+        );
+
+        // Finalize the first 8 in FIFO order (tail-first — worst case for O(N) walk),
+        // exercising the O(1) predecessor hint map.
+        for &victim in &victims[..8] {
+            pinned_set.lock().remove(&victim.0);
+            assert!(
+                fs.finalize_unlinked_inode_public(&cx, victim)
+                    .expect("fifo finalize with hint"),
+                "victim {victim} must reclaim"
+            );
+            assert!(!fs.ext4_pending_orphans.lock().contains(&victim.0));
+        }
+        assert_eq!(fs.ext4_pending_orphans.lock().len(), 8);
+        assert_eq!(fs.ext4_orphan_prev.lock().len(), 8);
+
+        // Clear the predecessor hint map to force the cycle-checked walk fallback
+        // across the remaining middle + head orphans.
+        fs.ext4_orphan_prev_clear();
+        assert!(fs.ext4_orphan_prev.lock().is_empty());
+        for &victim in &victims[8..] {
+            pinned_set.lock().remove(&victim.0);
+            assert!(
+                fs.finalize_unlinked_inode_public(&cx, victim)
+                    .expect("finalize via fallback walk"),
+                "victim {victim} must reclaim via fallback walk"
+            );
+        }
+        assert_eq!(fs.ext4_read_orphan_head(), 0);
+        assert!(fs.ext4_pending_orphans.lock().is_empty());
+        assert_eq!(fs.ext4_orphan_activity.load(Ordering::Acquire), 0);
+
+        fs.sync_all_to_device(&cx).expect("flush");
+        let image = tmp.path().join("fifo_orphan_check.ext4");
+        std::fs::write(&image, dev.snapshot_bytes()).expect("write image");
+        if let Some((clean, output)) = run_e2fsck(&image) {
+            assert!(clean, "e2fsck must pass after FIFO orphan drain:\n{output}");
+        }
     }
 
     #[test]
@@ -136259,6 +136482,103 @@ pub(crate) mod scrub;\n";
                     libc::EROFS
                 );
             }
+        }
+    }
+
+    #[test]
+    fn btrfs_commit_coalesces_contiguous_dup_stripes_into_vectored_writes() {
+        struct VectoredWriteCountingDevice {
+            inner: TestDevice,
+            vectored_calls: Arc<AtomicUsize>,
+            total_slices: Arc<AtomicUsize>,
+        }
+        impl ByteDevice for VectoredWriteCountingDevice {
+            fn len_bytes(&self) -> u64 {
+                self.inner.len_bytes()
+            }
+            fn read_exact_at(
+                &self,
+                cx: &Cx,
+                offset: ByteOffset,
+                buf: &mut [u8],
+            ) -> ffs_error::Result<()> {
+                self.inner.read_exact_at(cx, offset, buf)
+            }
+            fn write_all_at(
+                &self,
+                cx: &Cx,
+                offset: ByteOffset,
+                buf: &[u8],
+            ) -> ffs_error::Result<()> {
+                self.inner.write_all_at(cx, offset, buf)
+            }
+            fn write_vectored_all_at(
+                &self,
+                cx: &Cx,
+                offset: ByteOffset,
+                bufs: &[&[u8]],
+            ) -> ffs_error::Result<()> {
+                self.vectored_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                self.total_slices
+                    .fetch_add(bufs.len(), AtomicOrdering::SeqCst);
+                let mut off = offset.0;
+                for buf in bufs {
+                    self.inner.write_all_at(cx, ByteOffset(off), buf)?;
+                    off = off.checked_add(buf.len() as u64).unwrap();
+                }
+                Ok(())
+            }
+            fn sync(&self, cx: &Cx) -> ffs_error::Result<()> {
+                self.inner.sync(cx)
+            }
+        }
+
+        let Some((seed, dev, tmp, _image)) = open_writable_btrfs_mkfs(128) else {
+            oracle_unavailable("btrfs image formatter");
+            return;
+        };
+        drop(seed);
+        let cx = Cx::for_testing();
+        let backing = TestDevice::from_vec(dev.snapshot_bytes());
+        let vectored_calls = Arc::new(AtomicUsize::new(0));
+        let total_slices = Arc::new(AtomicUsize::new(0));
+        let mut fs = OpenFs::from_device(
+            &cx,
+            Box::new(VectoredWriteCountingDevice {
+                inner: backing.clone(),
+                vectored_calls: Arc::clone(&vectored_calls),
+                total_slices: Arc::clone(&total_slices),
+            }),
+            &OpenOptions::default(),
+        )
+        .expect("open btrfs");
+        fs.enable_writes(&cx).expect("enable writes");
+        let root = InodeNumber(1);
+        let file = fs
+            .create(&cx, root, OsStr::new("coalesce.bin"), 0o644, 0, 0)
+            .expect("create")
+            .ino;
+        fs.write(&cx, file, 0, &[0x42; 4096]).expect("write");
+        vectored_calls.store(0, AtomicOrdering::SeqCst);
+        total_slices.store(0, AtomicOrdering::SeqCst);
+        fs.sync_all_to_device(&cx).expect("commit");
+        let calls = vectored_calls.load(AtomicOrdering::SeqCst);
+        let slices = total_slices.load(AtomicOrdering::SeqCst);
+        assert!(
+            calls > 0,
+            "btrfs commit must flush via write_vectored_all_at"
+        );
+        assert!(
+            slices > calls,
+            "contiguous btrfs tree nodes must coalesce into fewer vectored calls than node slices (calls={calls}, slices={slices})"
+        );
+        let check_image = tmp.path().join("coalesced.btrfs");
+        std::fs::write(&check_image, backing.snapshot_bytes()).expect("write check image");
+        if let Some((clean, output)) = run_btrfs_check(&check_image) {
+            assert!(
+                clean,
+                "btrfs check must pass after coalesced mirrored commit:\n{output}"
+            );
         }
     }
 
