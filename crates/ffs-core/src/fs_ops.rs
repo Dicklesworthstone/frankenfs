@@ -609,7 +609,7 @@ impl OpenFs {
     /// we fail closed to [`XattrPresence::Unknown`] so xattrs inside nested
     /// subvolumes are never suppressed.
     fn btrfs_mounted_subvol_has_nested_root_refs_in_alloc(
-        alloc: &BtrfsAllocState,
+        alloc: &super::BtrfsAllocState,
         subvol: u64,
     ) -> Result<bool, FfsError> {
         let lo = BtrfsKey {

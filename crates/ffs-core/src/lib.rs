@@ -52118,24 +52118,24 @@ impl OpenFs {
             .fs_tree
             .range_until(&child_lo, &child_hi, |k, data| {
                 total_items += 1;
-                if *k == inode_key {
+                if k == inode_key {
                     victim_inode = Some(parse_inode_item(data).map_err(|e| parse_to_ffs_error(&e)));
                 } else if expect_dir && k.item_type == BTRFS_ITEM_DIR_INDEX {
                     has_dir_index = true;
-                } else if *k == classic_key || *k == extref_key {
-                    if *k == classic_key {
+                } else if k == classic_key || k == extref_key {
+                    if k == classic_key {
                         has_classic_ref = true;
                     }
                     if ref_err.is_none() {
-                        match Self::btrfs_parse_inode_backrefs(k, data) {
+                        match Self::btrfs_parse_inode_backrefs(&k, data) {
                             Ok(entries) => {
-                                if *k == classic_key {
+                                if k == classic_key {
                                     classic_ref_entries = entries.len();
                                 }
                                 for entry in entries {
                                     if entry.parent_oid == parent_oid
                                         && entry.name == name
-                                        && found_ref.replace((*k, entry.index)).is_some()
+                                        && found_ref.replace((k, entry.index)).is_some()
                                     {
                                         ref_err = Some(FfsError::Corruption {
                                             block: 0,
@@ -52150,10 +52150,11 @@ impl OpenFs {
                             Err(err) => ref_err = Some(err),
                         }
                     }
-                } else if k.item_type == BTRFS_ITEM_EXTENT_DATA && extent_err.is_none() {
-                    if let Err(e) = parse_extent_data(data) {
-                        extent_err = Some(parse_to_ffs_error(&e));
-                    }
+                } else if k.item_type == BTRFS_ITEM_EXTENT_DATA
+                    && extent_err.is_none()
+                    && let Err(e) = parse_extent_data(data)
+                {
+                    extent_err = Some(parse_to_ffs_error(&e));
                 }
                 std::ops::ControlFlow::Continue(())
             })
