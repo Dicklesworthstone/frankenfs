@@ -1416,15 +1416,15 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<bool> {
         match &self.flavor {
             FsFlavor::Ext4(_) => {
-                let inode = self.read_inode_metadata_with_scope(
+                let (mode, flags) = self.read_ext4_inode_mode_and_flags_with_scope(
                     cx,
                     scope,
                     Self::ext4_canonical_inode(parent),
                 )?;
-                if !inode.is_dir() {
+                if (mode & ffs_types::S_IFMT) != ffs_types::S_IFDIR {
                     return Err(FfsError::NotDirectory);
                 }
-                Ok(inode.flags & ffs_types::EXT4_CASEFOLD_FL != 0)
+                Ok(flags & ffs_types::EXT4_CASEFOLD_FL != 0)
             }
             FsFlavor::Btrfs(_) => Ok(false),
         }

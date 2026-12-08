@@ -5921,13 +5921,54 @@ impl<'a> MetadataLogCaptureDevice<'a> {
     }
 }
 
+/// Wrap an owned byte vector in a [`BlockBuf`] at natural alignment (`1`).
+///
+/// [`BlockBuf::new`] forces 4096-byte page alignment via `AlignedVec::from_vec`,
+/// which allocates an extra ~8 KiB, zero-memsets it, and copies the block in.
+/// In-memory MVCC/staging/capture views serve buffered I/O and need no page
+/// alignment (matching `ffs_mvcc::compression::VersionData::full`).
+#[inline]
+fn block_buf_from_unaligned_vec(bytes: Vec<u8>) -> BlockBuf {
+    BlockBuf::from_shared_aligned(Arc::new(ffs_block::AlignedVec::from_vec(bytes, 1)))
+}
+
+/// Zero-copy borrowed block view returned by ext4 file-data/directory block reads.
+///
+/// Read-only cached blocks return an [`Arc<[u8]>`] from `ext4_file_data_block_cache`,
+/// while writable/overlay reads return the MVCC/device [`BlockBuf`] directly without
+/// copying 4 KiB into a fresh `Arc<[u8]>`.
+#[derive(Debug, Clone)]
+enum Ext4BlockData {
+    CachedArc(Arc<[u8]>),
+    Buf(BlockBuf),
+}
+
+impl std::ops::Deref for Ext4BlockData {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::CachedArc(arc) => arc,
+            Self::Buf(buf) => buf.as_slice(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for Ext4BlockData {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 impl BlockDevice for MetadataLogCaptureDevice<'_> {
     fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<BlockBuf, FfsError> {
         if let Some(bytes) = self.writes.read().get(&block) {
-            return Ok(BlockBuf::new(bytes.clone()));
+            return Ok(block_buf_from_unaligned_vec(bytes.clone()));
         }
         if let Some(bytes) = self.prior_index.get(&block) {
-            return Ok(BlockBuf::new(bytes.to_vec()));
+            return Ok(block_buf_from_unaligned_vec(bytes.to_vec()));
         }
         self.base.read_block(cx, block)
     }
@@ -7433,7 +7474,7 @@ impl BlockDevice for TransactionBlockAdapter<'_, '_> {
         // First check staged writes in the transaction.
         let tx = self.tx.lock();
         if let Some(staged) = tx.staged_write(block) {
-            return Ok(BlockBuf::new(staged.to_vec()));
+            return Ok(block_buf_from_unaligned_vec(staged.to_vec()));
         }
         let snapshot = tx.snapshot();
         drop(tx);
@@ -23881,9 +23922,28 @@ impl OpenFs {
         }
 
         // Writable/overlay reads cannot enter the read-only cache. Preserve the
-        // staged-write -> snapshot -> device ordering, materialising an owned
-        // buffer only for these non-cacheable paths.
-        Ok(BlockBuf::new(self.read_block_with_scope(cx, scope, block)?))
+        // staged-write -> snapshot -> device ordering without cloning into an
+        // intermediate Vec or forcing 4096-byte realignment via `BlockBuf::new`.
+        self.read_block_buf_with_scope(cx, scope, block)
+    }
+
+    /// Borrow an ext4 inode-table block's bytes directly without copying.
+    ///
+    /// Read-only cacheable blocks serve from `ext4_inode_table_block_cache`;
+    /// writable/overlay scopes borrow staged writes or the shared MVCC/device
+    /// `BlockBuf` in place via [`Self::with_block_bytes`].
+    fn with_ext4_inode_table_block_bytes<R>(
+        &self,
+        cx: &Cx,
+        scope: &RequestScope,
+        block: BlockNumber,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, FfsError> {
+        if self.can_cache_ext4_read_only_block(scope, block) {
+            let block_data = self.read_ext4_inode_table_block_with_scope(cx, scope, block)?;
+            return Ok(f(block_data.as_slice()));
+        }
+        self.with_block_bytes(cx, scope, block, f)
     }
 
     fn ext4_inode_table_block_for_inode_with_scope(
@@ -24123,21 +24183,58 @@ impl OpenFs {
         cx: &Cx,
         scope: &RequestScope,
         block: BlockNumber,
-    ) -> Result<Arc<[u8]>, FfsError> {
+    ) -> Result<Ext4BlockData, FfsError> {
         let cacheable = self.can_cache_ext4_read_only_block(scope, block);
-        if cacheable && let Some(cached) = self.ext4_file_data_block_cache.get(&block) {
-            return Ok(cached);
-        }
-
-        let block_data = self.read_block_arc_with_scope(cx, scope, block)?;
         if cacheable {
+            if let Some(cached) = self.ext4_file_data_block_cache.get(&block) {
+                return Ok(Ext4BlockData::CachedArc(cached));
+            }
+            let block_data = self.read_block_arc_with_scope(cx, scope, block)?;
             self.ext4_file_data_block_cache.insert_within(
                 block,
                 Arc::clone(&block_data),
                 ext4_file_data_block_cache_limit(),
             );
+            return Ok(Ext4BlockData::CachedArc(block_data));
         }
-        Ok(block_data)
+
+        self.read_block_buf_with_scope(cx, scope, block)
+            .map(Ext4BlockData::Buf)
+    }
+
+    fn with_ext4_file_data_block_bytes<R>(
+        &self,
+        cx: &Cx,
+        scope: &RequestScope,
+        block: BlockNumber,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, FfsError> {
+        if self.can_cache_ext4_read_only_block(scope, block) {
+            let block_data = self.read_ext4_file_data_block_with_scope(cx, scope, block)?;
+            return Ok(f(&block_data));
+        }
+        self.with_block_bytes(cx, scope, block, f)
+    }
+
+    /// Resolve a block as a shared [`BlockBuf`] respecting scope visibility
+    /// (staged tx write -> fixed snapshot MVCC -> current device) without
+    /// converting through an intermediate `Vec<u8>` or 4096-byte realignment.
+    fn read_block_buf_with_scope(
+        &self,
+        cx: &Cx,
+        scope: &RequestScope,
+        block: BlockNumber,
+    ) -> Result<BlockBuf, FfsError> {
+        if let Some(tx) = &scope.tx
+            && let Some(staged) = tx.staged_write(block)
+        {
+            return Ok(block_buf_from_unaligned_vec(staged.to_vec()));
+        }
+        if scope.uses_fixed_snapshot() {
+            return self.read_fixed_scope_block(cx, scope, block);
+        }
+        let dev = self.block_device_adapter();
+        dev.read_block(cx, block)
     }
 
     /// Read an ext4 inode by number via the device, respecting MVCC isolation.
@@ -24319,22 +24416,77 @@ impl OpenFs {
         })?;
         let inode_size = usize::from(sb.inode_size);
 
-        let block_data = self.read_ext4_inode_table_block_with_scope(cx, scope, block_num)?;
-        if offset_in_block + inode_size > block_data.len() {
-            return Err(FfsError::Corruption {
-                block: block_num.0,
-                detail: "inode crosses block boundary or truncated block".into(),
-            });
-        }
-
         let mut inode =
-            parse(&block_data.as_slice()[offset_in_block..offset_in_block + inode_size])
-                .map_err(|e| parse_to_ffs_error(&e))?;
+            self.with_ext4_inode_table_block_bytes(cx, scope, block_num, |block_data| {
+                if offset_in_block + inode_size > block_data.len() {
+                    return Err(FfsError::Corruption {
+                        block: block_num.0,
+                        detail: "inode crosses block boundary or truncated block".into(),
+                    });
+                }
+                parse(&block_data[offset_in_block..offset_in_block + inode_size])
+                    .map_err(|e| parse_to_ffs_error(&e))
+            })??;
         // Stamp the inode number (the table index, not on-disk) so downstream
         // consumers can derive a STABLE extent-cache namespace (number,
         // generation) that does not drift as the extent tree mutates (bd-j6ljg).
         inode.number = ino.0;
         Ok(inode)
+    }
+
+    /// Read ONLY an ext4 inode's `i_mode` (`0x00`) and `i_flags` (`0x20`)
+    /// directly from the borrowed inode-table block slice, skipping the full
+    /// 256-byte `Ext4Inode` parse and 60-byte extent copy.
+    fn read_ext4_inode_mode_and_flags_with_scope(
+        &self,
+        cx: &Cx,
+        scope: &RequestScope,
+        ino: InodeNumber,
+    ) -> Result<(u16, u32), FfsError> {
+        let sb = self
+            .ext4_superblock()
+            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
+        let loc = sb.locate_inode(ino).map_err(|e| parse_to_ffs_error(&e))?;
+        let inode_table = self.ext4_inode_table_location(cx, scope, loc.group)?;
+        let bs = u64::from(sb.block_size);
+        let inode_table_start_byte =
+            inode_table
+                .checked_mul(bs)
+                .ok_or_else(|| FfsError::Corruption {
+                    block: inode_table,
+                    detail: "inode table offset overflow".into(),
+                })?;
+        let inode_offset_in_table = u64::from(loc.index) * u64::from(sb.inode_size);
+        let abs_offset = inode_table_start_byte + inode_offset_in_table;
+        let block_num = BlockNumber(abs_offset / bs);
+        let offset_in_block = usize::try_from(abs_offset % bs).map_err(|_| {
+            FfsError::InvalidGeometry("inode offset within block exceeds addressable range".into())
+        })?;
+        let inode_size = usize::from(sb.inode_size);
+        let (mode, flags) =
+            self.with_ext4_inode_table_block_bytes(cx, scope, block_num, |block_data| {
+                if offset_in_block + inode_size > block_data.len() {
+                    return Err(FfsError::Corruption {
+                        block: block_num.0,
+                        detail: "inode crosses block boundary or truncated block".into(),
+                    });
+                }
+                let raw = &block_data[offset_in_block..offset_in_block + inode_size];
+                if raw.len() < 128 {
+                    return Err(parse_to_ffs_error(&ParseError::InsufficientData {
+                        needed: 128,
+                        offset: 0,
+                        actual: raw.len(),
+                    }));
+                }
+                let mode = u16::from_le_bytes([raw[0], raw[1]]);
+                let flags = u32::from_le_bytes([raw[0x20], raw[0x21], raw[0x22], raw[0x23]]);
+                Ok((mode, flags))
+            })??;
+        if mode == 0 {
+            return Err(FfsError::NotFound(format!("inode {}", ino.0)));
+        }
+        Ok((mode, flags))
     }
 
     fn read_inode_raw(&self, cx: &Cx, ino: InodeNumber) -> Result<Ext4Inode, FfsError> {
@@ -27195,108 +27347,67 @@ impl OpenFs {
 
         let bs = u64::from(self.block_size());
         let num_blocks = dir_logical_block_count(dir_inode.size, bs)?;
+        let block_size = self.block_size();
+        let still_current = || {
+            self.namespace_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                == ns_gen
+                && pinned_current_snapshot
+                    .is_none_or(|snap| self.mvcc_store.current_snapshot() == snap)
+        };
+        let have_current_index = || {
+            let guard = self.dir_name_index_shard(dir_inode.number).lock();
+            matches!(guard.as_ref(), Some(idx)
+                if idx.inode == dir_inode.number
+                    && idx.validation == dir_validation
+                    && idx.ns_gen == ns_gen)
+        };
+        let scan_slice = |block_data: &[u8]| -> Result<Option<Ext4DirEntry>, FfsError> {
+            if casefold {
+                lookup_in_dir_block_casefold(block_data, block_size, name)
+                    .map_err(|e| parse_to_ffs_error(&e))
+            } else {
+                lookup_in_dir_block(block_data, block_size, name)
+                    .map_err(|e| parse_to_ffs_error(&e))
+            }
+        };
 
-        // PLAN pass (serial): resolve every present, non-unwritten directory
-        // block to its physical block in logical order. The resolve_extent
-        // descent stays serial so its order and error semantics are preserved
-        // (the lowest-block resolve error still wins); no device reads here.
-        let mut planned: Vec<BlockNumber> = Vec::new();
-        let mut ehint = 0_usize; // sequential mapping hint (bd-vpypn)
-        for lb in 0..num_blocks {
-            if let Some((phys, unwritten)) =
-                self.resolve_extent_seq(cx, scope, dir_inode, lb, &mut ehint)?
+        // Fast path for 1-block linear directories (the common case for small
+        // directories and parallel-metadata worker dirs): avoid allocating
+        // `planned`/`block_results` Vecs, avoid querying rayon's thread count,
+        // borrow block 0 zero-copy via `with_ext4_file_data_block_bytes`, and
+        // populate `DirNameIndex` directly from that same borrowed slice only
+        // when no concurrent namespace mutation has already invalidated `ns_gen`.
+        if num_blocks == 1 {
+            if let Some((phys, unwritten)) = self.resolve_extent(cx, scope, dir_inode, 0)?
                 && !unwritten
             {
-                planned.push(BlockNumber(phys));
-            }
-        }
-
-        // PARALLEL READ + SEARCH (bd-xmh5g.194): read each planned block
-        // concurrently and search it for `name`. Each read is a `&self`/`&scope`
-        // call hitting the lock-striped data-block cache + device, so the
-        // per-block device-read latencies overlap (parking, pool-bounded) while
-        // the search runs over byte-identical block bytes. Results are consumed
-        // in logical-block order, so the FIRST matching block wins and the
-        // lowest-block read/parse error wins — isomorphic to the serial
-        // early-exit linear scan. The serial reader stops at the first match; the
-        // parallel reader may read later blocks too (bounded by the pool), but
-        // those extra reads only ever populate the read-through cache, which is
-        // not observable. The hot case this targets is a negative lookup (name
-        // absent) on a large non-htree or htree-stale directory, where the serial
-        // scan pays one device-read latency per block in sequence.
-        let block_size = self.block_size();
-        let scan_block = |phys: BlockNumber| -> Result<Option<Ext4DirEntry>, FfsError> {
-            let block_data = self.read_ext4_file_data_block_with_scope(cx, scope, phys)?;
-            if casefold {
-                lookup_in_dir_block_casefold(&block_data, block_size, name)
-                    .map_err(|e| parse_to_ffs_error(&e))
-            } else {
-                lookup_in_dir_block(&block_data, block_size, name)
-                    .map_err(|e| parse_to_ffs_error(&e))
-            }
-        };
-        // Only fan the per-block scan onto rayon when it can actually pay for the
-        // dispatch: a small block set (or a warm/cached dir, the common case)
-        // overlaps no device latency, so the par_iter just wakes the whole idle
-        // pool and the steal/yield/epoch coordination dominates — it was ~90% of
-        // a create-heavy workload's time (each create's negative-lookup existence
-        // check fanned a handful of cached dir blocks out per file). Serialize
-        // unless there are enough blocks to use the pool AND we're not already in
-        // a rayon worker (nested fan-out is pure churn — same as bd-neteo /
-        // 3e94e916). A genuinely cold large directory still fans out from a
-        // top-level caller.
-        let block_results: Vec<Result<Option<Ext4DirEntry>, FfsError>> = if planned.len()
-            < rayon::current_num_threads().max(2)
-            || rayon::current_thread_index().is_some()
-        {
-            planned.into_iter().map(scan_block).collect()
-        } else {
-            use rayon::prelude::{IntoParallelIterator, ParallelIterator};
-            // Bound the fan-out on the shared 16-wide read pool rather than the
-            // nproc-wide global pool: over-subscribing the negative-lookup block
-            // scan convoys the kernel page-cache xa_lock, the net-negative the
-            // sibling ext4 read/readdir fan-outs already cap via `ext4_read_pool`
-            // (bd-ddryj; readdir measured ~1.4-2.25x slower on the global pool,
-            // bd-neteo). The guard above keeps this branch non-nested, so
-            // `install` runs from a non-worker thread. Same blocks scanned, same
-            // ordered results (first match / lowest-block error unchanged).
-            if let Some(pool) = ext4_read_pool() {
-                pool.install(|| planned.into_par_iter().map(scan_block).collect())
-            } else {
-                planned.into_par_iter().map(scan_block).collect()
-            }
-        };
-
-        for result in block_results {
-            if let Some(entry) = result? {
-                return Ok(Some(entry));
-            }
-        }
-
-        // Confirmed-negative full scan: (re)build the authoritative name index
-        // for this dir so the next negative lookup is O(1). Skip if a current
-        // index already exists. `read_dir_with_scope` re-reads the (now warm)
-        // blocks the scan just touched — one extra O(N) parse, amortized over a
-        // create-heavy stream by the incremental update in `OpenFs::create`.
-        if index_keyable {
-            let have_current = {
-                let guard = self.dir_name_index_shard(dir_inode.number).lock();
-                matches!(guard.as_ref(), Some(idx)
-                    if idx.inode == dir_inode.number
-                        && idx.validation == dir_validation
-                        && idx.ns_gen == ns_gen)
-            };
-            if !have_current && let Ok(entries) = self.read_dir_with_scope(cx, scope, dir_inode) {
-                let still_current = || {
-                    self.namespace_gen
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        == ns_gen
-                        && pinned_current_snapshot
-                            .is_none_or(|snap| self.mvcc_store.current_snapshot() == snap)
-                };
-                if still_current() {
-                    let names: rustc_hash::FxHashSet<Vec<u8>> =
-                        entries.into_iter().map(|e| e.name).collect();
+                let mut rebuilt_names: Option<rustc_hash::FxHashSet<Vec<u8>>> = None;
+                let found = self.with_ext4_file_data_block_bytes(
+                    cx,
+                    scope,
+                    BlockNumber(phys),
+                    |block_data| -> Result<Option<Ext4DirEntry>, FfsError> {
+                        if let Some(entry) = scan_slice(block_data)? {
+                            return Ok(Some(entry));
+                        }
+                        if index_keyable
+                            && still_current()
+                            && !have_current_index()
+                            && still_current()
+                            && let Ok((entries, _tail)) = parse_dir_block(block_data, block_size)
+                        {
+                            rebuilt_names = Some(entries.into_iter().map(|e| e.name).collect());
+                        }
+                        Ok(None)
+                    },
+                )??;
+                if found.is_some() {
+                    return Ok(found);
+                }
+                if let Some(names) = rebuilt_names
+                    && still_current()
+                {
                     let mut guard = self.dir_name_index_shard(dir_inode.number).lock();
                     if still_current() {
                         *guard = Some(DirNameIndex {
@@ -27308,6 +27419,111 @@ impl OpenFs {
                         });
                     }
                 }
+                return Ok(None);
+            }
+            if index_keyable && still_current() && !have_current_index() && still_current() {
+                let mut guard = self.dir_name_index_shard(dir_inode.number).lock();
+                if still_current() {
+                    *guard = Some(DirNameIndex {
+                        inode: dir_inode.number,
+                        validation: dir_validation,
+                        ns_gen,
+                        names: rustc_hash::FxHashSet::default(),
+                        present: None,
+                    });
+                }
+            }
+            return Ok(None);
+        }
+
+        // Serial fast path for small multi-block directories (or nested rayon
+        // workers): scan blocks inline with zero `Vec` allocations and early
+        // exit on the first matching block.
+        let parallel_threshold = rayon::current_num_threads().max(2);
+        if usize::try_from(num_blocks).is_ok_and(|n| n < parallel_threshold)
+            || rayon::current_thread_index().is_some()
+        {
+            let mut ehint = 0_usize; // sequential mapping hint (bd-vpypn)
+            for lb in 0..num_blocks {
+                if let Some((phys, unwritten)) =
+                    self.resolve_extent_seq(cx, scope, dir_inode, lb, &mut ehint)?
+                    && !unwritten
+                    && let Some(entry) = self.with_ext4_file_data_block_bytes(
+                        cx,
+                        scope,
+                        BlockNumber(phys),
+                        scan_slice,
+                    )??
+                {
+                    return Ok(Some(entry));
+                }
+            }
+        } else {
+            // PLAN pass (serial): resolve every present, non-unwritten directory
+            // block to its physical block in logical order. The resolve_extent
+            // descent stays serial so its order and error semantics are preserved
+            // (the lowest-block resolve error still wins); no device reads here.
+            let mut planned: Vec<BlockNumber> = Vec::new();
+            let mut ehint = 0_usize; // sequential mapping hint (bd-vpypn)
+            for lb in 0..num_blocks {
+                if let Some((phys, unwritten)) =
+                    self.resolve_extent_seq(cx, scope, dir_inode, lb, &mut ehint)?
+                    && !unwritten
+                {
+                    planned.push(BlockNumber(phys));
+                }
+            }
+
+            let scan_block = |phys: BlockNumber| -> Result<Option<Ext4DirEntry>, FfsError> {
+                self.with_ext4_file_data_block_bytes(cx, scope, phys, scan_slice)?
+            };
+
+            // PARALLEL READ + SEARCH (bd-xmh5g.194): read each planned block
+            // concurrently and search it for `name`.
+            if planned.len() < parallel_threshold {
+                for phys in planned {
+                    if let Some(entry) = scan_block(phys)? {
+                        return Ok(Some(entry));
+                    }
+                }
+            } else {
+                use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+                let block_results: Vec<Result<Option<Ext4DirEntry>, FfsError>> =
+                    if let Some(pool) = ext4_read_pool() {
+                        pool.install(|| planned.into_par_iter().map(scan_block).collect())
+                    } else {
+                        planned.into_par_iter().map(scan_block).collect()
+                    };
+
+                for result in block_results {
+                    if let Some(entry) = result? {
+                        return Ok(Some(entry));
+                    }
+                }
+            }
+        }
+
+        // Confirmed-negative full scan: (re)build the authoritative name index
+        // for this dir so the next negative lookup is O(1). Skip immediately if
+        // a concurrent mutation already moved `ns_gen` or a current index exists.
+        if index_keyable
+            && still_current()
+            && !have_current_index()
+            && still_current()
+            && let Ok(entries) = self.read_dir_with_scope(cx, scope, dir_inode)
+            && still_current()
+        {
+            let names: rustc_hash::FxHashSet<Vec<u8>> =
+                entries.into_iter().map(|e| e.name).collect();
+            let mut guard = self.dir_name_index_shard(dir_inode.number).lock();
+            if still_current() {
+                *guard = Some(DirNameIndex {
+                    inode: dir_inode.number,
+                    validation: dir_validation,
+                    ns_gen,
+                    names,
+                    present: None,
+                });
             }
         }
 
@@ -57201,12 +57417,11 @@ impl OpenFs {
                 _ => return,
             }
         }
-        // Metadata-only read: the index validation stamp needs only the parent's
-        // ctime/mtime/size + number, never its xattrs, and this path never
-        // re-serializes the parent — so skip the ibody copy+alloc a full parse
-        // does (1.24x on the read, bench inode_parse_metadata).
+        // Attr-only read: the index validation stamp needs only the parent's
+        // ctime/mtime/size/flags + number, never its xattrs or 60-byte extents,
+        // and borrows the MVCC inode-table block zero-copy.
         let Ok(parent_inode) = self
-            .with_latest_scope(|scope| self.read_inode_metadata_with_scope(cx, scope, canonical))
+            .with_latest_scope(|scope| self.read_inode_attr_only_with_scope(cx, scope, canonical))
         else {
             return;
         };
@@ -123676,6 +123891,121 @@ pub(crate) mod scrub;\n";
             .lookup(&cx, dir_ino, OsStr::new("mixedcase"))
             .expect("case-folded lookup must find MixedCase after negative lookup");
         assert_eq!(folded.ino, created.ino);
+    }
+
+    #[test]
+    fn ext4_zero_copy_mode_flags_and_one_block_linear_lookup_preserve_mvcc_and_name_index() {
+        let Some(fs) = open_writable_ext4() else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let root = InodeNumber(2);
+
+        let dir = fs
+            .mkdir(&cx, root, OsStr::new("zc_dir"), 0o755, 0, 0)
+            .expect("mkdir zc_dir");
+        let file = fs
+            .create(&cx, dir.ino, OsStr::new("alpha"), 0o644, 0, 0)
+            .expect("create alpha");
+
+        // 1. `directory_has_name_aliases` uses `read_ext4_inode_mode_and_flags_with_scope`
+        //    and must match full inode parsing for normal dir, file, unallocated inode,
+        //    and casefold dir.
+        let mut scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Lookup)
+            .expect("begin lookup scope");
+        assert!(
+            !<OpenFs as FsOps>::directory_has_name_aliases(&fs, &cx, &mut scope, dir.ino)
+                .expect("normal dir aliases"),
+            "normal dir must report no name aliases"
+        );
+        assert!(
+            matches!(
+                <OpenFs as FsOps>::directory_has_name_aliases(&fs, &cx, &mut scope, file.ino),
+                Err(FfsError::NotDirectory)
+            ),
+            "regular file must return NotDirectory"
+        );
+        assert!(
+            matches!(
+                <OpenFs as FsOps>::directory_has_name_aliases(
+                    &fs,
+                    &cx,
+                    &mut scope,
+                    InodeNumber(500)
+                ),
+                Err(FfsError::NotFound(_))
+            ),
+            "zero-mode unallocated inode must return NotFound"
+        );
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Lookup, scope)
+            .expect("end lookup scope");
+
+        // 2. 1-block linear lookup must hit existing `alpha` and populate `dir_name_index`
+        //    directly from the borrowed block slice on negative lookup.
+        let hit = fs
+            .lookup(&cx, dir.ino, OsStr::new("alpha"))
+            .expect("1-block hit alpha");
+        assert_eq!(hit.ino, file.ino);
+
+        *fs.dir_name_index_shard(dir.ino.0).lock() = None;
+        assert!(matches!(
+            fs.lookup(&cx, dir.ino, OsStr::new("absent_one")),
+            Err(FfsError::NotFound(_))
+        ));
+        {
+            let guard = fs.dir_name_index_shard(dir.ino.0).lock();
+            let idx = guard
+                .as_ref()
+                .expect("1-block negative lookup must populate dir_name_index");
+            assert_eq!(idx.inode, dir.ino.0);
+            assert!(idx.names.contains(b"alpha".as_slice()));
+            assert!(!idx.names.contains(b"absent_one".as_slice()));
+        }
+
+        // 3. When a concurrent namespace mutation is in flight (`ns_gen` odd),
+        //    the 1-block negative lookup must still return NotFound and must NOT
+        //    populate `dir_name_index` with a mid-mutation snapshot.
+        *fs.dir_name_index_shard(dir.ino.0).lock() = None;
+        {
+            let _in_flight = fs.begin_namespace_mutation();
+            let mut read_scope =
+                <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Lookup)
+                    .expect("begin lookup scope during mutation");
+            assert!(matches!(
+                <OpenFs as FsOps>::lookup(
+                    &fs,
+                    &cx,
+                    &mut read_scope,
+                    dir.ino,
+                    OsStr::new("absent_two")
+                ),
+                Err(FfsError::NotFound(_))
+            ));
+            <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Lookup, read_scope)
+                .expect("end lookup scope during mutation");
+            assert!(
+                fs.dir_name_index_shard(dir.ino.0).lock().is_none(),
+                "mid-mutation 1-block lookup must skip populating dir_name_index"
+            );
+        }
+
+        // 4. Setting EXT4_CASEFOLD_FL on the dir must immediately flip
+        //    `directory_has_name_aliases` to true via the zero-copy reader.
+        {
+            let mut inode = fs.read_inode(&cx, dir.ino).expect("read dir inode");
+            inode.flags |= ffs_types::EXT4_CASEFOLD_FL;
+            fs.persist_ext4_inode_for_testing(&cx, dir.ino, &inode)
+                .expect("enable EXT4_CASEFOLD_FL");
+        }
+        let mut cf_scope = <OpenFs as FsOps>::begin_request_scope(&fs, &cx, RequestOp::Lookup)
+            .expect("begin casefold scope");
+        assert!(
+            <OpenFs as FsOps>::directory_has_name_aliases(&fs, &cx, &mut cf_scope, dir.ino)
+                .expect("casefold dir aliases"),
+            "casefold dir must report name aliases = true"
+        );
+        <OpenFs as FsOps>::end_request_scope(&fs, &cx, RequestOp::Lookup, cf_scope)
+            .expect("end casefold scope");
     }
 
     #[test]

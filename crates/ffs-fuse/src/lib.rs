@@ -5287,35 +5287,131 @@ impl AtimeFresh {
 /// `Duration::ZERO` as their entry TTL (and uncached `ENOENT` on miss) so every
 /// path walk revalidates against userspace.
 #[derive(Default)]
+struct CasefoldDirState {
+    dirs: FastU64Map<bool>,
+    fast_count: usize,
+}
+
 struct CasefoldDirCache {
-    dirs: parking_lot::RwLock<FastU64Map<bool>>,
+    state: parking_lot::RwLock<CasefoldDirState>,
+    /// Lock-free 64-slot direct-mapped front-cache (`(dir_ino << 1) | is_casefold`,
+    /// `0` = empty) for `0 < dir_ino < (1 << 63)`. Eliminates shared `RwLock`
+    /// atomic RMW contention on 8-thread `lookup`/`create`/`forget` paths.
+    fast: [std::sync::atomic::AtomicU64; Self::FAST_SLOTS],
     count: AtomicUsize,
+    /// Exact count of entries resident in `state.dirs` that are NOT currently
+    /// mirrored in `fast` (slot collisions or out-of-range inode numbers).
+    overflow_count: AtomicUsize,
+}
+
+impl Default for CasefoldDirCache {
+    fn default() -> Self {
+        Self {
+            state: parking_lot::RwLock::new(CasefoldDirState::default()),
+            fast: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            count: AtomicUsize::new(0),
+            overflow_count: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl CasefoldDirCache {
+    const FAST_SLOTS: usize = 64;
+    const MAX_FAST_INO: u64 = (1_u64 << 63) - 1;
+
+    #[inline]
+    const fn is_fast_ino(dir_ino: u64) -> bool {
+        dir_ino > 0 && dir_ino <= Self::MAX_FAST_INO
+    }
+
+    #[inline]
+    const fn slot(dir_ino: u64) -> usize {
+        (dir_ino as usize) & (Self::FAST_SLOTS - 1)
+    }
+
+    #[inline]
+    const fn pack(dir_ino: u64, is_casefold: bool) -> Option<u64> {
+        if Self::is_fast_ino(dir_ino) {
+            Some((dir_ino << 1) | (is_casefold as u64))
+        } else {
+            None
+        }
+    }
+
     fn get(&self, dir_ino: u64) -> Option<bool> {
         if self.count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.dirs.read().get(&dir_ino).copied()
+        if Self::is_fast_ino(dir_ino) {
+            let packed = self.fast[Self::slot(dir_ino)].load(Ordering::Acquire);
+            if packed != 0 && (packed >> 1) == dir_ino {
+                return Some((packed & 1) != 0);
+            }
+            if self.overflow_count.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+        }
+        self.state.read().dirs.get(&dir_ino).copied()
     }
 
     fn remember(&self, dir_ino: u64, is_casefold: bool) {
-        let mut dirs = self.dirs.write();
-        dirs.insert(dir_ino, is_casefold);
-        self.count.store(dirs.len(), Ordering::Release);
+        let mut st = self.state.write();
+        st.dirs.insert(dir_ino, is_casefold);
+        if let Some(packed) = Self::pack(dir_ino, is_casefold) {
+            let slot = Self::slot(dir_ino);
+            let prev = self.fast[slot].load(Ordering::Relaxed);
+            if prev == 0 {
+                st.fast_count += 1;
+            }
+            let overflow = st.dirs.len().saturating_sub(st.fast_count);
+            if prev != 0 && (prev >> 1) != dir_ino {
+                // Publish overflow BEFORE overwriting the evicted fast slot so
+                // concurrent readers of the evicted inode always fall back to `dirs`.
+                self.overflow_count.store(overflow, Ordering::Release);
+                self.fast[slot].store(packed, Ordering::Release);
+            } else {
+                self.fast[slot].store(packed, Ordering::Release);
+                self.overflow_count.store(overflow, Ordering::Release);
+            }
+        } else {
+            let overflow = st.dirs.len().saturating_sub(st.fast_count);
+            self.overflow_count.store(overflow, Ordering::Release);
+        }
+        self.count.store(st.dirs.len(), Ordering::Release);
     }
 
     fn forget(&self, dir_ino: u64) {
         if self.count.load(Ordering::Acquire) == 0 {
             return;
         }
-        if !self.dirs.read().contains_key(&dir_ino) {
+        let fast_match = if Self::is_fast_ino(dir_ino) {
+            let packed = self.fast[Self::slot(dir_ino)].load(Ordering::Acquire);
+            if packed != 0 && (packed >> 1) == dir_ino {
+                true
+            } else if self.overflow_count.load(Ordering::Acquire) == 0 {
+                return;
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !fast_match && !self.state.read().dirs.contains_key(&dir_ino) {
             return;
         }
-        let mut dirs = self.dirs.write();
-        if dirs.remove(&dir_ino).is_some() {
-            self.count.store(dirs.len(), Ordering::Release);
+        let mut st = self.state.write();
+        if st.dirs.remove(&dir_ino).is_some() {
+            if Self::is_fast_ino(dir_ino) {
+                let slot = Self::slot(dir_ino);
+                let prev = self.fast[slot].load(Ordering::Relaxed);
+                if prev != 0 && (prev >> 1) == dir_ino {
+                    self.fast[slot].store(0, Ordering::Release);
+                    st.fast_count = st.fast_count.saturating_sub(1);
+                }
+            }
+            let overflow = st.dirs.len().saturating_sub(st.fast_count);
+            self.overflow_count.store(overflow, Ordering::Release);
+            self.count.store(st.dirs.len(), Ordering::Release);
         }
     }
 
@@ -5323,22 +5419,44 @@ impl CasefoldDirCache {
         if nodes.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return;
         }
+        if self.overflow_count.load(Ordering::Acquire) == 0 {
+            let any_fast = nodes.iter().any(|node| {
+                if !Self::is_fast_ino(node.nodeid) {
+                    return true;
+                }
+                let packed = self.fast[Self::slot(node.nodeid)].load(Ordering::Acquire);
+                packed != 0 && (packed >> 1) == node.nodeid
+            });
+            if !any_fast && self.overflow_count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+        }
         let any_cached = {
-            let dirs = self.dirs.read();
-            nodes.iter().any(|node| dirs.contains_key(&node.nodeid))
+            let st = self.state.read();
+            nodes.iter().any(|node| st.dirs.contains_key(&node.nodeid))
         };
         if !any_cached {
             return;
         }
-        let mut dirs = self.dirs.write();
+        let mut st = self.state.write();
         let mut removed = false;
         for node in nodes {
-            if dirs.remove(&node.nodeid).is_some() {
+            if st.dirs.remove(&node.nodeid).is_some() {
                 removed = true;
+                if Self::is_fast_ino(node.nodeid) {
+                    let slot = Self::slot(node.nodeid);
+                    let prev = self.fast[slot].load(Ordering::Relaxed);
+                    if prev != 0 && (prev >> 1) == node.nodeid {
+                        self.fast[slot].store(0, Ordering::Release);
+                        st.fast_count = st.fast_count.saturating_sub(1);
+                    }
+                }
             }
         }
         if removed {
-            self.count.store(dirs.len(), Ordering::Release);
+            let overflow = st.dirs.len().saturating_sub(st.fast_count);
+            self.overflow_count.store(overflow, Ordering::Release);
+            self.count.store(st.dirs.len(), Ordering::Release);
         }
     }
 }
@@ -12918,6 +13036,77 @@ mod tests {
             "a forgotten inode must not carry a memoized capability answer into \
              the next file that reuses its number"
         );
+    }
+
+    #[test]
+    fn casefold_dir_cache_handles_fast_hits_slot_collisions_overflow_and_forgets() {
+        let cache = CasefoldDirCache::default();
+        assert_eq!(cache.get(2), None);
+
+        // Fast-path hits (both true and false) with zero overflow.
+        cache.remember(2, false);
+        cache.remember(3, true);
+        assert_eq!(cache.get(2), Some(false));
+        assert_eq!(cache.get(3), Some(true));
+        assert_eq!(cache.get(99), None);
+        assert_eq!(cache.overflow_count.load(Ordering::Acquire), 0);
+
+        // In-place update on an existing fast-path entry must not leak fast_count/overflow.
+        cache.remember(2, true);
+        assert_eq!(cache.get(2), Some(true));
+        assert_eq!(cache.overflow_count.load(Ordering::Acquire), 0);
+
+        // Slot collision (`2` and `2 + 64 = 66` map to slot 2): both remain accurate.
+        let colliding = 2 + CasefoldDirCache::FAST_SLOTS as u64;
+        cache.remember(colliding, false);
+        assert_eq!(cache.overflow_count.load(Ordering::Acquire), 1);
+        assert_eq!(cache.get(2), Some(true));
+        assert_eq!(cache.get(colliding), Some(false));
+
+        // Out-of-range inode numbers (`0` and `>= 1<<63`) fall back cleanly via overflow.
+        let high_ino = 1_u64 << 63;
+        cache.remember(high_ino, true);
+        cache.remember(0, false);
+        assert_eq!(cache.overflow_count.load(Ordering::Acquire), 3);
+        assert_eq!(cache.get(high_ino), Some(true));
+        assert_eq!(cache.get(0), Some(false));
+
+        // Forgetting the slot-occupying colliding inode keeps the overflowed `2` visible.
+        cache.forget(colliding);
+        assert_eq!(cache.get(colliding), None);
+        assert_eq!(cache.get(2), Some(true));
+        assert_eq!(cache.overflow_count.load(Ordering::Acquire), 3);
+
+        // Batch forget clears remaining entries (fast + overflow + high-bit) cleanly.
+        let batch = [
+            fuse_forget_one {
+                nodeid: 2,
+                nlookup: 1,
+            },
+            fuse_forget_one {
+                nodeid: 3,
+                nlookup: 1,
+            },
+            fuse_forget_one {
+                nodeid: high_ino,
+                nlookup: 1,
+            },
+            fuse_forget_one {
+                nodeid: 0,
+                nlookup: 1,
+            },
+            fuse_forget_one {
+                nodeid: 999,
+                nlookup: 1,
+            },
+        ];
+        cache.forget_batch(&batch);
+        assert_eq!(cache.get(2), None);
+        assert_eq!(cache.get(3), None);
+        assert_eq!(cache.get(high_ino), None);
+        assert_eq!(cache.get(0), None);
+        assert_eq!(cache.count.load(Ordering::Acquire), 0);
+        assert_eq!(cache.overflow_count.load(Ordering::Acquire), 0);
     }
 
     #[test]
