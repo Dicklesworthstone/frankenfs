@@ -1063,10 +1063,12 @@ impl Zpl {
                 .map_err(|error| parse(&error))?,
             _ => return Err(unsupported("unknown ZPL bonus representation")),
         };
-        let valid_zero_links = metadata.links == 0
-            && !private_xattr
-            && matches!(metadata.kind, Kind::Regular | Kind::Directory)
-            && self.is_in_delete_queue(cx, number)?;
+        // A kernel lookup can pin any ZPL inode after its last name is removed.
+        // The native delete queue vouches for its lifetime. Directory lookup
+        // still rejects zero-link entries, and private xattrs have their own
+        // owner-checked traversal.
+        let valid_zero_links =
+            metadata.links == 0 && !private_xattr && self.is_in_delete_queue(cx, number)?;
         if valid_zero_links
             && metadata.kind == Kind::Directory
             && (number == self.root
