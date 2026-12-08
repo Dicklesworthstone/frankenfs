@@ -53,6 +53,98 @@ fn assert_zvol_data_checksum(
 }
 
 #[test]
+fn zvol_rollback_restores_capacity_sparse_sectors_and_identity_after_reopen() {
+    let cx = Cx::for_testing();
+    let parent = [b"data".to_vec()];
+    let volume = [b"data".to_vec(), b"disk".to_vec()];
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let opts = ZfsZvolCreateOptions {
+        volsize: 16_384,
+        volblocksize: 4096,
+        ..ZfsZvolCreateOptions::default()
+    };
+    let (created, _) = engine
+        .zvol_create(&cx, &parent, b"disk", &opts)
+        .into_result()
+        .unwrap();
+    let checksum = ZfsDataChecksum::Inherit;
+    engine
+        .zvol_snapshot(&cx, &volume, b"empty", opts.timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_write_at(&cx, &volume, 0, &[0x51; 512], checksum)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_write_at(&cx, &volume, 15_872, &[0xb3; 512], checksum)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_snapshot(&cx, &volume, b"saved", opts.timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_resize(&cx, &volume, 8192)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_write_at(&cx, &volume, 0, &[0xa7; 8192], checksum)
+        .into_result()
+        .unwrap();
+    assert_native_write_refused(&mut engine, &devices, libc::EEXIST, |writer| {
+        writer.rollback_dataset(&cx, &volume, b"empty")
+    });
+    let (head, token) = engine
+        .rollback_dataset(&cx, &volume, b"saved")
+        .into_result()
+        .unwrap();
+    assert_eq!(head, created.head_object);
+    drop(engine);
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let reopened = open_engine_on_devices(
+        &cx,
+        &durable,
+        default_write_opts(created.pool_guid, token.published_slot()),
+    )
+    .unwrap();
+    let info = reopened.zvol_info(&cx, &volume, None).unwrap();
+    assert_eq!(info.dataset_guid, created.dataset_guid);
+    assert_eq!(info.volsize, created.volsize);
+    let mut expected = vec![0; 16_384];
+    expected[..512].fill(0x51);
+    expected[15_872..].fill(0xb3);
+    for view in [None, Some(b"saved".as_slice())] {
+        let mut data = vec![0xff; expected.len()];
+        reopened
+            .zvol_read_at(&cx, &volume, view, 0, &mut data)
+            .unwrap();
+        assert_eq!(data, expected);
+    }
+    let mut empty = vec![0xff; expected.len()];
+    reopened
+        .zvol_read_at(&cx, &volume, Some(b"empty"), 0, &mut empty)
+        .unwrap();
+    assert!(empty.iter().all(|&byte| byte == 0));
+    assert_zvol_and_pool_clean(
+        &cx,
+        &durable,
+        created.pool_guid,
+        token.published_slot(),
+        Some(&volume),
+    );
+}
+
+#[test]
 fn zvol_writes_resolve_native_checksum_property_sources() {
     const CHECKSUM: &[u8] = b"checksum";
     const RECEIVED: &[u8] = b"checksum$recvd";
@@ -2179,4 +2271,114 @@ fn zvol_nbd_unix_tcp_always_readonly_flush_barrier_and_revocation() {
         final_slot,
         Some(&vol_ds),
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn nbd_no_hole_commits_pending_writes_and_allocates_compressed_zvol_sectors() {
+    const BLOCK: usize = 4096;
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec(), b"zeros".to_vec()];
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            image_bytes: 20 * 1024 * 1024,
+            ashift: 9,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let (info, _) = engine
+        .zvol_create(
+            &cx,
+            &dataset[..1],
+            b"zeros",
+            &ZfsZvolCreateOptions {
+                volsize: 5 * 4096,
+                volblocksize: 4096,
+                sparse: true,
+                ..ZfsZvolCreateOptions::default()
+            },
+        )
+        .into_result()
+        .unwrap();
+    engine
+        .set_property(&cx, &dataset, "compression", ZfsPropertySetValue::Number(3))
+        .into_result()
+        .unwrap();
+    let manager = ZfsVolumeManager::new(engine);
+    let session = manager
+        .open_writable_session(
+            &cx,
+            &dataset,
+            ZvolSyncPolicy::FlushBarrier,
+            true,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("zeros.sock");
+    let mut server = ZfsZvolNbdServer::bind_session_unix(
+        &socket,
+        session,
+        NbdServerConfig {
+            export_name: "zeros".to_owned(),
+            once: true,
+        },
+    )
+    .unwrap();
+    let worker = thread::spawn(move || server.serve(&Cx::for_testing()));
+    let client = ZfsZvolNbdClient::connect_unix(&cx, &socket, "zeros").unwrap();
+    let initial_txg = manager.committed_txg().unwrap();
+    client.write_at(&cx, 0, &[0x41; BLOCK], false).unwrap();
+    client.write_at(&cx, 8192, &[0x52; BLOCK], false).unwrap();
+    client.write_at(&cx, 12_288, &[0x63; BLOCK], false).unwrap();
+    assert_eq!(manager.committed_txg().unwrap(), initial_txg);
+
+    // The middle block was sparse. Both edge blocks contain acknowledged, staged bytes.
+    client.write_zeroes_no_hole(&cx, 512, 8192, true).unwrap();
+    assert_eq!(manager.committed_txg().unwrap(), initial_txg + 1);
+    client
+        .write_zeroes_no_hole(&cx, 16_384, 4096, false)
+        .unwrap();
+    assert_eq!(manager.committed_txg().unwrap(), initial_txg + 2);
+    client.disconnect(&cx).unwrap();
+    let audit = worker.join().unwrap().unwrap();
+    for fua in [true, false] {
+        assert!(audit.iter().any(|e| {
+            e.cmd == "WRITE_ZEROES"
+                && e.fua == fua
+                && e.ack_kind == ZvolAckKind::DurableTxg
+                && e.token.is_some()
+        }));
+    }
+
+    let fresh = devices[0].fresh_from_durable();
+    let reopened = open_engine_on_devices(
+        &cx,
+        std::slice::from_ref(&fresh),
+        default_write_opts(info.pool_guid, manager.committed_slot().unwrap()),
+    )
+    .unwrap();
+    let mut actual = vec![0xFF; 5 * BLOCK];
+    reopened
+        .zvol_read_at(&cx, &dataset, None, 0, &mut actual)
+        .unwrap();
+    let mut expected = vec![0; 5 * BLOCK];
+    expected[..512].fill(0x41);
+    expected[2 * BLOCK + 512..3 * BLOCK].fill(0x52);
+    expected[3 * BLOCK..4 * BLOCK].fill(0x63);
+    assert_eq!(actual, expected);
+
+    let node = native_zpl_file_dnode(&cx, &reopened, &fresh, &dataset, 1);
+    let pointers = native_plain_leaf_pointers(&fresh, &node);
+    assert_eq!(pointers.len(), 5);
+    for index in [0, 1, 2, 4] {
+        let pointer = &pointers[index];
+        assert_eq!(pointer.compression(), 2, "block {index}");
+        assert_eq!(pointer.logical_bytes(), BLOCK);
+        assert_eq!(pointer.physical_bytes(), BLOCK);
+        assert!(bp_allocated_bytes(pointer) >= 4096);
+    }
+    assert_eq!(pointers[3].compression(), 3, "unrelated staged block");
+    assert!(pointers[3].physical_bytes() < BLOCK);
 }

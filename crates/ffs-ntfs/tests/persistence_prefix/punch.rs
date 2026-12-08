@@ -1986,6 +1986,11 @@ fn compressed_hole_punch_rejects_malformed_unit_layout_before_noop_or_writes() {
     }
     // Advancing ValidDataLength must also validate units that would be
     // displaced without decoding their physical payload.
+    let outcome = engine.insert_range_at(&cx, file, &[], 0, unit as u64, DEFAULT_FILETIME);
+    assert!(matches!(
+        outcome,
+        NtfsTxOutcome::NotCommitted(FfsError::Corruption { .. })
+    ));
     let outcome = engine.write_stream_range(&cx, file, &[], (3 * unit) as u64, b"tail");
     assert!(matches!(
         outcome,
@@ -3093,6 +3098,109 @@ fn range_shift_retains_physical_data_on_a_full_volume_and_reclaims_only_removed_
     assert_name_copies(&device, &engine, file, 5 * cb, collapsed.len() as u64);
     assert_eq!(used_clusters(&device), 159);
     engine.check_clean_consistency(&cx).unwrap();
+}
+
+#[test]
+fn compressed_range_shift_preserves_units_and_hidden_tail_across_reopen() {
+    let cx = Cx::for_testing();
+    let unit = 16 * CLUSTER_BYTES;
+    let initialized = 2 * unit + 13;
+    let mut expected = vec![0x61; 3 * unit + 19];
+    expected[unit..2 * unit].fill(0x62);
+    expected[2 * unit..].fill(0x63);
+    let (source, mut engine, file) = fixture(256, &expected);
+    engine
+        .set_compression_at(&cx, file, true, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    let (device, mut engine) =
+        with_compressed_data(&source.snapshot_durable_only(), file, |data, _image| {
+            data[56..64].copy_from_slice(&(initialized as u64).to_le_bytes());
+        });
+    expected[initialized..].fill(0);
+    let before = device.snapshot_durable_only();
+    let writes = device.write_bytes_total();
+    for outcome in [
+        engine.insert_range_at(
+            &cx,
+            file,
+            &[],
+            CLUSTER_BYTES as u64,
+            unit as u64,
+            DEFAULT_FILETIME,
+        ),
+        engine.collapse_range_at(&cx, file, &[], 0, CLUSTER_BYTES as u64, DEFAULT_FILETIME),
+    ] {
+        let NtfsTxOutcome::NotCommitted(error) = outcome else {
+            panic!("partial-unit shifts must fail: {outcome:?}");
+        };
+        assert_eq!(error.to_errno(), libc::EINVAL);
+    }
+    assert_eq!(device.write_bytes_total(), writes);
+    assert_eq!(device.snapshot_live(), before);
+    let allocated = used_clusters(&device);
+    let trace = engine.persistence_trace().len();
+    engine
+        .insert_range_at(&cx, file, &[], unit as u64, unit as u64, DEFAULT_FILETIME)
+        .into_result()
+        .unwrap();
+    drop(expected.splice(unit..unit, vec![0; unit]));
+    assert_stream(
+        &engine,
+        file,
+        &[],
+        &expected,
+        (4 * CLUSTER_BYTES) as u64,
+        (initialized + unit) as u64,
+    );
+    assert_eq!(used_clusters(&device), allocated);
+    engine
+        .collapse_range_at(
+            &cx,
+            file,
+            &[],
+            (2 * unit) as u64,
+            unit as u64,
+            DEFAULT_FILETIME + 1,
+        )
+        .into_result()
+        .unwrap();
+    drop(expected.drain(2 * unit..3 * unit));
+    assert_eq!(used_clusters(&device), allocated - 1);
+    assert!(
+        engine.persistence_trace()[trace..]
+            .iter()
+            .all(|event| event.stage != NtfsPersistenceStage::PayloadDataWrite)
+    );
+    let length = before.len() as u64 - SECTOR_BYTES as u64;
+    let reopened = NtfsTransactionEngine::from_device(
+        &cx,
+        FaultInjectingNtfsDevice::new(device.snapshot_durable_only()) as Arc<dyn ByteDevice>,
+        0,
+        length,
+        write_options_clean(),
+    )
+    .unwrap();
+    assert_stream(
+        &reopened,
+        file,
+        &[],
+        &expected,
+        (3 * CLUSTER_BYTES) as u64,
+        initialized as u64,
+    );
+    assert_name_copies(
+        &device,
+        &reopened,
+        file,
+        (3 * CLUSTER_BYTES) as u64,
+        expected.len() as u64,
+    );
+    assert_eq!(
+        standard_flags(&view(&reopened, file).1) & (0x800 | 0x200),
+        0x800
+    );
+    reopened.check_clean_consistency(&cx).unwrap();
 }
 
 #[test]

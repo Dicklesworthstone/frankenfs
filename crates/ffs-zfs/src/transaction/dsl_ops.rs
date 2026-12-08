@@ -2519,7 +2519,13 @@ fn require_rollback_dataset_metadata(rows: &[RawZapEntry], allow_bookmarks: bool
     Ok(())
 }
 
-/// Validate private ZPL state before replacing its ObjectSet. An unclaimed ZIL
+#[derive(PartialEq, Eq)]
+enum RollbackProfile {
+    Filesystem { project_accounting: bool },
+    Volume { block_size: usize },
+}
+
+/// Validate private dataset state before replacing its ObjectSet. An unclaimed ZIL
 /// tail owns storage even without replay records; both roots must have an empty
 /// log header until rollback can transfer and clear native log-tail ownership.
 fn rollback_objectset_profile(
@@ -2528,7 +2534,7 @@ fn rollback_objectset_profile(
     bp: &BlockPointer,
     ceiling: u64,
     crypto_info: Option<&ZfsDatasetCryptoInfo>,
-) -> Result<bool> {
+) -> Result<RollbackProfile> {
     if bp.hole() || bp.protected() != crypto_info.is_some() {
         return Err(unsupported(
             "rollback requires an initialized ObjectSet with matching encryption metadata",
@@ -2552,9 +2558,6 @@ fn rollback_objectset_profile(
     let (raw, order, _) =
         mos.read_dataset_objset_block_raw(cx, bp, ceiling, verify_key.as_deref(), false)?;
     let os = ObjectSet::parse(&raw, order).map_err(|e| parse_err(&e))?;
-    if os.kind != 2 {
-        return Err(unsupported("rollback currently requires a ZPL filesystem"));
-    }
     let zil = raw
         .get(512..704)
         .ok_or_else(|| corrupt("rollback ObjectSet lacks a complete ZIL header"))?;
@@ -2562,6 +2565,36 @@ fn rollback_objectset_profile(
         return Err(reject_busy(
             "rollback requires empty ZIL headers, including no preallocated log tail",
         ));
+    }
+    if os.kind == super::zvol_ops::OBJSET_TYPE_ZVOL {
+        // ZVOLs do not use the ZPL unlinked set or embedded owner accounting.
+        if os.flags != 0 {
+            return Err(unsupported("rollback of a flagged ZVOL ObjectSet"));
+        }
+        for offset in [
+            OBJSET_USERUSED_OFFSET,
+            OBJSET_GROUPUSED_OFFSET,
+            OBJSET_PROJECTUSED_OFFSET,
+        ] {
+            if os
+                .embedded_dnode(offset, order)
+                .map_err(|e| parse_err(&e))?
+                .is_some()
+            {
+                return Err(unsupported("rollback of a ZVOL with owner accounting"));
+            }
+        }
+        let mut view =
+            mos.open_objectset_view_with_crypto(os.meta, bp.birth(), mos.txg, view_crypto);
+        let data = view.object(cx, super::zvol_ops::ZVOL_OBJ)?;
+        let properties = view.object(cx, super::zvol_ops::ZVOL_ZAP_OBJ)?;
+        super::zvol_ops::checked_volume_size(cx, &mut view, &data, &properties)?;
+        return Ok(RollbackProfile::Volume {
+            block_size: data.data_bytes(),
+        });
+    }
+    if os.kind != 2 {
+        return Err(unsupported("rollback requires a ZPL filesystem or ZVOL"));
     }
     let has_projectused = os
         .embedded_dnode(OBJSET_PROJECTUSED_OFFSET, order)
@@ -2587,7 +2620,9 @@ fn rollback_objectset_profile(
             ));
         }
     }
-    Ok(has_projectused)
+    Ok(RollbackProfile::Filesystem {
+        project_accounting: has_projectused,
+    })
 }
 
 /// Prove saved + head-exclusive == current-head + retired using block-pointer
@@ -3290,12 +3325,15 @@ fn stage_rollback_dataset(
         ));
     }
     let crypto = mos.dataset_crypto_info(cx, dataset)?;
-    let head_project = rollback_objectset_profile(cx, mos, &head_bp, head_ceil, crypto.as_ref())?;
-    let snap_project = rollback_objectset_profile(cx, mos, &snap_bp, snap_ceil, crypto.as_ref())?;
-    if head_project != snap_project {
+    let head_profile = rollback_objectset_profile(cx, mos, &head_bp, head_ceil, crypto.as_ref())?;
+    let snap_profile = rollback_objectset_profile(cx, mos, &snap_bp, snap_ceil, crypto.as_ref())?;
+    if head_profile != snap_profile {
         return Err(unsupported(
-            "rollback cannot change embedded project-accounting ownership",
+            "rollback cannot change dataset kind, ZVOL block size or embedded project-accounting ownership",
         ));
+    }
+    if matches!(head_profile, RollbackProfile::Volume { .. }) && head_flags & 0x1_0000 != 0 {
+        return Err(unsupported("rollback of a case-insensitive ZVOL"));
     }
 
     let props_obj = order.u64(dir_dn.bonus(), 80).map_err(|e| parse_err(&e))?;

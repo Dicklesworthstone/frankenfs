@@ -2245,13 +2245,14 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Restore a filesystem head to its latest named snapshot in one atomic TXG,
+    /// Restore a filesystem or volume head to its latest named snapshot in one atomic TXG,
     /// returning the existing head MOS object ID.
     ///
     /// Dataset identity, properties, child datasets, snapshots, holds and clones
     /// remain intact. Newer snapshots or bookmarks and unsupported ownership
     /// metadata are refused before writes. Encrypted datasets require loaded
-    /// keys to validate the current and saved private ZPL state.
+    /// keys to validate the current and saved private state. For volumes the
+    /// snapshot restores both the data and its size, with the same block size.
     pub fn rollback_dataset(
         &mut self,
         cx: &Cx,
@@ -2794,6 +2795,17 @@ impl ZfsTransactionEngine {
         dirty_blocks: &BTreeMap<u64, Option<Vec<u8>>>,
         checksum: ZfsDataChecksum,
     ) -> ZfsTxOutcome<ZfsCommitReceipt> {
+        self.zvol_batch_apply_provisioned(cx, dataset, dirty_blocks, checksum, &(0..0))
+    }
+
+    pub(crate) fn zvol_batch_apply_provisioned(
+        &mut self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        dirty_blocks: &BTreeMap<u64, Option<Vec<u8>>>,
+        checksum: ZfsDataChecksum,
+        provisioned: &std::ops::Range<u64>,
+    ) -> ZfsTxOutcome<ZfsCommitReceipt> {
         let empty_bpobj_id = self.empty_bpobj_id;
         let order = self.order;
         let outcome = self.execute_staged_txg(
@@ -2806,6 +2818,7 @@ impl ZfsTransactionEngine {
                     dataset,
                     dirty_blocks,
                     checksum,
+                    provisioned,
                     mos_dirty_dnodes,
                     draft_features,
                     empty_bpobj_id,
