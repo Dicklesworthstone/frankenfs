@@ -145,6 +145,109 @@ fn zvol_rollback_restores_capacity_sparse_sectors_and_identity_after_reopen() {
 }
 
 #[test]
+fn zvol_manager_rollback_preserves_writeback_and_revokes_only_replaced_head_sessions() {
+    let cx = Cx::for_testing();
+    let (engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let manager = ZfsVolumeManager::new(engine);
+    let volume = [b"data".to_vec(), b"disk".to_vec()];
+    let opts = ZfsZvolCreateOptions {
+        volsize: 8192,
+        volblocksize: 4096,
+        ..ZfsZvolCreateOptions::default()
+    };
+    let (created, _) = manager
+        .zvol_create(&cx, &volume[..1], &volume[1], &opts)
+        .into_result()
+        .unwrap();
+    let writer = || {
+        manager
+            .open_writable_session(
+                &cx,
+                &volume,
+                ZvolSyncPolicy::FlushBarrier,
+                true,
+                ZfsDataChecksum::Inherit,
+            )
+            .unwrap()
+    };
+    {
+        let mut session = writer();
+        session.write_at(&cx, 0, &[0x51; 512], true).unwrap();
+    }
+    manager
+        .zvol_snapshot(&cx, &volume, b"saved", opts.timestamp)
+        .into_result()
+        .unwrap();
+    let saved = manager
+        .open_readonly_session(&cx, &volume, Some(b"saved"))
+        .unwrap();
+    manager
+        .zvol_resize(&cx, &volume, 16384)
+        .into_result()
+        .unwrap();
+    let head = manager.open_readonly_session(&cx, &volume, None).unwrap();
+    let mut session = writer();
+    session.write_at(&cx, 0, &[0xa7; 512], false).unwrap();
+    let writes = || {
+        devices
+            .iter()
+            .map(FaultableMemberDevice::write_calls)
+            .collect::<Vec<_>>()
+    };
+    let before = (manager.committed_txg().unwrap(), writes());
+    assert!(matches!(
+        manager.zvol_rollback(&cx, &volume, b"saved"),
+        ZfsTxOutcome::NotCommitted(FfsError::RequestRejected {
+            errno: libc::EBUSY,
+            ..
+        })
+    ));
+    assert_eq!((manager.committed_txg().unwrap(), writes()), before);
+    let mut sector = [0; 512];
+    session.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0xa7; 512]);
+    session.flush(&cx).unwrap();
+    assert!(
+        manager
+            .zvol_rollback(&cx, &volume, b"missing")
+            .is_not_committed()
+    );
+    head.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0xa7; 512]);
+
+    let (object, token) = manager
+        .zvol_rollback(&cx, &volume, b"saved")
+        .into_result()
+        .unwrap();
+    assert_eq!(object, created.head_object);
+    assert_eq!(token.published_slot(), manager.committed_slot().unwrap());
+    assert_eq!(
+        session
+            .write_at(&cx, 0, &[0xee; 512], true)
+            .unwrap_err()
+            .to_errno(),
+        libc::ESTALE
+    );
+    assert_eq!(
+        head.read_at(&cx, 0, &mut sector).unwrap_err().to_errno(),
+        libc::ESTALE
+    );
+    saved.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0x51; 512]);
+    drop(session);
+    let restored = writer();
+    assert_eq!(restored.volsize(), 8192);
+    restored.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0x51; 512]);
+}
+
+#[test]
 fn zvol_writes_resolve_native_checksum_property_sources() {
     const CHECKSUM: &[u8] = b"checksum";
     const RECEIVED: &[u8] = b"checksum$recvd";

@@ -367,6 +367,32 @@ impl ZfsVolumeManager {
     /// Pending writeback returns `EBUSY` before mutation or epoch invalidation:
     /// its owner must flush or explicitly discard it first.
     pub fn zvol_resize(&self, cx: &Cx, dataset: &[Vec<u8>], new_volsize: u64) -> ZfsTxOutcome<u64> {
+        self.change_volume_head(cx, dataset, |engine| {
+            engine.zvol_resize(cx, dataset, new_volsize)
+        })
+    }
+
+    /// Restore the latest named snapshot, including its volume size, in one native TXG.
+    /// Flush or discard volatile writes first. A committed rollback invalidates open
+    /// head sessions even when the capacity is unchanged. Snapshot sessions have their
+    /// own dataset GUID and continue to read the saved volume.
+    pub fn zvol_rollback(
+        &self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        snapshot: &[u8],
+    ) -> ZfsTxOutcome<u64> {
+        self.change_volume_head(cx, dataset, |engine| {
+            engine.rollback_dataset(cx, dataset, snapshot)
+        })
+    }
+
+    fn change_volume_head(
+        &self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        change: impl FnOnce(&mut ZfsTransactionEngine) -> ZfsTxOutcome<u64>,
+    ) -> ZfsTxOutcome<u64> {
         let mut guard = match self.lock_state() {
             Ok(g) => g,
             Err(e) => return ZfsTxOutcome::NotCommitted(e),
@@ -378,10 +404,10 @@ impl ZfsVolumeManager {
         if guard.pending_writeback.contains(&info.dataset_guid) {
             return ZfsTxOutcome::NotCommitted(reject_errno(
                 libc::EBUSY,
-                "flush or discard pending ZVOL writeback before resizing",
+                "flush or discard pending ZVOL writeback before changing the volume head",
             ));
         }
-        let outcome = guard.engine.zvol_resize(cx, dataset, new_volsize);
+        let outcome = change(&mut guard.engine);
         if outcome.is_committed() {
             guard.bump_epoch(info.dataset_guid);
         }
@@ -758,7 +784,7 @@ impl ZfsZvolSession {
         if cur != self.open_epoch {
             return Err(reject_errno(
                 libc::ESTALE,
-                "ZVOL session handle epoch invalidated by resize, destroy, or revocation",
+                "ZVOL session handle epoch invalidated by a volume lifecycle change",
             ));
         }
         if let Some(key) = &self.session_key {
