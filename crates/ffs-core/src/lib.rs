@@ -1073,15 +1073,18 @@ struct Ext4OrderedTracker {
     data_blocks: BTreeMap<BlockNumber, CommitSeq>,
     must_journal_blocks: BTreeMap<BlockNumber, CommitSeq>,
     last_block_free_seq: CommitSeq,
-    /// Earliest commit sequence in the current uncheckpointed epoch that freed
-    /// at least one block. Data blocks committed strictly BEFORE this sequence
-    /// (`data_seq < first_free`) could never have been reallocated from a
-    /// prior-epoch metadata block freed in this epoch, so they remain eligible
-    /// for Phase-0 ordered home writes (preventing a later `unlink`/`truncate`
-    /// from retroactively forcing megabytes of pre-free file data into a small
-    /// JBD2 ring and failing with `NoSpace`). Data blocks committed AT OR AFTER
-    /// `first_free` still fall back to full journaling.
-    first_uncheckpointed_free_seq: Option<CommitSeq>,
+    /// All uncheckpointed commit sequences that freed at least one block.
+    ///
+    /// Tracking the exact set (rather than only a single minimum) ensures a
+    /// partial checkpoint covering an earlier free (`C2 <= durable_through`)
+    /// preserves the exact cutoff for any newer concurrent free
+    /// (`C5 > durable_through`) instead of wiping the cutoff to `None` and
+    /// falling back to `CommitSeq(0)`. Data blocks committed strictly BEFORE
+    /// `first_uncheckpointed_free_seq()` could never have been reallocated from
+    /// a prior-epoch metadata block freed in this epoch, so they remain
+    /// eligible for Phase-0 ordered home writes; data blocks committed AT OR
+    /// AFTER that cutoff still fall back to full journaling.
+    uncheckpointed_free_seqs: std::collections::BTreeSet<CommitSeq>,
 }
 
 impl Default for Ext4OrderedTracker {
@@ -1090,12 +1093,16 @@ impl Default for Ext4OrderedTracker {
             data_blocks: BTreeMap::new(),
             must_journal_blocks: BTreeMap::new(),
             last_block_free_seq: CommitSeq(0),
-            first_uncheckpointed_free_seq: None,
+            uncheckpointed_free_seqs: std::collections::BTreeSet::new(),
         }
     }
 }
 
 impl Ext4OrderedTracker {
+    fn first_uncheckpointed_free_seq(&self) -> Option<CommitSeq> {
+        self.uncheckpointed_free_seqs.first().copied()
+    }
+
     fn record_commit(
         &mut self,
         seq: CommitSeq,
@@ -1107,10 +1114,7 @@ impl Ext4OrderedTracker {
             if seq > self.last_block_free_seq {
                 self.last_block_free_seq = seq;
             }
-            self.first_uncheckpointed_free_seq = Some(
-                self.first_uncheckpointed_free_seq
-                    .map_or(seq, |first| first.min(seq)),
-            );
+            self.uncheckpointed_free_seqs.insert(seq);
         }
         for &block in meta_blocks {
             self.data_blocks.remove(&block);
@@ -1127,12 +1131,9 @@ impl Ext4OrderedTracker {
         self.data_blocks.retain(|_, seq| *seq > durable_through);
         self.must_journal_blocks
             .retain(|_, seq| *seq > durable_through);
-        if checkpointed
-            && self
-                .first_uncheckpointed_free_seq
-                .is_some_and(|first| first <= durable_through)
-        {
-            self.first_uncheckpointed_free_seq = None;
+        if checkpointed {
+            self.uncheckpointed_free_seqs
+                .retain(|&seq| seq > durable_through);
         }
     }
 }
@@ -2037,6 +2038,57 @@ impl Drop for Ext4GroupsRollbackGuard<'_> {
             for (snapshot, group) in self.saved.iter().copied().zip(&mut self.alloc.groups) {
                 snapshot.restore(group);
             }
+        }
+    }
+}
+
+/// Panic-safe, zero-allocation RAII rollback guard for in-place mutations of a
+/// single [`GroupStats`] under a sharded per-group lock (`bhh0i_sharded_alloc`).
+#[cfg(feature = "bhh0i_sharded_alloc")]
+struct Ext4SingleGroupRollbackGuard<'a> {
+    stats: &'a mut GroupStats,
+    saved: GroupMutableSnapshot,
+    committed: bool,
+}
+
+#[cfg(feature = "bhh0i_sharded_alloc")]
+impl<'a> Ext4SingleGroupRollbackGuard<'a> {
+    #[inline]
+    fn new(stats: &'a mut GroupStats) -> Self {
+        let saved = GroupMutableSnapshot::capture(stats);
+        Self {
+            stats,
+            saved,
+            committed: false,
+        }
+    }
+
+    #[inline]
+    fn saved(&self) -> GroupMutableSnapshot {
+        self.saved
+    }
+
+    #[inline]
+    fn stats(&self) -> &GroupStats {
+        self.stats
+    }
+
+    #[inline]
+    fn stats_mut(&mut self) -> &mut GroupStats {
+        self.stats
+    }
+
+    #[inline]
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+#[cfg(feature = "bhh0i_sharded_alloc")]
+impl Drop for Ext4SingleGroupRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.saved.restore(self.stats);
         }
     }
 }
@@ -3908,7 +3960,11 @@ pub struct OpenFs {
     /// image with the renamed inode at `links_count` 1 and two names. Kernel
     /// JBD2 never lets a handle span transactions; the boundary here closes
     /// this gate and waits for in-flight mutations before its capture.
-    mutation_gate: Mutex<MutationGateState>,
+    ///
+    /// Cache-line-sharded across 32 thread-affine atomic words so parallel
+    /// mutators never contend on a global mutex in steady state.
+    mutation_gate_shards: Box<[MutationGateShard]>,
+    mutation_gate_closing: Mutex<u32>,
     mutation_gate_cv: parking_lot::Condvar,
     /// When set, `readdir` skips the speculative inode-table prefetch
     /// ([`Self::prefetch_ext4_readdir_inode_table_blocks`]). The prefetch warms
@@ -4418,14 +4474,33 @@ pub const DEFAULT_MVCC_RESIDENT_BLOCK_CAP: usize = 32_768;
 /// normal durability boundary (128 MiB, bd-dj725).
 pub const DEFAULT_BTRFS_DIRTY_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
 
-/// State of [`OpenFs::mutation_gate`] (bd-9rutw).
+const MUTATION_GATE_SHARDS: usize = 32;
+const MUTATION_GATE_SHARD_MASK: usize = MUTATION_GATE_SHARDS - 1;
+const MUTATION_GATE_CLOSING_BIT: u64 = 1_u64 << 63;
+
+static NEXT_MUTATION_GATE_SHARD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_MUTATION_GATE_SHARD: usize = NEXT_MUTATION_GATE_SHARD
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        & MUTATION_GATE_SHARD_MASK;
+}
+
+#[inline]
+fn current_mutation_gate_shard() -> usize {
+    THREAD_MUTATION_GATE_SHARD.try_with(|&idx| idx).unwrap_or(0)
+}
+
+/// Cache-line-padded per-shard atomic word for [`OpenFs::mutation_gate_shards`].
+///
+/// Bit 63 (`MUTATION_GATE_CLOSING_BIT`) is set while a durability boundary is
+/// closing or holding the gate; bits `0..63` hold the in-flight mutation count
+/// for threads mapped to this shard.
+#[repr(align(64))]
 #[derive(Debug, Default)]
-struct MutationGateState {
-    /// Mutations between `enter_mutation_gate` and `leave_mutation_gate`.
-    in_flight: u64,
-    /// Boundaries waiting for, or holding, a quiescent capture. While
-    /// non-zero no new mutation enters, so `in_flight` drains.
-    closing: u32,
+struct MutationGateShard {
+    word: std::sync::atomic::AtomicU64,
 }
 
 /// Library-path RAII for the mutation gate (FUSE requests enter and leave it
@@ -4467,10 +4542,20 @@ struct BoundaryGateGuard<'a>(&'a OpenFs);
 
 impl Drop for BoundaryGateGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.mutation_gate.lock();
-        state.closing = state.closing.saturating_sub(1);
-        drop(state);
-        self.0.mutation_gate_cv.notify_all();
+        let mut closing = self.0.mutation_gate_closing.lock();
+        *closing = closing.saturating_sub(1);
+        let reopened = *closing == 0;
+        if reopened {
+            for shard in &self.0.mutation_gate_shards {
+                shard
+                    .word
+                    .fetch_and(!MUTATION_GATE_CLOSING_BIT, Ordering::AcqRel);
+            }
+        }
+        drop(closing);
+        if reopened {
+            self.0.mutation_gate_cv.notify_all();
+        }
     }
 }
 
@@ -9654,7 +9739,11 @@ impl OpenFs {
                 .map(|_| Mutex::new(None))
                 .collect(),
             namespace_gen: std::sync::atomic::AtomicU64::new(0),
-            mutation_gate: Mutex::new(MutationGateState::default()),
+            mutation_gate_shards: (0..MUTATION_GATE_SHARDS)
+                .map(|_| MutationGateShard::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            mutation_gate_closing: Mutex::new(0),
             mutation_gate_cv: parking_lot::Condvar::new(),
             readdir_prefetch_disabled: std::sync::atomic::AtomicBool::new(false),
             readonly_lookup_cache_disabled: std::sync::atomic::AtomicBool::new(false),
@@ -33512,7 +33601,7 @@ impl OpenFs {
                     || tracker.last_block_free_seq > checkpointed_seq;
                 let free_cutoff = had_frees.then(|| {
                     tracker
-                        .first_uncheckpointed_free_seq
+                        .first_uncheckpointed_free_seq()
                         .unwrap_or(CommitSeq(0))
                 });
                 if tracker.data_blocks.is_empty() {
@@ -33756,6 +33845,11 @@ impl OpenFs {
         self.ext4_base_block_cache.clear();
         self.jbd2_checkpointed_through_seq
             .fetch_max(deferred.live_through.0, std::sync::atomic::Ordering::AcqRel);
+        if self.ext4_data_mode == Ext4DataMode::Ordered {
+            self.ext4_ordered_tracker
+                .lock()
+                .prune_through(deferred.live_through, true);
+        }
         deferred.pending_blocks.clear();
         deferred.log_live = false;
         Ok(())
@@ -35770,7 +35864,7 @@ impl OpenFs {
                 const MAX_ATTEMPTS: u32 = 16;
                 for attempt in 1..=MAX_ATTEMPTS {
                     cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-                    let mut working = stats.clone();
+                    let mut rollback = Ext4SingleGroupRollbackGuard::new(stats);
                     let (mut txn, snapshot_dev) =
                         RegisteredSnapshotBlockAdapter::begin(&base, &self.mvcc_store);
                     let (result, backend_freed_blocks) = {
@@ -35781,7 +35875,7 @@ impl OpenFs {
                         let mut backend = StagedGroupDirAlloc {
                             source: &single,
                             group,
-                            stats: &mut working,
+                            stats: rollback.stats_mut(),
                             needs_full: false,
                             had_block_frees: false,
                         };
@@ -35807,15 +35901,15 @@ impl OpenFs {
                     } else {
                         Vec::new()
                     };
-                    let had_block_frees =
-                        backend_freed_blocks || working.free_blocks > stats.free_blocks;
+                    let had_block_frees = backend_freed_blocks
+                        || rollback.stats().free_blocks > rollback.saved().free_blocks;
                     let seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
                     {
                         Ok(seq) => seq,
                         Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
                         Err(error) => return Err(error),
                     };
-                    *stats = working;
+                    rollback.commit();
                     return Ok(Some(Some((ino, inode, seq, txn_id, write_blocks))));
                 }
                 unreachable!("the final group birth attempt returns its result")
@@ -57487,26 +57581,53 @@ impl OpenFs {
     /// Every call must be paired with exactly one [`Self::leave_mutation_gate`]
     /// ON THE SAME THREAD; library callers use [`Self::mutation_gate_guard`].
     pub(crate) fn enter_mutation_gate(&self) {
-        let mut state = self.mutation_gate.lock();
-        // A thread already inside must not wait for a closing boundary: that
-        // boundary is waiting for this thread's own in-flight mutation.
-        if MUTATION_GATE_DEPTH.get() == 0 {
-            while state.closing > 0 {
-                self.mutation_gate_cv.wait(&mut state);
+        let depth = MUTATION_GATE_DEPTH.get();
+        let shard = &self.mutation_gate_shards[current_mutation_gate_shard()];
+        if depth > 0 {
+            // A thread already inside must not wait for a closing boundary: that
+            // boundary is waiting for this thread's own in-flight mutation.
+            shard.word.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            loop {
+                let cur = shard.word.load(std::sync::atomic::Ordering::Acquire);
+                if (cur & MUTATION_GATE_CLOSING_BIT) != 0 {
+                    let mut closing = self.mutation_gate_closing.lock();
+                    while *closing > 0 {
+                        self.mutation_gate_cv.wait(&mut closing);
+                    }
+                    continue;
+                }
+                if shard
+                    .word
+                    .compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    break;
+                }
             }
         }
-        state.in_flight += 1;
-        drop(state);
-        MUTATION_GATE_DEPTH.set(MUTATION_GATE_DEPTH.get() + 1);
+        MUTATION_GATE_DEPTH.set(depth + 1);
     }
 
     pub(crate) fn leave_mutation_gate(&self) {
         MUTATION_GATE_DEPTH.set(MUTATION_GATE_DEPTH.get().saturating_sub(1));
-        let mut state = self.mutation_gate.lock();
-        state.in_flight = state.in_flight.saturating_sub(1);
-        let drained = state.in_flight == 0;
-        drop(state);
-        if drained {
+        let shard = &self.mutation_gate_shards[current_mutation_gate_shard()];
+        let prev = shard.word.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let prev_count = prev & !MUTATION_GATE_CLOSING_BIT;
+        debug_assert!(
+            prev_count > 0,
+            "leave_mutation_gate called without matching enter_mutation_gate"
+        );
+        if prev_count == 1 && (prev & MUTATION_GATE_CLOSING_BIT) != 0 {
+            // This shard just drained to 0 while a boundary is waiting. Lock
+            // `mutation_gate_closing` so `notify_all` cannot race ahead of the
+            // closer's `cv.wait`.
+            let _closing = self.mutation_gate_closing.lock();
             self.mutation_gate_cv.notify_all();
         }
     }
@@ -57552,12 +57673,35 @@ impl OpenFs {
         if MUTATION_GATE_DEPTH.get() > 0 {
             return None;
         }
-        let mut state = self.mutation_gate.lock();
-        if state.in_flight != 0 {
+        let mut closing = self.mutation_gate_closing.lock();
+        let first = *closing == 0;
+        if first {
+            for shard in &self.mutation_gate_shards {
+                shard.word.fetch_or(
+                    MUTATION_GATE_CLOSING_BIT,
+                    std::sync::atomic::Ordering::AcqRel,
+                );
+            }
+        }
+        let busy = self.mutation_gate_shards.iter().any(|shard| {
+            (shard.word.load(std::sync::atomic::Ordering::Acquire) & !MUTATION_GATE_CLOSING_BIT)
+                != 0
+        });
+        if busy {
+            if first {
+                for shard in &self.mutation_gate_shards {
+                    shard.word.fetch_and(
+                        !MUTATION_GATE_CLOSING_BIT,
+                        std::sync::atomic::Ordering::AcqRel,
+                    );
+                }
+                drop(closing);
+                self.mutation_gate_cv.notify_all();
+            }
             return None;
         }
-        state.closing += 1;
-        drop(state);
+        *closing += 1;
+        drop(closing);
         Some(BoundaryGateGuard(self))
     }
 
@@ -57573,12 +57717,23 @@ impl OpenFs {
         if MUTATION_GATE_DEPTH.get() > 0 {
             return None;
         }
-        let mut state = self.mutation_gate.lock();
-        state.closing += 1;
-        while state.in_flight > 0 {
-            self.mutation_gate_cv.wait(&mut state);
+        let mut closing = self.mutation_gate_closing.lock();
+        *closing += 1;
+        if *closing == 1 {
+            for shard in &self.mutation_gate_shards {
+                shard.word.fetch_or(
+                    MUTATION_GATE_CLOSING_BIT,
+                    std::sync::atomic::Ordering::AcqRel,
+                );
+            }
         }
-        drop(state);
+        while self.mutation_gate_shards.iter().any(|shard| {
+            (shard.word.load(std::sync::atomic::Ordering::Acquire) & !MUTATION_GATE_CLOSING_BIT)
+                != 0
+        }) {
+            self.mutation_gate_cv.wait(&mut closing);
+        }
+        drop(closing);
         Some(BoundaryGateGuard(self))
     }
 
@@ -96039,8 +96194,119 @@ mod tests {
             );
             assert!(tracker.data_blocks.is_empty());
             assert!(tracker.must_journal_blocks.is_empty());
-            assert!(tracker.first_uncheckpointed_free_seq.is_none());
+            assert!(tracker.first_uncheckpointed_free_seq().is_none());
         }
+    }
+
+    #[test]
+    fn ext4_ordered_tracker_partial_checkpoint_preserves_later_free_cutoff() {
+        let mut tracker = Ext4OrderedTracker::default();
+        // Commit 2 frees a block; commit 4 writes pre-free data for the next epoch;
+        // commit 5 frees another block; commit 6 writes post-free data.
+        tracker.record_commit(CommitSeq(2), &[], &[BlockNumber(10)], true);
+        tracker.record_commit(CommitSeq(4), &[BlockNumber(200)], &[BlockNumber(11)], false);
+        tracker.record_commit(CommitSeq(5), &[], &[BlockNumber(12)], true);
+        tracker.record_commit(CommitSeq(6), &[BlockNumber(201)], &[BlockNumber(13)], false);
+
+        assert_eq!(tracker.first_uncheckpointed_free_seq(), Some(CommitSeq(2)));
+        assert_eq!(tracker.last_block_free_seq, CommitSeq(5));
+
+        // A non-checkpointed journal flush through CommitSeq(3) prunes committed
+        // block maps <= 3 but MUST retain commit 2 as uncheckpointed.
+        tracker.prune_through(CommitSeq(3), false);
+        assert_eq!(tracker.first_uncheckpointed_free_seq(), Some(CommitSeq(2)));
+
+        // A partial checkpoint through CommitSeq(3) retires commit 2 ONLY and
+        // advances the cutoff to CommitSeq(5) — never wiping it to `None` while
+        // `last_block_free_seq == 5` is still uncheckpointed.
+        tracker.prune_through(CommitSeq(3), true);
+        assert_eq!(tracker.first_uncheckpointed_free_seq(), Some(CommitSeq(5)));
+        let cutoff = tracker
+            .first_uncheckpointed_free_seq()
+            .expect("commit 5 free must remain tracked");
+        assert!(
+            tracker.data_blocks[&BlockNumber(200)] < cutoff,
+            "commit 4 data stays eligible for Phase-0 ordered home write"
+        );
+        assert!(
+            tracker.data_blocks[&BlockNumber(201)] >= cutoff,
+            "commit 6 post-free data remains forced through JBD2"
+        );
+
+        // Full checkpoint through CommitSeq(6) clears all tracked frees and blocks.
+        tracker.prune_through(CommitSeq(6), true);
+        assert!(tracker.first_uncheckpointed_free_seq().is_none());
+        assert!(tracker.data_blocks.is_empty());
+        assert!(tracker.must_journal_blocks.is_empty());
+    }
+
+    #[test]
+    fn distributed_mutation_gate_quiesces_and_reopens_across_concurrent_threads() {
+        let Some(fs) = open_writable_ext4() else {
+            return;
+        };
+        let fs = Arc::new(fs);
+        let in_gate = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // 8 concurrent mutators exercising nested depth (0 -> 1 -> 2 -> 1 -> 0)
+        // across disjoint thread-local shards while a closer repeatedly quiesces
+        // the gate and verifies zero active mutators while held.
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let fs_w = Arc::clone(&fs);
+            let active = Arc::clone(&in_gate);
+            let stop_w = Arc::clone(&stop);
+            workers.push(std::thread::spawn(move || {
+                while !stop_w.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _outer = fs_w.mutation_gate_guard();
+                    active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Nested re-entry on same thread must never deadlock even if a
+                    // boundary starts closing before the inner guard enters.
+                    let _inner = fs_w.mutation_gate_guard();
+                    assert!(
+                        fs_w.close_mutation_gate().is_none(),
+                        "re-entrant close_mutation_gate inside gated thread must return None"
+                    );
+                    assert!(
+                        fs_w.try_close_mutation_gate().is_none(),
+                        "re-entrant try_close_mutation_gate inside gated thread must return None"
+                    );
+                    std::thread::yield_now();
+                    drop(_inner);
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+        }
+
+        for _ in 0..40 {
+            let _ = fs.try_close_mutation_gate();
+            let guard = fs
+                .close_mutation_gate()
+                .expect("top-level close_mutation_gate must succeed");
+            assert_eq!(
+                in_gate.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "zero mutators may remain inside the distributed gate while closed"
+            );
+            std::thread::yield_now();
+            assert_eq!(
+                in_gate.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "no new mutator may enter while BoundaryGateGuard is held"
+            );
+            drop(guard);
+            std::thread::yield_now();
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for w in workers {
+            w.join().expect("mutator worker");
+        }
+        assert!(
+            fs.try_close_mutation_gate().is_some(),
+            "gate must be cleanly quiescent after all workers exit"
+        );
     }
 
     /// Regression test (P0 data-loss caught live on Linux 7.0.0 ENOSPC oracle):
@@ -96102,7 +96368,7 @@ mod tests {
             .expect("flush after large ordered write + unlink must not overflow JBD2");
         {
             let tracker = fs.ext4_ordered_tracker.lock();
-            assert!(tracker.first_uncheckpointed_free_seq.is_none());
+            assert!(tracker.first_uncheckpointed_free_seq().is_none());
             assert!(tracker.data_blocks.is_empty());
             assert!(tracker.must_journal_blocks.is_empty());
         }
