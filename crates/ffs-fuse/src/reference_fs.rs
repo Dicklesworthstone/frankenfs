@@ -1122,7 +1122,7 @@ impl Filesystem for PassthroughFs {
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
-        if no_flush_enabled_for_mount(false, false) {
+        if no_flush_enabled_for_mount(self.inner.writeback_cache, false) {
             reply.error(libc::ENOSYS);
             return;
         }
@@ -2293,7 +2293,7 @@ impl Filesystem for NullFuseFs {
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
-        if no_flush_enabled_for_mount(false, false) {
+        if no_flush_enabled_for_mount(self.inner.writeback_cache, false) {
             reply.error(libc::ENOSYS);
             return;
         }

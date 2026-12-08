@@ -5302,6 +5302,11 @@ struct CasefoldDirCache {
     /// Exact count of entries resident in `state.dirs` that are NOT currently
     /// mirrored in `fast` (slot collisions or out-of-range inode numbers).
     overflow_count: AtomicUsize,
+    /// Monotonic epoch bumped under `state.write()` whenever `EXT4_IOC_SETFLAGS`
+    /// or `FS_IOC_FSSETXATTR` mutates inode flags. Prevents a concurrent
+    /// `lookup` that read pre-mutation flags from caching a stale result after
+    /// invalidation.
+    flag_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Default for CasefoldDirCache {
@@ -5311,6 +5316,7 @@ impl Default for CasefoldDirCache {
             fast: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             count: AtomicUsize::new(0),
             overflow_count: AtomicUsize::new(0),
+            flag_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -5338,6 +5344,11 @@ impl CasefoldDirCache {
         }
     }
 
+    #[inline]
+    fn flag_epoch(&self) -> u64 {
+        self.flag_epoch.load(Ordering::Acquire)
+    }
+
     fn get(&self, dir_ino: u64) -> Option<bool> {
         if self.count.load(Ordering::Acquire) == 0 {
             return None;
@@ -5354,8 +5365,7 @@ impl CasefoldDirCache {
         self.state.read().dirs.get(&dir_ino).copied()
     }
 
-    fn remember(&self, dir_ino: u64, is_casefold: bool) {
-        let mut st = self.state.write();
+    fn remember_locked(&self, st: &mut CasefoldDirState, dir_ino: u64, is_casefold: bool) {
         st.dirs.insert(dir_ino, is_casefold);
         if let Some(packed) = Self::pack(dir_ino, is_casefold) {
             let slot = Self::slot(dir_ino);
@@ -5378,6 +5388,45 @@ impl CasefoldDirCache {
             self.overflow_count.store(overflow, Ordering::Release);
         }
         self.count.store(st.dirs.len(), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn remember(&self, dir_ino: u64, is_casefold: bool) {
+        let mut st = self.state.write();
+        self.remember_locked(&mut st, dir_ino, is_casefold);
+    }
+
+    /// Cache `(dir_ino, is_casefold)` only if no `invalidate_dir_flags` ran
+    /// since `expected_epoch` was sampled before reading inode flags.
+    fn remember_if_epoch(&self, dir_ino: u64, is_casefold: bool, expected_epoch: u64) {
+        let mut st = self.state.write();
+        if self.flag_epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        self.remember_locked(&mut st, dir_ino, is_casefold);
+    }
+
+    /// Linearizable invalidation for `EXT4_IOC_SETFLAGS` / `FS_IOC_FSSETXATTR`.
+    ///
+    /// Always acquires `state.write()` and bumps `flag_epoch` so both an
+    /// in-flight `remember_if_epoch` and any concurrent lookup that sampled
+    /// pre-mutation flags cannot repopulate a stale cached entry.
+    fn invalidate_dir_flags(&self, dir_ino: u64) {
+        let mut st = self.state.write();
+        self.flag_epoch.fetch_add(1, Ordering::AcqRel);
+        if st.dirs.remove(&dir_ino).is_some() {
+            if Self::is_fast_ino(dir_ino) {
+                let slot = Self::slot(dir_ino);
+                let prev = self.fast[slot].load(Ordering::Relaxed);
+                if prev != 0 && (prev >> 1) == dir_ino {
+                    self.fast[slot].store(0, Ordering::Release);
+                    st.fast_count = st.fast_count.saturating_sub(1);
+                }
+            }
+            let overflow = st.dirs.len().saturating_sub(st.fast_count);
+            self.overflow_count.store(overflow, Ordering::Release);
+            self.count.store(st.dirs.len(), Ordering::Release);
+        }
     }
 
     fn forget(&self, dir_ino: u64) {
@@ -9047,7 +9096,7 @@ impl Filesystem for FrankenFuse {
                 // attributes cached across a FUSE ioctl: drop them, or stat
                 // shows the old ctime (xfstests generic/277).
                 if matches!(cmd, EXT4_IOC_SETFLAGS | FS_IOC_FSSETXATTR) {
-                    self.inner.casefold_dirs.forget(ino);
+                    self.inner.casefold_dirs.invalidate_dir_flags(ino);
                     self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
                     self.inner.atime_fresh.forget(ino);
                     if let Some(notifier) = self.kernel_notifier() {
@@ -9430,12 +9479,15 @@ impl FrankenFuse {
         if let Some(cached) = self.inner.casefold_dirs.get(parent) {
             return cached;
         }
+        let epoch = self.inner.casefold_dirs.flag_epoch();
         let is_casefold = self
             .inner
             .ops
             .get_inode_flags(cx, scope, InodeNumber(parent))
             .is_ok_and(|flags| (flags & ffs_types::EXT4_CASEFOLD_FL) != 0);
-        self.inner.casefold_dirs.remember(parent, is_casefold);
+        self.inner
+            .casefold_dirs
+            .remember_if_epoch(parent, is_casefold, epoch);
         is_casefold
     }
 
@@ -10105,6 +10157,7 @@ impl FrankenFuse {
     ) {
         let suppress = !self.inner.ops.requires_stateful_open()
             && !self.inner.writeback_cache
+            && !self.inner.writeback.enabled
             && no_flush_override.unwrap_or(true);
         if suppress {
             reply.error(libc::ENOSYS);
@@ -13107,6 +13160,27 @@ mod tests {
         assert_eq!(cache.get(0), None);
         assert_eq!(cache.count.load(Ordering::Acquire), 0);
         assert_eq!(cache.overflow_count.load(Ordering::Acquire), 0);
+
+        // Concurrent `EXT4_IOC_SETFLAGS` / `FS_IOC_FSSETXATTR` invalidation:
+        // a lookup that sampled `epoch_before` before `invalidate_dir_flags`
+        // MUST NOT populate a stale `false` after `chattr +F`, even when the
+        // inode was not yet cached before `invalidate_dir_flags`.
+        let epoch_before = cache.flag_epoch();
+        cache.invalidate_dir_flags(77);
+        assert!(cache.flag_epoch() > epoch_before);
+        cache.remember_if_epoch(77, false, epoch_before);
+        assert_eq!(
+            cache.get(77),
+            None,
+            "stale pre-SETFLAGS lookup must not repopulate CasefoldDirCache"
+        );
+        let epoch_after = cache.flag_epoch();
+        cache.remember_if_epoch(77, true, epoch_after);
+        assert_eq!(cache.get(77), Some(true));
+        cache.invalidate_dir_flags(77);
+        assert_eq!(cache.get(77), None);
+        assert_eq!(cache.count.load(Ordering::Acquire), 0);
+        assert_eq!(cache.overflow_count.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -14635,6 +14709,38 @@ mod tests {
         );
         assert_eq!(reply_error(&sender), 0);
         assert_eq!(wb_flushes.load(Ordering::Relaxed), 1);
+
+        // 2c. Writable stateless mount WITH daemon-side WritebackBatch enabled
+        //     (`FFS_FUSE_WRITEBACK_BATCH=1`, kernel `writeback_cache` disabled):
+        //     MUST preserve FLUSH even if `FFS_FUSE_NO_FLUSH=1` is set so
+        //     `with_request_scope` commits staged writes and reports deferred
+        //     errors on `close(2)`.
+        let batch_flushes = Arc::new(AtomicUsize::new(0));
+        let mut batch_mount = FrankenFuse::with_options(
+            Box::new(FlushCountFs {
+                stateful: false,
+                flushes: Arc::clone(&batch_flushes),
+            }),
+            &MountOptions {
+                read_only: false,
+                writeback_cache: WritebackCacheMode::Disabled,
+                ..MountOptions::default()
+            },
+        );
+        Arc::get_mut(&mut batch_mount.inner)
+            .expect("unshared test adapter")
+            .writeback
+            .enabled = true;
+        let sender = RecordingSender::default();
+        batch_mount.flush_impl_with_override(
+            7,
+            1,
+            0,
+            Some(true),
+            <ReplyEmpty as fuser::Reply>::new(6, sender.clone()),
+        );
+        assert_eq!(reply_error(&sender), 0);
+        assert_eq!(batch_flushes.load(Ordering::Relaxed), 1);
 
         // 3. Stateful mount (FAT/NTFS/ZFS): ALWAYS preserves FsOps::flush dispatch,
         //    even on read-only mounts and even if FFS_FUSE_NO_FLUSH=1 is set.

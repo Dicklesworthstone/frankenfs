@@ -9975,9 +9975,13 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
             DIRTY_DECAY_MS_IN_FORCE.load(std::sync::atomic::Ordering::Relaxed),
             // ENOSYS on FLUSH removes one crossing per close(2): default ON for
             // stateless non-writeback mounts (ext4/btrfs RO & RW); always false
-            // when writeback_cache is enabled or on stateful backends (FAT/NTFS/ZFS).
+            // when kernel writeback_cache or daemon WritebackBatch is enabled or
+            // on stateful backends (FAT/NTFS/ZFS).
             ffs_fuse::no_flush_enabled_for_mount(
-                options.writeback_cache.enabled,
+                options.writeback_cache.enabled
+                    || ffs_fuse::writeback_batch_enabled_for_backend(
+                        ffs_core::vfs::FsOps::supports_writeback_batch(&open_fs)
+                    ),
                 ffs_core::vfs::FsOps::requires_stateful_open(&open_fs)
             ),
             // 2026-08-27: the create-side half of entry invalidation, split out so
