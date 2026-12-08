@@ -3468,8 +3468,14 @@ impl FsOps for OpenFs {
                 // writable (alloc-state) and read-only (tree-walk) paths. Keep
                 // the inode flags too: encoded reads obey NODATASUM just as
                 // ordinary reads do.
-                let inode = if let Some(alloc_mutex) = &self.btrfs_alloc_state {
-                    self.btrfs_read_inode_from_tree(&alloc_mutex.read(), canonical)?
+                // Keep the single encoded extent allocated until its bytes
+                // have been copied, including on NODATASUM files.
+                let mapping = self
+                    .btrfs_alloc_state
+                    .as_ref()
+                    .map(parking_lot::RwLock::read);
+                let inode = if let Some(alloc) = mapping.as_deref() {
+                    self.btrfs_read_inode_from_tree(alloc, canonical)?
                 } else {
                     self.btrfs_read_ondisk_inode_item(cx, canonical)?
                 };
@@ -3487,10 +3493,7 @@ impl FsOps for OpenFs {
                 }
 
                 // Find extent at the requested offset
-                let extent_opt: Option<(u64, BtrfsExtentData)> = if let Some(alloc_mutex) =
-                    self.btrfs_alloc_state.as_ref()
-                {
-                    let alloc = alloc_mutex.read();
+                let extent_opt = if let Some(alloc) = mapping.as_deref() {
                     // The covering extent is the floor of file_offset in the
                     // EXTENT_DATA span (sorted, non-overlapping), so seek it with
                     // floor_key + get instead of ranging every extent of the file
@@ -3517,7 +3520,6 @@ impl FsOps for OpenFs {
                         }
                         _ => None,
                     };
-                    drop(alloc);
                     covering.filter(|(start, ext)| {
                         let end = match ext {
                             BtrfsExtentData::Inline { data, .. } => {
@@ -3652,10 +3654,14 @@ impl FsOps for OpenFs {
                                     .ok_or_else(|| {
                                         FfsError::Format("invalid btrfs sectorsize".into())
                                     })?;
-                                let checksums = self.btrfs_read_csum_items_covering(
-                                    cx,
-                                    &[(data_logical, data_len)],
-                                )?;
+                                let checksums = if let Some(alloc) = mapping.as_deref() {
+                                    Self::btrfs_csum_items_covering(
+                                        alloc,
+                                        &[(data_logical, data_len)],
+                                    )?
+                                } else {
+                                    self.btrfs_read_csum_items(cx)?
+                                };
                                 if self.btrfs_devices.is_none() {
                                     self.btrfs_verify_one_extent_csum(
                                         cx, &checksums, sectorsize, &extent,
