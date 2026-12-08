@@ -18,6 +18,93 @@ pub struct Ext4DxEntry {
     pub block: u32,
 }
 
+/// Native index links collected during a scan of verified directory blocks.
+/// Leaf contents stay with the caller. An index can have at most one incoming
+/// link per non-root logical block, regardless of its advertised depth.
+#[derive(Debug)]
+pub struct Ext4DxDirectoryIndex {
+    blocks: u32,
+    large_dir: bool,
+    levels: Option<u8>,
+    links: usize,
+    nodes: std::collections::BTreeMap<u32, Vec<Ext4DxEntry>>,
+}
+
+impl Ext4DxDirectoryIndex {
+    #[must_use]
+    pub fn new(blocks: u32, large_dir: bool) -> Self {
+        Self {
+            blocks,
+            large_dir,
+            levels: None,
+            links: 0,
+            nodes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Record an index block after its native DX checksum has been verified.
+    pub fn record(&mut self, logical: u32, block: &[u8]) -> Result<(), ParseError> {
+        let invalid = || ParseError::InvalidField {
+            field: "dx_topology",
+            reason: "invalid directory index links",
+        };
+        if logical >= self.blocks || self.nodes.contains_key(&logical) {
+            return Err(invalid());
+        }
+        let (levels, entries) = if logical == 0 {
+            let root = parse_dx_root_with_large_dir(block, self.large_dir)?;
+            (Some(root.indirect_levels), root.entries)
+        } else {
+            (None, parse_dx_entries(block, DX_NODE_COUNT_OFFSET)?)
+        };
+        let links = self.links.checked_add(entries.len()).ok_or_else(invalid)?;
+        if entries.is_empty()
+            || links >= self.blocks as usize
+            || entries
+                .iter()
+                .any(|entry| entry.block == 0 || entry.block >= self.blocks)
+        {
+            return Err(invalid());
+        }
+        if let Some(levels) = levels {
+            self.levels = Some(levels);
+        }
+        self.links = links;
+        self.nodes.insert(logical, entries);
+        Ok(())
+    }
+
+    /// Verify that each link reaches the expected block kind at the native depth.
+    pub fn verify(mut self) -> Result<(), ParseError> {
+        let invalid = || ParseError::InvalidField {
+            field: "dx_topology",
+            reason: "directory index levels or children disagree",
+        };
+        let levels = self.levels.ok_or_else(invalid)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = vec![(0, levels)];
+        while let Some((logical, depth)) = pending.pop() {
+            for entry in self.nodes.remove(&logical).ok_or_else(invalid)? {
+                if !seen.insert(entry.block) {
+                    return Err(invalid());
+                }
+                if depth == 0 {
+                    if self.nodes.contains_key(&entry.block) {
+                        return Err(invalid());
+                    }
+                } else {
+                    pending.push((entry.block, depth - 1));
+                }
+            }
+        }
+        if self.nodes.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
+}
+
 /// Parse the DX root from the first block of a hash-indexed directory.
 ///
 /// Layout of the DX root (after the fake "." and ".." dir entries):

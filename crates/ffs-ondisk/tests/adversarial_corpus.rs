@@ -4057,3 +4057,44 @@ fn ext4_repair_owner_directory_checksums_distinguish_leaves_and_dx_blocks() {
         assert!(checksummed_dir_leaf_entries(&leaf, seed, 2, 37, true, 7).is_err());
     }
 }
+
+#[test]
+fn ext4_repair_root_index_follows_the_native_directory_levels() {
+    use ffs_ondisk::ext4::{
+        Ext4DxDirectoryIndex, Ext4DxEntry, dx_node_entry_limit, dx_root_entry_limit, write_dx_node,
+        write_dx_root,
+    };
+
+    let oracle = include_bytes!("../../../conformance/golden/dx_root_oracle_metadata_csum.bin");
+    let root = ffs_ondisk::parse_dx_root(oracle).unwrap();
+    let blocks = 1 + root.entries.iter().map(|entry| entry.block).max().unwrap();
+    let mut native = Ext4DxDirectoryIndex::new(blocks, false);
+    native.record(0, oracle).unwrap();
+    native.verify().unwrap();
+    assert!(
+        Ext4DxDirectoryIndex::new(blocks - 1, false)
+            .record(0, oracle)
+            .is_err()
+    );
+
+    let entry = |block| Ext4DxEntry { hash: 0, block };
+    let mut root = [0; 1024];
+    let mut node = [0; 1024];
+    write_dx_root(
+        &mut root,
+        1,
+        1,
+        dx_root_entry_limit(1024, true),
+        &[entry(2)],
+    )
+    .unwrap();
+    write_dx_node(&mut node, dx_node_entry_limit(1024, true), &[entry(1)]).unwrap();
+    let mut two_levels = Ext4DxDirectoryIndex::new(3, false);
+    two_levels.record(2, &node).unwrap();
+    two_levels.record(0, &root).unwrap();
+    two_levels.verify().unwrap();
+
+    let mut missing_level = Ext4DxDirectoryIndex::new(3, false);
+    missing_level.record(0, &root).unwrap();
+    assert!(missing_level.verify().is_err());
+}

@@ -6554,6 +6554,9 @@ impl OpenFs {
                 start..start + u64::from(extent.actual_len())
             });
             let mut indirect_blocks = BTreeSet::new();
+            let mut index = root
+                .has_htree_index()
+                .then(|| ffs_ondisk::ext4::Ext4DxDirectoryIndex::new(blocks, sb.has_large_dir()));
             for logical in 0..blocks {
                 cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
                 let physical = if root.uses_extents() {
@@ -6582,6 +6585,9 @@ impl OpenFs {
                 )
                 .map_err(corrupt)?
                 else {
+                    if let Some(index) = &mut index {
+                        index.record(logical, &data).map_err(corrupt)?;
+                    }
                     continue;
                 };
                 for entry in entries {
@@ -6598,6 +6604,12 @@ impl OpenFs {
                         });
                     }
                 }
+            }
+            if let Some(index) = index {
+                index.verify().map_err(|error| FfsError::Corruption {
+                    block: 0,
+                    detail: format!("native repair root directory index: {error}"),
+                })?;
             }
             Ok(owner)
         })
