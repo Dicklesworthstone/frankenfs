@@ -999,6 +999,9 @@ def native_format_and_resize_cases(
         require(chk_json["clean"] is True and chk_json["write_calls"] == 0 and chk_json["sync_calls"] == 0,
                 f"ffs-ntfs check {tag} was not clean/non-mutating")
         require(digest(img) == before_chk, f"ffs-ntfs check mutated {tag}")
+        mft_acl = command(binary, "security", img, "0", "--offline-image", "--raw")
+        require(mft_acl == command(binary, "security", img, "1", "--offline-image", "--raw"),
+                f"$MFT and $MFTMirr have different bootstrap security on {tag}")
 
         # Cross-verify formatted image with independent ntfs-3g tools (`-s` includes `$`-prefixed system files).
         ls_out = command("ntfsls", "-a", "-s", img).decode("utf-8", errors="strict")
@@ -1023,6 +1026,16 @@ def native_format_and_resize_cases(
                 f"ffs-ntfs read mismatch after ntfscp into {tag}")
         post_cp_chk = json.loads(command(binary, "check", img, "--offline-image"))
         require(post_cp_chk["clean"] is True, f"ffs-ntfs check failed after ntfscp on {tag}")
+        require(command(binary, "security", img, "0", "--offline-image", "--raw") == mft_acl,
+                f"ntfscp changed $MFT security on {tag}")
+        if tag == "ntfs31_4k":
+            command(binary, "tx-grow-mft", img, "--records", "64", "--offline-image", "--allow-write")
+            require(json.loads(command(binary, "check", img, "--offline-image"))["clean"] is True,
+                    "native MFT growth left an inconsistent volume")
+            require(command(binary, "security", img, "0", "--offline-image", "--raw") == mft_acl,
+                    "native MFT growth changed its security descriptor")
+            require(command("ntfscat", img, "/oracle_probe.txt") == probe_payload,
+                    "native MFT growth lost the externally created file")
         formatted_profiles.append({
             "profile": tag,
             "version": ver,

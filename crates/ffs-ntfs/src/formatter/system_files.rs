@@ -27,6 +27,7 @@ use crate::reader::allocation::empty_volume_bitmap;
 const SECTOR_BYTES: usize = 512;
 const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 const ATTR_FILE_NAME: u32 = 0x30;
+const ATTR_SECURITY_DESCRIPTOR: u32 = 0x50;
 const ATTR_VOLUME_NAME: u32 = 0x60;
 const ATTR_INDEX_ROOT: u32 = 0x90;
 const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
@@ -72,13 +73,19 @@ fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-fn encode_standard_info(filetime: u64, file_attributes: u32, security_id: u32) -> [u8; 72] {
-    let mut out = [0_u8; 72];
+fn encode_legacy_standard_info(filetime: u64, file_attributes: u32) -> [u8; 48] {
+    let mut out = [0_u8; 48];
     out[0..8].copy_from_slice(&filetime.to_le_bytes());
     out[8..16].copy_from_slice(&filetime.to_le_bytes());
     out[16..24].copy_from_slice(&filetime.to_le_bytes());
     out[24..32].copy_from_slice(&filetime.to_le_bytes());
     out[32..36].copy_from_slice(&file_attributes.to_le_bytes());
+    out
+}
+
+fn encode_standard_info(filetime: u64, file_attributes: u32, security_id: u32) -> [u8; 72] {
+    let mut out = [0_u8; 72];
+    out[..48].copy_from_slice(&encode_legacy_standard_info(filetime, file_attributes));
     out[52..56].copy_from_slice(&security_id.to_le_bytes());
     out
 }
@@ -654,15 +661,19 @@ pub fn build_bootstrap_volume(
             },
             fn_raw.clone(),
         ));
+        // ntfs-3g can clear the shared security ID when extending $MFT.
+        // Give this bootstrap file its canonical ACL in the native per-file
+        // form, so the ACL survives allocation through an external writer.
         let attrs = vec![
             encode_resident_attr(
                 ATTR_STANDARD_INFORMATION,
                 0,
                 &[],
                 false,
-                &encode_standard_info(filetime, FILE_ATTR_HIDDEN_SYSTEM, 256),
+                &encode_legacy_standard_info(filetime, FILE_ATTR_HIDDEN_SYSTEM),
             )?,
             encode_resident_attr(ATTR_FILE_NAME, 1, &[], true, &fn_raw)?,
+            encode_resident_attr(ATTR_SECURITY_DESCRIPTOR, 4, &[], false, &default_sd)?,
             encode_nonresident_attr(
                 DATA,
                 2,
@@ -702,7 +713,7 @@ pub fn build_bootstrap_volume(
             0x0001,
             1,
             &attrs,
-            4,
+            5,
         )?;
         place_record(0, &raw);
     }

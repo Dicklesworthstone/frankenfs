@@ -465,10 +465,13 @@ impl FatFs {
             .ok_or(FfsError::IsDirectory)?;
         let reservation = self.reserve_retention(cx, target_ino, source.offset, parent)?;
         self.exchange_locked(cx, parent, name, new_parent, new_name)?;
-        // Do not recurse through public rename/unlink: this operation retains
-        // one writer guard and has already reserved the displaced object's ID.
-        rename_in_volume(cx, &self.volume, &from, &recovery, false).map_err(map_mutation_error)?;
+        // The exchange has committed. Finish moving the displaced object to
+        // its reserved name before releasing the writer gate or acknowledging
+        // the rename. Otherwise a late interrupt exposes the intermediate
+        // exchange and leaves the mount unable to serve its existing handles.
         cx.masked(|| {
+            rename_in_volume(cx, &self.volume, &from, &recovery, false)
+                .map_err(map_mutation_error)?;
             let node = self.refresh_node_from_path(cx, target_ino, &recovery)?;
             reservation.publish(node.entry.ok_or(FfsError::IsDirectory)?.offset)
         })
@@ -488,18 +491,22 @@ impl FatFs {
         // Each reclaimed record releases up to two distinct parent pins. A
         // shared ancestor may need another probe after its other child goes.
         // Only successful removals add work, bounding probes by 2*MAX_RETAINED.
-        let mut removed = vec![record];
-        while let Some(child) = removed.pop() {
-            let other_parent = child
-                .directory_parent
-                .filter(|&ino| ino != child.physical_parent);
-            for parent in std::iter::once(child.physical_parent).chain(other_parent) {
-                if let Some(record) = self.reap_one_retained_locked(cx, parent, destroying)? {
-                    removed.push(record);
+        // The first retirement has committed and can be the last FORGET for
+        // the whole chain. Finish the parent obligations it just released.
+        cx.masked(|| {
+            let mut removed = vec![record];
+            while let Some(child) = removed.pop() {
+                let other_parent = child
+                    .directory_parent
+                    .filter(|&ino| ino != child.physical_parent);
+                for parent in std::iter::once(child.physical_parent).chain(other_parent) {
+                    if let Some(record) = self.reap_one_retained_locked(cx, parent, destroying)? {
+                        removed.push(record);
+                    }
                 }
             }
-        }
-        Ok(true)
+            Ok(true)
+        })
     }
 
     fn reap_one_retained_locked(

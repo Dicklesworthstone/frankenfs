@@ -992,6 +992,116 @@ fn retained_files_and_directories_publish_and_reap_after_late_cancellation() {
 }
 
 #[test]
+fn pinned_overwrite_and_final_forget_finish_the_committed_namespace_change() {
+    for kind in ["fat16", "fat32"] {
+        let (fs, device, victim) = fixture(kind, true);
+        let cx = Cx::for_testing();
+        let mut scope = RequestScope::empty();
+        let parent = fs
+            .lookup(&cx, &mut scope, ROOT, OsStr::new("empty"))
+            .unwrap()
+            .ino;
+        let source = fs
+            .create(
+                &cx,
+                &mut scope,
+                parent,
+                OsStr::new("source"),
+                0o644,
+                1000,
+                1000,
+            )
+            .unwrap()
+            .ino;
+        fs.write(&cx, &mut scope, source, 0, b"replacement")
+            .unwrap();
+        let pins = Arc::new(AtomicU64::new(1));
+        let observed = Arc::clone(&pins);
+        fs.install_open_handle_oracle(Arc::new(move |ino| {
+            if ino == victim {
+                observed.load(Ordering::Acquire)
+            } else {
+                0
+            }
+        }));
+
+        // Inject at the successful exchange barrier, before the displaced
+        // victim has been renamed away from the source's old public name.
+        device.0.lock().unwrap().cancel_after_clean = true;
+        fs.rename(
+            &cx,
+            &mut scope,
+            parent,
+            OsStr::new("source"),
+            ROOT,
+            OsStr::new("file.bin"),
+        )
+        .unwrap();
+        assert_late_cancel_preserved(&fs, &device, &cx);
+        let fresh = Cx::for_testing();
+        assert!(matches!(
+            fs.lookup(&fresh, &mut scope, parent, OsStr::new("source")),
+            Err(FfsError::NotFound(_))
+        ));
+        assert_eq!(
+            fs.lookup(&fresh, &mut scope, ROOT, OsStr::new("file.bin"))
+                .unwrap()
+                .ino,
+            source
+        );
+        assert_eq!(fs.getattr(&fresh, &mut scope, victim).unwrap().nlink, 0);
+        let recovery = fs.path_for_inode(victim).unwrap();
+        assert_mounted_and_reopened_payload(&fs, &device, victim, &recovery, b"original");
+        assert_mounted_and_reopened_payload(&fs, &device, source, "/file.bin", b"replacement");
+
+        // The recovery record is the only child keeping the physical parent
+        // alive. Its own earlier FORGET cannot reclaim it a second time.
+        fs.rmdir(&fresh, &mut scope, ROOT, OsStr::new("empty"))
+            .unwrap();
+        assert!(
+            !fs.finalize_unlinked_inode(&fresh, &mut scope, parent)
+                .unwrap()
+        );
+        assert_eq!(fs.getattr(&fresh, &mut scope, parent).unwrap().nlink, 0);
+        let hidden_parent = fs.path_for_inode(parent).unwrap();
+        let free = device.open().free_clusters(&fresh).unwrap();
+        pins.store(0, Ordering::Release);
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        let before = device.counts();
+        assert!(matches!(
+            fs.finalize_unlinked_inode(&cancelled, &mut scope, victim),
+            Err(FfsError::Cancelled)
+        ));
+        assert_eq!(device.counts(), before);
+        device.0.lock().unwrap().cancel_after_clean = true;
+        assert!(
+            fs.finalize_unlinked_inode(&fresh, &mut scope, victim)
+                .unwrap()
+        );
+        assert_late_cancel_preserved(&fs, &device, &fresh);
+        let after = Cx::for_testing();
+        for retired in [victim, parent] {
+            assert!(matches!(
+                fs.getattr(&after, &mut scope, retired),
+                Err(FfsError::NotFound(_))
+            ));
+            assert!(
+                !fs.finalize_unlinked_inode(&after, &mut scope, retired)
+                    .unwrap()
+            );
+        }
+        let reopened = device.open();
+        assert!(matches!(
+            reopened.resolve(&after, &hidden_parent),
+            Err(FfsError::NotFound(_))
+        ));
+        assert_eq!(reopened.free_clusters(&after).unwrap(), free + 2);
+        assert_mounted_and_reopened_payload(&fs, &device, source, "/file.bin", b"replacement");
+    }
+}
+
+#[test]
 fn noreplace_rename_failures_share_the_existing_mount_quarantine() {
     for kind in ["fat16", "fat32"] {
         for fail_after_publication in [false, true] {
