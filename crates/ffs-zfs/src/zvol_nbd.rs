@@ -4,10 +4,11 @@
 //! ZVOLs are exposed strictly as block devices (never regular files in FUSE).
 //! [`ZfsVolumeManager`] owns [`ZfsTransactionEngine`] by value, enforcing:
 //! - At most one active writable [`ZfsZvolSession`] per volume (`EBUSY` on overlap).
-//! - Refusal of `zvol_destroy` while any session holds the volume (`EBUSY`).
-//! - Resize and snapshot refuse pending writeback until its owner flushes or
+//! - Destroying a volume or destroying or renaming a snapshot requires that
+//!   the selected view have no open sessions (`EBUSY`).
+//! - Resize, rollback and snapshot refuse pending writeback until its owner flushes or
 //!   explicitly discards it, preserving accepted data and snapshot boundaries.
-//! - Epoch invalidation on `zvol_resize` or `revoke_handles` so stale handles fail
+//! - Epoch invalidation on resize, rollback or explicit revocation so stale handles fail
 //!   closed with `ESTALE` (translated to `NBD_EIO` on the wire).
 //! - Encryption-key unload or replacement invalidates existing sessions, including
 //!   cached writeback reads. Loading a key again requires opening a fresh session.
@@ -341,21 +342,58 @@ impl ZfsVolumeManager {
 
     /// Destroy a ZVOL head, refusing with `EBUSY` while any session holds it open.
     pub fn zvol_destroy(&self, cx: &Cx, dataset: &[Vec<u8>]) -> ZfsTxOutcome<u64> {
+        self.change_unheld_view(cx, dataset, None, |engine| engine.zvol_destroy(cx, dataset))
+    }
+
+    /// Rename a volume snapshot. Open snapshot sessions pin their name until close.
+    pub fn zvol_rename_snapshot(
+        &self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        old_name: &[u8],
+        new_name: &[u8],
+    ) -> ZfsTxOutcome<u64> {
+        self.change_unheld_view(cx, dataset, Some(old_name), |engine| {
+            engine.rename_snapshot(cx, dataset, old_name, new_name)
+        })
+    }
+
+    /// Destroy an unheld volume snapshot. With `defer`, native holds or clones
+    /// can delay reclamation. Sessions on the head and other snapshots may stay open.
+    pub fn zvol_destroy_snapshot(
+        &self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        name: &[u8],
+        defer: bool,
+    ) -> ZfsTxOutcome<u64> {
+        self.change_unheld_view(cx, dataset, Some(name), |engine| {
+            engine.destroy_snapshot(cx, dataset, name, defer)
+        })
+    }
+
+    fn change_unheld_view(
+        &self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        snapshot: Option<&[u8]>,
+        change: impl FnOnce(&mut ZfsTransactionEngine) -> ZfsTxOutcome<u64>,
+    ) -> ZfsTxOutcome<u64> {
         let mut guard = match self.lock_state() {
             Ok(g) => g,
             Err(e) => return ZfsTxOutcome::NotCommitted(e),
         };
-        let info = match guard.engine.zvol_info(cx, dataset, None) {
+        let info = match guard.engine.zvol_info(cx, dataset, snapshot) {
             Ok(info) => info,
             Err(e) => return ZfsTxOutcome::NotCommitted(e),
         };
         if guard.has_active_sessions(info.dataset_guid) {
             return ZfsTxOutcome::NotCommitted(reject_errno(
                 libc::EBUSY,
-                "cannot destroy ZVOL while active sessions hold it open",
+                "active sessions hold the selected ZVOL view open",
             ));
         }
-        let outcome = guard.engine.zvol_destroy(cx, dataset);
+        let outcome = change(&mut guard.engine);
         if outcome.is_committed() {
             guard.bump_epoch(info.dataset_guid);
         }
