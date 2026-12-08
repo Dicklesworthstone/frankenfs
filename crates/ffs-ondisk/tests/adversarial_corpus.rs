@@ -4001,3 +4001,59 @@ fn gate1_on_disk_format_parsing() {
     btrfs_sys_chunk_adversarial_samples_exercise_boundaries();
     btrfs_dev_item_adversarial_samples_exercise_boundaries();
 }
+
+#[test]
+fn ext4_repair_owner_directory_checksums_distinguish_leaves_and_dx_blocks() {
+    use ffs_ondisk::ext4::{
+        DX_NODE_COUNT_OFFSET, Ext4DxEntry, checksummed_dir_leaf_entries, dx_node_entry_limit,
+        pack_dir_block_entries, stamp_dx_block_checksum, write_dx_node,
+    };
+
+    let seed = 0xea5b_e0da;
+    let root = include_bytes!("../../../conformance/golden/dx_root_oracle_metadata_csum.bin");
+    assert!(
+        checksummed_dir_leaf_entries(root, seed, 13, 0, true, 0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(checksummed_dir_leaf_entries(root, seed, 2, 0, true, 0).is_err());
+    let mut damaged = *root;
+    damaged[4095] ^= 1;
+    assert!(checksummed_dir_leaf_entries(&damaged, seed, 13, 0, true, 0).is_err());
+
+    for size in [1024, 4096, 65_536] {
+        let mut node = vec![0; size];
+        write_dx_node(
+            &mut node,
+            dx_node_entry_limit(size, true),
+            &[Ext4DxEntry { hash: 0, block: 7 }],
+        )
+        .unwrap();
+        stamp_dx_block_checksum(&mut node, seed, 2, 37, DX_NODE_COUNT_OFFSET);
+        assert!(
+            checksummed_dir_leaf_entries(&node, seed, 2, 37, true, 5)
+                .unwrap()
+                .is_none()
+        );
+        assert!(checksummed_dir_leaf_entries(&node, seed, 2, 37, false, 5).is_err());
+        node[size - 1] ^= 1;
+        assert!(checksummed_dir_leaf_entries(&node, seed, 2, 37, true, 5).is_err());
+
+        let mut leaf =
+            pack_dir_block_entries(&[(41, 1, b".frankenfs-repair")], size, true).unwrap();
+        stamp_dir_block_checksum(&mut leaf, seed, 2, 37);
+        for (indexed, logical) in [(false, 0), (true, 7)] {
+            let mut entries = checksummed_dir_leaf_entries(&leaf, seed, 2, 37, indexed, logical)
+                .unwrap()
+                .unwrap();
+            let owner = entries.next().unwrap().unwrap();
+            assert_eq!(
+                (owner.inode, owner.name),
+                (41, b".frankenfs-repair".as_slice())
+            );
+            assert!(entries.next().is_none());
+        }
+        leaf[size - 1] ^= 1;
+        assert!(checksummed_dir_leaf_entries(&leaf, seed, 2, 37, true, 7).is_err());
+    }
+}

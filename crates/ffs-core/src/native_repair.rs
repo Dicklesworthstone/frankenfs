@@ -5962,7 +5962,9 @@ impl OpenFs {
         if root.flags & (ffs_types::EXT4_IMMUTABLE_FL | ffs_types::EXT4_APPEND_FL) != 0 {
             return Err(FfsError::PermissionDenied);
         }
-        self.ext4_create_duplicate_precheck(cx, &root, OWNER_NAME.as_bytes())?;
+        if self.ext4_repair_owner_in_root(cx, &sb, &root)?.is_some() {
+            return Err(FfsError::Exists);
+        }
         // Verify persisted checksums and all metadata exclusions while the view
         // is still read-only. One occupied tail refuses the WHOLE conversion.
         for tail in &tails {
@@ -6497,6 +6499,158 @@ impl OpenFs {
         Ok((storage, generation))
     }
 
+    /// Look for the native repair owner before admitting a writable ext4 mount.
+    /// An absent owner allows unprotected writes, so authenticate the root inode
+    /// and its namespace in the recovered view before reporting absence.
+    pub fn native_ext4_repair_owner(&self, cx: &Cx) -> Result<Option<InodeNumber>, FfsError> {
+        let sb = self.ext4_superblock().ok_or_else(|| {
+            FfsError::UnsupportedFeature("native ext4 owner lookup requires ext4".into())
+        })?;
+        if !sb.has_metadata_csum() {
+            return match self.lookup(cx, InodeNumber(2), OsStr::new(OWNER_NAME)) {
+                Ok(attr) => Ok(Some(attr.ino)),
+                Err(FfsError::NotFound(_)) => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
+        let root = self.read_native_owner_inode(cx, sb, InodeNumber(2))?;
+        self.ext4_repair_owner_in_root(cx, sb, &root)
+    }
+
+    fn ext4_repair_owner_in_root(
+        &self,
+        cx: &Cx,
+        sb: &Ext4Superblock,
+        root: &Ext4Inode,
+    ) -> Result<Option<InodeNumber>, FfsError> {
+        if !root.is_dir() {
+            return Err(FfsError::Format(
+                "native repair root is not a directory".into(),
+            ));
+        }
+        Self::ext4_reject_encrypted(root)?;
+        self.with_latest_scope(|scope| {
+            if !sb.has_metadata_csum() || Self::ext4_inode_uses_inline_data(root) {
+                return Ok(self
+                    .lookup_name_with_scope(cx, scope, root, OWNER_NAME.as_bytes())?
+                    .map(|entry| InodeNumber(u64::from(entry.inode))));
+            }
+            let block_size = u64::from(sb.block_size);
+            if root.size == 0 || !root.size.is_multiple_of(block_size) {
+                return Err(FfsError::Format(
+                    "invalid native repair root directory size".into(),
+                ));
+            }
+            let blocks = super::dir_logical_block_count(root.size, block_size)?;
+            let casefold = root.flags & ffs_types::EXT4_CASEFOLD_FL != 0;
+            let mut owner = None;
+            let extents = if root.uses_extents() {
+                self.native_root_directory_extents(cx, sb, root, blocks)?
+            } else {
+                Vec::new()
+            };
+            let mut mapped = extents.iter().flat_map(|extent| {
+                let start = extent.physical_start;
+                start..start + u64::from(extent.actual_len())
+            });
+            let mut indirect_blocks = BTreeSet::new();
+            for logical in 0..blocks {
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+                let physical = if root.uses_extents() {
+                    mapped.next()
+                } else {
+                    self.resolve_indirect_block(cx, scope, root, logical)?
+                        .filter(|block| indirect_blocks.insert(*block))
+                };
+                let Some(physical) = physical else {
+                    return Err(FfsError::Format(format!(
+                        "native repair root has a missing or aliased directory block {logical}"
+                    )));
+                };
+                let data = self.read_block_with_scope(cx, scope, BlockNumber(physical))?;
+                let corrupt = |error| FfsError::Corruption {
+                    block: physical,
+                    detail: format!("native repair root directory block {logical}: {error}"),
+                };
+                let Some(entries) = ffs_ondisk::ext4::checksummed_dir_leaf_entries(
+                    &data,
+                    sb.csum_seed(),
+                    2,
+                    root.generation,
+                    root.has_htree_index(),
+                    logical,
+                )
+                .map_err(corrupt)?
+                else {
+                    continue;
+                };
+                for entry in entries {
+                    let entry = entry.map_err(corrupt)?;
+                    let matches = if casefold {
+                        ffs_ondisk::ext4::ext4_casefold_eq(entry.name, OWNER_NAME.as_bytes())
+                    } else {
+                        entry.name == OWNER_NAME.as_bytes()
+                    };
+                    if matches && owner.replace(InodeNumber(u64::from(entry.inode))).is_some() {
+                        return Err(FfsError::Corruption {
+                            block: physical,
+                            detail: "duplicate native repair owner directory entry".into(),
+                        });
+                    }
+                }
+            }
+            Ok(owner)
+        })
+    }
+
+    /// Authenticate external extent nodes using the directory inode's native
+    /// checksum seed before any mapped leaf can establish owner absence.
+    fn native_root_directory_extents(
+        &self,
+        cx: &Cx,
+        sb: &Ext4Superblock,
+        root: &Ext4Inode,
+        blocks: u32,
+    ) -> Result<Vec<Ext4Extent>, FfsError> {
+        let (extents, nodes) = self.read_native_owner_extents(cx, sb, root)?;
+        let mut logical = 0_u64;
+        let mut physical = Vec::new();
+        for extent in &extents {
+            if logical >= u64::from(blocks) {
+                if u64::from(extent.logical_block) < u64::from(blocks) {
+                    return Err(FfsError::Format(
+                        "native repair root has overlapping logical extents".into(),
+                    ));
+                }
+                continue;
+            }
+            let len = u64::from(extent.actual_len());
+            if len == 0 || extent.is_unwritten() || logical != u64::from(extent.logical_block) {
+                return Err(FfsError::Format(
+                    "native repair root has an uninitialized or overlapping extent".into(),
+                ));
+            }
+            let start = extent.physical_start;
+            let end = start + len.min(u64::from(blocks) - logical);
+            if nodes.range(start..end).next().is_some() || end > sb.blocks_count {
+                return Err(FfsError::Corruption {
+                    block: start,
+                    detail: "native repair root extent aliases metadata or exceeds the filesystem"
+                        .into(),
+                });
+            }
+            physical.push((start, end));
+            logical += len;
+        }
+        physical.sort_unstable();
+        if logical < u64::from(blocks) || physical.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(FfsError::Format(
+                "native repair root extents are missing or physically aliased".into(),
+            ));
+        }
+        Ok(extents)
+    }
+
     /// Validate persisted ext4 tail ownership after reopening the image.
     /// Does not authorize decoding: zero descriptors mean protection is absent.
     ///
@@ -6528,13 +6682,15 @@ impl OpenFs {
                 "native ownership discovery requires a clean image".into(),
             ));
         }
-        let attr = self.lookup(cx, InodeNumber(2), OsStr::new(OWNER_NAME))?;
+        let owner = self
+            .native_ext4_repair_owner(cx)?
+            .ok_or_else(|| FfsError::NotFound(OWNER_NAME.into()))?;
         if self.is_writable() || self.mvcc_version_count() != 0 {
             return Err(FfsError::Format(
                 "native ownership discovery requires a fresh offline view".into(),
             ));
         }
-        let inode = self.read_native_owner_inode(cx, sb, attr.ino)?;
+        let inode = self.read_native_owner_inode(cx, sb, owner)?;
         if inode.mode != 0o100_400
             || inode.flags != ffs_types::EXT4_IMMUTABLE_FL | ffs_types::EXT4_EXTENTS_FL
             || inode.links_count != 1
@@ -6583,14 +6739,14 @@ impl OpenFs {
             ));
         }
         let storage = NativeRepairStorage {
-            owner_inode: attr.ino,
+            owner_inode: owner,
             repair_basis_points: basis_points,
             tails,
         };
         for tail in &storage.tails {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
             let stored = dev.read_block(cx, tail.start)?.into_inner();
-            let expected = owner_header(&id, attr.ino, inode.generation, basis_points, tail);
+            let expected = owner_header(&id, owner, inode.generation, basis_points, tail);
             let zero_tail_start = if tail.group.0 == 0 {
                 WRITE_INTENT_END
             } else {
@@ -6611,7 +6767,7 @@ impl OpenFs {
             let validation = validation_intent(
                 &stored[OWNER_HEADER_BYTES..OWNER_HEADER_BYTES + VALIDATION_HEADER_BYTES],
                 &id,
-                attr.ino,
+                owner,
                 inode.generation,
                 tail,
             )?;
