@@ -955,8 +955,12 @@ def main() -> None:
                                     "--data-file", nbd_fua_file, "--fua")
                             command(binary, *zero_client, "write-zeroes", "--offset",
                                     str(zero_base + 512), "--bytes", str(17 * 1024), "--fua")
-                            zero_expected = (nbd_fua_payload[:512] + bytes(17 * 1024)
-                                             + nbd_fua_payload[512 + 17 * 1024:])
+                            zero_expected = bytearray(nbd_fua_payload)
+                            zero_expected[512:512 + 17 * 1024] = bytes(17 * 1024)
+                            allocated_offset = 19 * 1024
+                            command(binary, *zero_client, "write-zeroes", "--offset",
+                                    str(zero_base + allocated_offset), "--bytes", "512", "--no-hole")
+                            zero_expected[allocated_offset:allocated_offset + 512] = bytes(512)
                             require(command(binary, *zero_client, "read", "--offset", str(zero_base),
                                             "--bytes", str(len(zero_expected))) == zero_expected,
                                     "NBD zero range damaged neighboring sectors or lost zeroes")

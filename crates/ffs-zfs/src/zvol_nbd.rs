@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::ops::Range;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
@@ -163,8 +164,8 @@ pub enum ZvolSyncPolicy {
     /// Explicit writeback staging: non-FUA writes and discards stage dirty `volblocksize`
     /// blocks in memory, serving read-your-own-writes. A volatile acknowledgment retains
     /// at most 64 MiB of payload-capacity and metadata charges; per-command staging and
-    /// undo have a separate bounded allowance. Memory pressure, `FUA`, and `FLUSH`
-    /// commit all staged blocks atomically in one durable TXG.
+    /// undo have a separate bounded allowance. Memory pressure, `FUA`, `FLUSH`, and
+    /// provisioned zero writes commit all staged blocks atomically in one durable TXG.
     FlushBarrier,
 }
 
@@ -644,10 +645,11 @@ impl<'a> StagedEdit<'a> {
         dataset: &[Vec<u8>],
         checksum: ZfsDataChecksum,
         durable: bool,
+        provisioned: &Range<u64>,
     ) -> Result<(ZvolAckKind, Option<ZfsCommitReceipt>)> {
         let ack = if self.requires_commit(durable) {
             let (receipt, _) = engine
-                .zvol_batch_apply(cx, dataset, self.blocks, checksum)
+                .zvol_batch_apply_provisioned(cx, dataset, self.blocks, checksum, provisioned)
                 .into_result()?;
             self.blocks.clear();
             *self.bytes = 0;
@@ -861,13 +863,46 @@ impl ZfsZvolSession {
             return Err(FfsError::ReadOnly);
         }
         self.validate_span(offset, data.len() as u64, Some(MAX_ZVOL_IO_BYTES))?;
+        self.write_payload(cx, offset, data, fua, &(0..0))
+    }
+
+    fn write_provisioned_zeroes(
+        &mut self,
+        cx: &Cx,
+        offset: u64,
+        len: u64,
+    ) -> Result<(ZvolAckKind, Option<ZfsCommitReceipt>)> {
+        checkpoint(cx)?;
+        if self.read_only {
+            return Err(FfsError::ReadOnly);
+        }
+        self.validate_span(offset, len, Some(MAX_ZVOL_IO_BYTES))?;
+        if len == 0 {
+            return Err(reject_errno(libc::EINVAL, "empty provisioned zero range"));
+        }
+        let bs = self.volblocksize as u64;
+        let blocks = (offset / bs)..(offset + len).div_ceil(bs);
+        self.write_payload(cx, offset, &vec![0; len as usize], true, &blocks)
+    }
+
+    fn write_payload(
+        &mut self,
+        cx: &Cx,
+        offset: u64,
+        data: &[u8],
+        fua: bool,
+        provisioned: &Range<u64>,
+    ) -> Result<(ZvolAckKind, Option<ZfsCommitReceipt>)> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| FfsError::Io(std::io::Error::other("ZFS volume manager lock poisoned")))?;
         self.verify_epoch(&guard)?;
 
-        if self.sync_policy == ZvolSyncPolicy::Always && self.staged_dirty.is_empty() {
+        if provisioned.is_empty()
+            && self.sync_policy == ZvolSyncPolicy::Always
+            && self.staged_dirty.is_empty()
+        {
             let (receipt, _) = guard
                 .engine
                 .zvol_write_at(cx, &self.dataset, offset, data, self.checksum)
@@ -922,6 +957,7 @@ impl ZfsZvolSession {
             &self.dataset,
             self.checksum,
             fua || self.sync_policy == ZvolSyncPolicy::Always,
+            provisioned,
         );
         // finish consumes the undo guard, including rollback on failure, before
         // publishing whether this session still has uncommitted data or holes.
@@ -1018,6 +1054,7 @@ impl ZfsZvolSession {
             &self.dataset,
             self.checksum,
             fua || self.sync_policy == ZvolSyncPolicy::Always,
+            &(0..0),
         );
         // finish consumes the undo guard, including rollback on failure, before
         // publishing whether this session still has uncommitted data or holes.
@@ -1097,9 +1134,9 @@ impl NbdBackend {
         if self.is_read_only() {
             flags |= NBD_FLAG_READ_ONLY;
         } else {
-            flags |= NBD_FLAG_SEND_FUA;
+            flags |= NBD_FLAG_SEND_FUA | NBD_FLAG_SEND_WRITE_ZEROES;
             if self.allow_discard() {
-                flags |= NBD_FLAG_SEND_TRIM | NBD_FLAG_SEND_WRITE_ZEROES;
+                flags |= NBD_FLAG_SEND_TRIM;
             }
         }
         flags
@@ -1160,6 +1197,23 @@ impl NbdBackend {
         fua: bool,
     ) -> Result<(ZvolAckKind, Option<ZfsCommitReceipt>)> {
         match self {
+            Self::Session(s) => s.discard_with_fua(cx, offset, len, fua),
+            Self::ReadOnlyZvol(_) => Err(FfsError::ReadOnly),
+        }
+    }
+
+    fn write_zeroes(
+        &mut self,
+        cx: &Cx,
+        offset: u64,
+        len: u64,
+        fua: bool,
+        no_hole: bool,
+    ) -> Result<(ZvolAckKind, Option<ZfsCommitReceipt>)> {
+        match self {
+            Self::Session(s) if no_hole || !s.allow_discard() => {
+                s.write_provisioned_zeroes(cx, offset, len)
+            }
             Self::Session(s) => s.discard_with_fua(cx, offset, len, fua),
             Self::ReadOnlyZvol(_) => Err(FfsError::ReadOnly),
         }
@@ -1815,13 +1869,17 @@ impl ZfsZvolNbdServer {
                         Err(NBD_EINVAL)
                     } else if self.backend.is_read_only() {
                         Err(NBD_EPERM)
-                    } else if flags & NBD_CMD_FLAG_NO_HOLE != 0 {
-                        // A native sparse ZVOL cannot promise provisioned space
-                        // for a future overwrite. Never turn NO_HOLE into TRIM.
-                        Err(NBD_ENOTSUP)
+                    } else if zero {
+                        self.backend
+                            .write_zeroes(
+                                cx,
+                                offset,
+                                u64::from(length),
+                                fua,
+                                flags & NBD_CMD_FLAG_NO_HOLE != 0,
+                            )
+                            .map_err(|error| map_error_to_nbd(&error))
                     } else {
-                        // Native discard guarantees zero reads, including both
-                        // partial edge blocks, and shares the session's FUA fence.
                         self.backend
                             .discard(cx, offset, u64::from(length), fua)
                             .map_err(|error| map_error_to_nbd(&error))
@@ -2301,6 +2359,15 @@ impl ZfsZvolNbdClient {
 
     /// Zero a sector-aligned range. The server may represent zeroes as holes.
     pub fn write_zeroes(&self, cx: &Cx, offset: u64, len: u64, fua: bool) -> Result<()> {
+        self.send_zeroes(cx, offset, len, fua, 0)
+    }
+
+    /// Require physical provisioning of the zeroed range.
+    pub fn write_zeroes_no_hole(&self, cx: &Cx, offset: u64, len: u64, fua: bool) -> Result<()> {
+        self.send_zeroes(cx, offset, len, fua, NBD_CMD_FLAG_NO_HOLE)
+    }
+
+    fn send_zeroes(&self, cx: &Cx, offset: u64, len: u64, fua: bool, flags: u16) -> Result<()> {
         checkpoint(cx)?;
         if self.info.is_read_only() {
             return Err(FfsError::ReadOnly);
@@ -2317,7 +2384,7 @@ impl ZfsZvolNbdClient {
             .inner
             .lock()
             .map_err(|_| FfsError::Io(std::io::Error::other("NBD client lock poisoned")))?;
-        let flags = if fua { NBD_CMD_FLAG_FUA } else { 0 };
+        let flags = flags | if fua { NBD_CMD_FLAG_FUA } else { 0 };
         let handle = Self::send_request(
             cx,
             &mut guard,
@@ -2427,14 +2494,20 @@ mod tests {
         peer.write_all(&simple_reply_bytes(NBD_SIMPLE_REPLY_MAGIC, NBD_OK, 1))
             .unwrap();
         client.write_zeroes(&cx, 512, 1024, true).unwrap();
+        peer.write_all(&simple_reply_bytes(NBD_SIMPLE_REPLY_MAGIC, NBD_OK, 2))
+            .unwrap();
+        client.write_zeroes_no_hole(&cx, 2048, 512, true).unwrap();
         client.disconnect(&cx).unwrap();
         let mut frames = Vec::new();
         peer.read_to_end(&mut frames).unwrap();
-        assert_eq!(frames.len(), 56);
+        assert_eq!(frames.len(), 84);
         assert_eq!(&frames[4..8], &[0, 1, 0, 6]); // FUA, WRITE_ZEROES
         assert_eq!(&frames[16..24], &512_u64.to_be_bytes());
         assert_eq!(&frames[24..28], &1024_u32.to_be_bytes());
-        assert_eq!(&frames[34..36], &NBD_CMD_DISC.to_be_bytes());
+        assert_eq!(&frames[32..36], &[0, 3, 0, 6]); // FUA | NO_HOLE, WRITE_ZEROES
+        assert_eq!(&frames[44..52], &2048_u64.to_be_bytes());
+        assert_eq!(&frames[52..56], &512_u32.to_be_bytes());
+        assert_eq!(&frames[62..64], &NBD_CMD_DISC.to_be_bytes());
     }
 
     #[test]

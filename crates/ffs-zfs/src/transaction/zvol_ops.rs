@@ -29,11 +29,13 @@ use crate::reader::dmu::properties::PropertyValue;
 use crate::reader::dmu::{DatasetCryptoContext, Objects};
 
 use super::dmu_cow::{
-    DatasetCompression, DatasetFeatureUsage, DatasetWriteCrypto, DnodeCowSpec, MosFeatureState,
-    PoolSpaceAllocator, SpaceDelta, StagedBlockWrite, WriteBucket, admit_sha512_feature,
-    allocate_object_id, cow_update_dnode_with_crypto, data_checksum, dataset_checksum,
+    BlockCompression, DatasetCompression, DatasetFeatureUsage, DatasetWriteCrypto, DnodeCowSpec,
+    MosFeatureState, PoolSpaceAllocator, SpaceDelta, StagedBlockWrite, StagedLeafUpdate,
+    WriteBucket, admit_sha512_feature, allocate_object_id, cow_update_dnode_with_crypto,
+    cow_update_dnode_with_staged_leaves, data_checksum, dataset_checksum,
     encode_zap_blocks_for_dnode, enqueue_into_dataset_deadlist, put_dnode_in_table,
-    read_staged_or_committed_dnode, write_dataset_objset_block, zap_optional_u64, zap_required_u64,
+    read_staged_or_committed_dnode, write_dataset_block, write_dataset_objset_block,
+    zap_optional_u64, zap_required_u64,
 };
 use super::dsl_ops::{
     DD_FLAG_USED_BREAKDOWN, DMU_OT_DSL_DATASET, DMU_OT_DSL_DIR_CHILD_MAP, DMU_OT_DSL_DS_SNAP_MAP,
@@ -1689,6 +1691,7 @@ pub(super) fn stage_zvol_batch_apply(
     dataset: &[Vec<u8>],
     dirty_blocks: &BTreeMap<u64, Option<Vec<u8>>>,
     checksum: ZfsDataChecksum,
+    provisioned: &std::ops::Range<u64>,
     mos_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
     features: &mut MosFeatureState,
     empty_bpobj_id: Option<u64>,
@@ -1701,7 +1704,7 @@ pub(super) fn stage_zvol_batch_apply(
         open_zvol_head_context(cx, mos, dataset, features, order, new_txg)?;
     let bs = ctx.volblocksize as u64;
     let total_blocks = ctx.volsize / bs;
-    let mut filtered: BTreeMap<u64, Option<Vec<u8>>> = BTreeMap::new();
+    let mut filtered = BTreeMap::new();
     let mut new_max_block = ctx.data_dnode.max_block();
 
     for (&bid, maybe_blk) in dirty_blocks {
@@ -1719,11 +1722,33 @@ pub(super) fn stage_zvol_batch_apply(
                     ));
                 }
                 new_max_block = new_max_block.max(bid);
-                filtered.insert(bid, Some(buf.clone()));
+                let update = if provisioned.contains(&bid) {
+                    // NO_HOLE requires backing for the whole block, including compressible edges.
+                    let bp = write_dataset_block(
+                        alloc,
+                        buf,
+                        ZVOL_OBJ,
+                        bid,
+                        DMU_OT_ZVOL,
+                        0,
+                        ctx.data_checksum(checksum)?,
+                        order,
+                        new_txg,
+                        1,
+                        WriteBucket::ChildBlocks,
+                        BlockCompression::OFF,
+                        ctx.write_crypto.as_mut(),
+                        staged_writes,
+                    )?;
+                    StagedLeafUpdate::Prebuilt(bp)
+                } else {
+                    StagedLeafUpdate::Plaintext(buf.clone())
+                };
+                filtered.insert(bid, update);
             }
             None => {
                 if bid <= ctx.data_dnode.max_block() {
-                    filtered.insert(bid, None);
+                    filtered.insert(bid, StagedLeafUpdate::Hole);
                 }
             }
         }
@@ -1736,7 +1761,7 @@ pub(super) fn stage_zvol_batch_apply(
     let mut retired = Vec::new();
 
     if !filtered.is_empty() {
-        let data_out = cow_update_dnode_with_crypto(
+        let data_out = cow_update_dnode_with_staged_leaves(
             cx,
             &mut os_view,
             alloc,
@@ -1763,6 +1788,7 @@ pub(super) fn stage_zvol_batch_apply(
             ZVOL_OBJ,
             ctx.compression,
             ctx.write_crypto.as_mut(),
+            None,
             staged_writes,
         )?;
         born.add_assign(data_out.born)?;

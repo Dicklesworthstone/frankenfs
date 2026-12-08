@@ -2795,6 +2795,17 @@ impl ZfsTransactionEngine {
         dirty_blocks: &BTreeMap<u64, Option<Vec<u8>>>,
         checksum: ZfsDataChecksum,
     ) -> ZfsTxOutcome<ZfsCommitReceipt> {
+        self.zvol_batch_apply_provisioned(cx, dataset, dirty_blocks, checksum, &(0..0))
+    }
+
+    pub(crate) fn zvol_batch_apply_provisioned(
+        &mut self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        dirty_blocks: &BTreeMap<u64, Option<Vec<u8>>>,
+        checksum: ZfsDataChecksum,
+        provisioned: &std::ops::Range<u64>,
+    ) -> ZfsTxOutcome<ZfsCommitReceipt> {
         let empty_bpobj_id = self.empty_bpobj_id;
         let order = self.order;
         let outcome = self.execute_staged_txg(
@@ -2807,6 +2818,7 @@ impl ZfsTransactionEngine {
                     dataset,
                     dirty_blocks,
                     checksum,
+                    provisioned,
                     mos_dirty_dnodes,
                     draft_features,
                     empty_bpobj_id,

@@ -666,7 +666,7 @@ pub enum NbdClientOp {
         #[arg(long)]
         bytes: u64,
     },
-    /// Zero a sector-aligned range and commit it before disconnecting. Holes are permitted.
+    /// Zero a sector-aligned range and commit it before disconnecting.
     WriteZeroes {
         #[arg(long)]
         offset: u64,
@@ -674,6 +674,9 @@ pub enum NbdClientOp {
         bytes: u64,
         #[arg(long)]
         fua: bool,
+        /// Require physical storage for the zeroed range.
+        #[arg(long)]
+        no_hole: bool,
     },
     /// Issue `NBD_CMD_FLUSH`.
     Flush,
@@ -1918,9 +1921,18 @@ impl WriteCommand {
                             "bytes": bytes,
                         }))
                     }
-                    NbdClientOp::WriteZeroes { offset, bytes, fua } => {
+                    NbdClientOp::WriteZeroes {
+                        offset,
+                        bytes,
+                        fua,
+                        no_hole,
+                    } => {
                         let fua = one_shot_nbd_fua(client.info(), fua)?;
-                        client.write_zeroes(cx, offset, bytes, fua)?;
+                        if no_hole {
+                            client.write_zeroes_no_hole(cx, offset, bytes, fua)?;
+                        } else {
+                            client.write_zeroes(cx, offset, bytes, fua)?;
+                        }
                         if !fua {
                             client
                                 .flush(cx)
@@ -1932,6 +1944,7 @@ impl WriteCommand {
                             "export": export,
                             "offset": offset,
                             "bytes": bytes,
+                            "no_hole": no_hole,
                             "fua": fua,
                         }))
                     }
