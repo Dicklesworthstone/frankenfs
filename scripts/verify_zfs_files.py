@@ -792,6 +792,8 @@ def main() -> None:
                         "data/nbd_vol",
                         "--listen-unix",
                         str(nbd_sock),
+                        "--sync-policy",
+                        "flush",
                         "--audit-json",
                         str(nbd_audit),
                     ]
@@ -951,6 +953,18 @@ def main() -> None:
                                 nproc.terminate()
                                 nproc.wait(timeout=10)
                     audit_rows = json.loads(nbd_audit.read_text())
+                    for operation in ("WRITE", "TRIM"):
+                        require(
+                            any(
+                                staged["cmd"] == operation
+                                and staged["ack_kind"] == "staged_volatile"
+                                and barrier["cmd"] == "FLUSH"
+                                and barrier["ack_kind"] == "durable_txg"
+                                and barrier["token"] is not None
+                                for staged, barrier in zip(audit_rows, audit_rows[1:])
+                            ),
+                            f"one-shot NBD {operation} disconnected before committing its data",
+                        )
                     require(
                         any(
                             row["cmd"] == "WRITE"

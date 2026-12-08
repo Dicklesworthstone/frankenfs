@@ -648,7 +648,7 @@ pub enum NbdClientOp {
         #[arg(long)]
         out_file: Option<PathBuf>,
     },
-    /// Issue `NBD_CMD_WRITE` (with optional `--fua`).
+    /// Write and wait for durability before disconnecting. --fua requests it on the write.
     Write {
         #[arg(long)]
         offset: u64,
@@ -659,7 +659,7 @@ pub enum NbdClientOp {
         #[arg(long)]
         fua: bool,
     },
-    /// Issue `NBD_CMD_TRIM` over `[offset, offset + bytes)`.
+    /// Discard a range and wait for durability before disconnecting.
     Discard {
         #[arg(long)]
         offset: u64,
@@ -1877,7 +1877,13 @@ impl WriteCommand {
                             })?,
                             _ => bail!("specify exactly one of --data or --data-file"),
                         };
+                        let fua = one_shot_nbd_fua(client.info(), fua)?;
                         client.write_at(cx, offset, &payload, fua)?;
+                        if !fua {
+                            client
+                                .flush(cx)
+                                .context("flushing NBD write before disconnect")?;
+                        }
                         json(&serde_json::json!({
                             "format": "ZFS",
                             "operation": "zvol_nbd_write",
@@ -1888,7 +1894,13 @@ impl WriteCommand {
                         }))
                     }
                     NbdClientOp::Discard { offset, bytes } => {
-                        client.trim(cx, offset, bytes)?;
+                        let fua = one_shot_nbd_fua(client.info(), false)?;
+                        client.trim_with_fua(cx, offset, bytes, fua)?;
+                        if !fua {
+                            client
+                                .flush(cx)
+                                .context("flushing NBD discard before disconnect")?;
+                        }
                         json(&serde_json::json!({
                             "format": "ZFS",
                             "operation": "zvol_nbd_discard",
@@ -1911,6 +1923,18 @@ impl WriteCommand {
             }
         }
     }
+}
+
+// Volatile writes belong to this connection. A later invocation of the CLI
+// opens a new connection and cannot flush an earlier invocation's changes.
+fn one_shot_nbd_fua(info: &ffs_zfs::NbdExportInfo, requested: bool) -> Result<bool> {
+    if requested || !info.supports_flush() {
+        if !info.supports_fua() {
+            bail!("NBD export cannot satisfy the requested write durability");
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn edit_file_range(
