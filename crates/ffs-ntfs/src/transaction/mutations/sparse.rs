@@ -63,7 +63,7 @@ impl NtfsTransactionEngine {
     /// promotion needs payload writes; the inserted hole consumes no clusters.
     /// EOF, ValidDataLength, mapping pairs, hard-link indexes and the native USN
     /// journal are published together. Named streams use exact UTF-16 identity.
-    /// Compressed, encrypted and provider-backed DATA remain unsupported.
+    /// Native LZNT1 streams require alignment to whole compression units.
     pub fn insert_range_at(
         &mut self,
         cx: &Cx,
@@ -90,6 +90,7 @@ impl NtfsTransactionEngine {
     /// rewritten; removed clusters are reclaimed by the same logged native
     /// transaction that changes mappings, length, indexes and the USN journal.
     /// Uninitialized tails remain hidden after their ValidDataLength is shifted.
+    /// Native LZNT1 streams require alignment to whole compression units.
     pub fn collapse_range_at(
         &mut self,
         cx: &Cx,
@@ -161,12 +162,10 @@ impl NtfsTransactionEngine {
             self.admit_named_stream_mutation(&catalog, stream_utf16)?;
             if stream_utf16.is_empty()
                 && (catalog.reparse_point.is_some()
-                    || catalog.std_flags()
-                        & (FILE_ATTR_COMPRESSED | FILE_ATTR_ENCRYPTED | FILE_ATTR_REPARSE_POINT)
-                        != 0)
+                    || catalog.std_flags() & (FILE_ATTR_ENCRYPTED | FILE_ATTR_REPARSE_POINT) != 0)
             {
                 return Err(unsupported(
-                    "NTFS range shifts require uncompressed, unencrypted, non-provider DATA",
+                    "NTFS range shifts require unencrypted, non-provider DATA",
                 ));
             }
             let stream_index = catalog
@@ -175,6 +174,30 @@ impl NtfsTransactionEngine {
                 .position(|stream| stream.name == stream_utf16)
                 .ok_or_else(|| FfsError::NotFound("NTFS exact DATA stream not found".into()))?;
             let stream = &catalog.data_streams[stream_index];
+            if matches!(
+                stream.storage,
+                EditableStreamStorage::NonResident {
+                    compressed: true,
+                    ..
+                }
+            ) {
+                // A shift never decodes the retained payload. Admit the complete
+                // mapping (including continuation extents) before changing VCNs.
+                let volume = self.volume_view(cx)?;
+                let record = volume.record(cx, target.record, Some(target.sequence))?;
+                let _ = volume.data_stream(cx, &record, stream_utf16)?;
+                let unit_bytes = compression::UNIT_CLUSTERS * cb;
+                if !offset.is_multiple_of(unit_bytes) || !length.is_multiple_of(unit_bytes) {
+                    return Err(invalid_range(
+                        libc::EINVAL,
+                        "NTFS LZNT1 range shifts require whole compression units",
+                    ));
+                }
+            } else if stream_utf16.is_empty() && catalog.std_flags() & FILE_ATTR_COMPRESSED != 0 {
+                return Err(unsupported(
+                    "NTFS range shift requires a native LZNT1 mapping on a compressed file",
+                ));
+            }
             let old_size = stream.logical_size();
             if offset >= old_size || operation == RangeShift::Collapse && end >= old_size {
                 return Err(invalid_range(
@@ -221,9 +244,10 @@ impl NtfsTransactionEngine {
                     initialized_bytes,
                     ..
                 } => {
-                    if *compressed
-                        || *encrypted
-                        || *compression_unit != 0 && !(*sparse && *compression_unit == 4)
+                    if *encrypted
+                        || !*compressed
+                            && *compression_unit != 0
+                            && !(*sparse && *compression_unit == 4)
                     {
                         return Err(unsupported(
                             "NTFS range shift requires an ordinary DATA mapping",
@@ -256,8 +280,8 @@ impl NtfsTransactionEngine {
                         .ok_or_else(|| corrupt(0, "NTFS shifted ValidDataLength exceeds EOF"))?;
                     EditableStreamStorage::NonResident {
                         runs: shifted,
-                        sparse: *sparse || operation == RangeShift::Insert,
-                        compressed: false,
+                        sparse: *sparse || (!*compressed && operation == RangeShift::Insert),
+                        compressed: *compressed,
                         encrypted: false,
                         compression_unit: *compression_unit,
                         data_bytes: new_size,
