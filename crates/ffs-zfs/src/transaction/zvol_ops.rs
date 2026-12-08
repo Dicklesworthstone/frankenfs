@@ -327,26 +327,9 @@ fn open_zvol_head_context(
     );
     let (data_dnode, data_ceiling) = os_view.object_with_ceiling(cx, ZVOL_OBJ)?;
     let (prop_dnode, prop_ceiling) = os_view.object_with_ceiling(cx, ZVOL_ZAP_OBJ)?;
-    for (dn, expected_ot) in [(&data_dnode, DMU_OT_ZVOL), (&prop_dnode, DMU_OT_ZVOL_PROP)] {
-        if dn.object_type() != expected_ot
-            || dn.bonus_type() != 0
-            || !dn.bonus().is_empty()
-            || dn.spill().is_some()
-        {
-            return Err(corrupt("invalid native ZVOL data or property dnode"));
-        }
-    }
+    let volsize = checked_volume_size(cx, &mut os_view, &data_dnode, &prop_dnode)?;
     data_checksum(checksum, ZfsDataChecksum::Inherit, Some(&data_dnode))?;
-    let prop_rows = os_view.zap_values(cx, ZVOL_ZAP_OBJ)?;
-    let volsize = zap_required_u64(&prop_rows, b"size")?;
     let volblocksize = data_dnode.data_bytes();
-    if !(ZVOL_LOGICAL_SECTOR_BYTES..=MAX_VOLBLOCKSIZE).contains(&volblocksize)
-        || !volblocksize.is_power_of_two()
-        || volsize == 0
-        || !volsize.is_multiple_of(volblocksize as u64)
-    {
-        return Err(corrupt("invalid native ZVOL capacity or volblocksize"));
-    }
 
     let ctx = ZvolContext {
         head_object: ds_row.head_object,
@@ -367,6 +350,34 @@ fn open_zvol_head_context(
         write_crypto,
     };
     Ok((ctx, os_view))
+}
+
+pub(super) fn checked_volume_size(
+    cx: &Cx,
+    view: &mut Objects,
+    data: &Dnode,
+    properties: &Dnode,
+) -> Result<u64> {
+    for (node, kind) in [(data, DMU_OT_ZVOL), (properties, DMU_OT_ZVOL_PROP)] {
+        if node.object_type() != kind
+            || node.bonus_type() != 0
+            || !node.bonus().is_empty()
+            || node.spill().is_some()
+        {
+            return Err(corrupt("invalid native ZVOL data or property dnode"));
+        }
+    }
+    let rows = view.zap_values(cx, ZVOL_ZAP_OBJ)?;
+    let size = zap_required_u64(&rows, b"size")?;
+    let block_size = data.data_bytes();
+    if !(ZVOL_LOGICAL_SECTOR_BYTES..=MAX_VOLBLOCKSIZE).contains(&block_size)
+        || !block_size.is_power_of_two()
+        || size == 0
+        || !size.is_multiple_of(block_size as u64)
+    {
+        return Err(corrupt("invalid native ZVOL capacity or volblocksize"));
+    }
+    Ok(size)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

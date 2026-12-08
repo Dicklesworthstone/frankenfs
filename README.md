@@ -845,9 +845,9 @@ identity; volume `--offset` and `--length` bounds apply to replacement as well.
 
 ## ZFS: restore a dataset's latest snapshot
 
-`ffs-zfs tx-rollback` restores a ZPL filesystem head to its latest named snapshot
-in one native TXG. Files, directory entries, attributes and file contents return
-to the saved state. The dataset keeps its identity and current properties; the
+`ffs-zfs tx-rollback` restores a ZPL filesystem or ZVOL head to its latest named
+snapshot in one native TXG. On a filesystem it restores directory entries,
+attributes and file contents. The dataset keeps its identity and properties. The
 target snapshot, its holds and clones, and child datasets remain available.
 
 ```bash
@@ -866,9 +866,11 @@ Older targets and bookmarks newer than the target are refused without destroying
 them. Current quotas and reservations remain in force. The transaction validates
 saved and current block ownership before reclaiming head-exclusive allocations,
 restores snapshot-sharing accounting, and preserves checkpoint-protected blocks.
-Encrypted datasets require their loaded keys to validate the private ZPL state.
+For a ZVOL, rollback restores the saved capacity, sector data and holes while
+preserving the volume GUID. The saved and current volume block sizes must match.
+Encrypted datasets require their loaded keys to validate both object sets.
 
-This command uses the explicitly admitted offline writer. ZVOLs, pending unlinked
+This command uses the explicitly admitted offline writer. Pending unlinked
 objects, asynchronous destruction or pool-free queues, nonempty ZIL headers,
 extended bookmark/deadlist ownership forms and
 embedded-data rollback remain outside its admitted profile. Unsupported or

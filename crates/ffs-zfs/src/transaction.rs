@@ -2245,13 +2245,14 @@ impl ZfsTransactionEngine {
         )
     }
 
-    /// Restore a filesystem head to its latest named snapshot in one atomic TXG,
+    /// Restore a filesystem or volume head to its latest named snapshot in one atomic TXG,
     /// returning the existing head MOS object ID.
     ///
     /// Dataset identity, properties, child datasets, snapshots, holds and clones
     /// remain intact. Newer snapshots or bookmarks and unsupported ownership
     /// metadata are refused before writes. Encrypted datasets require loaded
-    /// keys to validate the current and saved private ZPL state.
+    /// keys to validate the current and saved private state. For volumes the
+    /// snapshot restores both the data and its size, with the same block size.
     pub fn rollback_dataset(
         &mut self,
         cx: &Cx,

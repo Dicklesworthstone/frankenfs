@@ -53,6 +53,98 @@ fn assert_zvol_data_checksum(
 }
 
 #[test]
+fn zvol_rollback_restores_capacity_sparse_sectors_and_identity_after_reopen() {
+    let cx = Cx::for_testing();
+    let parent = [b"data".to_vec()];
+    let volume = [b"data".to_vec(), b"disk".to_vec()];
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let opts = ZfsZvolCreateOptions {
+        volsize: 16_384,
+        volblocksize: 4096,
+        ..ZfsZvolCreateOptions::default()
+    };
+    let (created, _) = engine
+        .zvol_create(&cx, &parent, b"disk", &opts)
+        .into_result()
+        .unwrap();
+    let checksum = ZfsDataChecksum::Inherit;
+    engine
+        .zvol_snapshot(&cx, &volume, b"empty", opts.timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_write_at(&cx, &volume, 0, &[0x51; 512], checksum)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_write_at(&cx, &volume, 15_872, &[0xb3; 512], checksum)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_snapshot(&cx, &volume, b"saved", opts.timestamp)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_resize(&cx, &volume, 8192)
+        .into_result()
+        .unwrap();
+    engine
+        .zvol_write_at(&cx, &volume, 0, &[0xa7; 8192], checksum)
+        .into_result()
+        .unwrap();
+    assert_native_write_refused(&mut engine, &devices, libc::EEXIST, |writer| {
+        writer.rollback_dataset(&cx, &volume, b"empty")
+    });
+    let (head, token) = engine
+        .rollback_dataset(&cx, &volume, b"saved")
+        .into_result()
+        .unwrap();
+    assert_eq!(head, created.head_object);
+    drop(engine);
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let reopened = open_engine_on_devices(
+        &cx,
+        &durable,
+        default_write_opts(created.pool_guid, token.published_slot()),
+    )
+    .unwrap();
+    let info = reopened.zvol_info(&cx, &volume, None).unwrap();
+    assert_eq!(info.dataset_guid, created.dataset_guid);
+    assert_eq!(info.volsize, created.volsize);
+    let mut expected = vec![0; 16_384];
+    expected[..512].fill(0x51);
+    expected[15_872..].fill(0xb3);
+    for view in [None, Some(b"saved".as_slice())] {
+        let mut data = vec![0xff; expected.len()];
+        reopened
+            .zvol_read_at(&cx, &volume, view, 0, &mut data)
+            .unwrap();
+        assert_eq!(data, expected);
+    }
+    let mut empty = vec![0xff; expected.len()];
+    reopened
+        .zvol_read_at(&cx, &volume, Some(b"empty"), 0, &mut empty)
+        .unwrap();
+    assert!(empty.iter().all(|&byte| byte == 0));
+    assert_zvol_and_pool_clean(
+        &cx,
+        &durable,
+        created.pool_guid,
+        token.published_slot(),
+        Some(&volume),
+    );
+}
+
+#[test]
 fn zvol_writes_resolve_native_checksum_property_sources() {
     const CHECKSUM: &[u8] = b"checksum";
     const RECEIVED: &[u8] = b"checksum$recvd";
