@@ -95840,7 +95840,7 @@ mod tests {
         let cx = Cx::for_testing();
         // 16 MiB ext4 image carries a 1,024-block JBD2 journal (~990 max data
         // blocks per transaction).
-        let Some((base_fs, dev, _tmp)) = open_writable_ext4_mkfs_with_device(16) else {
+        let Some((base_fs, dev, tmp)) = open_writable_ext4_mkfs_with_device(16) else {
             return;
         };
         drop(base_fs);
@@ -95855,7 +95855,7 @@ mod tests {
                 .expect("attach jbd2")
         );
 
-        // Write 1,400 blocks (5.6 MiB > 1,024-block JBD2 ring!) without fsync.
+        // Write 1,408 blocks (5.6 MiB > 1,024-block JBD2 ring!) without fsync.
         let big = fs
             .create(&cx, InodeNumber(2), OsStr::new("big.bin"), 0o644, 0, 0)
             .expect("create big.bin");
@@ -95866,8 +95866,8 @@ mod tests {
             let n = fs
                 .write(&cx, big.ino, offset, &chunk)
                 .expect("write chunk to big.bin");
-            assert_eq!(n, chunk.len());
-            offset += u64::try_from(n).expect("chunk fits u64");
+            assert_eq!(usize::try_from(n).expect("u32 fits usize"), chunk.len());
+            offset += u64::from(n);
         }
 
         // Now unlink big.bin in the SAME uncommitted epoch (had_block_frees = true),
@@ -95918,17 +95918,12 @@ mod tests {
         assert_eq!(got, survivor_bytes);
         drop(reopened);
 
-        if let Some(check_path) = write_temp_image_for_e2fsck(&dev.snapshot_bytes()) {
-            let output = std::process::Command::new("e2fsck")
-                .args(["-fn"])
-                .arg(&check_path)
-                .output()
-                .expect("run e2fsck");
+        let snap_path = tmp.path().join("ordered_large_write_unlink.img");
+        std::fs::write(&snap_path, dev.snapshot_bytes()).expect("write e2fsck snapshot");
+        if let Some((clean, output)) = run_e2fsck(&snap_path) {
             assert!(
-                output.status.success(),
-                "e2fsck -fn failed after large ordered write + unlink:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
+                clean,
+                "e2fsck -fn failed after large ordered write + unlink:\n{output}"
             );
         }
     }
