@@ -650,6 +650,252 @@ struct CommitInstallContext {
 /// New methods on this struct must respect the order. The
 /// `lock_ordering_under_concurrent_commit_prune_and_register` test
 /// exercises it under concurrent load with a watchdog timeout.
+/// Number of cache-line-padded shards for [`ShardedActiveSnapshots`].
+const ACTIVE_SNAPSHOT_SHARDS: usize = 32;
+const ACTIVE_SNAPSHOT_SHARD_MASK: usize = ACTIVE_SNAPSHOT_SHARDS - 1;
+/// Inline `(CommitSeq, refcount)` slots per shard before spilling to `BTreeMap`.
+const INLINE_SNAPSHOT_SLOTS: usize = 4;
+
+static NEXT_ACTIVE_SNAPSHOT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+std::thread_local! {
+    static THREAD_ACTIVE_SNAPSHOT_SHARD: usize = NEXT_ACTIVE_SNAPSHOT_SHARD
+        .fetch_add(1, Ordering::Relaxed)
+        & ACTIVE_SNAPSHOT_SHARD_MASK;
+}
+
+#[inline]
+fn current_snapshot_shard_index() -> usize {
+    THREAD_ACTIVE_SNAPSHOT_SHARD
+        .try_with(|&idx| idx)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Default)]
+struct SnapshotShardState {
+    inline: [(CommitSeq, u64); INLINE_SNAPSHOT_SLOTS],
+    inline_len: usize,
+    overflow: BTreeMap<CommitSeq, u64>,
+}
+
+impl SnapshotShardState {
+    #[inline]
+    fn insert(&mut self, seq: CommitSeq) {
+        for entry in &mut self.inline[..self.inline_len] {
+            if entry.0 == seq {
+                entry.1 = entry.1.saturating_add(1);
+                return;
+            }
+        }
+        if !self.overflow.is_empty()
+            && let Some(count) = self.overflow.get_mut(&seq)
+        {
+            *count = count.saturating_add(1);
+            return;
+        }
+        if self.inline_len < INLINE_SNAPSHOT_SLOTS {
+            self.inline[self.inline_len] = (seq, 1);
+            self.inline_len += 1;
+            return;
+        }
+        self.overflow.insert(seq, 1);
+    }
+
+    #[inline]
+    fn remove_one(&mut self, seq: CommitSeq) -> bool {
+        for idx in 0..self.inline_len {
+            if self.inline[idx].0 == seq {
+                if self.inline[idx].1 <= 1 {
+                    self.inline_len -= 1;
+                    self.inline[idx] = self.inline[self.inline_len];
+                } else {
+                    self.inline[idx].1 -= 1;
+                }
+                return true;
+            }
+        }
+        if !self.overflow.is_empty()
+            && let Some(count) = self.overflow.get_mut(&seq)
+        {
+            if *count <= 1 {
+                self.overflow.remove(&seq);
+            } else {
+                *count -= 1;
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn min_seq(&self) -> Option<CommitSeq> {
+        let mut min = self.inline[..self.inline_len]
+            .iter()
+            .map(|&(seq, _)| seq)
+            .min();
+        if let Some(&overflow_min) = self.overflow.keys().next() {
+            min = Some(min.map_or(overflow_min, |cur| cur.min(overflow_min)));
+        }
+        min
+    }
+
+    #[inline]
+    fn total_count(&self) -> usize {
+        let mut total = 0_usize;
+        for &(_, count) in &self.inline[..self.inline_len] {
+            total = total.saturating_add(usize::try_from(count).unwrap_or(usize::MAX));
+        }
+        for &count in self.overflow.values() {
+            total = total.saturating_add(usize::try_from(count).unwrap_or(usize::MAX));
+        }
+        total
+    }
+
+    #[cfg(test)]
+    fn count_for(&self, seq: CommitSeq) -> u64 {
+        for &(entry_seq, count) in &self.inline[..self.inline_len] {
+            if entry_seq == seq {
+                return count;
+            }
+        }
+        self.overflow.get(&seq).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn set_count_for_test(&mut self, seq: CommitSeq, count: u64) {
+        if count == 0 {
+            for idx in 0..self.inline_len {
+                if self.inline[idx].0 == seq {
+                    self.inline_len -= 1;
+                    self.inline[idx] = self.inline[self.inline_len];
+                    return;
+                }
+            }
+            self.overflow.remove(&seq);
+            return;
+        }
+        for entry in &mut self.inline[..self.inline_len] {
+            if entry.0 == seq {
+                entry.1 = count;
+                return;
+            }
+        }
+        if let Some(existing) = self.overflow.get_mut(&seq) {
+            *existing = count;
+            return;
+        }
+        if self.inline_len < INLINE_SNAPSHOT_SLOTS {
+            self.inline[self.inline_len] = (seq, count);
+            self.inline_len += 1;
+        } else {
+            self.overflow.insert(seq, count);
+        }
+    }
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct ActiveSnapshotShard {
+    state: Mutex<SnapshotShardState>,
+}
+
+/// Cache-line-sharded active snapshot reference tracker for [`ShardedMvccStore`].
+///
+/// Each worker thread registers and releases snapshots against its own
+/// cache-line-aligned shard using 4 inline zero-allocation slots, eliminating
+/// global `active_snapshots.write()` contention across concurrent FUSE workers.
+/// Cross-thread releases scan sibling shards one lock at a time (deadlock-free),
+/// while `prune_safe` / `watermark` / `active_snapshot_count` acquire all
+/// shards in strictly ascending index order (`0..ACTIVE_SNAPSHOT_SHARDS`),
+/// preserving Lock-Rank 0 and exact GC linearizability.
+#[derive(Debug)]
+struct ShardedActiveSnapshots {
+    shards: Box<[ActiveSnapshotShard]>,
+}
+
+impl Default for ShardedActiveSnapshots {
+    fn default() -> Self {
+        Self {
+            shards: (0..ACTIVE_SNAPSHOT_SHARDS)
+                .map(|_| ActiveSnapshotShard::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+}
+
+impl ShardedActiveSnapshots {
+    #[inline]
+    fn register_with<T>(&self, capture: impl FnOnce() -> (T, CommitSeq)) -> T {
+        let mut shard = self.shards[current_snapshot_shard_index()].state.lock();
+        let (value, seq) = capture();
+        shard.insert(seq);
+        value
+    }
+
+    #[inline]
+    fn register(&self, seq: CommitSeq) {
+        let mut shard = self.shards[current_snapshot_shard_index()].state.lock();
+        shard.insert(seq);
+    }
+
+    #[inline]
+    fn release(&self, seq: CommitSeq) -> bool {
+        let start = current_snapshot_shard_index();
+        if self.shards[start].state.lock().remove_one(seq) {
+            return true;
+        }
+        for offset in 1..ACTIVE_SNAPSHOT_SHARDS {
+            let idx = (start + offset) & ACTIVE_SNAPSHOT_SHARD_MASK;
+            if self.shards[idx].state.lock().remove_one(seq) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn lock_all(
+        &self,
+    ) -> [parking_lot::MutexGuard<'_, SnapshotShardState>; ACTIVE_SNAPSHOT_SHARDS] {
+        std::array::from_fn(|i| self.shards[i].state.lock())
+    }
+
+    fn watermark(&self) -> Option<CommitSeq> {
+        let guards = self.lock_all();
+        guards.iter().filter_map(|shard| shard.min_seq()).min()
+    }
+
+    fn total_count(&self) -> usize {
+        let guards = self.lock_all();
+        guards.iter().fold(0_usize, |total, shard| {
+            total.saturating_add(shard.total_count())
+        })
+    }
+
+    fn with_all_locked<R>(&self, f: impl FnOnce(Option<CommitSeq>) -> R) -> R {
+        let guards = self.lock_all();
+        let wm = guards.iter().filter_map(|shard| shard.min_seq()).min();
+        f(wm)
+    }
+
+    #[cfg(test)]
+    fn set_count_for_test(&self, seq: CommitSeq, count: u64) {
+        self.shards[current_snapshot_shard_index()]
+            .state
+            .lock()
+            .set_count_for_test(seq, count);
+    }
+
+    #[cfg(test)]
+    fn count_for_test(&self, seq: CommitSeq) -> u64 {
+        let guards = self.lock_all();
+        guards
+            .iter()
+            .fold(0_u64, |acc, shard| acc.saturating_add(shard.count_for(seq)))
+    }
+}
+
 #[derive(Debug)]
 pub struct ShardedMvccStore {
     /// Per-shard version stores. **Lock-rank 1** — must only be
@@ -687,7 +933,7 @@ pub struct ShardedMvccStore {
     any_version_installed: AtomicBool,
     /// Inline snapshot tracking. **Lock-rank 0** — must be acquired
     /// before `shards` and `contention_metrics`.
-    active_snapshots: RwLock<BTreeMap<CommitSeq, u64>>,
+    active_snapshots: ShardedActiveSnapshots,
     /// Compression policy for version chains.
     compression_policy: CompressionPolicy,
     /// Conflict resolution policy (Strict / SafeMerge / Adaptive).
@@ -818,7 +1064,7 @@ impl ShardedMvccStore {
             next_commit: AtomicU64::new(1),
             publication_gate: CommitPublicationGate::with_mode(PublicationMode::from_env()),
             any_version_installed: AtomicBool::new(false),
-            active_snapshots: RwLock::new(BTreeMap::new()),
+            active_snapshots: ShardedActiveSnapshots::default(),
             compression_policy: policy,
             conflict_policy: RwLock::new(ConflictPolicy::default()),
             adaptive_config: AdaptivePolicyConfig::default(),
@@ -1731,13 +1977,11 @@ impl ShardedMvccStore {
     /// after commit or abort. Transaction ID exhaustion follows [`Self::begin`].
     #[must_use]
     pub fn begin_registered(&self) -> Transaction {
-        let mut active = self.active_snapshots.write();
-        let txn = self.begin();
-        active
-            .entry(txn.snapshot().high)
-            .and_modify(|count| *count = count.saturating_add(1))
-            .or_insert(1);
-        txn
+        self.active_snapshots.register_with(|| {
+            let txn = self.begin();
+            let high = txn.snapshot().high;
+            (txn, high)
+        })
     }
 
     /// The latest commit sequence for a block (per-shard query).
@@ -2396,52 +2640,32 @@ impl ShardedMvccStore {
     /// selected version before registration.
     #[must_use]
     pub fn register_current_snapshot(&self) -> Snapshot {
-        let mut active = self.active_snapshots.write();
-        let snapshot = self.current_snapshot();
-        active
-            .entry(snapshot.high)
-            .and_modify(|count| *count = count.saturating_add(1))
-            .or_insert(1);
-        snapshot
+        self.active_snapshots.register_with(|| {
+            let snapshot = self.current_snapshot();
+            (snapshot, snapshot.high)
+        })
     }
 
     /// Register a snapshot as active (inline tracking).
     pub fn register_snapshot(&self, snapshot: Snapshot) {
-        let mut active = self.active_snapshots.write();
-        active
-            .entry(snapshot.high)
-            .and_modify(|count| *count = count.saturating_add(1))
-            .or_insert(1);
+        self.active_snapshots.register(snapshot.high);
     }
 
     /// Release a previously registered snapshot.
     pub fn release_snapshot(&self, snapshot: Snapshot) -> bool {
-        let mut active = self.active_snapshots.write();
-        active.get(&snapshot.high).copied().is_some_and(|count| {
-            if count <= 1 {
-                active.remove(&snapshot.high);
-            } else {
-                active.insert(snapshot.high, count.saturating_sub(1));
-            }
-            true
-        })
+        self.active_snapshots.release(snapshot.high)
     }
 
     /// Oldest active snapshot, or `None`.
     #[must_use]
     pub fn watermark(&self) -> Option<CommitSeq> {
-        self.active_snapshots.read().keys().next().copied()
+        self.active_snapshots.watermark()
     }
 
     /// Number of active snapshot references.
     #[must_use]
     pub fn active_snapshot_count(&self) -> usize {
-        self.active_snapshots
-            .read()
-            .values()
-            .fold(0_usize, |total, count| {
-                total.saturating_add(usize::try_from(*count).unwrap_or(usize::MAX))
-            })
+        self.active_snapshots.total_count()
     }
 
     // ── GC / pruning ────────────────────────────────────────────────────
@@ -2498,16 +2722,13 @@ impl ShardedMvccStore {
     /// TOCTOU race where a snapshot is registered between reading the
     /// watermark and pruning versions older than it.
     pub fn prune_safe(&self) -> CommitSeq {
-        let active = self.active_snapshots.write();
-        let wm = active
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or_else(|| self.current_snapshot().high);
-        // Hold the active_snapshots lock while pruning so no new snapshot
-        // can be registered at a commit_seq that we're about to prune.
-        self.prune_versions_older_than(wm);
-        drop(active);
+        let wm = self.active_snapshots.with_all_locked(|min_active| {
+            let wm = min_active.unwrap_or_else(|| self.current_snapshot().high);
+            // Hold all active_snapshots shard locks while pruning so no new
+            // snapshot can be registered at a commit_seq that we're about to prune.
+            self.prune_versions_older_than(wm);
+            wm
+        });
         debug!(watermark = wm.0, "prune_safe_sharded");
         wm
     }
@@ -3534,24 +3755,121 @@ mod tests {
             high: CommitSeq(42),
         };
 
-        {
-            let mut active = store.active_snapshots.write();
-            active.insert(snap.high, u64::MAX);
-        }
+        store
+            .active_snapshots
+            .set_count_for_test(snap.high, u64::MAX);
 
         store.register_snapshot(snap);
-        assert_eq!(
-            store.active_snapshots.read().get(&snap.high).copied(),
-            Some(u64::MAX)
-        );
+        assert_eq!(store.active_snapshots.count_for_test(snap.high), u64::MAX);
         assert_eq!(store.active_snapshot_count(), usize::MAX);
 
         assert!(store.release_snapshot(snap));
         assert_eq!(
-            store.active_snapshots.read().get(&snap.high).copied(),
-            Some(u64::MAX - 1)
+            store.active_snapshots.count_for_test(snap.high),
+            u64::MAX - 1
         );
         assert_eq!(store.watermark(), Some(snap.high));
+    }
+
+    #[test]
+    fn sharded_active_snapshots_handle_overflow_cross_thread_release_and_concurrent_prune() {
+        let store = Arc::new(make_store(8));
+
+        // 1. Overflow beyond INLINE_SNAPSHOT_SLOTS (4) on a single thread and exact drain.
+        for seq in 1_u64..=12 {
+            store.register_snapshot(Snapshot {
+                high: CommitSeq(seq),
+            });
+            store.register_snapshot(Snapshot {
+                high: CommitSeq(seq),
+            });
+        }
+        assert_eq!(store.active_snapshot_count(), 24);
+        assert_eq!(store.watermark(), Some(CommitSeq(1)));
+
+        // Release in reverse order (exercises overflow + inline swap-remove).
+        for seq in (1_u64..=12).rev() {
+            assert!(store.release_snapshot(Snapshot {
+                high: CommitSeq(seq),
+            }));
+            assert!(store.release_snapshot(Snapshot {
+                high: CommitSeq(seq),
+            }));
+        }
+        assert_eq!(store.active_snapshot_count(), 0);
+        assert_eq!(store.watermark(), None);
+        assert!(!store.release_snapshot(Snapshot { high: CommitSeq(1) }));
+
+        // 2. Cross-thread registration on Thread A and release on Thread B.
+        let cross_snap = Snapshot {
+            high: CommitSeq(77),
+        };
+        let store_a = Arc::clone(&store);
+        std::thread::spawn(move || {
+            store_a.register_snapshot(cross_snap);
+        })
+        .join()
+        .expect("register thread");
+        assert_eq!(store.active_snapshot_count(), 1);
+        assert_eq!(store.watermark(), Some(CommitSeq(77)));
+
+        let store_b = Arc::clone(&store);
+        let released = std::thread::spawn(move || store_b.release_snapshot(cross_snap))
+            .join()
+            .expect("release thread");
+        assert!(released);
+        assert_eq!(store.active_snapshot_count(), 0);
+        assert_eq!(store.watermark(), None);
+
+        // 3. Concurrent writers + readers + prune_safe: a pinned snapshot MUST
+        //    always observe its exact version and never have it pruned away.
+        let mut init = store.begin();
+        init.stage_write(BlockNumber(0), vec![0_u8; 8]);
+        store.commit(init).expect("initial commit");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&store);
+            let done_flag = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                while !done_flag.load(Ordering::Relaxed) {
+                    let snap = s.register_current_snapshot();
+                    let bytes = s
+                        .read_visible(BlockNumber(0), snap)
+                        .expect("pinned snapshot version must survive concurrent prune_safe");
+                    assert_eq!(bytes.len(), 8);
+                    assert_eq!(
+                        u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")),
+                        snap.high.0 - 1,
+                        "pinned snapshot must read exact version matching its commit_seq"
+                    );
+                    assert!(s.release_snapshot(snap));
+                }
+            }));
+        }
+        let s_prune = Arc::clone(&store);
+        let done_prune = Arc::clone(&done);
+        let pruner = std::thread::spawn(move || {
+            while !done_prune.load(Ordering::Relaxed) {
+                let _ = s_prune.prune_safe();
+            }
+        });
+
+        for v in 1_u64..=200 {
+            let mut txn = store.begin_registered();
+            let snap = txn.snapshot();
+            txn.stage_write(BlockNumber(0), v.to_le_bytes().to_vec());
+            store.commit(txn).expect("commit version");
+            assert!(store.release_snapshot(snap));
+        }
+        done.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().expect("reader thread");
+        }
+        pruner.join().expect("pruner thread");
+        assert_eq!(store.active_snapshot_count(), 0);
+        assert_eq!(store.watermark(), None);
     }
 
     #[test]
