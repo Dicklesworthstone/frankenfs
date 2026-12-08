@@ -946,6 +946,20 @@ def main() -> None:
                                 == b"\x00" * (16 * 1024) + nbd_fua_payload[16 * 1024 :],
                                 "NBD TRIM hole-punch + surviving tail readback mismatch",
                             )
+                            zero_client = (
+                                "zvol-nbd-client", "--connect-unix", nbd_sock,
+                                "--export", "data/nbd_vol",
+                            )
+                            zero_base = 64 * 1024
+                            command(binary, *zero_client, "write", "--offset", str(zero_base),
+                                    "--data-file", nbd_fua_file, "--fua")
+                            command(binary, *zero_client, "write-zeroes", "--offset",
+                                    str(zero_base + 512), "--bytes", str(17 * 1024), "--fua")
+                            zero_expected = (nbd_fua_payload[:512] + bytes(17 * 1024)
+                                             + nbd_fua_payload[512 + 17 * 1024:])
+                            require(command(binary, *zero_client, "read", "--offset", str(zero_base),
+                                            "--bytes", str(len(zero_expected))) == zero_expected,
+                                    "NBD zero range damaged neighboring sectors or lost zeroes")
                             nproc.send_signal(2)  # SIGINT for clean cancel-aware shutdown + audit write
                             require(nproc.wait(timeout=30) == 0, f"zvol-serve-nbd non-zero exit; see {nbd_log}")
                         finally:
@@ -953,6 +967,9 @@ def main() -> None:
                                 nproc.terminate()
                                 nproc.wait(timeout=10)
                     audit_rows = json.loads(nbd_audit.read_text())
+                    require(any(row["cmd"] == "WRITE_ZEROES" and row["fua"]
+                                and row["ack_kind"] == "durable_txg" and row["token"] is not None
+                                for row in audit_rows), "missing durable NBD zero-range receipt")
                     for operation in ("WRITE", "TRIM"):
                         require(
                             any(
@@ -1193,6 +1210,9 @@ def main() -> None:
                                 == b"\x00" * (16 * 1024) + nbd_fua_payload[16 * 1024 :],
                                 "kernel /dev/zvol disagreed on NBD TRIM + FUA tail",
                             )
+                            vdev.seek(zero_base)
+                            require(vdev.read(len(zero_expected)) == zero_expected,
+                                    "kernel /dev/zvol disagreed on the NBD zero range")
                     # Verify OpenZFS zfs.ko rejects old key v1, accepts rotated key v2, and mounts ffs-created encrypted datasets!
                     command(
                         "zfs", "load-key", "-L", f"file://{ffs_key_v1}",

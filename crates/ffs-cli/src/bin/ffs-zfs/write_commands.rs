@@ -602,7 +602,7 @@ pub enum WriteCommand {
         /// Durability policy for writable NBD (`always` = durable TXG per write, `flush` = stage until FUA/FLUSH).
         #[arg(long, default_value = "always")]
         sync_policy: String,
-        /// Disable `NBD_CMD_TRIM` on writable exports.
+        /// Disable discard and sparse write-zeroes on writable exports.
         #[arg(long)]
         no_discard: bool,
         /// Select SHA-256 instead of the native dataset checksum policy for ZVOL writes.
@@ -665,6 +665,15 @@ pub enum NbdClientOp {
         offset: u64,
         #[arg(long)]
         bytes: u64,
+    },
+    /// Zero a sector-aligned range and commit it before disconnecting. Holes are permitted.
+    WriteZeroes {
+        #[arg(long)]
+        offset: u64,
+        #[arg(long)]
+        bytes: u64,
+        #[arg(long)]
+        fua: bool,
     },
     /// Issue `NBD_CMD_FLUSH`.
     Flush,
@@ -1907,6 +1916,23 @@ impl WriteCommand {
                             "export": export,
                             "offset": offset,
                             "bytes": bytes,
+                        }))
+                    }
+                    NbdClientOp::WriteZeroes { offset, bytes, fua } => {
+                        let fua = one_shot_nbd_fua(client.info(), fua)?;
+                        client.write_zeroes(cx, offset, bytes, fua)?;
+                        if !fua {
+                            client
+                                .flush(cx)
+                                .context("flushing NBD zeroes before disconnect")?;
+                        }
+                        json(&serde_json::json!({
+                            "format": "ZFS",
+                            "operation": "zvol_nbd_write_zeroes",
+                            "export": export,
+                            "offset": offset,
+                            "bytes": bytes,
+                            "fua": fua,
                         }))
                     }
                     NbdClientOp::Flush => {
