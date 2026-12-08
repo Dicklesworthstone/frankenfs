@@ -377,12 +377,6 @@ fn unconsumed_reservations(
     directory: &Dnode,
 ) -> Result<(u64, u64)> {
     let order = directory.order();
-    let used = order
-        .u64(directory.bonus(), 40)
-        .map_err(|e| parse_err(&e))?;
-    let reservation = order
-        .u64(directory.bonus(), 72)
-        .map_err(|e| parse_err(&e))?;
     let properties = order
         .u64(directory.bonus(), 80)
         .map_err(|e| parse_err(&e))?;
@@ -392,6 +386,17 @@ fn unconsumed_reservations(
         effective_local_numeric_prop(&mos.zap_values(cx, properties)?, "refreservation")?
             .unwrap_or(0)
     };
+    reservation_slack(head, directory, refreservation)
+}
+
+fn reservation_slack(head: &Dnode, directory: &Dnode, refreservation: u64) -> Result<(u64, u64)> {
+    let order = directory.order();
+    let used = order
+        .u64(directory.bonus(), 40)
+        .map_err(|e| parse_err(&e))?;
+    let reservation = order
+        .u64(directory.bonus(), 72)
+        .map_err(|e| parse_err(&e))?;
     let unique = head
         .order()
         .u64(head.bonus(), 96)
@@ -416,6 +421,33 @@ pub(super) fn enforce_pool_reservations_for_growth(
     post_alloc_free_bytes: u64,
     order: Endian,
 ) -> Result<()> {
+    let required = pool_reservation_demand(
+        cx,
+        mos,
+        mos_dirty_dnodes,
+        target_head_object,
+        target_directory_object,
+        target_used_add,
+        extra_reserved_demand,
+        order,
+    )?;
+    if required > post_alloc_free_bytes {
+        return Err(FfsError::NoSpace);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pool_reservation_demand(
+    cx: &Cx,
+    mos: &mut Objects,
+    mos_dirty_dnodes: &BTreeMap<u64, Vec<u8>>,
+    target_head_object: u64,
+    target_directory_object: u64,
+    target_used_add: u64,
+    extra_reserved_demand: u64,
+    order: Endian,
+) -> Result<u64> {
     let mos_meta = mos.meta_dnode().clone();
     let mos_ceiling = mos.root_birth_txg();
 
@@ -505,10 +537,7 @@ pub(super) fn enforce_pool_reservations_for_growth(
             .saturating_add(dir_slack.saturating_sub(dir_growth));
     }
 
-    if total_reserved_slack > post_alloc_free_bytes {
-        return Err(FfsError::NoSpace);
-    }
-    Ok(())
+    Ok(total_reserved_slack)
 }
 
 pub(super) fn effective_local_numeric_prop(
@@ -6838,21 +6867,6 @@ fn stage_create_dataset(
         staged_writes,
     )?;
 
-    // The new child's allocations increase directory usage up its ancestry.
-    // Its parent's head has acquired no unique data. Use the staged directory
-    // counters so each reservation is consumed only where the charge reached.
-    enforce_pool_reservations_for_growth(
-        cx,
-        mos,
-        mos_dirty_dnodes,
-        0,
-        0,
-        0,
-        0,
-        alloc.total_free_bytes(),
-        order,
-    )?;
-
     let mut effective_props = initial_props.to_vec();
     if let Some(loc) = root_keylocation_prop
         && !effective_props.iter().any(|(k, _)| k == "keylocation")
@@ -8556,17 +8570,19 @@ pub(super) fn apply_properties_batch_on_ids(
                         let new_excess = num.saturating_sub(dd_used);
                         let add = new_excess.saturating_sub(old_excess);
                         if add > 0 {
-                            enforce_pool_reservations_for_growth(
-                                cx,
-                                mos,
-                                mos_dirty_dnodes,
-                                head_obj,
-                                dd_obj,
-                                0,
-                                add,
-                                alloc.total_free_bytes(),
-                                order,
-                            )?;
+                            if existing_pz.is_some() {
+                                enforce_pool_reservations_for_growth(
+                                    cx,
+                                    mos,
+                                    mos_dirty_dnodes,
+                                    head_obj,
+                                    dd_obj,
+                                    0,
+                                    add,
+                                    alloc.total_free_bytes(),
+                                    order,
+                                )?;
+                            }
                             if parent_dd != 0 {
                                 enforce_dataset_quotas_for_growth(
                                     cx,
@@ -8590,17 +8606,19 @@ pub(super) fn apply_properties_batch_on_ids(
                         let new_charge = num.saturating_sub(head_unique);
                         let add = new_charge.saturating_sub(old_charge);
                         if add > 0 {
-                            enforce_pool_reservations_for_growth(
-                                cx,
-                                mos,
-                                mos_dirty_dnodes,
-                                head_obj,
-                                dd_obj,
-                                0,
-                                add,
-                                alloc.total_free_bytes(),
-                                order,
-                            )?;
+                            if existing_pz.is_some() {
+                                enforce_pool_reservations_for_growth(
+                                    cx,
+                                    mos,
+                                    mos_dirty_dnodes,
+                                    head_obj,
+                                    dd_obj,
+                                    0,
+                                    add,
+                                    alloc.total_free_bytes(),
+                                    order,
+                                )?;
+                            }
                             enforce_dataset_quotas_for_growth(
                                 cx,
                                 mos,
@@ -8797,6 +8815,42 @@ pub(super) fn apply_properties_batch_on_ids(
         staged_writes,
     )?;
 
+    if existing_pz.is_none() {
+        // A new dataset or clone is absent from the committed MOS dataset
+        // list. Its property ZAP and counters, and its ancestors' charges,
+        // now reflect every initial property. Include its own outstanding
+        // commitments before comparing with the final TXG allocation.
+        let (head, _) = read_staged_or_committed_dnode(
+            cx,
+            mos,
+            &mos_meta,
+            mos_ceiling,
+            mos_dirty_dnodes,
+            head_obj,
+            order,
+        )?;
+        let (directory, _) = read_staged_or_committed_dnode(
+            cx,
+            mos,
+            &mos_meta,
+            mos_ceiling,
+            mos_dirty_dnodes,
+            dd_obj,
+            order,
+        )?;
+        let refreservation = effective_local_numeric_prop(&rows, "refreservation")?.unwrap_or(0);
+        let (head_slack, dir_slack) = reservation_slack(&head, &directory, refreservation)?;
+        alloc.required_free_after_create = pool_reservation_demand(
+            cx,
+            mos,
+            mos_dirty_dnodes,
+            0,
+            0,
+            0,
+            head_slack.saturating_add(dir_slack),
+            order,
+        )?;
+    }
     Ok(())
 }
 

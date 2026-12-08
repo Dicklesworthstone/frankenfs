@@ -1726,3 +1726,77 @@ fn child_filesystems_and_volumes_cannot_spend_the_parent_heads_refreservation() 
         .into_result()
         .unwrap();
 }
+
+#[test]
+fn new_volume_reservations_fit_the_final_free_bytes_exactly() {
+    use ffs_zfs::{ZfsPropertySetValue::Number, ZfsZvolCreateOptions};
+
+    let cx = Cx::for_testing();
+    let parent = [b"data".to_vec()];
+    let volume = [b"data".to_vec(), b"vol".to_vec()];
+    let spec = PoolFixtureSpec {
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    };
+    let create = |engine: &mut ZfsTransactionEngine, reservation| {
+        engine.zvol_create(
+            &cx,
+            &parent,
+            b"vol",
+            &ZfsZvolCreateOptions {
+                volsize: 1024 * 1024,
+                volblocksize: 4096,
+                sparse: true,
+                initial_props: vec![
+                    ("reservation".to_owned(), Number(reservation)),
+                    ("refreservation".to_owned(), Number(reservation)),
+                ],
+                timestamp: TIME,
+            },
+        )
+    };
+
+    // Measure the MOS, space-map and volume blocks with the same topology,
+    // property layout and TXG. The two promises on this head overlap.
+    let limit = {
+        let (mut engine, _) = file_range_fixture(&cx, &spec);
+        create(&mut engine, 1024 * 1024).into_result().unwrap();
+        dataset_space(&cx, &engine, &volume).unique + engine.free_bytes()
+    };
+    let (mut engine, devices) = file_range_fixture(&cx, &spec);
+    let txg = engine.committed_txg();
+    let before_io: Vec<_> = devices
+        .iter()
+        .map(|device| {
+            let media = device.state.lock().unwrap();
+            (media.write_calls, media.sync_calls)
+        })
+        .collect();
+    let refused = create(&mut engine, limit + 1);
+    assert!(
+        matches!(refused, ZfsTxOutcome::NotCommitted(FfsError::NoSpace)),
+        "one excess byte of unconsumed reservation: {refused:?}"
+    );
+    assert_eq!(engine.committed_txg(), txg);
+    for (device, counts) in devices.iter().zip(before_io) {
+        let media = device.state.lock().unwrap();
+        assert_eq!((media.write_calls, media.sync_calls), counts);
+    }
+
+    let (_, token) = create(&mut engine, limit).into_result().unwrap();
+    drop(engine);
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let reopened = open_engine_on_devices(
+        &cx,
+        &durable,
+        default_write_opts(POOL_GUID, token.published_slot()),
+    )
+    .unwrap();
+    let child = dataset_space(&cx, &reopened, &volume);
+    assert_eq!(child.reservation, limit);
+    assert_eq!(child.unique + reopened.free_bytes(), limit);
+    assert_pool_scrub_and_allocation_clean(&cx, &durable, POOL_GUID, None);
+}

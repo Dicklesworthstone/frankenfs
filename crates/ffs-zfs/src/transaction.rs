@@ -3122,6 +3122,13 @@ impl ZfsTransactionEngine {
                 Err(err) => return ZfsTxOutcome::NotCommitted(err),
             };
 
+        // The final MOS and space-map blocks also consume pool capacity.
+        // Check the exact committed allocation before writing any member.
+        let required_free = std::mem::take(&mut converged_alloc.required_free_after_create);
+        if required_free != 0 && converged_alloc.total_free_bytes() < required_free {
+            return ZfsTxOutcome::NotCommitted(FfsError::NoSpace);
+        }
+
         // Extract the new MOS ObjectSet from the last staged `MosRoot` write for state advance.
         let Some(mos_root_write) = staged_writes
             .iter()

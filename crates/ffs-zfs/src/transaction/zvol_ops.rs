@@ -44,10 +44,10 @@ use super::dsl_ops::{
     apply_properties_batch_on_ids, bump_filesystem_limits_counter_if_present,
     dataset_feature_entries, derive_fsid_guid, derive_unique_guid,
     effective_compression_for_new_dataset, enforce_dataset_quotas_for_growth,
-    enforce_pool_reservations_for_growth, link_dataset_to_origin_snapshot,
-    lookup_pool_origin_snapshot, propagate_dsl_dir_space_delta, put_new_dsl_dir_in_mos,
-    reject_einval, require_filesystem_parent, resolve_dataset_ids, stage_activate_dataset_features,
-    stage_create_snapshot, stage_destroy_dataset, validate_dsl_component, write_zap_dnode_in_mos,
+    link_dataset_to_origin_snapshot, lookup_pool_origin_snapshot, propagate_dsl_dir_space_delta,
+    put_new_dsl_dir_in_mos, reject_einval, require_filesystem_parent, resolve_dataset_ids,
+    stage_activate_dataset_features, stage_create_snapshot, stage_destroy_dataset,
+    validate_dsl_component, write_zap_dnode_in_mos,
 };
 use super::zpl_ops::ZfsDataChecksum;
 use super::{
@@ -1106,21 +1106,6 @@ pub(super) fn stage_create_zvol(
         order,
         new_txg,
         staged_writes,
-    )?;
-
-    // The new child's allocations increase directory usage up its ancestry.
-    // Its parent's head has acquired no unique data. Use the staged directory
-    // counters so each reservation is consumed only where the charge reached.
-    enforce_pool_reservations_for_growth(
-        cx,
-        mos,
-        mos_dirty_dnodes,
-        0,
-        0,
-        0,
-        0,
-        alloc.total_free_bytes(),
-        order,
     )?;
 
     let mut effective_props = opts.initial_props.clone();
