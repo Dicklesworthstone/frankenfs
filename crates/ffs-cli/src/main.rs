@@ -9719,7 +9719,7 @@ fn mount_reference_cmd(
             ffs_mvcc::flush_buf_reuse_enabled(),
             ffs_mvcc::flush_vectored_enabled(),
             DIRTY_DECAY_MS_IN_FORCE.load(std::sync::atomic::Ordering::Relaxed),
-            ffs_fuse::no_flush_enabled_for_mount(!read_write, false),
+            ffs_fuse::no_flush_enabled_for_mount(false, false),
             ffs_fuse::create_entry_invalidation_enabled(),
             ffs_fuse::parent_invalidation_enabled(),
             btrfs_verify_data_on_read,
@@ -9974,10 +9974,10 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
             // line attests what the allocator actually holds.
             DIRTY_DECAY_MS_IN_FORCE.load(std::sync::atomic::Ordering::Relaxed),
             // ENOSYS on FLUSH removes one crossing per close(2): default ON for
-            // read-only stateless mounts (ext4/btrfs), OFF for writable mounts;
-            // always false on stateful backends (FAT/NTFS/ZFS).
+            // stateless non-writeback mounts (ext4/btrfs RO & RW); always false
+            // when writeback_cache is enabled or on stateful backends (FAT/NTFS/ZFS).
             ffs_fuse::no_flush_enabled_for_mount(
-                !options.read_write,
+                options.writeback_cache.enabled,
                 ffs_core::vfs::FsOps::requires_stateful_open(&open_fs)
             ),
             // 2026-08-27: the create-side half of entry invalidation, split out so
