@@ -1073,6 +1073,15 @@ struct Ext4OrderedTracker {
     data_blocks: BTreeMap<BlockNumber, CommitSeq>,
     must_journal_blocks: BTreeMap<BlockNumber, CommitSeq>,
     last_block_free_seq: CommitSeq,
+    /// Earliest commit sequence in the current uncheckpointed epoch that freed
+    /// at least one block. Data blocks committed strictly BEFORE this sequence
+    /// (`data_seq < first_free`) could never have been reallocated from a
+    /// prior-epoch metadata block freed in this epoch, so they remain eligible
+    /// for Phase-0 ordered home writes (preventing a later `unlink`/`truncate`
+    /// from retroactively forcing megabytes of pre-free file data into a small
+    /// JBD2 ring and failing with `NoSpace`). Data blocks committed AT OR AFTER
+    /// `first_free` still fall back to full journaling.
+    first_uncheckpointed_free_seq: Option<CommitSeq>,
 }
 
 impl Default for Ext4OrderedTracker {
@@ -1081,6 +1090,7 @@ impl Default for Ext4OrderedTracker {
             data_blocks: BTreeMap::new(),
             must_journal_blocks: BTreeMap::new(),
             last_block_free_seq: CommitSeq(0),
+            first_uncheckpointed_free_seq: None,
         }
     }
 }
@@ -1093,8 +1103,14 @@ impl Ext4OrderedTracker {
         meta_blocks: &[BlockNumber],
         had_block_frees: bool,
     ) {
-        if had_block_frees && seq > self.last_block_free_seq {
-            self.last_block_free_seq = seq;
+        if had_block_frees {
+            if seq > self.last_block_free_seq {
+                self.last_block_free_seq = seq;
+            }
+            self.first_uncheckpointed_free_seq = Some(
+                self.first_uncheckpointed_free_seq
+                    .map_or(seq, |first| first.min(seq)),
+            );
         }
         for &block in meta_blocks {
             self.data_blocks.remove(&block);
@@ -1107,10 +1123,17 @@ impl Ext4OrderedTracker {
         }
     }
 
-    fn prune_through(&mut self, durable_through: CommitSeq) {
+    fn prune_through(&mut self, durable_through: CommitSeq, checkpointed: bool) {
         self.data_blocks.retain(|_, seq| *seq > durable_through);
         self.must_journal_blocks
             .retain(|_, seq| *seq > durable_through);
+        if checkpointed
+            && self
+                .first_uncheckpointed_free_seq
+                .is_some_and(|first| first <= durable_through)
+        {
+            self.first_uncheckpointed_free_seq = None;
+        }
     }
 }
 
@@ -15820,7 +15843,7 @@ impl OpenFs {
         if self.ext4_data_mode == Ext4DataMode::Ordered {
             self.ext4_ordered_tracker
                 .lock()
-                .prune_through(durable_through);
+                .prune_through(durable_through, true);
         }
         self.ext4_group_desc_cache.clear();
         self.ext4_base_block_cache.clear();
@@ -33247,6 +33270,11 @@ impl OpenFs {
                 drop(journal);
                 self.jbd2_checkpointed_through_seq
                     .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
+                if self.ext4_data_mode == Ext4DataMode::Ordered {
+                    self.ext4_ordered_tracker
+                        .lock()
+                        .prune_through(durable_through, true);
+                }
                 if quiesced {
                     self.evict_durable_mvcc_chains(durable_through);
                 }
@@ -33266,7 +33294,12 @@ impl OpenFs {
                 let tracker = self.ext4_ordered_tracker.lock();
                 let had_frees = tracker.last_block_free_seq > flushed_through
                     || tracker.last_block_free_seq > checkpointed_seq;
-                if had_frees || tracker.data_blocks.is_empty() {
+                let free_cutoff = had_frees.then(|| {
+                    tracker
+                        .first_uncheckpointed_free_seq
+                        .unwrap_or(CommitSeq(0))
+                });
+                if tracker.data_blocks.is_empty() {
                     drop(tracker);
                     (BTreeMap::new(), had_frees)
                 } else {
@@ -33276,11 +33309,15 @@ impl OpenFs {
                         // block is still live in the uncheckpointed JBD2 log
                         // (`prior_index`), or crash replay / later checkpoint
                         // would revert the block back to the older journaled
-                        // version.
+                        // version. Also force any data block committed AT OR
+                        // AFTER `free_cutoff` through the journal so a freed
+                        // prior-epoch metadata block reallocated as data can
+                        // never overwrite live on-disk metadata before Phase 1.
                         !capture.has_prior(block)
                             && tracker.data_blocks.get(&block).is_some_and(|&data_seq| {
                                 data_seq > flushed_through
                                     && data_seq <= durable_through
+                                    && free_cutoff.is_none_or(|cutoff| data_seq < cutoff)
                                     && tracker
                                         .must_journal_blocks
                                         .get(&block)
@@ -33307,7 +33344,7 @@ impl OpenFs {
                             }
                         }
                         let ordered = std::mem::replace(&mut writes, meta_writes);
-                        (ordered, false)
+                        (ordered, had_frees)
                     } else {
                         let ordered_keys: Vec<BlockNumber> = writes
                             .keys()
@@ -33321,7 +33358,7 @@ impl OpenFs {
                                 ordered.insert(block, bytes);
                             }
                         }
-                        (ordered, false)
+                        (ordered, had_frees)
                     }
                 }
             } else {
@@ -33394,7 +33431,7 @@ impl OpenFs {
         if self.ext4_data_mode == Ext4DataMode::Ordered {
             self.ext4_ordered_tracker
                 .lock()
-                .prune_through(durable_through);
+                .prune_through(durable_through, checkpointed);
         }
         self.jbd2_block_writes_at_boundary
             .fetch_max(writes_before, std::sync::atomic::Ordering::AcqRel);
@@ -38603,11 +38640,7 @@ impl OpenFs {
         self.require_alloc_state()?;
         for attempt in 1..=MAX_ATTEMPTS {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-            let mut working = Ext4AllocState {
-                geo: alloc.geo.clone(),
-                groups: alloc.groups.clone(),
-                persist_ctx: alloc.persist_ctx.clone(),
-            };
+            let mut guard = Ext4GroupsRollbackGuard::new(&mut alloc);
             let mut txn = self.mvcc_store.begin();
             let block_dev = self.block_device_adapter();
             let snapshot_dev =
@@ -38617,8 +38650,13 @@ impl OpenFs {
                     base: &snapshot_dev,
                     tx: Mutex::new(&mut txn),
                 };
-                let mut inode =
-                    ffs_inode::read_inode(cx, &tx_dev, &working.geo, &working.groups, ino)?;
+                let mut inode = ffs_inode::read_inode(
+                    cx,
+                    &tx_dev,
+                    &guard.alloc().geo,
+                    &guard.alloc().groups,
+                    ino,
+                )?;
                 inode.number = ino.0;
                 let next_after = inode.dtime;
                 inode.dtime = 0;
@@ -38628,7 +38666,7 @@ impl OpenFs {
                 let retirement = self.ext4_stage_inode_retirement(
                     cx,
                     &tx_dev,
-                    &mut working,
+                    guard.alloc_mut(),
                     ino,
                     &mut inode,
                     Self::now_timestamp().0,
@@ -38641,8 +38679,8 @@ impl OpenFs {
                     next_after,
                     None,
                     true,
-                    &working.geo,
-                    &working.groups,
+                    &guard.alloc().geo,
+                    &guard.alloc().groups,
                     csum_seed,
                 )?;
                 cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
@@ -38659,10 +38697,11 @@ impl OpenFs {
             } else {
                 Vec::new()
             };
-            let had_block_frees = working
+            let had_block_frees = guard
+                .alloc()
                 .groups
                 .iter()
-                .zip(&alloc.groups)
+                .zip(guard.saved())
                 .any(|(after, before)| after.free_blocks > before.free_blocks);
             let commit_seq = match self.commit_ext4_txn_with_ordered_tracking(txn, had_block_frees)
             {
@@ -38670,7 +38709,7 @@ impl OpenFs {
                 Err(FfsError::MvccConflict { .. }) if attempt < MAX_ATTEMPTS => continue,
                 Err(error) => return Err(error),
             };
-            alloc.groups = working.groups;
+            guard.commit();
             retirement.publish();
             if let Some(head) = new_head {
                 self.ext4_write_orphan_head(head);
@@ -95785,6 +95824,112 @@ mod tests {
             );
             assert!(tracker.data_blocks.is_empty());
             assert!(tracker.must_journal_blocks.is_empty());
+            assert!(tracker.first_uncheckpointed_free_seq.is_none());
+        }
+    }
+
+    /// Regression test (P0 data-loss caught live on Linux 7.0.0 ENOSPC oracle):
+    /// writing more regular-file data blocks than fit in the circular JBD2
+    /// journal in `data=ordered` mode and then unlinking/freeing blocks in the
+    /// SAME uncommitted epoch MUST NOT retroactively force those pre-free data
+    /// blocks into the JBD2 metadata transaction and overflow the journal with
+    /// `FfsError::NoSpace`, while still journaling any post-free writes and
+    /// ending `e2fsck -fn` clean.
+    #[test]
+    fn ext4_data_mode_ordered_large_write_then_unlink_does_not_overflow_jbd2() {
+        let cx = Cx::for_testing();
+        // 16 MiB ext4 image carries a 1,024-block JBD2 journal (~990 max data
+        // blocks per transaction).
+        let Some((base_fs, dev, _tmp)) = open_writable_ext4_mkfs_with_device(16) else {
+            return;
+        };
+        drop(base_fs);
+        let opts = OpenOptions {
+            ext4_data_mode: Some(Ext4DataMode::Ordered),
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).expect("open ordered");
+        fs.enable_writes(&cx).expect("enable writes");
+        assert!(
+            fs.attach_ext4_internal_jbd2_writer(&cx)
+                .expect("attach jbd2")
+        );
+
+        // Write 1,400 blocks (5.6 MiB > 1,024-block JBD2 ring!) without fsync.
+        let big = fs
+            .create(&cx, InodeNumber(2), OsStr::new("big.bin"), 0o644, 0, 0)
+            .expect("create big.bin");
+        let chunk = vec![0x5a_u8; 64 * 4096]; // 64 blocks = 256 KiB
+        let mut offset = 0_u64;
+        for _ in 0..22 {
+            // 22 * 64 = 1,408 blocks > 1,024 journal blocks
+            let n = fs
+                .write(&cx, big.ino, offset, &chunk)
+                .expect("write chunk to big.bin");
+            assert_eq!(n, chunk.len());
+            offset += u64::try_from(n).expect("chunk fits u64");
+        }
+
+        // Now unlink big.bin in the SAME uncommitted epoch (had_block_frees = true),
+        // then create and write a post-free file `survivor.bin`.
+        fs.unlink(&cx, InodeNumber(2), OsStr::new("big.bin"))
+            .expect("unlink big.bin");
+        let survivor = fs
+            .create(&cx, InodeNumber(2), OsStr::new("survivor.bin"), 0o644, 0, 0)
+            .expect("create survivor.bin");
+        let survivor_bytes = b"must-survive-large-write-then-unlink-without-jbd2-nospace";
+        fs.write(&cx, survivor.ino, 0, survivor_bytes)
+            .expect("write survivor.bin");
+
+        // Before the `first_uncheckpointed_free_seq` fix, this returned
+        // `Err(FfsError::NoSpace)` and bricked unmount/flush permanently.
+        fs.flush_mvcc_to_device(&cx)
+            .expect("flush after large ordered write + unlink must not overflow JBD2");
+        {
+            let tracker = fs.ext4_ordered_tracker.lock();
+            assert!(tracker.first_uncheckpointed_free_seq.is_none());
+            assert!(tracker.data_blocks.is_empty());
+            assert!(tracker.must_journal_blocks.is_empty());
+        }
+        drop(fs);
+
+        // Reopen and verify post-free survivor is intact, big.bin is gone,
+        // and e2fsck -fn passes clean.
+        let reopened = OpenFs::from_device(&cx, Box::new(dev.clone()), &OpenOptions::default())
+            .expect("reopen");
+        assert!(
+            matches!(
+                reopened.lookup(&cx, InodeNumber(2), OsStr::new("big.bin")),
+                Err(FfsError::NotFound(_))
+            ),
+            "big.bin must remain unlinked after flush"
+        );
+        let surv_attr = reopened
+            .lookup(&cx, InodeNumber(2), OsStr::new("survivor.bin"))
+            .expect("lookup survivor.bin");
+        let got = reopened
+            .read(
+                &cx,
+                surv_attr.ino,
+                0,
+                u32::try_from(survivor_bytes.len()).expect("len"),
+            )
+            .expect("read survivor.bin");
+        assert_eq!(got, survivor_bytes);
+        drop(reopened);
+
+        if let Some(check_path) = write_temp_image_for_e2fsck(&dev.snapshot_bytes()) {
+            let output = std::process::Command::new("e2fsck")
+                .args(["-fn"])
+                .arg(&check_path)
+                .output()
+                .expect("run e2fsck");
+            assert!(
+                output.status.success(),
+                "e2fsck -fn failed after large ordered write + unlink:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
         }
     }
 
