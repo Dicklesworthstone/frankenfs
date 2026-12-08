@@ -305,6 +305,11 @@ enum BackrefEdit<'a> {
     Remove(BtrfsKey),
 }
 
+enum FileRefLocation {
+    Inline(usize),
+    Keyed(BtrfsKey),
+}
+
 /// Publish an extent item and its keyed references together. Thread a PRIVATE
 /// root through the existing COW primitives, not the independently committing
 /// public insert/update/delete methods. Only this batch's nodes may be changed
@@ -460,15 +465,44 @@ impl BtrfsExtentAllocator {
         objectid: u64,
         offset: u64,
     ) -> Result<(), BtrfsMutationError> {
+        self.data_extent_reference_count(bytenr, num_bytes, root, objectid, offset)
+            .map(|_| ())
+    }
+
+    /// Number of file extents this exact root/inode/offset backreference owns.
+    /// A split can create several views with the same backreference offset.
+    ///
+    /// # Errors
+    /// The allocation and every component of its reference inventory must pass
+    /// the same checks as [`Self::validate_data_extent_reference`].
+    pub fn data_extent_reference_count(
+        &self,
+        bytenr: u64,
+        num_bytes: u64,
+        root: u64,
+        objectid: u64,
+        offset: u64,
+    ) -> Result<u32, BtrfsMutationError> {
         let key = BtrfsKey {
             objectid: bytenr,
             item_type: BTRFS_ITEM_EXTENT_ITEM,
             offset: num_bytes,
         };
+        self.checked_file_backref(key, root, objectid, offset)
+            .map(|(_, _, data_ref)| data_ref.count)
+    }
+
+    fn checked_file_backref(
+        &self,
+        key: BtrfsKey,
+        root: u64,
+        objectid: u64,
+        offset: u64,
+    ) -> Result<(ExtentItem, FileRefLocation, BtrfsExtentDataRef), BtrfsMutationError> {
         let item = self.load_extent_item(key)?;
-        if bytenr == 0 || num_bytes == 0 || item.refs == 0 {
+        if key.objectid == 0 || key.offset == 0 || item.refs == 0 {
             return Err(BtrfsMutationError::BrokenInvariant(
-                "data extent recovery requires a nonempty allocation with live references",
+                "file extent needs a nonempty allocation with live references",
             ));
         }
         self.validate_final_backref(key, &item, false)?;
@@ -478,29 +512,91 @@ impl BtrfsExtentAllocator {
                 && data_ref.offset == offset
                 && data_ref.count != 0
         };
-        if item
-            .inline
-            .iter()
-            .any(|entry| matches!(entry, InlineRef::Data(data_ref) if matches(data_ref)))
-        {
-            return Ok(());
+        for (index, entry) in item.inline.iter().enumerate() {
+            if let InlineRef::Data(data_ref) = entry
+                && matches(data_ref)
+            {
+                let data_ref = *data_ref;
+                return Ok((item, FileRefLocation::Inline(index), data_ref));
+            }
         }
-        let ref_key = BtrfsKey {
-            objectid: bytenr,
+        // Native keyed backrefs can sit after their hash when it collides
+        // with a different mapping. Deleting the other ref can leave a gap.
+        let first = BtrfsKey {
+            objectid: key.objectid,
             item_type: BTRFS_ITEM_EXTENT_DATA_REF,
             offset: crate::hash_extent_data_ref(root, objectid, offset),
         };
-        if self
-            .extent_tree
-            .get(&ref_key)
-            .and_then(|value| BtrfsExtentDataRef::from_bytes(&value))
-            .is_some_and(|data_ref| matches(&data_ref))
-        {
-            return Ok(());
+        let last = BtrfsKey {
+            item_type: BTRFS_ITEM_EXTENT_DATA_REF + 1,
+            offset: 0,
+            ..first
+        };
+        let mut found = None;
+        self.extent_tree
+            .range_until(&first, &last, |other, value| {
+                if other.item_type == BTRFS_ITEM_EXTENT_DATA_REF
+                    && let Some(data_ref) = BtrfsExtentDataRef::from_bytes(value).filter(matches)
+                {
+                    found = Some((other, data_ref));
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            })?;
+        if let Some((other, data_ref)) = found {
+            return Ok((item, FileRefLocation::Keyed(other), data_ref));
         }
         Err(BtrfsMutationError::BrokenInvariant(
-            "data extent recovery has no matching positive file reference",
+            "data extent has no matching positive file reference",
         ))
+    }
+
+    /// Drop one root/inode/offset data reference. Space and checksums stay
+    /// allocated until the caller explicitly retires a last reference.
+    ///
+    /// # Errors
+    /// Reject inconsistent ownership or counts before editing the tree. A
+    /// keyed edit and its extent total publish together or both stay unchanged.
+    pub fn remove_data_extent_ref(
+        &mut self,
+        bytenr: u64,
+        num_bytes: u64,
+        root: u64,
+        objectid: u64,
+        offset: u64,
+    ) -> Result<(), BtrfsMutationError> {
+        let key = BtrfsKey {
+            objectid: bytenr,
+            item_type: BTRFS_ITEM_EXTENT_ITEM,
+            offset: num_bytes,
+        };
+        let (mut item, location, mut data_ref) =
+            self.checked_file_backref(key, root, objectid, offset)?;
+        item.refs -= 1;
+        data_ref.count -= 1;
+        match location {
+            FileRefLocation::Inline(index) => {
+                if data_ref.count == 0 {
+                    item.inline.remove(index);
+                } else {
+                    item.inline[index] = InlineRef::Data(data_ref);
+                }
+                self.extent_tree.update(&key, &item.encode())?;
+                Ok(())
+            }
+            FileRefLocation::Keyed(ref_key) => {
+                let value = data_ref.to_bytes();
+                let edit = if data_ref.count == 0 {
+                    BackrefEdit::Remove(ref_key)
+                } else {
+                    BackrefEdit::Replace(ref_key, &value)
+                };
+                edit_backref_items(
+                    &mut self.extent_tree,
+                    &[edit, BackrefEdit::Replace(key, &item.encode())],
+                )
+            }
+        }
     }
 
     /// Refcount and flags of the tree block at `bytenr`, if it has an item.
@@ -1498,7 +1594,9 @@ mod tests {
                             BtrfsKey {
                                 objectid: key.objectid,
                                 item_type: BTRFS_ITEM_EXTENT_DATA_REF,
-                                offset: crate::hash_extent_data_ref(5, 257, 4096),
+                                // Native probing can leave this key displaced
+                                // after the original colliding owner is removed.
+                                offset: crate::hash_extent_data_ref(5, 257, 4096) + 1,
                             },
                             &target.to_bytes(),
                         )
@@ -1527,6 +1625,12 @@ mod tests {
                 }
                 alloc.extent_tree.insert(key, &item.encode()).unwrap();
                 let before = tree_state(&alloc.extent_tree);
+                assert_eq!(
+                    alloc
+                        .data_extent_reference_count(key.objectid, key.offset, 5, 257, 4096)
+                        .unwrap(),
+                    2,
+                );
                 alloc
                     .validate_data_extent_reference(key.objectid, key.offset, 5, 257, 4096)
                     .unwrap();
@@ -1555,6 +1659,12 @@ mod tests {
                 alloc
                     .remove_data_extent_ref(key.objectid, key.offset, 5, 257, 4096)
                     .unwrap();
+                assert_eq!(
+                    alloc
+                        .data_extent_reference_count(key.objectid, key.offset, 5, 257, 4096)
+                        .unwrap(),
+                    1,
+                );
                 alloc
                     .validate_data_extent_reference(key.objectid, key.offset, 5, 257, 4096)
                     .unwrap();
@@ -1668,6 +1778,17 @@ mod tests {
                         .validate_data_extent_reference(key.objectid, key.offset, 5, 257, 4096)
                         .is_err(),
                     "inline={inline} fault={fault}"
+                );
+                assert!(
+                    alloc
+                        .remove_data_extent_ref(key.objectid, key.offset, 5, 257, 4096)
+                        .is_err(),
+                    "removal: inline={inline} fault={fault}"
+                );
+                assert_ne!(
+                    alloc.data_extent_owned_only_by_mapping(key.objectid, key.offset, 5, 257, 4096),
+                    Ok(true),
+                    "in-place write: inline={inline} fault={fault}"
                 );
                 assert_eq!(tree_state(&alloc.extent_tree), before, "{fault}");
                 assert!(!alloc.is_pinned(key.objectid), "{fault}");
