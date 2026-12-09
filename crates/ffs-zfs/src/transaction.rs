@@ -2603,6 +2603,15 @@ impl ZfsTransactionEngine {
     /// Destroy a native ZFS volume (`DMU_OST_ZVOL = 3`), reclaiming volume blocks,
     /// head-owned unclaimed ZIL tail blocks, and MOS objects.
     pub fn zvol_destroy(&mut self, cx: &Cx, dataset: &[Vec<u8>]) -> ZfsTxOutcome<u64> {
+        self.zvol_destroy_with_leases(cx, dataset, &|_| false)
+    }
+
+    pub(crate) fn zvol_destroy_with_leases(
+        &mut self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        is_held: &dyn Fn(u64) -> bool,
+    ) -> ZfsTxOutcome<u64> {
         let empty_bpobj_id = self.empty_bpobj_id;
         let order = self.order;
         self.execute_staged_txg(
@@ -2613,6 +2622,7 @@ impl ZfsTransactionEngine {
                     cx,
                     mos,
                     dataset,
+                    is_held,
                     mos_dirty_dnodes,
                     draft_features,
                     empty_bpobj_id,

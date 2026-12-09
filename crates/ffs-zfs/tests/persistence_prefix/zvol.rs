@@ -248,6 +248,125 @@ fn zvol_manager_rollback_preserves_writeback_and_revokes_only_replaced_head_sess
 }
 
 #[test]
+fn live_clones_share_snapshot_bytes_and_pin_a_deferred_origin_until_last_close() {
+    let cx = Cx::for_testing();
+    let (engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let manager = ZfsVolumeManager::new(engine);
+    let parent = [b"data".to_vec()];
+    let origin = [parent[0].clone(), b"disk".to_vec()];
+    let first = [parent[0].clone(), b"first".to_vec()];
+    let last = [parent[0].clone(), b"last".to_vec()];
+    let opts = ZfsZvolCreateOptions {
+        volsize: 8192,
+        volblocksize: 4096,
+        ..ZfsZvolCreateOptions::default()
+    };
+    manager
+        .zvol_create(&cx, &parent, &origin[1], &opts)
+        .into_result()
+        .unwrap();
+    let writer = |dataset: &[Vec<u8>]| {
+        manager
+            .open_writable_session(
+                &cx,
+                dataset,
+                ZvolSyncPolicy::FlushBarrier,
+                true,
+                ZfsDataChecksum::Inherit,
+            )
+            .unwrap()
+    };
+    let mut head = writer(&origin);
+    head.write_at(&cx, 0, &[0x31; 512], true).unwrap();
+    manager
+        .zvol_snapshot(&cx, &origin, b"base", opts.timestamp)
+        .into_result()
+        .unwrap();
+    head.write_at(&cx, 0, &[0x92; 512], false).unwrap();
+    let snapshot = || {
+        manager
+            .open_readonly_session(&cx, &origin, Some(b"base"))
+            .unwrap()
+    };
+    let held = snapshot();
+    for clone in [&first, &last] {
+        manager
+            .zvol_clone(
+                &cx,
+                &origin,
+                b"base",
+                &parent,
+                &clone[1],
+                &[],
+                opts.timestamp,
+            )
+            .into_result()
+            .unwrap();
+    }
+    let mut fork = writer(&last);
+    let mut sector = [0; 512];
+    fork.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0x31; 512]);
+    fork.write_at(&cx, 0, &[0xa5; 512], true).unwrap();
+    held.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0x31; 512]);
+    head.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0x92; 512]);
+    drop(fork);
+    drop(held);
+    manager
+        .zvol_destroy_snapshot(&cx, &origin, b"base", true)
+        .into_result()
+        .unwrap();
+    let held = snapshot();
+    manager.zvol_destroy(&cx, &first).into_result().unwrap();
+    let writes = || {
+        devices
+            .iter()
+            .map(FaultableMemberDevice::write_calls)
+            .collect::<Vec<_>>()
+    };
+    let before = (manager.committed_txg().unwrap(), writes());
+    assert!(matches!(
+        manager.zvol_destroy(&cx, &last),
+        ZfsTxOutcome::NotCommitted(FfsError::RequestRejected {
+            errno: libc::EBUSY,
+            ..
+        })
+    ));
+    assert_eq!(before, (manager.committed_txg().unwrap(), writes()));
+    held.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0x31; 512]);
+    let reopened = manager.open_readonly_session(&cx, &last, None).unwrap();
+    reopened.read_at(&cx, 0, &mut sector).unwrap();
+    assert_eq!(sector, [0xa5; 512]);
+    drop(reopened);
+    drop(held);
+    manager.zvol_destroy(&cx, &last).into_result().unwrap();
+    head.flush(&cx).unwrap();
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let slot = manager.committed_slot().unwrap();
+    let cold = open_engine_on_devices(&cx, &durable, default_write_opts(POOL_GUID, slot)).unwrap();
+    assert!(cold.zvol_info(&cx, &origin, Some(b"base")).is_err());
+    for clone in [&first, &last] {
+        assert!(cold.zvol_info(&cx, clone, None).is_err());
+    }
+    cold.zvol_read_at(&cx, &origin, None, 0, &mut sector)
+        .unwrap();
+    assert_eq!(sector, [0x92; 512]);
+    assert_pool_scrub_and_allocation_clean(&cx, &durable, POOL_GUID, Some(slot));
+}
+
+#[test]
 fn zvol_snapshot_rename_and_destroy_respect_individual_view_leases() {
     let cx = Cx::for_testing();
     let (engine, devices) = file_range_fixture(

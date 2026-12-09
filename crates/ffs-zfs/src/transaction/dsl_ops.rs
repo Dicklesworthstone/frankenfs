@@ -2459,6 +2459,7 @@ pub(super) fn stage_dsl_mutation(
                 cx,
                 mos,
                 dataset,
+                &|_| false,
                 mos_dirty_dnodes,
                 features,
                 empty_bpobj_id,
@@ -7595,6 +7596,7 @@ pub(super) fn stage_destroy_dataset(
     cx: &Cx,
     mos: &mut Objects,
     dataset: &[Vec<u8>],
+    is_held: &dyn Fn(u64) -> bool,
     mos_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
     features: &mut MosFeatureState,
     empty_bpobj_id: Option<u64>,
@@ -7616,6 +7618,7 @@ pub(super) fn stage_destroy_dataset(
         head_obj,
         leaf_name,
         dataset_crypto.as_ref(),
+        is_held,
         mos_dirty_dnodes,
         features,
         empty_bpobj_id,
@@ -7634,6 +7637,7 @@ pub(super) fn stage_destroy_dataset_by_ids(
     head_obj: u64,
     leaf_name: &[u8],
     dataset_crypto: Option<&ZfsDatasetCryptoInfo>,
+    is_held: &dyn Fn(u64) -> bool,
     mos_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
     features: &mut MosFeatureState,
     empty_bpobj_id: Option<u64>,
@@ -7680,6 +7684,14 @@ pub(super) fn stage_destroy_dataset_by_ids(
         head_obj,
         order,
     )?;
+    if is_held(
+        head_dn
+            .order()
+            .u64(head_dn.bonus(), 112)
+            .map_err(|e| parse_err(&e))?,
+    ) {
+        return Err(reject_busy("active sessions hold the ZVOL head open"));
+    }
     let prev_snap_txg = order.u64(head_dn.bonus(), 16).map_err(|e| parse_err(&e))?;
     let snapmap_obj = order.u64(head_dn.bonus(), 32).map_err(|e| parse_err(&e))?;
     let deadlist_obj = order.u64(head_dn.bonus(), 64).map_err(|e| parse_err(&e))?;
@@ -8073,6 +8085,15 @@ pub(super) fn stage_destroy_dataset_by_ids(
             && new_o_children == 1
             && !o_held
         {
+            let guid = updated_o_snap
+                .order()
+                .u64(updated_o_snap.bonus(), 112)
+                .map_err(|e| parse_err(&e))?;
+            if is_held(guid) {
+                return Err(reject_busy(
+                    "active sessions hold the deferred origin snapshot open",
+                ));
+            }
             stage_destroy_snapshot_by_id(
                 cx,
                 mos,

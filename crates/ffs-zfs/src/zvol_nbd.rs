@@ -38,8 +38,8 @@ use serde::Serialize;
 use crate::reader::dmu::zvol::Zvol;
 use crate::transaction::{
     MAX_VOLBLOCKSIZE, MAX_ZVOL_IO_BYTES, ZVOL_LOGICAL_SECTOR_BYTES, ZfsCommitReceipt,
-    ZfsDataChecksum, ZfsDurableToken, ZfsTransactionEngine, ZfsTxOutcome, ZfsZvolCreateOptions,
-    ZfsZvolInfo,
+    ZfsDataChecksum, ZfsDurableToken, ZfsPropertySetValue, ZfsTransactionEngine, ZfsTxOutcome,
+    ZfsZvolCreateOptions, ZfsZvolInfo,
 };
 
 // Fixed-newstyle NBD wire protocol constants (big-endian on wire).
@@ -330,6 +330,37 @@ impl ZfsVolumeManager {
         outcome
     }
 
+    /// Clone a saved ZVOL into a writable volume without interrupting sessions
+    /// on the origin. Only data committed in the selected snapshot is shared.
+    #[allow(clippy::too_many_arguments)]
+    pub fn zvol_clone(
+        &self,
+        cx: &Cx,
+        origin: &[Vec<u8>],
+        snapshot: &[u8],
+        target_parent: &[Vec<u8>],
+        name: &[u8],
+        initial_props: &[(String, ZfsPropertySetValue)],
+        timestamp: Timestamp,
+    ) -> ZfsTxOutcome<u64> {
+        let mut guard = match self.lock_state() {
+            Ok(g) => g,
+            Err(e) => return ZfsTxOutcome::NotCommitted(e),
+        };
+        if let Err(e) = guard.engine.zvol_info(cx, origin, Some(snapshot)) {
+            return ZfsTxOutcome::NotCommitted(e);
+        }
+        guard.engine.create_clone(
+            cx,
+            origin,
+            snapshot,
+            target_parent,
+            name,
+            initial_props,
+            timestamp,
+        )
+    }
+
     /// Inspect metadata of a ZVOL head or snapshot.
     pub fn zvol_info(
         &self,
@@ -340,9 +371,22 @@ impl ZfsVolumeManager {
         self.lock_state()?.engine.zvol_info(cx, dataset, snapshot)
     }
 
-    /// Destroy a ZVOL head, refusing with `EBUSY` while any session holds it open.
+    /// Destroy a ZVOL head, refusing with `EBUSY` if a session holds the head
+    /// or a deferred origin snapshot that would be reclaimed with its last clone.
     pub fn zvol_destroy(&self, cx: &Cx, dataset: &[Vec<u8>]) -> ZfsTxOutcome<u64> {
-        self.change_unheld_view(cx, dataset, None, |engine| engine.zvol_destroy(cx, dataset))
+        let mut guard = match self.lock_state() {
+            Ok(g) => g,
+            Err(e) => return ZfsTxOutcome::NotCommitted(e),
+        };
+        let ManagerState {
+            engine,
+            active_writable_leases,
+            active_readonly_counts,
+            ..
+        } = &mut *guard;
+        engine.zvol_destroy_with_leases(cx, dataset, &|guid| {
+            active_writable_leases.contains(&guid) || active_readonly_counts.contains_key(&guid)
+        })
     }
 
     /// Rename a volume snapshot. Open snapshot sessions pin their name until close.
