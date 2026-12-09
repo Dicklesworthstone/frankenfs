@@ -6021,7 +6021,7 @@ fn finalize_dataset_to_mos(
         killed_free,
         killed_snap,
         &snap_bps,
-        alloc.total_free_bytes(),
+        alloc,
         order,
     )?;
 

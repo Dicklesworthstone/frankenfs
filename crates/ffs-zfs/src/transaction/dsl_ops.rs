@@ -438,6 +438,20 @@ pub(super) fn enforce_pool_reservations_for_growth(
     Ok(())
 }
 
+/// Preserve commitments after an existing head and its ancestors have staged
+/// their final space counters. The MOS and space maps still need allocation.
+fn retain_pool_reservations(
+    cx: &Cx,
+    mos: &mut Objects,
+    mos_dirty_dnodes: &BTreeMap<u64, Vec<u8>>,
+    alloc: &mut PoolSpaceAllocator,
+    order: Endian,
+) -> Result<()> {
+    alloc.required_free_after_txg =
+        pool_reservation_demand(cx, mos, mos_dirty_dnodes, 0, 0, 0, 0, None, order)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pool_reservation_demand(
     cx: &Cx,
@@ -1896,7 +1910,7 @@ pub(super) fn stage_head_space(
     freed: SpaceDelta,
     retained: SpaceDelta,
     retired_snap_bps: &[BlockPointer],
-    pool_free_bytes: u64,
+    alloc: &mut PoolSpaceAllocator,
     order: Endian,
 ) -> Result<()> {
     let meta = mos.meta_dnode().clone();
@@ -2020,22 +2034,10 @@ pub(super) fn stage_head_space(
         uncomp_delta,
         order,
     )?;
-    if unique_delta > 0 {
-        // Use the staged counters. The same physical bytes can satisfy a head
-        // refreservation and several nested directory reservations.
-        enforce_pool_reservations_for_growth(
-            cx,
-            mos,
-            mos_dirty_dnodes,
-            0,
-            0,
-            0,
-            0,
-            pool_free_bytes,
-            order,
-        )?;
-    }
-    Ok(())
+    // Logical refunds need not be physical frees: a checkpoint can still own
+    // the old blocks of a same-size rewrite or a truncate. Check the promised
+    // space against the final allocator using these newly staged counters.
+    retain_pool_reservations(cx, mos, mos_dirty_dnodes, alloc, order)
 }
 
 /// Propagate signed `(dsize, comp, uncomp)` + breakdown deltas up `dsl_dir` and its ancestors.
@@ -3643,17 +3645,7 @@ fn stage_rollback_dataset(
         &mut restored_allocations,
         new_txg,
     )?;
-    enforce_pool_reservations_for_growth(
-        cx,
-        mos,
-        mos_dirty_dnodes,
-        0,
-        0,
-        0,
-        0,
-        alloc.total_free_bytes(),
-        order,
-    )?;
+    retain_pool_reservations(cx, mos, mos_dirty_dnodes, alloc, order)?;
     Ok(head_obj)
 }
 
@@ -4060,23 +4052,9 @@ pub(super) fn stage_create_snapshot(
         staged_writes,
     )?;
 
-    if refrsrv_add > 0 {
-        // The snapshot made all previously unique head blocks shared. Its
-        // newly unconsumed refreservation must fit alongside the commitments
-        // of other heads, including after this directory consumed any slack
-        // it had already reserved from its parent.
-        enforce_pool_reservations_for_growth(
-            cx,
-            mos,
-            mos_dirty_dnodes,
-            0,
-            0,
-            0,
-            0,
-            alloc.total_free_bytes(),
-            order,
-        )?;
-    }
+    // Snapshot metadata consumes pool space even without a refreservation on
+    // this head. Other heads keep their commitments through final allocation.
+    retain_pool_reservations(cx, mos, mos_dirty_dnodes, alloc, order)?;
     Ok(snap_ds_obj)
 }
 

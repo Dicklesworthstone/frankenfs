@@ -1911,3 +1911,94 @@ fn raising_an_existing_heads_refreservation_consumes_its_directory_reservation()
         Some(token.published_slot()),
     );
 }
+
+#[test]
+fn head_edits_and_snapshot_metadata_preserve_another_heads_final_reservation() {
+    use ffs_zfs::ZfsPropertySetValue::Number;
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let spec = PoolFixtureSpec {
+        ashift: 12,
+        data_properties: vec![(b"compression", 2)],
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    };
+    let write = |engine: &mut ZfsTransactionEngine, data: &[u8]| {
+        engine.write_file_data(&cx, &dataset, 4, 8192, data, TIME, ZfsDataChecksum::Fletcher4)
+    };
+    let prior = vec![0x31; 32 * 1024];
+    let open = |reserved, rewrite| {
+        let (mut engine, devices) = file_range_fixture(&cx, &spec);
+        if rewrite {
+            write(&mut engine, &prior).into_result().unwrap();
+        }
+        engine.checkpoint_create(&cx).into_result().unwrap();
+        engine
+            .set_property(&cx, &[], "refreservation", Number(reserved))
+            .into_result()
+            .unwrap();
+        (engine, devices)
+    };
+    let payload = vec![0x79; 32 * 1024];
+    for (snapshot, rewrite) in [(false, false), (false, true), (true, false)] {
+        let operation = |engine: &mut ZfsTransactionEngine| {
+            if snapshot {
+                engine.create_snapshot(&cx, &dataset, b"boundary", TIME)
+            } else {
+                write(engine, &payload)
+            }
+        };
+        // Charge the root head for a promise the child cannot consume. Match
+        // the property layout and TXG in the probe and both boundary cases.
+        let limit = {
+            let (mut probe, _) = open(1024 * 1024, rewrite);
+            let before = probe.free_bytes();
+            let unique = dataset_space(&cx, &probe, &dataset).unique;
+            operation(&mut probe).into_result().unwrap();
+            assert!(probe.free_bytes() < before);
+            if rewrite {
+                assert_eq!(dataset_space(&cx, &probe, &dataset).unique, unique);
+            }
+            dataset_space(&cx, &probe, &[]).unique + probe.free_bytes()
+        };
+        let (mut refused, devices) = open(limit + 1, rewrite);
+        assert_native_write_refused(&mut refused, &devices, libc::ENOSPC, operation);
+        let mut head = file_range_head(&cx, &refused);
+        let old_bytes = head.read(&cx, 4, 8192, prior.len()).unwrap();
+        if rewrite {
+            assert_eq!(old_bytes, prior);
+        } else {
+            assert_eq!(old_bytes.len(), 0);
+        }
+        assert!(head.open_snapshot(&cx, b"boundary").is_err());
+        drop(head);
+        drop(refused);
+        drop(devices);
+
+        let (mut admitted, devices) = open(limit, rewrite);
+        let (_, token) = operation(&mut admitted).into_result().unwrap();
+        drop(admitted);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened = open_engine_on_devices(
+            &cx,
+            &durable,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        assert_eq!(
+            dataset_space(&cx, &reopened, &[]).unique + reopened.free_bytes(),
+            limit
+        );
+        let mut head = file_range_head(&cx, &reopened);
+        if snapshot {
+            let mut historical = head.open_snapshot(&cx, b"boundary").unwrap();
+            assert_eq!(historical.read(&cx, 4, 0, 8).unwrap(), b"SNAPDATA");
+        } else {
+            assert_eq!(head.read(&cx, 4, 8192, payload.len()).unwrap(), payload);
+        }
+    }
+}
