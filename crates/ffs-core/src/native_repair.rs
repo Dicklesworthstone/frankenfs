@@ -5828,10 +5828,7 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
-            alloc
-                .fs_tree
-                .update(&inode_key, &inode.to_bytes())
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&inode_key, &inode, true)?;
             let chunks = ffs_btrfs::chunk_entries_from_chunk_tree(&alloc.chunk_tree)
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             let phys = btrfs_resolve_single_data_extent(

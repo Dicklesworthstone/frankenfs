@@ -2350,10 +2350,7 @@ impl FsOps for OpenFs {
                     item_type: BTRFS_ITEM_INODE_ITEM,
                     offset: 0,
                 };
-                alloc
-                    .fs_tree
-                    .update(&inode_key, &inode.to_bytes())
-                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                alloc.update_inode(&inode_key, &inode, true)?;
                 drop(alloc);
 
                 Ok(())
@@ -4985,10 +4982,7 @@ impl FsOps for OpenFs {
                     item_type: BTRFS_ITEM_INODE_ITEM,
                     offset: 0,
                 };
-                alloc
-                    .fs_tree
-                    .update(&inode_key, &inode.to_bytes())
-                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                alloc.update_inode(&inode_key, &inode, true)?;
                 drop(alloc);
 
                 Ok(())

@@ -2672,6 +2672,38 @@ struct BtrfsAllocState {
 }
 
 impl BtrfsAllocState {
+    fn updated_inode_bytes(
+        &self,
+        key: &BtrfsKey,
+        inode: &BtrfsInodeItem,
+        advance_version: bool,
+    ) -> ffs_error::Result<Vec<u8>> {
+        let previous = self
+            .fs_tree
+            .get(key)
+            .ok_or_else(|| FfsError::NotFound(format!("btrfs inode {}", key.objectid)))?;
+        inode
+            .updated_bytes(
+                &previous,
+                self.generation.saturating_add(1),
+                advance_version,
+            )
+            .map_err(|error| parse_to_ffs_error(&error))
+    }
+
+    fn update_inode(
+        &mut self,
+        key: &BtrfsKey,
+        inode: &BtrfsInodeItem,
+        advance_version: bool,
+    ) -> ffs_error::Result<()> {
+        let bytes = self.updated_inode_bytes(key, inode, advance_version)?;
+        self.fs_tree
+            .update(key, &bytes)
+            .map_err(|error| btrfs_mutation_to_ffs(&error))?;
+        Ok(())
+    }
+
     fn pending_metadata_bytes(&self) -> u64 {
         let nodes = [
             &self.fs_tree,
@@ -16174,10 +16206,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -44120,10 +44149,7 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
-            alloc
-                .fs_tree
-                .update(&dst_inode_key, &dst_inode.to_bytes())
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&dst_inode_key, &dst_inode, true)?;
             Ok(())
         })();
         if let Some((fs_tree, snapshot)) = checkpoint {
@@ -50252,11 +50278,7 @@ impl OpenFs {
             inode.mtime_nsec = nanos;
             inode.ctime_sec = secs;
             inode.ctime_nsec = nanos;
-            let inode_bytes = inode.to_bytes();
-            alloc
-                .fs_tree
-                .update(&inode_key, &inode_bytes)
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&inode_key, &inode, true)?;
             trace!(
                 target: "ffs::write",
                 op = "btrfs_write",
@@ -50461,6 +50483,7 @@ impl OpenFs {
             // inserts via insert_many_then_update. All parent-side ops (DIR_ITEM,
             // DIR_INDEX, the INODE_ITEM update) then COW the parent subtree once.
             let (parent_key, parent_bytes) = Self::btrfs_batch_parent_dir_update(
+                &alloc,
                 parent_oid,
                 name.len(),
                 validated_parent_inode,
@@ -50535,6 +50558,7 @@ impl OpenFs {
     /// parent-side ops COW the parent subtree once. The caller supplies the
     /// already-read parent inode; returns the parent key and patched bytes.
     fn btrfs_batch_parent_dir_update(
+        alloc: &BtrfsAllocState,
         parent_oid: u64,
         name_len: usize,
         mut parent_inode: BtrfsInodeItem,
@@ -50562,7 +50586,8 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        Ok((parent_key, parent_inode.to_bytes()))
+        let bytes = alloc.updated_inode_bytes(&parent_key, &parent_inode, true)?;
+        Ok((parent_key, bytes))
     }
 
     /// Create a directory in a btrfs filesystem.
@@ -50663,6 +50688,7 @@ impl OpenFs {
                 offset: parent_oid,
             };
             let (parent_key, parent_bytes) = Self::btrfs_batch_parent_dir_update(
+                &alloc,
                 parent_oid,
                 name.len(),
                 self.btrfs_read_inode_from_tree(&alloc, parent_oid)?,
@@ -51450,10 +51476,7 @@ impl OpenFs {
                 .fs_tree
                 .remove_many(&[dir_item_key, dir_index_key, ref_key, inode_key])
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-            alloc
-                .fs_tree
-                .update(&parent_key, &parent_inode.to_bytes())
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&parent_key, &parent_inode, true)?;
         } else {
             // Remove DIR_ITEM and DIR_INDEX entries.
             self.btrfs_remove_dir_entry(&mut alloc, parent_oid, name, dir_index)?;
@@ -51629,7 +51652,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        let parent_bytes = parent_inode.to_bytes();
+        let parent_bytes = alloc.updated_inode_bytes(&parent_key, &parent_inode, true)?;
         let inserts: [(BtrfsKey, &[u8]); 3] = [
             (new_dir_item_key, new_dir_bytes.as_slice()),
             (new_dir_index_key, new_dir_bytes.as_slice()),
@@ -52589,10 +52612,7 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
-            alloc
-                .fs_tree
-                .update(&inode_key, &inode.to_bytes())
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&inode_key, &inode, true)?;
             Ok(self.btrfs_inode_to_attr(canonical, &inode))
         })();
         if let Some((fs_tree, snapshot)) = checkpoint {
@@ -53069,10 +53089,7 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
-            alloc
-                .fs_tree
-                .update(&inode_key, &inode.to_bytes())
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&inode_key, &inode, true)?;
 
             info!(
                 target: "ffs::btrfs::rw",
@@ -53472,10 +53489,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&inode_key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&inode_key, &inode, true)?;
         drop(alloc);
 
         Ok(())
@@ -53531,10 +53545,7 @@ impl OpenFs {
                         item_type: BTRFS_ITEM_INODE_ITEM,
                         offset: 0,
                     };
-                    alloc
-                        .fs_tree
-                        .update(&inode_key, &inode.to_bytes())
-                        .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                    alloc.update_inode(&inode_key, &inode, true)?;
                     Ok(true)
                 }
                 Err(BtrfsMutationError::MissingNode(_)) => Ok(false),
@@ -53553,10 +53564,7 @@ impl OpenFs {
                     item_type: BTRFS_ITEM_INODE_ITEM,
                     offset: 0,
                 };
-                alloc
-                    .fs_tree
-                    .update(&inode_key, &inode.to_bytes())
-                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                alloc.update_inode(&inode_key, &inode, true)?;
                 Ok(true)
             }
         };
@@ -54226,10 +54234,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -54265,10 +54270,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -54977,10 +54979,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -55002,10 +55001,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -55052,10 +55048,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, false)?;
         Ok(true)
     }
 
@@ -124571,6 +124564,58 @@ pub(crate) mod scrub;\n";
         fs.enable_writes(&cx).unwrap();
         assert!(fs.is_writable());
         (fs, cx, device)
+    }
+
+    #[test]
+    fn btrfs_native_inode_metadata_survives_mounted_writes_and_reopen() {
+        let (fs, cx, device) = open_writable_btrfs_csum_with_device();
+        let root = InodeNumber(1);
+        let ino = fs
+            .create(&cx, root, OsStr::new("native-metadata"), 0o600, 0, 0)
+            .unwrap()
+            .ino;
+        fs.sync_all_to_device(&cx).unwrap();
+        let key = BtrfsKey {
+            objectid: ino.0,
+            item_type: BTRFS_ITEM_INODE_ITEM,
+            offset: 0,
+        };
+        let (generation, birth) = {
+            let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+            let mut bytes = alloc.fs_tree.get(&key).unwrap();
+            bytes[8..16].copy_from_slice(&alloc.generation.to_le_bytes());
+            bytes[72..80].copy_from_slice(&100_u64.to_le_bytes());
+            let birth = bytes[148..160].to_vec();
+            let generation = bytes[..8].to_vec();
+            alloc.fs_tree.update(&key, &bytes).unwrap();
+            (generation, birth)
+        };
+        fs.btrfs_full_transaction_commit(&cx, "native-inode-seed")
+            .unwrap();
+        drop(fs);
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut writer = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        writer.enable_writes(&cx).unwrap();
+        let txid = writer
+            .require_btrfs_alloc_state()
+            .unwrap()
+            .read()
+            .generation
+            + 1;
+        writer.write(&cx, ino, 0, b"changed").unwrap();
+        writer.sync_all_to_device(&cx).unwrap();
+        drop(writer);
+        let reader = OpenFs::from_device(&cx, Box::new(device), &options).unwrap();
+        let alloc = reader.load_btrfs_alloc_state(&cx).unwrap();
+        let bytes = alloc.fs_tree.get(&key).unwrap();
+        assert_eq!(&bytes[..8], generation.as_slice());
+        assert_eq!(&bytes[148..160], birth.as_slice());
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), txid);
+        assert_eq!(u64::from_le_bytes(bytes[72..80].try_into().unwrap()), 101);
+        assert_eq!(reader.read(&cx, ino, 0, 7).unwrap(), b"changed");
     }
 
     fn btrfs_cold_orphan_seed() -> (TestDevice, Cx, [InodeNumber; 3]) {

@@ -1233,6 +1233,37 @@ pub struct BtrfsInodeItem {
 }
 
 impl BtrfsInodeItem {
+    /// Encode a change to an existing native inode. Its allocation hint,
+    /// reserved words and change counter come from the original record.
+    /// An atime-only update records the transaction without changing i_version.
+    pub fn updated_bytes(
+        &self,
+        previous: &[u8],
+        transid: u64,
+        advance_version: bool,
+    ) -> Result<Vec<u8>, ParseError> {
+        if previous.len() != 160 {
+            return Err(ParseError::InvalidField {
+                field: "inode_item.size",
+                reason: "does not match fixed inode item size",
+            });
+        }
+        if read_u64(previous, 8, "inode_item.transid")? > transid {
+            return Err(ParseError::InvalidField {
+                field: "inode_item.transid",
+                reason: "exceeds updating transaction generation",
+            });
+        }
+        let sequence =
+            read_u64(previous, 72, "inode_item.sequence")?.wrapping_add(u64::from(advance_version));
+        let mut bytes = self.to_bytes();
+        bytes[8..16].copy_from_slice(&transid.to_le_bytes());
+        bytes[32..40].copy_from_slice(&previous[32..40]);
+        bytes[72..80].copy_from_slice(&sequence.to_le_bytes());
+        bytes[80..112].copy_from_slice(&previous[80..112]);
+        Ok(bytes)
+    }
+
     /// Serialize to the 160-byte on-disk representation.
     ///
     /// Layout matches the kernel `btrfs_inode_item` struct. Fields we do not
@@ -18822,6 +18853,38 @@ mod tests {
             "root_item.level",
             "exceeds maximum btrfs tree level",
         );
+    }
+
+    #[test]
+    fn existing_inode_update_preserves_native_identity_and_advances_change_tracking() {
+        let mut native = vec![0; 160];
+        native[0..8].copy_from_slice(&17_u64.to_le_bytes());
+        native[8..16].copy_from_slice(&23_u64.to_le_bytes());
+        native[32..40].copy_from_slice(&0x6400_u64.to_le_bytes());
+        native[72..80].copy_from_slice(&61_u64.to_le_bytes());
+        for (i, byte) in native[80..112].iter_mut().enumerate() {
+            *byte = u8::try_from(i + 1).unwrap();
+        }
+        for (offset, seconds) in [(112, 11_u64), (124, 12), (136, 13), (148, 14)] {
+            native[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
+            native[offset + 8..offset + 12].copy_from_slice(&999_u32.to_le_bytes());
+        }
+        let mut inode = parse_inode_item(&native).unwrap();
+        inode.size = 4096;
+        let updated = inode.updated_bytes(&native, 24, true).unwrap();
+        let mut expected = native.clone();
+        expected[8..16].copy_from_slice(&24_u64.to_le_bytes());
+        expected[16..24].copy_from_slice(&4096_u64.to_le_bytes());
+        expected[72..80].copy_from_slice(&62_u64.to_le_bytes());
+        assert_eq!(updated, expected);
+
+        inode.atime_nsec = 123;
+        let atime = inode.updated_bytes(&updated, 25, false).unwrap();
+        expected[8..16].copy_from_slice(&25_u64.to_le_bytes());
+        expected[120..124].copy_from_slice(&123_u32.to_le_bytes());
+        assert_eq!(atime, expected);
+        assert!(inode.updated_bytes(&atime, 24, true).is_err());
+        assert!(inode.updated_bytes(&native[..159], 24, true).is_err());
     }
 
     fn assert_inode_item_adversarial_boundaries() {
