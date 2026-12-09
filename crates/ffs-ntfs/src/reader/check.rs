@@ -121,6 +121,18 @@ pub struct NtfsSubcheckSummary {
     pub limit_reached: Option<String>,
 }
 
+/// Counts observed during the structural checker's native allocation and mirror passes.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NtfsCheckCounts {
+    pub allocated_records_examined: u64,
+    pub referenced_clusters: u64,
+    pub bitmap_allocated_clusters: u64,
+    pub cross_linked_clusters: u64,
+    pub referenced_free_clusters: u64,
+    pub allocated_without_reference: Option<u64>,
+    pub mft_mirror_records_checked: u64,
+}
+
 /// Complete, non-mutating structural inspection report for an NTFS 3.0/3.1 image.
 #[derive(Debug, Clone, Serialize)]
 pub struct NtfsCheckReport {
@@ -147,6 +159,7 @@ pub struct NtfsCheckReport {
     pub bad_clusters: u64,
     pub free_slots_examined: u64,
     pub free_slots_marked_in_use: u64,
+    pub counts: NtfsCheckCounts,
     pub allocation: NtfsSubcheckSummary,
     pub ownership: NtfsSubcheckSummary,
     pub mirror: NtfsSubcheckSummary,
@@ -397,6 +410,7 @@ pub fn check_volume_device(
         bad_clusters: 0,
         free_slots_examined: 0,
         free_slots_marked_in_use: 0,
+        counts: NtfsCheckCounts::default(),
         allocation: NtfsSubcheckSummary::default(),
         ownership: NtfsSubcheckSummary::default(),
         mirror: NtfsSubcheckSummary::default(),
@@ -553,6 +567,7 @@ fn empty_report(length: u64, writes: &AtomicU64, syncs: &AtomicU64) -> NtfsCheck
         bad_clusters: 0,
         free_slots_examined: 0,
         free_slots_marked_in_use: 0,
+        counts: NtfsCheckCounts::default(),
         allocation: NtfsSubcheckSummary::default(),
         ownership: NtfsSubcheckSummary::default(),
         mirror: NtfsSubcheckSummary::default(),
@@ -616,6 +631,12 @@ fn run_volume_subchecks(
     match volume.check_allocations_internal(cx, alloc_limits, true) {
         Ok(r) => {
             report.bad_clusters = r.bad_clusters;
+            report.counts.allocated_records_examined = r.allocated_records_examined;
+            report.counts.referenced_clusters = r.referenced_clusters;
+            report.counts.bitmap_allocated_clusters = r.bitmap_allocated_clusters;
+            report.counts.cross_linked_clusters = r.cross_linked_clusters;
+            report.counts.referenced_free_clusters = r.referenced_free_clusters;
+            report.counts.allocated_without_reference = r.allocated_without_reference;
             report.allocation = NtfsSubcheckSummary {
                 consistent: r.is_consistent(),
                 complete: r.complete,
@@ -696,6 +717,7 @@ fn run_volume_subchecks(
     // 4. $MFTMirr check
     match volume.check_mft_mirror_internal(cx, own_limits, true) {
         Ok(r) => {
+            report.counts.mft_mirror_records_checked = r.record_pairs_examined;
             report.mirror = NtfsSubcheckSummary {
                 consistent: r.is_consistent(),
                 complete: r.complete,
@@ -856,6 +878,7 @@ impl NtfsVolume {
             bad_clusters: 0,
             free_slots_examined: 0,
             free_slots_marked_in_use: 0,
+            counts: NtfsCheckCounts::default(),
             allocation: NtfsSubcheckSummary::default(),
             ownership: NtfsSubcheckSummary::default(),
             mirror: NtfsSubcheckSummary::default(),

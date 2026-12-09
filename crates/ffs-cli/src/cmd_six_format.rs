@@ -1366,6 +1366,30 @@ fn scrub_zfs_dataset(
     Ok(objects.scrub_dataset(cx, &components, snapshot.map(str::as_bytes), limits)?)
 }
 
+fn check_ntfs_target(
+    cx: &Cx,
+    path: &Path,
+    partition: Option<PartitionByteDevice>,
+) -> Result<(bool, serde_json::Value)> {
+    let limits = ffs_ntfs::NtfsCheckLimits::default();
+    let report = if let Some(device) = partition {
+        let length = device.len_bytes();
+        ffs_ntfs::check_volume_device(cx, Arc::new(device), 0, length, limits)?
+    } else {
+        ffs_ntfs::check_image_file(cx, path, 0, None, limits)?
+    };
+    // Preserve the original public summary fields using the same pass that
+    // checked the boot copies, journal, ownership, security and namespace.
+    let mut details = serde_json::to_value(&report.counts)?;
+    details["allocation_consistent"] = report.allocation.consistent.into();
+    details["mft_mirror_consistent"] = report.mirror.consistent.into();
+    details["record_ownership_consistent"] = report.ownership.consistent.into();
+    details["namespace_consistent"] = report.namespace.consistent.into();
+    let clean = report.clean;
+    details["native_check"] = serde_json::to_value(report)?;
+    Ok((clean, details))
+}
+
 pub fn maybe_route_fsck_cmd(
     path: &Path,
     options: FsckCommandOptions,
@@ -1457,42 +1481,7 @@ pub fn maybe_route_fsck_cmd(
                     serde_json::json!({ "repair_plan": plan, "post_repair_check": after }),
                 )
             } else {
-                let volume =
-                    ffs_ntfs::NtfsVolume::open_with_options(&cx, path, offset, length, false)?;
-                let alloc = volume.check_allocations(
-                    &cx,
-                    ffs_ntfs::reader::allocation::AllocationLimits::default(),
-                )?;
-                let mirror = volume.check_mft_mirror(
-                    &cx,
-                    ffs_ntfs::reader::allocation::RecordOwnershipLimits::default(),
-                )?;
-                let ownership = volume.check_record_ownership(
-                    &cx,
-                    ffs_ntfs::reader::allocation::RecordOwnershipLimits::default(),
-                )?;
-                let namespace = volume.check_namespace(
-                    &cx,
-                    ffs_ntfs::reader::allocation::NamespaceLimits::default(),
-                )?;
-                let clean = alloc.is_consistent()
-                    && mirror.is_consistent()
-                    && ownership.is_consistent()
-                    && namespace.is_consistent();
-                let summary = serde_json::json!({
-                    "allocation_consistent": alloc.is_consistent(),
-                    "mft_mirror_consistent": mirror.is_consistent(),
-                    "record_ownership_consistent": ownership.is_consistent(),
-                    "namespace_consistent": namespace.is_consistent(),
-                    "allocated_records_examined": alloc.allocated_records_examined,
-                    "referenced_clusters": alloc.referenced_clusters,
-                    "bitmap_allocated_clusters": alloc.bitmap_allocated_clusters,
-                    "cross_linked_clusters": alloc.cross_linked_clusters,
-                    "referenced_free_clusters": alloc.referenced_free_clusters,
-                    "allocated_without_reference": alloc.allocated_without_reference,
-                    "mft_mirror_records_checked": mirror.record_pairs_examined,
-                });
-                (clean, summary)
+                check_ntfs_target(&cx, path, part_dev)?
             }
         }
         FsFormatKind::Zfs => {
@@ -3974,17 +3963,16 @@ mod tests {
             ..SixFormatCliArgs::default()
         };
 
-        // NTFS fsck, streams, ls, read, walk:
+        // This namespace fixture deliberately omits native system metadata.
+        // Being able to read its streams does not establish structural health.
+        let (clean, details) = check_ntfs_target(&cli_cx(), &ntfs_path, None).unwrap();
+        assert!(!clean);
+        assert_eq!(details["native_check"]["write_calls"], 0);
         assert!(
-            maybe_route_fsck_cmd(
-                &ntfs_path,
-                FsckCommandOptions {
-                    flags: crate::FsckFlags::empty().with_json(true),
-                    block_group: None,
-                },
-                &offline,
-            )
-            .expect("ntfs fsck")
+            !details["native_check"]["issues"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
         streams_cmd(&ntfs_path, "/hello.txt", None, false, true, &offline).expect("ntfs streams");
         ls_cmd(&ntfs_path, "/", true, &offline).expect("ntfs ls");
@@ -4302,6 +4290,14 @@ mod tests {
         );
         let repair_flags = crate::FsckFlags::empty().with_repair(true).with_json(true);
         let damaged_sha = sha256_regular_file(&ntfs_repair_img).expect("damaged sha");
+        let (clean, details) = check_ntfs_target(&cx, &ntfs_repair_img, None).unwrap();
+        assert!(
+            !clean,
+            "a damaged backup boot sector must fail read-only fsck"
+        );
+        assert_eq!(details["native_check"]["backup_boot_matches"], false);
+        assert_eq!(details["native_check"]["sync_calls"], 0);
+        assert_eq!(sha256_regular_file(&ntfs_repair_img), Some(damaged_sha));
         maybe_route_fsck_cmd(
             &ntfs_repair_img,
             FsckCommandOptions {
