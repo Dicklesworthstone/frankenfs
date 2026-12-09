@@ -17,6 +17,8 @@ pub use creation::{
     unlink_in_volume,
 };
 pub use metadata::set_attr_in_volume;
+pub(crate) use metadata::{EntryAttributes, set_entry_attributes};
+pub(crate) use ranges::truncate_with_attrs_in_volume;
 pub use ranges::{truncate_in_volume, write_range_in_volume};
 
 use super::{FatTable, FatVolume, ImageArgs, MAX_CHAIN_CLUSTERS, allocate, checkpoint, corrupt};

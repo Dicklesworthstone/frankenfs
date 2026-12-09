@@ -5,8 +5,8 @@
 
 use super::super::checked_end;
 use super::{
-    ByteDevice, Cx, FatVolume, FfsError, FileSource, Update, apply_update, checkpoint,
-    modified_timestamp,
+    ByteDevice, Cx, EntryAttributes, FatVolume, FfsError, FileSource, Update, apply_update,
+    checkpoint,
 };
 use anyhow::{Context, Result, bail};
 use ffs_types::ByteOffset;
@@ -178,7 +178,7 @@ impl FatVolume {
         let source = CopySource::new(&input, &original, input_offset, output_offset, length)?;
         let update = Update {
             capacity: u32::try_from(source.size).context("FAT copy exceeds native capacity")?,
-            modified: Some(modified_timestamp(now)?),
+            attrs: EntryAttributes::new(None, Some(now), None)?,
             changed: output_offset.min(u64::from(original.chain.size))..end,
         };
         // This shared engine checks all ownership before mutation, reserves only
