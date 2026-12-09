@@ -397,6 +397,17 @@ impl MountRuntimeScope {
     }
 
     fn mint_request_cx(&self) -> Cx {
+        let cx = self.mint_cleanup_cx();
+        if let Some(interrupt) = fuser::current_read_request_interrupt() {
+            let request_cx = cx.clone();
+            interrupt.on_interrupt(move || request_cx.set_cancel_requested(true));
+        }
+        cx
+    }
+
+    /// Keep mount cancellation and budgets, without inheriting the interrupt of
+    /// a request whose rejected reply has left resources to release.
+    fn mint_cleanup_cx(&self) -> Cx {
         let timeout_budget = self
             .principal_cx
             .budget_for_timeout(FUSE_REQUEST_TIMEOUT)
@@ -409,10 +420,6 @@ impl MountRuntimeScope {
             .unwrap_or_else(|| self.principal_cx.clone());
         if self.is_cancelled() {
             cx.set_cancel_requested(true);
-        }
-        if let Some(interrupt) = fuser::current_read_request_interrupt() {
-            let request_cx = cx.clone();
-            interrupt.on_interrupt(move || request_cx.set_cancel_requested(true));
         }
         cx
     }
@@ -6702,6 +6709,24 @@ impl FrankenFuse {
         self.inner.lookup_refcounts.begin_reclamation(cx)
     }
 
+    /// Publish one positive reply. The kernel may issue FORGET immediately
+    /// after receiving it, so its reference must already exist during send.
+    fn publish_entry_reply(
+        &self,
+        publication: EntryLifetimePermit<'_>,
+        attr: &InodeAttr,
+        ttl: Duration,
+        reply: ReplyEntry,
+    ) {
+        self.inner.lookup_refcounts.retain(attr.ino.0);
+        if reply.try_entry(&ttl, &to_file_attr(attr), attr.generation).is_err() {
+            // A discarded message cannot produce a FORGET. Reclamation can
+            // acquire the opposite phase only after publication has ended.
+            drop(publication);
+            self.forget_and_finalize(attr.ino.0, 1);
+        }
+    }
+
     /// Return `nlookup` kernel references to `ino`, and finalize a deferred
     /// reclaim when that was the last one (bd-90aey orphan-on-unlink).
     ///
@@ -6712,9 +6737,9 @@ impl FrankenFuse {
         if !self.inner.lookup_refcounts.forget(ino, nlookup) {
             return;
         }
-        // FORGET has no reply and cannot be retried. Its count decrement
-        // above is unconditional, even if cancellation now prevents cleanup.
-        let cx = self.cx_for_request();
+        // The count is returned unconditionally for both kernel FORGET and
+        // a rejected entry reply. Reclamation may outlive the latter's request.
+        let cx = self.mount_scope.mint_cleanup_cx();
         let _reclamation = match self.begin_entry_reclamation(&cx) {
             Ok(permit) => permit,
             Err(error) => {
@@ -7508,7 +7533,7 @@ impl Filesystem for FrankenFuse {
             reply.error(errno);
             return;
         }
-        let _publication = match self.begin_entry_publication(&cx) {
+        let publication = match self.begin_entry_publication(&cx) {
             Ok(permit) => permit,
             Err(error) => {
                 reply.error(error.to_errno());
@@ -7538,8 +7563,7 @@ impl Filesystem for FrankenFuse {
                         ttl
                     }
                 };
-                self.inner.lookup_refcounts.retain(attr.ino.0);
-                reply.entry(&entry_ttl, &to_file_attr(&attr), attr.generation);
+                self.publish_entry_reply(publication, &attr, entry_ttl, reply);
                 self.notify_created_entry_invalidation(parent, name);
                 self.notify_parent_invalidation(parent);
             }
@@ -7797,7 +7821,7 @@ impl Filesystem for FrankenFuse {
         reply: ReplyEntry,
     ) {
         let cx = self.cx_for_request();
-        let _publication = match self.begin_entry_publication(&cx) {
+        let publication = match self.begin_entry_publication(&cx) {
             Ok(permit) => permit,
             Err(error) => {
                 reply.error(error.to_errno());
@@ -7815,8 +7839,7 @@ impl Filesystem for FrankenFuse {
                         ttl
                     }
                 };
-                self.inner.lookup_refcounts.retain(attr.ino.0);
-                reply.entry(&entry_ttl, &to_file_attr(&attr), attr.generation);
+                self.publish_entry_reply(publication, &attr, entry_ttl, reply);
                 self.notify_created_entry_invalidation(parent, name);
                 self.notify_parent_invalidation(parent);
             }
@@ -7846,7 +7869,7 @@ impl Filesystem for FrankenFuse {
         reply: ReplyEntry,
     ) {
         let cx = self.cx_for_request();
-        let _publication = match self.begin_entry_publication(&cx) {
+        let publication = match self.begin_entry_publication(&cx) {
             Ok(permit) => permit,
             Err(error) => {
                 reply.error(error.to_errno());
@@ -7864,8 +7887,7 @@ impl Filesystem for FrankenFuse {
                         ttl
                     }
                 };
-                self.inner.lookup_refcounts.retain(attr.ino.0);
-                reply.entry(&entry_ttl, &to_file_attr(&attr), attr.generation);
+                self.publish_entry_reply(publication, &attr, entry_ttl, reply);
                 self.notify_created_entry_invalidation(parent, name);
                 self.notify_parent_invalidation(parent);
             }
@@ -7991,7 +8013,7 @@ impl Filesystem for FrankenFuse {
             reply.error(errno);
             return;
         }
-        let _publication = match self.begin_entry_publication(&cx) {
+        let publication = match self.begin_entry_publication(&cx) {
             Ok(permit) => permit,
             Err(error) => {
                 reply.error(error.to_errno());
@@ -8019,8 +8041,7 @@ impl Filesystem for FrankenFuse {
                         ttl
                     }
                 };
-                self.inner.lookup_refcounts.retain(attr.ino.0);
-                reply.entry(&entry_ttl, &to_file_attr(&attr), attr.generation);
+                self.publish_entry_reply(publication, &attr, entry_ttl, reply);
                 self.notify_created_entry_invalidation(newparent, newname);
                 self.notify_parent_invalidation(newparent);
                 self.notify_inode_invalidation(ino);
@@ -8695,7 +8716,7 @@ impl FrankenFuse {
     /// tested without a live kernel request.
     fn lookup_impl(&self, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let cx = self.cx_for_request();
-        let _publication = match self.begin_entry_publication(&cx) {
+        let publication = match self.begin_entry_publication(&cx) {
             Ok(permit) => permit,
             Err(error) => {
                 reply.error(error.to_errno());
@@ -8760,8 +8781,7 @@ impl FrankenFuse {
             }) {
             Ok((attr, ttl, _lookup_pin)) => {
                 let entry_ttl = if parent_casefold { Duration::ZERO } else { ttl };
-                self.inner.lookup_refcounts.retain(attr.ino.0);
-                reply.entry(&entry_ttl, &to_file_attr(&attr), attr.generation);
+                self.publish_entry_reply(publication, &attr, entry_ttl, reply);
             }
             Err(FfsError::NotFound(_)) => {
                 if parent_casefold {
@@ -8807,7 +8827,7 @@ impl FrankenFuse {
             reply.error(libc::EINVAL);
             return;
         };
-        let _publication = match self.begin_entry_publication(&cx) {
+        let publication = match self.begin_entry_publication(&cx) {
             Ok(permit) => permit,
             Err(error) => {
                 reply.error(error.to_errno());
@@ -8838,7 +8858,7 @@ impl FrankenFuse {
                 drop(phase_timer);
 
                 let mut emitted: usize = 0;
-                let mut has_entries = false;
+                let mut accepted = 0;
                 // bd-xfe7z census, accumulated LOCALLY across this reply's emit
                 // loop and folded into the process counters once below, so the
                 // cost is per REPLY rather than per directory entry.
@@ -8859,7 +8879,7 @@ impl FrankenFuse {
                         // A successful prefix already owns lookup references.
                         // Send it unchanged and report overflow when the caller
                         // resumes, without fabricating a continuation cookie.
-                        if !has_entries {
+                        if accepted == 0 {
                             reply.error(libc::EOVERFLOW);
                             return;
                         }
@@ -8902,7 +8922,7 @@ impl FrankenFuse {
                                 offset: Some(entry.offset),
                             }
                             .log_and_errno();
-                            if !has_entries {
+                            if accepted == 0 {
                                 reply.error(errno);
                                 return;
                             }
@@ -8942,13 +8962,13 @@ impl FrankenFuse {
                     if full {
                         // A nonempty page is not EOF just because its first
                         // entry cannot fit the caller's buffer.
-                        if !has_entries {
+                        if accepted == 0 {
                             reply.error(libc::EINVAL);
                             return;
                         }
                         break;
                     }
-                    has_entries = true;
+                    accepted += 1;
                     // bd-q0xnl: hand these attributes to the getattr the kernel
                     // issues for this same inode moments from now, so the daemon
                     // does not recompute what it just computed.
@@ -8980,7 +9000,17 @@ impl FrankenFuse {
                 if readdirplus_census_enabled() {
                     eprintln!("mount_candidate_{}", readdirplus_census_line());
                 }
-                reply.ok();
+                if reply.try_ok().is_err() {
+                    // Entries are emitted in order, stopping at the first error
+                    // or full buffer. Only this prefix owns provisional refs.
+                    drop(publication);
+                    for entry in &entries[..accepted] {
+                        self.inner.readdirplus_attr_memo.forget(entry.ino);
+                        if entry.name != b"." && entry.name != b".." {
+                            self.forget_and_finalize(entry.ino.0, 1);
+                        }
+                    }
+                }
             }
             Err(e) => {
                 let ctx = FuseErrorContext {
@@ -12305,9 +12335,25 @@ mod tests {
     #[derive(Clone, Default)]
     struct RecordingSender {
         sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        delivery_error: Option<i32>,
     }
 
     impl RecordingSender {
+        fn rejected() -> Self {
+            Self {
+                delivery_error: Some(libc::ENOENT),
+                ..Self::default()
+            }
+        }
+
+        fn assert_rejected_positive_reply(&self) {
+            let bytes = self.bytes();
+            let length = u32::from_ne_bytes(bytes[..4].try_into().expect("FUSE reply length"));
+            assert_eq!(usize::try_from(length).unwrap(), bytes.len(), "one send attempt");
+            assert!(bytes.len() > 16, "positive reply has a payload");
+            assert_eq!(self.errno(), None, "sender rejected a successful operation");
+        }
+
         fn bytes(&self) -> Vec<u8> {
             self.sent
                 .lock()
@@ -12341,6 +12387,9 @@ mod tests {
                 .lock()
                 .expect("sender must not be poisoned")
                 .extend_from_slice(&payload);
+            if let Some(errno) = self.delivery_error {
+                return Err(std::io::Error::from_raw_os_error(errno));
+            }
             Ok(())
         }
 
@@ -13649,6 +13698,77 @@ mod tests {
             _fd: std::os::fd::BorrowedFd<'_>,
         ) -> std::io::Result<fuser::BackingId> {
             Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        }
+    }
+
+    #[test]
+    fn rejected_entry_reply_returns_only_its_provisional_lookup_reference() {
+        for (parent, name) in [(1, "snapshot"), (7, "."), (9, "..")] {
+            let (fuse, state) = lookup_admission_fuse(
+                LookupAdmissionEnd::Keep,
+                vec![lookup_admission_entry(7, b"..", 1)],
+            );
+            fuse.inner.lookup_refcounts.retain(7);
+            let rejected = RecordingSender::rejected();
+            fuse.lookup_impl(
+                parent,
+                OsStr::new(name),
+                <ReplyEntry as fuser::Reply>::new(1, rejected.clone()),
+            );
+            rejected.assert_rejected_positive_reply();
+            assert_eq!(state.active_pins(), 0);
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), 1);
+            fuse.forget_and_finalize(7, 1);
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+        }
+    }
+
+    #[test]
+    fn rejected_readdirplus_returns_each_alias_and_discards_the_prefix_memo() {
+        let (fuse, state) = lookup_admission_fuse(
+            LookupAdmissionEnd::Keep,
+            vec![
+                lookup_admission_entry(1, b".", 1),
+                lookup_admission_entry(2, b"..", 2),
+                lookup_admission_entry(7, b"first", 3),
+                lookup_admission_entry(7, b"alias", 4),
+                lookup_admission_entry(8, b"last", 5),
+            ],
+        );
+        // Independent refs for dot entries and a previously published alias
+        // must survive the discard. The two new names for inode 7 each own one.
+        for ino in [1, 2, 7] {
+            fuse.inner.lookup_refcounts.retain(ino);
+        }
+        let rejected = RecordingSender::rejected();
+        fuse.readdirplus_impl(1, 0, 0, ReplyDirectoryPlus::new(2, rejected.clone(), 4096));
+        rejected.assert_rejected_positive_reply();
+        assert_eq!(state.active_pins(), 0);
+        for (ino, count) in [(1, 1), (2, 1), (7, 1), (8, 0)] {
+            assert_eq!(fuse.inner.lookup_refcounts.count(ino), count);
+            assert!(fuse.inner.readdirplus_attr_memo.take(InodeNumber(ino)).is_none());
+        }
+    }
+
+    #[test]
+    fn rejected_create_keeps_the_name_and_rejected_tmpfile_reclaims_its_storage() {
+        for (source, stateful, unnamed) in [
+            (EntryPublicationSource::Create, true, false),
+            (EntryPublicationSource::Tmpfile, true, true),
+            (EntryPublicationSource::Tmpfile, false, true),
+        ] {
+            // Let CREATE finish all its scopes. Fail only the final channel send.
+            let fixture = entry_publication_fixture_with_handles(RequestOp::Lookup, false, stateful);
+            let fuse = &fixture.fuse;
+            let rejected = RecordingSender::rejected();
+            source.reply(fuse, rejected.clone());
+            rejected.assert_rejected_positive_reply();
+            assert_eq!(fuse.inner.lookup_refcounts.count(7), 0);
+            assert_eq!(fixture.state.handles.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.state.released.load(Ordering::SeqCst), usize::from(stateful));
+            assert_eq!(fixture.state.reclaimed.load(Ordering::SeqCst), usize::from(unnamed));
+            assert_eq!(fixture.state.linked.load(Ordering::SeqCst), !unnamed);
+            assert_eq!(fixture.state.live.load(Ordering::SeqCst), !unnamed);
         }
     }
 
