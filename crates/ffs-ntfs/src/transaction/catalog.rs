@@ -1758,6 +1758,9 @@ impl NtfsTransactionEngine {
                 external,
             });
         }
+        if !view_allocs.is_empty() || !view_bitmaps.is_empty() {
+            return Err(corrupt(0, "unpaired view-index allocation or bitmap"));
+        }
 
         Ok(EditableCatalog {
             base_ref,
