@@ -1670,15 +1670,19 @@ fn child_filesystems_and_volumes_cannot_spend_the_parent_heads_refreservation() 
 
     let cx = Cx::for_testing();
     let dataset = [b"data".to_vec()];
-    let (mut engine, devices) = file_range_fixture(
-        &cx,
-        &PoolFixtureSpec {
-            deadlist_mode: DeadlistMode::NativeDeadlist,
-            ..PoolFixtureSpec::default()
-        },
-    );
-    let unique = dataset_space(&cx, &engine, &dataset).unique;
-    let reserve = unique + engine.free_bytes();
+    let spec = PoolFixtureSpec {
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    };
+    let reserve = {
+        let (mut probe, _) = file_range_fixture(&cx, &spec);
+        probe
+            .set_property(&cx, &dataset, "refreservation", Number(1024 * 1024))
+            .into_result()
+            .unwrap();
+        dataset_space(&cx, &probe, &dataset).unique + probe.free_bytes()
+    };
+    let (mut engine, devices) = file_range_fixture(&cx, &spec);
     engine
         .set_property(&cx, &dataset, "refreservation", Number(reserve))
         .into_result()
@@ -1799,4 +1803,111 @@ fn new_volume_reservations_fit_the_final_free_bytes_exactly() {
     assert_eq!(child.reservation, limit);
     assert_eq!(child.unique + reopened.free_bytes(), limit);
     assert_pool_scrub_and_allocation_clean(&cx, &durable, POOL_GUID, None);
+}
+
+#[test]
+fn existing_head_reservations_fit_after_checkpoint_retains_superseded_metadata() {
+    use ffs_zfs::ZfsPropertySetValue::Number;
+    use ffs_zfs::reader::dmu::properties::PropertyValue;
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let spec = PoolFixtureSpec {
+        ashift: 12,
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    };
+    let open = || {
+        let (mut engine, devices) = file_range_fixture(&cx, &spec);
+        engine.checkpoint_create(&cx).into_result().unwrap();
+        (engine, devices)
+    };
+    for property in ["reservation", "refreservation"] {
+        let basis = |engine: &ZfsTransactionEngine| {
+            let space = dataset_space(&cx, engine, &dataset);
+            if property == "reservation" {
+                space.used
+            } else {
+                space.unique
+            }
+        };
+        let limit = {
+            let (mut probe, _) = open();
+            let before = probe.free_bytes();
+            probe
+                .set_property(&cx, &dataset, property, Number(1024 * 1024))
+                .into_result()
+                .unwrap();
+            assert!(probe.free_bytes() < before);
+            basis(&probe) + probe.free_bytes()
+        };
+        let (mut engine, devices) = open();
+        assert_native_write_refused(&mut engine, &devices, libc::ENOSPC, |writer| {
+            writer.set_property(&cx, &dataset, property, Number(limit + 1))
+        });
+        let (_, token) = engine
+            .set_property(&cx, &dataset, property, Number(limit))
+            .into_result()
+            .unwrap();
+        drop(engine);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened = open_engine_on_devices(
+            &cx,
+            &durable,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        assert_eq!(limit - basis(&reopened), reopened.free_bytes());
+        let properties = reopened
+            .open_read_objects(&cx)
+            .unwrap()
+            .properties(&cx, &dataset, None, &[property.to_owned()])
+            .unwrap();
+        assert_eq!(
+            properties.values[0].value,
+            Some(PropertyValue::Number(limit))
+        );
+    }
+}
+
+#[test]
+fn raising_an_existing_heads_refreservation_consumes_its_directory_reservation() {
+    use ffs_zfs::ZfsPropertySetValue::Number;
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let space = dataset_space(&cx, &engine, &dataset);
+    let slack = engine.free_bytes() * 3 / 4;
+    let reservation = space.used + slack;
+    let refreservation = space.unique + slack;
+    engine
+        .set_property(&cx, &dataset, "reservation", Number(reservation))
+        .into_result()
+        .unwrap();
+    let parent = dataset_space(&cx, &engine, &[]);
+    let (_, token) = engine
+        .set_property(&cx, &dataset, "refreservation", Number(refreservation))
+        .into_result()
+        .unwrap();
+    let updated = dataset_space(&cx, &engine, &dataset);
+    assert_eq!(updated.used, space.used + slack);
+    assert_eq!(updated.reservation, reservation);
+    assert_eq!(dataset_space(&cx, &engine, &[]).used, parent.used);
+    assert!(engine.free_bytes() >= slack);
+    assert_pool_scrub_and_allocation_clean(
+        &cx,
+        &devices,
+        POOL_GUID,
+        Some(token.published_slot()),
+    );
 }

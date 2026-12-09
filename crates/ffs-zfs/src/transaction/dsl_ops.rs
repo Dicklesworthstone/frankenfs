@@ -429,6 +429,7 @@ pub(super) fn enforce_pool_reservations_for_growth(
         target_directory_object,
         target_used_add,
         extra_reserved_demand,
+        None,
         order,
     )?;
     if required > post_alloc_free_bytes {
@@ -446,6 +447,7 @@ fn pool_reservation_demand(
     target_directory_object: u64,
     target_used_add: u64,
     extra_reserved_demand: u64,
+    replaced_head: Option<u64>,
     order: Endian,
 ) -> Result<u64> {
     let mos_meta = mos.meta_dnode().clone();
@@ -500,7 +502,7 @@ fn pool_reservation_demand(
 
     let mut total_reserved_slack = extra_reserved_demand;
     for ds in mos.datasets(cx)? {
-        if ds.objectset_kind.is_none() {
+        if ds.objectset_kind.is_none() || replaced_head == Some(ds.head_object) {
             continue;
         }
         let (h_dn, _) = read_staged_or_committed_dnode(
@@ -8377,6 +8379,7 @@ pub(super) fn apply_properties_batch_on_ids(
     } else {
         Vec::new()
     };
+    let mut check_reservations = existing_pz.is_none();
 
     for &(name, value) in updates {
         if name.is_empty()
@@ -8570,19 +8573,7 @@ pub(super) fn apply_properties_batch_on_ids(
                         let new_excess = num.saturating_sub(dd_used);
                         let add = new_excess.saturating_sub(old_excess);
                         if add > 0 {
-                            if existing_pz.is_some() {
-                                enforce_pool_reservations_for_growth(
-                                    cx,
-                                    mos,
-                                    mos_dirty_dnodes,
-                                    head_obj,
-                                    dd_obj,
-                                    0,
-                                    add,
-                                    alloc.total_free_bytes(),
-                                    order,
-                                )?;
-                            }
+                            check_reservations = true;
                             if parent_dd != 0 {
                                 enforce_dataset_quotas_for_growth(
                                     cx,
@@ -8606,19 +8597,7 @@ pub(super) fn apply_properties_batch_on_ids(
                         let new_charge = num.saturating_sub(head_unique);
                         let add = new_charge.saturating_sub(old_charge);
                         if add > 0 {
-                            if existing_pz.is_some() {
-                                enforce_pool_reservations_for_growth(
-                                    cx,
-                                    mos,
-                                    mos_dirty_dnodes,
-                                    head_obj,
-                                    dd_obj,
-                                    0,
-                                    add,
-                                    alloc.total_free_bytes(),
-                                    order,
-                                )?;
-                            }
+                            check_reservations = true;
                             enforce_dataset_quotas_for_growth(
                                 cx,
                                 mos,
@@ -8815,11 +8794,10 @@ pub(super) fn apply_properties_batch_on_ids(
         staged_writes,
     )?;
 
-    if existing_pz.is_none() {
-        // A new dataset or clone is absent from the committed MOS dataset
-        // list. Its property ZAP and counters, and its ancestors' charges,
-        // now reflect every initial property. Include its own outstanding
-        // commitments before comparing with the final TXG allocation.
+    if check_reservations {
+        // The committed MOS still has the old property ZAP (or no new head).
+        // Count this head once with its final properties and directory usage.
+        // Ancestors' staged counters already include its propagated charges.
         let (head, _) = read_staged_or_committed_dnode(
             cx,
             mos,
@@ -8840,7 +8818,7 @@ pub(super) fn apply_properties_batch_on_ids(
         )?;
         let refreservation = effective_local_numeric_prop(&rows, "refreservation")?.unwrap_or(0);
         let (head_slack, dir_slack) = reservation_slack(&head, &directory, refreservation)?;
-        alloc.required_free_after_create = pool_reservation_demand(
+        alloc.required_free_after_txg = pool_reservation_demand(
             cx,
             mos,
             mos_dirty_dnodes,
@@ -8848,6 +8826,7 @@ pub(super) fn apply_properties_batch_on_ids(
             0,
             0,
             head_slack.saturating_add(dir_slack),
+            Some(head_obj),
             order,
         )?;
     }

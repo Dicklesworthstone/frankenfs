@@ -3124,7 +3124,7 @@ impl ZfsTransactionEngine {
 
         // The final MOS and space-map blocks also consume pool capacity.
         // Check the exact committed allocation before writing any member.
-        let required_free = std::mem::take(&mut converged_alloc.required_free_after_create);
+        let required_free = std::mem::take(&mut converged_alloc.required_free_after_txg);
         if required_free != 0 && converged_alloc.total_free_bytes() < required_free {
             return ZfsTxOutcome::NotCommitted(FfsError::NoSpace);
         }
