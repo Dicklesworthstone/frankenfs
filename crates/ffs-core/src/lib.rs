@@ -15524,7 +15524,7 @@ impl OpenFs {
                     alloc_state.fs_tree_released_at_enable = true;
                 }
                 let (retained_orphans, reclaimed) =
-                    self.btrfs_recover_unlinked_orphans(cx, &mut alloc_state)?;
+                    self.btrfs_recover_inode_orphans(cx, &mut alloc_state)?;
                 let reclaimed_roots = self.btrfs_reap_root_orphans_locked(cx, &mut alloc_state)?;
                 cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
                 self.btrfs_alloc_state = Some(RwLock::new(alloc_state));
@@ -15539,15 +15539,13 @@ impl OpenFs {
         Ok(())
     }
 
-    /// Validate and retire persisted zero-link orphans before write admission.
+    /// Validate and retire persisted inode orphans before write admission.
     ///
     /// This allocator is still private: an invalid marker, namespace link,
     /// extent owner, or cancellation discards every staged change. No device
     /// write, MVCC publication, or runtime orphan queue change occurs here.
-    /// Marked linked inodes can describe an interrupted native truncate;
-    /// that recovery protocol is deliberately refused rather than guessed.
     #[allow(clippy::too_many_lines)]
-    fn btrfs_recover_unlinked_orphans(
+    fn btrfs_recover_inode_orphans(
         &self,
         cx: &Cx,
         alloc: &mut BtrfsAllocState,
@@ -15592,11 +15590,9 @@ impl OpenFs {
                     detail: format!("btrfs orphan {} has no valid inode: {error}", key.offset),
                 })?;
             if inode.nlink != 0 {
-                return Err(FfsError::UnsupportedFeature(format!(
-                    "btrfs orphan {} is still linked; write admission requires native \
-                     interrupted-truncate recovery, which is not implemented",
-                    key.offset
-                )));
+                let plan = Self::btrfs_plan_linked_orphan_cleanup(cx, alloc, key.offset, &inode)?;
+                plans.push((key, plan));
+                continue;
             }
             if !matches!(
                 inode.mode & 0o170_000,
@@ -15653,6 +15649,9 @@ impl OpenFs {
                     offset: u64::MAX,
                 },
                 |key, data| {
+                    if orphans.is_empty() {
+                        return std::ops::ControlFlow::Break(());
+                    }
                     if cx.checkpoint().is_err() {
                         namespace_error = Some(FfsError::Cancelled);
                         return std::ops::ControlFlow::Break(());
@@ -15691,7 +15690,10 @@ impl OpenFs {
         let mut reclaimed = 0;
         for (key, plan) in plans {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-            if self.ext4_open_handle_count(InodeNumber(key.offset)) != 0 {
+            // A linked file survives cleanup, including through open handles.
+            if orphans.contains(&key.offset)
+                && self.ext4_open_handle_count(InodeNumber(key.offset)) != 0
+            {
                 retained.push(key.offset);
                 continue;
             }
@@ -15713,6 +15715,133 @@ impl OpenFs {
         }
         cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         Ok((retained, reclaimed))
+    }
+
+    /// A linked ORPHAN_ITEM has no truncate length. Linux stopped using it
+    /// for truncate in v4.18, and also uses it while enabling fs-verity.
+    /// Only the unfinished descriptor/Merkle items and marker are disposable.
+    /// Keep the file, names, data mappings, checksums and allocation intact.
+    fn btrfs_plan_linked_orphan_cleanup(
+        cx: &Cx,
+        alloc: &BtrfsAllocState,
+        objectid: u64,
+        inode: &BtrfsInodeItem,
+    ) -> Result<Vec<BtrfsPurgeAction>, FfsError> {
+        // The high 32 bits are native read-only inode flags, including the
+        // completed VERITY flag. Never drop a completed file's verification.
+        if inode.mode & 0o170_000 != 0o100_000 || inode.flags >> 32 != 0 {
+            return Err(FfsError::UnsupportedFeature(format!(
+                "btrfs linked orphan {objectid} is not an ordinary writable regular file"
+            )));
+        }
+        let start = BtrfsKey {
+            objectid,
+            item_type: 0,
+            offset: 0,
+        };
+        let end = BtrfsKey {
+            item_type: u8::MAX,
+            offset: u64::MAX,
+            ..start
+        };
+        let rounded_eof = Self::btrfs_align_up(inode.size, u64::from(alloc.sectorsize))?;
+        let mut names = BTreeSet::new();
+        let mut cleanup = Vec::new();
+        let mut prealloc_beyond_eof = false;
+        for (key, payload) in alloc
+            .fs_tree
+            .range(&start, &end)
+            .map_err(|error| btrfs_mutation_to_ffs(&error))?
+        {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            match key.item_type {
+                BTRFS_ITEM_INODE_ITEM if key.offset == 0 => {}
+                BTRFS_ITEM_XATTR_ITEM => {}
+                BTRFS_ITEM_INODE_REF | BTRFS_ITEM_INODE_EXTREF => {
+                    for entry in Self::btrfs_parse_inode_backrefs(&key, &payload)? {
+                        let parent = entry.parent_oid;
+                        let target = Self::btrfs_lookup_dir_entry(alloc, parent, &entry.name)
+                            .map_err(|error| FfsError::Corruption {
+                                block: 0,
+                                detail: format!("linked btrfs orphan {objectid}: {error}"),
+                            })?;
+                        let (_, index) = Self::btrfs_load_named_dir_index(
+                            alloc,
+                            parent,
+                            &entry.name,
+                            entry.index,
+                        )?;
+                        if target.child_objectid != objectid
+                            || target.child_key_type != BTRFS_ITEM_INODE_ITEM
+                            || target.child_key_offset != 0
+                            || target.file_type != BTRFS_FT_REG_FILE
+                            || index.as_slice() != [target]
+                            || !names.insert((parent, entry.name))
+                        {
+                            return Err(FfsError::Corruption {
+                                block: 0,
+                                detail: format!(
+                                    "inconsistent directory link on btrfs orphan {objectid}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                BTRFS_ITEM_VERITY_DESC | BTRFS_ITEM_VERITY_MERKLE => {
+                    cleanup.push((key, BtrfsExtentDisposition::Keep));
+                }
+                BTRFS_ITEM_EXTENT_DATA => {
+                    let extent = parse_extent_data(&payload).map_err(|e| parse_to_ffs_error(&e))?;
+                    let len = Self::btrfs_extent_logical_len(&extent)?;
+                    let extent_end =
+                        key.offset
+                            .checked_add(len)
+                            .ok_or_else(|| FfsError::Corruption {
+                                block: 0,
+                                detail: format!(
+                                    "btrfs linked orphan {objectid} extent end overflows"
+                                ),
+                            })?;
+                    // Inline extents have no sector padding. Only the final
+                    // mapped sector of a regular extent may straddle EOF.
+                    let limit = if matches!(extent, BtrfsExtentData::Inline { .. }) {
+                        inode.size
+                    } else {
+                        rounded_eof
+                    };
+                    if extent_end > limit {
+                        if Self::btrfs_extent_is_prealloc(&extent) {
+                            prealloc_beyond_eof = true;
+                        } else {
+                            return Err(FfsError::UnsupportedFeature(format!(
+                                "btrfs linked orphan {objectid} requires interrupted-truncate recovery beyond EOF"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(FfsError::UnsupportedFeature(format!(
+                        "unsupported item {key:?} on linked btrfs orphan"
+                    )));
+                }
+            }
+        }
+        if u32::try_from(names.len()) != Ok(inode.nlink) {
+            return Err(FfsError::Corruption {
+                block: 0,
+                detail: format!(
+                    "linked btrfs orphan {objectid} link count disagrees with its names"
+                ),
+            });
+        }
+        if prealloc_beyond_eof && cleanup.is_empty() {
+            // A bare marker cannot distinguish KEEP_SIZE reservation from
+            // incomplete legacy truncation. Neither discard nor adopt it.
+            return Err(FfsError::UnsupportedFeature(format!(
+                "btrfs linked orphan {objectid} has ambiguous preallocation beyond EOF"
+            )));
+        }
+        Ok(cleanup)
     }
 
     /// Prove that every live view of the affected allocation in this inode
@@ -30546,6 +30675,9 @@ const BTRFS_INO_PATHS_MAX_BYTES_U64: u64 = 4096;
 pub const BTRFS_SUBVOL_ROOTREF_ARGS_SIZE: usize = 4096;
 /// Native extended inode back-reference item type.
 const BTRFS_ITEM_INODE_EXTREF: u8 = 13;
+// linux/uapi/linux/btrfs_tree.h: inline fs-verity metadata in the FS tree.
+const BTRFS_ITEM_VERITY_DESC: u8 = 36;
+const BTRFS_ITEM_VERITY_MERKLE: u8 = 37;
 
 /// One name linking an inode to a parent, in either on-disk reference format.
 /// Extended references retain the directory index as well as the full parent
@@ -124678,6 +124810,84 @@ pub(crate) mod scrub;\n";
     }
 
     #[test]
+    fn btrfs_cold_linked_orphan_keeps_data_links_and_native_inode() {
+        for interrupted_verity in [false, true] {
+            let (writer, cx, device) = open_writable_btrfs_csum_with_device();
+            let name = OsStr::new("linked-orphan");
+            let other = OsStr::new("second-name");
+            let root = InodeNumber(1);
+            let ino = writer.create(&cx, root, name, 0o600, 0, 0).unwrap().ino;
+            writer.write(&cx, ino, 0, &[0x71; 7000]).unwrap();
+            writer.link(&cx, ino, root, other).unwrap();
+            writer.sync_all_to_device(&cx).unwrap();
+            let marker = OpenFs::btrfs_orphan_item_key(ino.0);
+            let inode_items = |tree: &InMemoryCowBtrfsTree| {
+                btrfs_orphan_test_tree_items(tree)
+                    .into_iter()
+                    .filter(|(key, _)| key.objectid == ino.0)
+                    .collect::<Vec<_>>()
+            };
+            let before = {
+                let mut alloc = writer.require_btrfs_alloc_state().unwrap().write();
+                let before = inode_items(&alloc.fs_tree);
+                alloc.fs_tree.insert(marker, &[]).unwrap();
+                if interrupted_verity {
+                    for (item_type, offset) in [
+                        (BTRFS_ITEM_VERITY_DESC, 0),
+                        (BTRFS_ITEM_VERITY_MERKLE, 0),
+                        (BTRFS_ITEM_VERITY_MERKLE, 4096),
+                    ] {
+                        alloc
+                            .fs_tree
+                            .insert(
+                                BtrfsKey {
+                                    objectid: ino.0,
+                                    item_type,
+                                    offset,
+                                },
+                                &[0x55; 80],
+                            )
+                            .unwrap();
+                    }
+                }
+                before
+            };
+            writer
+                .btrfs_full_transaction_commit(&cx, "linked-orphan-fixture")
+                .unwrap();
+            drop(writer);
+            let options = OpenOptions {
+                btrfs_rw_ephemeral_ok: true,
+                ..OpenOptions::default()
+            };
+            for recovering in [true, false] {
+                let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+                let prior = fs.load_btrfs_alloc_state(&cx).unwrap();
+                assert_eq!(prior.fs_tree.get(&marker).is_some(), recovering);
+                let used = prior.extent_alloc.total_used();
+                let checksums = btrfs_orphan_test_tree_items(&prior.csum_tree);
+                fs.install_open_handle_oracle(Arc::new(move |id| u64::from(id == ino)));
+                let image = device.snapshot_bytes();
+                fs.enable_writes(&cx).unwrap();
+                assert_eq!(device.snapshot_bytes(), image);
+                {
+                    let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                    assert!(alloc.fs_tree.get(&marker).is_none());
+                    assert_eq!(inode_items(&alloc.fs_tree), before);
+                    assert_eq!(alloc.extent_alloc.total_used(), used);
+                    assert_eq!(btrfs_orphan_test_tree_items(&alloc.csum_tree), checksums);
+                }
+                assert!(!fs.btrfs_pending_orphans.lock().contains(&ino.0));
+                for name in [name, other] {
+                    assert_eq!(fs.lookup(&cx, root, name).unwrap().ino, ino);
+                }
+                assert_eq!(fs.read(&cx, ino, 0, 7000).unwrap(), vec![0x71; 7000]);
+                fs.sync_all_to_device(&cx).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn btrfs_cold_orphan_admission_refuses_ambiguous_markers_without_publication() {
         let (seed, cx, [gone, temporary, linked]) = btrfs_cold_orphan_seed();
         let original = seed.snapshot_bytes();
@@ -124694,7 +124904,9 @@ pub(crate) mod scrub;\n";
             "dangling",
             "inode_body",
             "inode_mode",
+            "missing_links",
             "linked_truncate",
+            "linked_sealed",
             "inode_ref",
             "inode_extref",
             "dir_item",
@@ -124748,7 +124960,20 @@ pub(crate) mod scrub;\n";
                 "inode_body" => {
                     alloc.fs_tree.update(&inode_key, &[0; 8]).unwrap();
                 }
-                "inode_mode" | "linked_truncate" => {
+                "linked_truncate" | "linked_sealed" => {
+                    let mut inode = writer.btrfs_read_inode_from_tree(&alloc, linked.0).unwrap();
+                    if fault == "linked_truncate" {
+                        inode.size = 0;
+                    } else {
+                        inode.flags |= 1 << 32;
+                    }
+                    OpenFs::btrfs_store_inode_item(&mut alloc, linked.0, &inode).unwrap();
+                    alloc
+                        .fs_tree
+                        .insert(OpenFs::btrfs_orphan_item_key(linked.0), &[])
+                        .unwrap();
+                }
+                "inode_mode" | "missing_links" => {
                     let mut inode = writer
                         .btrfs_read_inode_from_tree(&alloc, temporary.0)
                         .unwrap();
@@ -124848,7 +125073,9 @@ pub(crate) mod scrub;\n";
                 .total_used();
             for _ in 0..2 {
                 let error = fs.enable_writes(&cx).expect_err(fault);
-                if fault == "linked_truncate" {
+                if fault == "linked_sealed" {
+                    assert!(matches!(error, FfsError::UnsupportedFeature(_)), "{error}");
+                } else if fault == "linked_truncate" {
                     assert!(matches!(error, FfsError::UnsupportedFeature(_)), "{error}");
                     assert!(
                         error.to_string().contains("interrupted-truncate"),
