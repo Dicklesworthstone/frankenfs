@@ -1351,6 +1351,21 @@ fn open_zfs_pool_and_objects_for_dataset(
     Ok((pool, objects))
 }
 
+fn scrub_zfs_dataset(
+    cx: &Cx,
+    path: &Path,
+    partition: Option<&PartitionEntry>,
+    six: &SixFormatCliArgs,
+    dataset: &str,
+    snapshot: Option<&str>,
+    limits: ffs_zfs::reader::dmu::scrub::ScrubLimits,
+) -> Result<ffs_zfs::reader::dmu::scrub::ScrubReport> {
+    let components = parse_zfs_dataset_components(dataset)?;
+    let (_pool, mut objects) =
+        open_zfs_pool_and_objects_for_dataset(cx, path, partition, six, Some(&components))?;
+    Ok(objects.scrub_dataset(cx, &components, snapshot.map(str::as_bytes), limits)?)
+}
+
 pub fn maybe_route_fsck_cmd(
     path: &Path,
     options: FsckCommandOptions,
@@ -1481,21 +1496,15 @@ pub fn maybe_route_fsck_cmd(
             }
         }
         FsFormatKind::Zfs => {
-            let (_pool, mut objects) =
-                open_zfs_pool_and_objects(&cx, path, part_entry.as_ref(), six)?;
-            let ds_components =
-                parse_zfs_dataset_components(six.zfs_dataset.as_deref().unwrap_or(""))?;
-            let zpl = match six.zfs_snapshot.as_deref() {
-                Some(snap) => objects.zpl_snapshot(&cx, &ds_components, snap.as_bytes())?,
-                None => objects.zpl(&cx, &ds_components)?,
-            };
-            let limits = ffs_zfs::reader::dmu::scrub::ScrubLimits {
-                pointers: 16_777_216,
-                decoded_bytes: 1_099_511_627_776,
-                objects: 1_048_576,
-                copy_bytes: None,
-            };
-            let scrub = zpl.scrub(&cx, limits)?;
+            let scrub = scrub_zfs_dataset(
+                &cx,
+                path,
+                part_entry.as_ref(),
+                six,
+                six.zfs_dataset.as_deref().unwrap_or(""),
+                six.zfs_snapshot.as_deref(),
+                ffs_zfs::reader::dmu::scrub::ScrubLimits::default(),
+            )?;
             let clean = scrub.is_clean();
             (clean, serde_json::to_value(&scrub)?)
         }
@@ -1574,23 +1583,17 @@ pub fn maybe_route_scrub_cmd(path: &Path, json: bool, six: &SixFormatCliArgs) ->
         .as_ref()
         .map_or((0_u64, None), |p| (p.start_byte, Some(p.byte_len)));
 
+    let mut zfs_report = None;
     let (scanned, corrupt, findings) = match kind {
         FsFormatKind::Zfs => {
-            let (_pool, mut objects) =
-                open_zfs_pool_and_objects(&cx, path, part_entry.as_ref(), six)?;
-            let ds = parse_zfs_dataset_components(six.zfs_dataset.as_deref().unwrap_or(""))?;
-            let zpl = match six.zfs_snapshot.as_deref() {
-                Some(snap) => objects.zpl_snapshot(&cx, &ds, snap.as_bytes())?,
-                None => objects.zpl(&cx, &ds)?,
-            };
-            let report = zpl.scrub(
+            let report = scrub_zfs_dataset(
                 &cx,
-                ffs_zfs::reader::dmu::scrub::ScrubLimits {
-                    pointers: 16_777_216,
-                    decoded_bytes: 1_099_511_627_776,
-                    objects: 1_048_576,
-                    copy_bytes: None,
-                },
+                path,
+                part_entry.as_ref(),
+                six,
+                six.zfs_dataset.as_deref().unwrap_or(""),
+                six.zfs_snapshot.as_deref(),
+                ffs_zfs::reader::dmu::scrub::ScrubLimits::default(),
             )?;
             let findings: Vec<ScrubFindingOutput> = report
                 .issues
@@ -1602,7 +1605,9 @@ pub fn maybe_route_scrub_cmd(path: &Path, json: bool, six: &SixFormatCliArgs) ->
                     detail: issue.detail.clone(),
                 })
                 .collect();
-            (report.verified_blocks, report.errors, findings)
+            let counts = (report.verified_blocks, report.errors, findings);
+            zfs_report = Some(report);
+            counts
         }
         FsFormatKind::Fat16 | FsFormatKind::Fat32 => {
             let img = ffs_fat::ImageArgs {
@@ -1717,7 +1722,26 @@ pub fn maybe_route_scrub_cmd(path: &Path, json: bool, six: &SixFormatCliArgs) ->
         blocks_io_error: 0,
         findings,
     };
-    if json {
+    let clean = zfs_report
+        .as_ref()
+        .map_or(corrupt == 0, |report| report.is_clean());
+    if let Some(report) = zfs_report {
+        if json {
+            let mut details = serde_json::to_value(&out)?;
+            details["clean"] = serde_json::json!(clean);
+            details["report"] = serde_json::to_value(report)?;
+            println!("{}", serde_json::to_string_pretty(&details)?);
+        } else {
+            println!(
+                "Scrub (zfs): clean={clean} verified_blocks={} errors={} unsupported={} incomplete_subtrees={} limit={}",
+                report.verified_blocks,
+                report.errors,
+                report.unsupported,
+                report.incomplete_subtrees,
+                report.limit_reached.unwrap_or("none")
+            );
+        }
+    } else if json {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
@@ -1735,7 +1759,7 @@ pub fn maybe_route_scrub_cmd(path: &Path, json: bool, six: &SixFormatCliArgs) ->
         before,
         path,
     );
-    if corrupt > 0 {
+    if !clean {
         std::process::exit(2);
     }
     Ok(true)
@@ -2809,25 +2833,16 @@ pub fn dataset_cmd(command: &DatasetCommand, six: &SixFormatCliArgs) -> Result<(
                     kind.as_str()
                 );
             }
-            let comps = parse_zfs_dataset_components(dataset)?;
-            let (_pool, mut objects) = open_zfs_pool_and_objects_for_dataset(
+            let report = scrub_zfs_dataset(
                 &cx,
                 image,
                 part_entry.as_ref(),
                 six,
-                Some(&comps),
-            )?;
-            let zpl = match snapshot.as_deref() {
-                Some(snap) => objects.zpl_snapshot(&cx, &comps, snap.as_bytes())?,
-                None => objects.zpl(&cx, &comps)?,
-            };
-            let report = zpl.scrub(
-                &cx,
+                dataset,
+                snapshot.as_deref(),
                 ffs_zfs::reader::dmu::scrub::ScrubLimits {
-                    pointers: 16_777_216,
-                    decoded_bytes: 1_099_511_627_776,
-                    objects: 1_048_576,
                     copy_bytes: verify_redundancy.then_some(1_u64 << 40),
+                    ..Default::default()
                 },
             )?;
             let clean = report.is_clean();
@@ -3822,6 +3837,111 @@ mod tests {
             open_zfs_pool_and_objects_for_dataset(&cx, &image, None, &args, Some(&dataset))
                 .is_err()
         );
+        assert_eq!(sha256_regular_file(&image).unwrap(), before);
+    }
+
+    #[test]
+    fn scrub_volume_head_and_snapshot_through_the_unified_commands() {
+        use ffs_zfs::reader::dmu::scrub::ScrubLimits;
+        let cx = Cx::for_testing();
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("volume-pool.img");
+        File::create(&image).unwrap().set_len(64 << 20).unwrap();
+        let spec = ffs_zfs::ZfsPoolCreateSpec::single_leaf("volumes", 0x1234_4567);
+        let created = ffs_zfs::create_pool_files(&cx, &[&image], &spec).unwrap();
+        let mut engine = ffs_zfs::ZfsTransactionEngine::open_files(
+            &cx,
+            &[&image],
+            ffs_zfs::ZfsWriteOptions {
+                offline_image: true,
+                allow_write: true,
+                pool_guid: spec.pool_guid,
+                label: 0,
+                slot: created.initial_slot,
+                reconcile_torn_uberblocks: false,
+            },
+        )
+        .unwrap();
+        let opts = ffs_zfs::ZfsZvolCreateOptions {
+            volsize: 64 << 10,
+            sparse: true,
+            ..Default::default()
+        };
+        let dataset = vec![b"disk".to_vec()];
+        engine
+            .zvol_create(&cx, &[], b"disk", &opts)
+            .into_result()
+            .unwrap();
+        engine
+            .zvol_write_at(
+                &cx,
+                &dataset,
+                0,
+                &[7; 512],
+                ffs_zfs::ZfsDataChecksum::Sha256,
+            )
+            .into_result()
+            .unwrap();
+        engine
+            .create_snapshot(&cx, &dataset, b"saved", opts.timestamp)
+            .into_result()
+            .unwrap();
+        engine
+            .zvol_write_at(
+                &cx,
+                &dataset,
+                0,
+                &[8; 512],
+                ffs_zfs::ZfsDataChecksum::Sha256,
+            )
+            .into_result()
+            .unwrap();
+        drop(engine);
+        let before = sha256_regular_file(&image).unwrap();
+        let six = SixFormatCliArgs {
+            offline_image: true,
+            zfs_dataset: Some("disk".into()),
+            ..Default::default()
+        };
+        assert!(
+            maybe_route_fsck_cmd(
+                &image,
+                FsckCommandOptions {
+                    flags: crate::FsckFlags::empty().with_json(true),
+                    block_group: None,
+                },
+                &six
+            )
+            .unwrap()
+        );
+        assert!(maybe_route_scrub_cmd(&image, true, &six).unwrap());
+        let saved = scrub_zfs_dataset(
+            &cx,
+            &image,
+            None,
+            &six,
+            "disk",
+            Some("saved"),
+            ScrubLimits::default(),
+        )
+        .unwrap();
+        assert!(saved.is_clean() && saved.verified_blocks > 0);
+        let head = scrub_zfs_dataset(
+            &cx,
+            &image,
+            None,
+            &six,
+            "disk",
+            None,
+            ScrubLimits {
+                objects: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(saved.view_txg < head.view_txg);
+        assert_eq!(head.errors, 0);
+        assert!(head.limit_reached.is_some() && !head.is_clean());
         assert_eq!(sha256_regular_file(&image).unwrap(), before);
     }
 
