@@ -86,6 +86,16 @@ The three that most often decide whether a number here is real: a **self-speedup
 
 ---
 
+## NO GITHUB ACTIONS — NEVER USE GH ACTIONS; ONLY USE `/dsr`
+
+**We NEVER use GitHub Actions (`.github/workflows/`, `gh workflow`, `gh run`, hosted GitHub runners, or any GitHub Actions automation) for CI, releases, validation, or ANYTHING ELSE in this repository.**
+
+- **ONLY EVER use `/dsr` (`doodlestein_self_releaser`)** together with local/RCH verification (`rch exec`, `scripts/verify_pre_push_gates.sh`, `ffs-harness`) for all builds, checks, qualification gates, and releases.
+- **Never create, edit to expand, trigger, wait on, or depend on GitHub Actions workflows** — any pre-existing files under `.github/workflows/` are legacy artifacts that must NOT be relied upon (and per RULE 1, must only be removed with explicit written user permission).
+- **All release tagging, binary packaging, size/perf gates, and verification pipelines MUST run through `/dsr` and RCH**, never GitHub Actions.
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.
