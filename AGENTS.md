@@ -75,6 +75,17 @@ The three that most often decide whether a number here is real: a **self-speedup
 
 ---
 
+## NO GIT WORKTREES — NEVER USE WORKTREES FOR ANY REASON
+
+**Git worktrees (`git worktree add`, `.claude/worktrees/`, temporary scratch worktrees, detached-HEAD worktrees, etc.) are STRICTLY FORBIDDEN in this repository for any reason.**
+
+- **Work exclusively in the single canonical checkout on `main`** (`/data/projects/frankenfs`).
+- **Never create branches or git worktrees** — not for experiments, not for CI probes, not for parallel agent lanes, not for clean-tree verification, and not in `/tmp` or `/data/tmp`.
+- **Never leave code stranded outside `main`** — all incremental, accretive changes land directly on `main`, pass all gates, get pushed to `origin/main`, and are mirrored to `origin/master` (`git push origin main:master`, and keep local `master` synchronized with `main`).
+- **Coordinate concurrent edits in place** via MCP Agent Mail file reservations (`file_reservation_paths`) and Beads (`br`), never by spawning separate worktrees.
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.
