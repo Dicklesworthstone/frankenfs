@@ -37,6 +37,100 @@ fn file_blake3(path: &std::path::Path) -> String {
 }
 
 #[test]
+fn object_id_mutation_requires_exact_external_index_bitmap() {
+    let cx = Cx::for_testing();
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("object-ids.img");
+    let options = NtfsFormatOptions::new_image(image.clone(), 16);
+    let format = format_image_file(&cx, &options, None).unwrap();
+    let open_engine = || {
+        NtfsTransactionEngine::open(
+            &cx,
+            &image,
+            0,
+            None,
+            NtfsWriteOptions {
+                offline_image: true,
+                allow_write: true,
+                recover_dirty: false,
+            },
+        )
+        .unwrap()
+    };
+    let make_id = |i: u8| ffs_ntfs::NtfsObjectIdData {
+        object_id: [i; 16],
+        birth_volume_id: [0; 16],
+        birth_object_id: [0; 16],
+        domain_id: [0; 16],
+    };
+    let mut engine = open_engine();
+    for id in 1..=10 {
+        let (file, _) = engine
+            .create_file(&cx, "/", &format!("id-{id}"), b"")
+            .into_result()
+            .unwrap();
+        engine
+            .set_object_id_at(&cx, file, make_id(id), ffs_ntfs::DEFAULT_NTFS_FILETIME)
+            .into_result()
+            .unwrap();
+    }
+    let (target, _) = engine
+        .create_file(&cx, "/", "target", b"")
+        .into_result()
+        .unwrap();
+    let owner = engine
+        .resolve_path_reference(&cx, "/$Extend/$ObjId")
+        .unwrap();
+    drop(engine);
+    let source = fs::read(&image).unwrap();
+    let geometry = NtfsGeometry::parse(&source[..512], source.len() as u64).unwrap();
+    let record_bytes = geometry.record_bytes() as usize;
+    let offset =
+        format.mft_cluster * u64::from(format.cluster_bytes) + owner.record * record_bytes as u64;
+    let raw = &source[offset as usize..offset as usize + record_bytes];
+    let original = ffs_ondisk::ntfs::restore_record(raw, b"FILE").unwrap();
+    let mut attr = usize::from(u16::from_le_bytes(original[20..22].try_into().unwrap()));
+    loop {
+        let kind = u32::from_le_bytes(original[attr..attr + 4].try_into().unwrap());
+        assert_ne!(
+            kind,
+            u32::MAX,
+            "expected external $ObjId index and resident bitmap"
+        );
+        if kind == 0xB0 {
+            break;
+        }
+        attr += u32::from_le_bytes(original[attr + 4..attr + 8].try_into().unwrap()) as usize;
+    }
+    assert_eq!(original[attr + 8], 0);
+    let bitmap = attr
+        + usize::from(u16::from_le_bytes(
+            original[attr + 20..attr + 22].try_into().unwrap(),
+        ));
+    assert_eq!(
+        original[bitmap], 1,
+        "ten keys fit in a single external INDX block"
+    );
+    for (bits, reason) in [(0, "marked free"), (3, "unreachable allocated")] {
+        let mut restored = original.clone();
+        restored[bitmap] = bits;
+        let protected = ffs_ondisk::ntfs::protect_record(&restored).unwrap();
+        let file = OpenOptions::new().write(true).open(&image).unwrap();
+        file.write_all_at(&protected, offset).unwrap();
+        drop(file);
+        let hash = file_blake3(&image);
+        let mut engine = open_engine();
+        let err = engine
+            .set_object_id_at(&cx, target, make_id(11), ffs_ntfs::DEFAULT_NTFS_FILETIME)
+            .into_result()
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        drop(engine);
+        assert_eq!(file_blake3(&image), hash);
+    }
+}
+
+#[test]
 fn primary_boot_repair_recovers_selected_volumes_and_preserves_user_data() {
     let cx = Cx::for_testing();
     let dir = tempdir().unwrap();

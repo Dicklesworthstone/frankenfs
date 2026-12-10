@@ -1670,15 +1670,19 @@ fn child_filesystems_and_volumes_cannot_spend_the_parent_heads_refreservation() 
 
     let cx = Cx::for_testing();
     let dataset = [b"data".to_vec()];
-    let (mut engine, devices) = file_range_fixture(
-        &cx,
-        &PoolFixtureSpec {
-            deadlist_mode: DeadlistMode::NativeDeadlist,
-            ..PoolFixtureSpec::default()
-        },
-    );
-    let unique = dataset_space(&cx, &engine, &dataset).unique;
-    let reserve = unique + engine.free_bytes();
+    let spec = PoolFixtureSpec {
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    };
+    let reserve = {
+        let (mut probe, _) = file_range_fixture(&cx, &spec);
+        probe
+            .set_property(&cx, &dataset, "refreservation", Number(1024 * 1024))
+            .into_result()
+            .unwrap();
+        dataset_space(&cx, &probe, &dataset).unique + probe.free_bytes()
+    };
+    let (mut engine, devices) = file_range_fixture(&cx, &spec);
     engine
         .set_property(&cx, &dataset, "refreservation", Number(reserve))
         .into_result()
@@ -1725,4 +1729,279 @@ fn child_filesystems_and_volumes_cannot_spend_the_parent_heads_refreservation() 
         .zvol_create(&cx, &dataset, b"vol", &volume)
         .into_result()
         .unwrap();
+}
+
+#[test]
+fn new_volume_reservations_fit_the_final_free_bytes_exactly() {
+    use ffs_zfs::{ZfsPropertySetValue::Number, ZfsZvolCreateOptions};
+
+    let cx = Cx::for_testing();
+    let parent = [b"data".to_vec()];
+    let volume = [b"data".to_vec(), b"vol".to_vec()];
+    let spec = PoolFixtureSpec {
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    };
+    let create = |engine: &mut ZfsTransactionEngine, reservation| {
+        engine.zvol_create(
+            &cx,
+            &parent,
+            b"vol",
+            &ZfsZvolCreateOptions {
+                volsize: 1024 * 1024,
+                volblocksize: 4096,
+                sparse: true,
+                initial_props: vec![
+                    ("reservation".to_owned(), Number(reservation)),
+                    ("refreservation".to_owned(), Number(reservation)),
+                ],
+                timestamp: TIME,
+            },
+        )
+    };
+
+    // Measure the MOS, space-map and volume blocks with the same topology,
+    // property layout and TXG. The two promises on this head overlap.
+    let limit = {
+        let (mut engine, _) = file_range_fixture(&cx, &spec);
+        create(&mut engine, 1024 * 1024).into_result().unwrap();
+        dataset_space(&cx, &engine, &volume).unique + engine.free_bytes()
+    };
+    let (mut engine, devices) = file_range_fixture(&cx, &spec);
+    let txg = engine.committed_txg();
+    let before_io: Vec<_> = devices
+        .iter()
+        .map(|device| {
+            let media = device.state.lock().unwrap();
+            (media.write_calls, media.sync_calls)
+        })
+        .collect();
+    let refused = create(&mut engine, limit + 1);
+    assert!(
+        matches!(refused, ZfsTxOutcome::NotCommitted(FfsError::NoSpace)),
+        "one excess byte of unconsumed reservation: {refused:?}"
+    );
+    assert_eq!(engine.committed_txg(), txg);
+    for (device, counts) in devices.iter().zip(before_io) {
+        let media = device.state.lock().unwrap();
+        assert_eq!((media.write_calls, media.sync_calls), counts);
+    }
+
+    let (_, token) = create(&mut engine, limit).into_result().unwrap();
+    drop(engine);
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let reopened = open_engine_on_devices(
+        &cx,
+        &durable,
+        default_write_opts(POOL_GUID, token.published_slot()),
+    )
+    .unwrap();
+    let child = dataset_space(&cx, &reopened, &volume);
+    assert_eq!(child.reservation, limit);
+    assert_eq!(child.unique + reopened.free_bytes(), limit);
+    assert_pool_scrub_and_allocation_clean(&cx, &durable, POOL_GUID, None);
+}
+
+#[test]
+fn existing_head_reservations_fit_after_checkpoint_retains_superseded_metadata() {
+    use ffs_zfs::ZfsPropertySetValue::Number;
+    use ffs_zfs::reader::dmu::properties::PropertyValue;
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let spec = PoolFixtureSpec {
+        ashift: 12,
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    };
+    let open = || {
+        let (mut engine, devices) = file_range_fixture(&cx, &spec);
+        engine.checkpoint_create(&cx).into_result().unwrap();
+        (engine, devices)
+    };
+    for property in ["reservation", "refreservation"] {
+        let basis = |engine: &ZfsTransactionEngine| {
+            let space = dataset_space(&cx, engine, &dataset);
+            if property == "reservation" {
+                space.used
+            } else {
+                space.unique
+            }
+        };
+        let limit = {
+            let (mut probe, _) = open();
+            let before = probe.free_bytes();
+            probe
+                .set_property(&cx, &dataset, property, Number(1024 * 1024))
+                .into_result()
+                .unwrap();
+            assert!(probe.free_bytes() < before);
+            basis(&probe) + probe.free_bytes()
+        };
+        let (mut engine, devices) = open();
+        assert_native_write_refused(&mut engine, &devices, libc::ENOSPC, |writer| {
+            writer.set_property(&cx, &dataset, property, Number(limit + 1))
+        });
+        let (_, token) = engine
+            .set_property(&cx, &dataset, property, Number(limit))
+            .into_result()
+            .unwrap();
+        drop(engine);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened = open_engine_on_devices(
+            &cx,
+            &durable,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        assert_eq!(limit - basis(&reopened), reopened.free_bytes());
+        let properties = reopened
+            .open_read_objects(&cx)
+            .unwrap()
+            .properties(&cx, &dataset, None, &[property.to_owned()])
+            .unwrap();
+        assert_eq!(
+            properties.values[0].value,
+            Some(PropertyValue::Number(limit))
+        );
+    }
+}
+
+#[test]
+fn raising_an_existing_heads_refreservation_consumes_its_directory_reservation() {
+    use ffs_zfs::ZfsPropertySetValue::Number;
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let (mut engine, devices) = file_range_fixture(
+        &cx,
+        &PoolFixtureSpec {
+            deadlist_mode: DeadlistMode::NativeDeadlist,
+            ..PoolFixtureSpec::default()
+        },
+    );
+    let space = dataset_space(&cx, &engine, &dataset);
+    let slack = engine.free_bytes() * 3 / 4;
+    let reservation = space.used + slack;
+    let refreservation = space.unique + slack;
+    engine
+        .set_property(&cx, &dataset, "reservation", Number(reservation))
+        .into_result()
+        .unwrap();
+    let parent = dataset_space(&cx, &engine, &[]);
+    let (_, token) = engine
+        .set_property(&cx, &dataset, "refreservation", Number(refreservation))
+        .into_result()
+        .unwrap();
+    let updated = dataset_space(&cx, &engine, &dataset);
+    assert_eq!(updated.used, space.used + slack);
+    assert_eq!(updated.reservation, reservation);
+    assert_eq!(dataset_space(&cx, &engine, &[]).used, parent.used);
+    assert!(engine.free_bytes() >= slack);
+    assert_pool_scrub_and_allocation_clean(&cx, &devices, POOL_GUID, Some(token.published_slot()));
+}
+
+#[test]
+fn head_edits_and_snapshot_metadata_preserve_another_heads_final_reservation() {
+    use ffs_zfs::ZfsPropertySetValue::Number;
+
+    let cx = Cx::for_testing();
+    let dataset = [b"data".to_vec()];
+    let spec = PoolFixtureSpec {
+        ashift: 12,
+        data_properties: vec![(b"compression", 2)],
+        deadlist_mode: DeadlistMode::NativeDeadlist,
+        ..PoolFixtureSpec::default()
+    };
+    let write = |engine: &mut ZfsTransactionEngine, data: &[u8]| {
+        engine.write_file_data(
+            &cx,
+            &dataset,
+            4,
+            8192,
+            data,
+            TIME,
+            ZfsDataChecksum::Fletcher4,
+        )
+    };
+    let prior = vec![0x31; 32 * 1024];
+    let open = |reserved, rewrite| {
+        let (mut engine, devices) = file_range_fixture(&cx, &spec);
+        if rewrite {
+            write(&mut engine, &prior).into_result().unwrap();
+        }
+        engine.checkpoint_create(&cx).into_result().unwrap();
+        engine
+            .set_property(&cx, &[], "refreservation", Number(reserved))
+            .into_result()
+            .unwrap();
+        (engine, devices)
+    };
+    let payload = vec![0x79; 32 * 1024];
+    for (snapshot, rewrite) in [(false, false), (false, true), (true, false)] {
+        let operation = |engine: &mut ZfsTransactionEngine| {
+            if snapshot {
+                engine.create_snapshot(&cx, &dataset, b"boundary", TIME)
+            } else {
+                write(engine, &payload)
+            }
+        };
+        // Charge the root head for a promise the child cannot consume. Match
+        // the property layout and TXG in the probe and both boundary cases.
+        let limit = {
+            let (mut probe, _) = open(1024 * 1024, rewrite);
+            let before = probe.free_bytes();
+            let unique = dataset_space(&cx, &probe, &dataset).unique;
+            operation(&mut probe).into_result().unwrap();
+            assert!(probe.free_bytes() < before);
+            if rewrite {
+                assert_eq!(dataset_space(&cx, &probe, &dataset).unique, unique);
+            }
+            dataset_space(&cx, &probe, &[]).unique + probe.free_bytes()
+        };
+        let (mut refused, devices) = open(limit + 1, rewrite);
+        assert_native_write_refused(&mut refused, &devices, libc::ENOSPC, operation);
+        let mut head = file_range_head(&cx, &refused);
+        let old_bytes = head.read(&cx, 4, 8192, prior.len()).unwrap();
+        if rewrite {
+            assert_eq!(old_bytes, prior);
+        } else {
+            assert_eq!(old_bytes.len(), 0);
+        }
+        assert!(head.open_snapshot(&cx, b"boundary").is_err());
+        drop(head);
+        drop(refused);
+        drop(devices);
+
+        let (mut admitted, devices) = open(limit, rewrite);
+        let (_, token) = operation(&mut admitted).into_result().unwrap();
+        drop(admitted);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened = open_engine_on_devices(
+            &cx,
+            &durable,
+            default_write_opts(POOL_GUID, token.published_slot()),
+        )
+        .unwrap();
+        assert_eq!(
+            dataset_space(&cx, &reopened, &[]).unique + reopened.free_bytes(),
+            limit
+        );
+        let mut head = file_range_head(&cx, &reopened);
+        if snapshot {
+            let mut historical = head.open_snapshot(&cx, b"boundary").unwrap();
+            assert_eq!(historical.read(&cx, 4, 0, 8).unwrap(), b"SNAPDATA");
+        } else {
+            assert_eq!(head.read(&cx, 4, 8192, payload.len()).unwrap(), payload);
+        }
+    }
 }

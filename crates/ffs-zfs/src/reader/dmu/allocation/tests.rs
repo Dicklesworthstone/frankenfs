@@ -200,6 +200,13 @@ impl Image {
             21 => {
                 top.fields.insert("metaslab_array".into(), u(5));
             }
+            22 => {
+                top.fields.insert("allocation_bias".into(), text("special"));
+                top.fields.insert("faulted".into(), u(1));
+            }
+            23 => {
+                top.fields.insert("allocation_bias".into(), text("unknown"));
+            }
             _ => {}
         }
         let config = nv(&[
@@ -492,7 +499,7 @@ fn invalid_logs_counters_and_missing_blocks_fail_the_complete_report() {
 
 #[test]
 fn geometry_and_alias_conflicts_are_rejected_before_any_space_map_read() {
-    for case in [9, 10, 11, 12, 13, 20, 21] {
+    for case in [9, 10, 11, 12, 13, 20, 21, 22, 23] {
         let reads: Reads = Arc::default();
         let view = Image::new(Endian::Little, case).open(Fault::None, Arc::clone(&reads));
         assert!(
@@ -667,6 +674,31 @@ fn mirror_allocation_uses_verified_alternatives_and_checks_member_identity() {
         leaves[0].fields.insert("guid".into(), u(2222));
         assert!(view.allocation_topology(&cx, &mos).is_err());
     }
+}
+
+#[test]
+fn striped_allocation_binds_each_mirror_slot_to_its_label_identity() {
+    let leaf = |id, guid| nv(&[("type", text("file")), ("id", u(id)), ("guid", u(guid))]);
+    let mirror = |children| {
+        nv(&[
+            ("type", text("mirror")),
+            ("children", Value::Lists(children)),
+        ])
+    };
+    let selected = [1001, 1002];
+    let valid = mirror(vec![leaf(0, 1001), leaf(1, 1002)]);
+    validate_striped_allocation_members(&valid, &selected).unwrap();
+    for wrong in [
+        mirror(vec![leaf(0, 1002), leaf(1, 1001)]),
+        mirror(vec![leaf(0, 1001), leaf(1, 2002)]),
+        mirror(vec![leaf(0, 1001), leaf(0, 1002)]),
+        mirror(vec![leaf(0, 1001)]),
+        leaf(0, 1001),
+    ] {
+        assert!(validate_striped_allocation_members(&wrong, &selected).is_err());
+    }
+    assert!(validate_striped_allocation_members(&valid, &[1001]).is_err());
+    validate_striped_allocation_members(&leaf(0, 1001), &[1001]).unwrap();
 }
 
 #[test]

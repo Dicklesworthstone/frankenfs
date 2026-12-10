@@ -25,8 +25,14 @@ struct EntryFailure {
     errno: i32,
 }
 
+struct InterruptDeliveryProbe {
+    admitted: std::sync::mpsc::Sender<()>,
+    finalized: std::sync::mpsc::Sender<bool>,
+}
+
 #[derive(Default)]
 struct DirectoryState {
+    interrupt_delivery: Option<InterruptDeliveryProbe>,
     offsets: Mutex<Vec<u64>>,
     failure: Mutex<Option<EntryFailure>>,
     pending_pins: Mutex<Vec<std::sync::Weak<()>>>,
@@ -127,6 +133,19 @@ impl FsOps for CookieFs {
     ) -> ffs_error::Result<ffs_core::vfs::LookupPin> {
         self.state
             .check_entry(cx, attr.ino, EntryFailurePoint::Admission)?;
+        if let Some(probe) = &self.state.interrupt_delivery {
+            let request = fuser::current_read_request_interrupt().expect("READDIRPLUS interrupt");
+            let (interrupted, observed) = std::sync::mpsc::channel();
+            request.on_interrupt(move || {
+                let _ = interrupted.send(());
+            });
+            probe.admitted.send(()).unwrap();
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(request.is_interrupted());
+            assert!(cx.checkpoint().is_err());
+            // Admission already succeeded. Exercise a late interrupt at the
+            // boundary before the handler sends the positive reply.
+        }
         let pin = Arc::new(());
         self.state
             .pending_pins
@@ -134,6 +153,19 @@ impl FsOps for CookieFs {
             .unwrap()
             .push(Arc::downgrade(&pin));
         Ok(ffs_core::vfs::LookupPin::new(pin))
+    }
+
+    fn finalize_unlinked_inode(
+        &self,
+        cx: &Cx,
+        _scope: &mut RequestScope,
+        ino: InodeNumber,
+    ) -> ffs_error::Result<bool> {
+        if let Some(probe) = &self.state.interrupt_delivery {
+            assert_eq!(ino, InodeNumber(2));
+            probe.finalized.send(cx.checkpoint().is_ok()).unwrap();
+        }
+        Ok(false)
     }
 
     fn lookup(
@@ -203,7 +235,7 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 }
 
 impl Wire {
-    fn request(&mut self, opcode: u32, body: &[u8]) -> Response {
+    fn send(&mut self, opcode: u32, body: &[u8]) -> u64 {
         self.unique += 1;
         let mut packet = vec![0; 40 + body.len()];
         let length = u32::try_from(packet.len()).unwrap();
@@ -213,6 +245,11 @@ impl Wire {
         packet[16..24].copy_from_slice(&1_u64.to_ne_bytes());
         packet[40..].copy_from_slice(body);
         self.stream.write_all(&packet).unwrap();
+        self.unique
+    }
+
+    fn request(&mut self, opcode: u32, body: &[u8]) -> Response {
+        self.send(opcode, body);
         let mut header = [0; 16];
         self.stream.read_exact(&mut header).unwrap();
         let length = usize::try_from(u32::from_ne_bytes(header[..4].try_into().unwrap())).unwrap();
@@ -616,4 +653,66 @@ fn wire_readdirplus_preserves_prefix_before_attribute_or_admission_error() {
             });
         }
     }
+}
+
+#[test]
+fn wire_interrupted_readdirplus_cleans_up_after_positive_reply_delivery_fails() {
+    let (admitted, ready) = std::sync::mpsc::channel();
+    let (finalized, cleanup) = std::sync::mpsc::channel();
+    let state = Arc::new(DirectoryState {
+        interrupt_delivery: Some(InterruptDeliveryProbe {
+            admitted,
+            finalized,
+        }),
+        ..DirectoryState::default()
+    });
+    let fuse = FrankenFuse::with_options(
+        Box::new(CookieFs {
+            entries: vec![FfsDirEntry {
+                ino: InodeNumber(2),
+                offset: 1,
+                name: b"entry".to_vec(),
+                kind: FfsFileType::RegularFile,
+            }],
+            state: Arc::clone(&state),
+            name_aliases: false,
+            page_size: 1,
+        }),
+        &MountOptions {
+            read_only: false,
+            ..MountOptions::default()
+        },
+    );
+    let refs = fuse.inner.lookup_refcounts.clone();
+    std::thread::scope(|scope| {
+        let (device, stream) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut session =
+            fuser::Session::from_fd(fuse, OwnedFd::from(device), fuser::SessionACL::All);
+        let worker = scope.spawn(move || session.run_with_workers(2));
+        let mut wire = Wire {
+            stream,
+            unique: 0,
+            handle: 0,
+        };
+        wire.initialize();
+        let mut body = [0; 40];
+        body[..8].copy_from_slice(&wire.handle.to_ne_bytes());
+        body[16..20].copy_from_slice(&4096_u32.to_ne_bytes());
+        let original = wire.send(READDIRPLUS, &body);
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Keep the control channel writable, but reject the original response.
+        wire.stream.shutdown(std::net::Shutdown::Read).unwrap();
+        wire.send(36, &original.to_ne_bytes()); // FUSE_INTERRUPT
+        assert!(cleanup.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(refs.count(2), 0);
+        assert_eq!(state.active_pins(), 0);
+        drop(wire);
+        worker.join().unwrap().unwrap();
+    });
 }

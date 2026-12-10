@@ -3092,6 +3092,38 @@ struct BtrfsAllocState {
 }
 
 impl BtrfsAllocState {
+    fn updated_inode_bytes(
+        &self,
+        key: &BtrfsKey,
+        inode: &BtrfsInodeItem,
+        advance_version: bool,
+    ) -> ffs_error::Result<Vec<u8>> {
+        let previous = self
+            .fs_tree
+            .get(key)
+            .ok_or_else(|| FfsError::NotFound(format!("btrfs inode {}", key.objectid)))?;
+        inode
+            .updated_bytes(
+                &previous,
+                self.generation.saturating_add(1),
+                advance_version,
+            )
+            .map_err(|error| parse_to_ffs_error(&error))
+    }
+
+    fn update_inode(
+        &mut self,
+        key: &BtrfsKey,
+        inode: &BtrfsInodeItem,
+        advance_version: bool,
+    ) -> ffs_error::Result<()> {
+        let bytes = self.updated_inode_bytes(key, inode, advance_version)?;
+        self.fs_tree
+            .update(key, &bytes)
+            .map_err(|error| btrfs_mutation_to_ffs(&error))?;
+        Ok(())
+    }
+
     fn pending_metadata_bytes(&self) -> u64 {
         let nodes = [
             &self.fs_tree,
@@ -3216,6 +3248,7 @@ impl BtrfsAllocState {
 
 /// What to do with the data extent (if any) referenced by a purged
 /// `EXTENT_DATA` item when its owning inode is deleted (bd-xkvcm).
+#[derive(Clone, Copy)]
 enum BtrfsExtentDisposition {
     /// The item owns no freeable data extent (a non-`EXTENT_DATA` item, or an
     /// inline / hole / unallocated extent).
@@ -3233,10 +3266,56 @@ enum BtrfsExtentDisposition {
         disk_num_bytes: u64,
         objectid: u64,
         ref_offset: u64,
+        backing_span: u64,
+        compression: u8,
     },
 }
 
 type BtrfsPurgeAction = (BtrfsKey, BtrfsExtentDisposition);
+
+struct BtrfsExtentOverlap {
+    key: BtrfsKey,
+    extent_bytes: Vec<u8>,
+    extent: BtrfsExtentData,
+    logical_end: u64,
+    overlap_start: u64,
+    overlap_end: u64,
+}
+
+impl BtrfsExtentDisposition {
+    fn file_mapping(key: BtrfsKey, extent: &BtrfsExtentData) -> Self {
+        match extent {
+            BtrfsExtentData::Regular {
+                disk_bytenr,
+                disk_num_bytes,
+                extent_offset,
+                num_bytes,
+                ram_bytes,
+                compression,
+                ..
+            } if *disk_bytenr != 0 => {
+                let span = if *compression == 0 {
+                    *disk_num_bytes
+                } else {
+                    *ram_bytes
+                };
+                let valid_view = *num_bytes != 0
+                    && extent_offset
+                        .checked_add(*num_bytes)
+                        .is_some_and(|end| end <= span);
+                Self::Release {
+                    disk_bytenr: *disk_bytenr,
+                    disk_num_bytes: *disk_num_bytes,
+                    objectid: key.objectid,
+                    ref_offset: key.offset.wrapping_sub(*extent_offset),
+                    backing_span: if valid_view { span } else { 0 },
+                    compression: *compression,
+                }
+            }
+            _ => Self::Keep,
+        }
+    }
+}
 
 enum BtrfsExtentRewriteSegment {
     Data { logical_offset: u64, data: Vec<u8> },
@@ -16296,7 +16375,7 @@ impl OpenFs {
                     alloc_state.fs_tree_released_at_enable = true;
                 }
                 let (retained_orphans, reclaimed) =
-                    self.btrfs_recover_unlinked_orphans(cx, &mut alloc_state)?;
+                    self.btrfs_recover_inode_orphans(cx, &mut alloc_state)?;
                 let reclaimed_roots = self.btrfs_reap_root_orphans_locked(cx, &mut alloc_state)?;
                 cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
                 self.btrfs_alloc_state = Some(RwLock::new(alloc_state));
@@ -16312,15 +16391,13 @@ impl OpenFs {
         Ok(())
     }
 
-    /// Validate and retire persisted zero-link orphans before write admission.
+    /// Validate and retire persisted inode orphans before write admission.
     ///
     /// This allocator is still private: an invalid marker, namespace link,
     /// extent owner, or cancellation discards every staged change. No device
     /// write, MVCC publication, or runtime orphan queue change occurs here.
-    /// Marked linked inodes can describe an interrupted native truncate;
-    /// that recovery protocol is deliberately refused rather than guessed.
     #[allow(clippy::too_many_lines)]
-    fn btrfs_recover_unlinked_orphans(
+    fn btrfs_recover_inode_orphans(
         &self,
         cx: &Cx,
         alloc: &mut BtrfsAllocState,
@@ -16365,11 +16442,9 @@ impl OpenFs {
                     detail: format!("btrfs orphan {} has no valid inode: {error}", key.offset),
                 })?;
             if inode.nlink != 0 {
-                return Err(FfsError::UnsupportedFeature(format!(
-                    "btrfs orphan {} is still linked; write admission requires native \
-                     interrupted-truncate recovery, which is not implemented",
-                    key.offset
-                )));
+                let plan = Self::btrfs_plan_linked_orphan_cleanup(cx, alloc, key.offset, &inode)?;
+                plans.push((key, plan));
+                continue;
             }
             if !matches!(
                 inode.mode & 0o170_000,
@@ -16400,7 +16475,6 @@ impl OpenFs {
                         ),
                     });
                 }
-                Self::btrfs_validate_orphan_extent_ownership(alloc, action)?;
             }
             orphans.insert(key.offset);
             plans.push((key, plan));
@@ -16427,6 +16501,9 @@ impl OpenFs {
                     offset: u64::MAX,
                 },
                 |key, data| {
+                    if orphans.is_empty() {
+                        return std::ops::ControlFlow::Break(());
+                    }
                     if cx.checkpoint().is_err() {
                         namespace_error = Some(FfsError::Cancelled);
                         return std::ops::ControlFlow::Break(());
@@ -16465,7 +16542,10 @@ impl OpenFs {
         let mut reclaimed = 0;
         for (key, plan) in plans {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-            if self.ext4_open_handle_count(InodeNumber(key.offset)) != 0 {
+            // A linked file survives cleanup, including through open handles.
+            if orphans.contains(&key.offset)
+                && self.ext4_open_handle_count(InodeNumber(key.offset)) != 0
+            {
                 retained.push(key.offset);
                 continue;
             }
@@ -16474,7 +16554,6 @@ impl OpenFs {
                 // Earlier actions can drop shared references to the same
                 // allocation. Revalidate ownership at the final-reference
                 // boundary before the ordinary purge primitive frees it.
-                Self::btrfs_validate_orphan_extent_ownership(alloc, &action)?;
                 Self::btrfs_execute_purge_plan(alloc, vec![action])?;
             }
             alloc
@@ -16490,38 +16569,232 @@ impl OpenFs {
         Ok((retained, reclaimed))
     }
 
-    fn btrfs_validate_orphan_extent_ownership(
+    /// A linked ORPHAN_ITEM has no truncate length. Linux stopped using it
+    /// for truncate in v4.18, and also uses it while enabling fs-verity.
+    /// Only the unfinished descriptor/Merkle items and marker are disposable.
+    /// Keep the file, names, data mappings, checksums and allocation intact.
+    fn btrfs_plan_linked_orphan_cleanup(
+        cx: &Cx,
         alloc: &BtrfsAllocState,
-        action: &BtrfsPurgeAction,
+        objectid: u64,
+        inode: &BtrfsInodeItem,
+    ) -> Result<Vec<BtrfsPurgeAction>, FfsError> {
+        // The high 32 bits are native read-only inode flags, including the
+        // completed VERITY flag. Never drop a completed file's verification.
+        if inode.mode & 0o170_000 != 0o100_000 || inode.flags >> 32 != 0 {
+            return Err(FfsError::UnsupportedFeature(format!(
+                "btrfs linked orphan {objectid} is not an ordinary writable regular file"
+            )));
+        }
+        let start = BtrfsKey {
+            objectid,
+            item_type: 0,
+            offset: 0,
+        };
+        let end = BtrfsKey {
+            item_type: u8::MAX,
+            offset: u64::MAX,
+            ..start
+        };
+        let rounded_eof = Self::btrfs_align_up(inode.size, u64::from(alloc.sectorsize))?;
+        let mut names = BTreeSet::new();
+        let mut cleanup = Vec::new();
+        let mut prealloc_beyond_eof = false;
+        for (key, payload) in alloc
+            .fs_tree
+            .range(&start, &end)
+            .map_err(|error| btrfs_mutation_to_ffs(&error))?
+        {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            match key.item_type {
+                BTRFS_ITEM_INODE_ITEM if key.offset == 0 => {}
+                BTRFS_ITEM_XATTR_ITEM => {}
+                BTRFS_ITEM_INODE_REF | BTRFS_ITEM_INODE_EXTREF => {
+                    for entry in Self::btrfs_parse_inode_backrefs(&key, &payload)? {
+                        let parent = entry.parent_oid;
+                        let target = Self::btrfs_lookup_dir_entry(alloc, parent, &entry.name)
+                            .map_err(|error| FfsError::Corruption {
+                                block: 0,
+                                detail: format!("linked btrfs orphan {objectid}: {error}"),
+                            })?;
+                        let (_, index) = Self::btrfs_load_named_dir_index(
+                            alloc,
+                            parent,
+                            &entry.name,
+                            entry.index,
+                        )?;
+                        if target.child_objectid != objectid
+                            || target.child_key_type != BTRFS_ITEM_INODE_ITEM
+                            || target.child_key_offset != 0
+                            || target.file_type != BTRFS_FT_REG_FILE
+                            || index.as_slice() != [target]
+                            || !names.insert((parent, entry.name))
+                        {
+                            return Err(FfsError::Corruption {
+                                block: 0,
+                                detail: format!(
+                                    "inconsistent directory link on btrfs orphan {objectid}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                BTRFS_ITEM_VERITY_DESC | BTRFS_ITEM_VERITY_MERKLE => {
+                    cleanup.push((key, BtrfsExtentDisposition::Keep));
+                }
+                BTRFS_ITEM_EXTENT_DATA => {
+                    let extent = parse_extent_data(&payload).map_err(|e| parse_to_ffs_error(&e))?;
+                    let len = Self::btrfs_extent_logical_len(&extent)?;
+                    let extent_end =
+                        key.offset
+                            .checked_add(len)
+                            .ok_or_else(|| FfsError::Corruption {
+                                block: 0,
+                                detail: format!(
+                                    "btrfs linked orphan {objectid} extent end overflows"
+                                ),
+                            })?;
+                    // Inline extents have no sector padding. Only the final
+                    // mapped sector of a regular extent may straddle EOF.
+                    let limit = if matches!(extent, BtrfsExtentData::Inline { .. }) {
+                        inode.size
+                    } else {
+                        rounded_eof
+                    };
+                    if extent_end > limit {
+                        if Self::btrfs_extent_is_prealloc(&extent) {
+                            prealloc_beyond_eof = true;
+                        } else {
+                            return Err(FfsError::UnsupportedFeature(format!(
+                                "btrfs linked orphan {objectid} requires interrupted-truncate recovery beyond EOF"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(FfsError::UnsupportedFeature(format!(
+                        "unsupported item {key:?} on linked btrfs orphan"
+                    )));
+                }
+            }
+        }
+        if u32::try_from(names.len()) != Ok(inode.nlink) {
+            return Err(FfsError::Corruption {
+                block: 0,
+                detail: format!(
+                    "linked btrfs orphan {objectid} link count disagrees with its names"
+                ),
+            });
+        }
+        if prealloc_beyond_eof && cleanup.is_empty() {
+            // A bare marker cannot distinguish KEEP_SIZE reservation from
+            // incomplete legacy truncation. Neither discard nor adopt it.
+            return Err(FfsError::UnsupportedFeature(format!(
+                "btrfs linked orphan {objectid} has ambiguous preallocation beyond EOF"
+            )));
+        }
+        Ok(cleanup)
+    }
+
+    /// Prove that every live view of the affected allocation in this inode
+    /// still has a reference. The backref key alone cannot distinguish split
+    /// file items, and a damaged sibling's codec or extent offset cannot be
+    /// trusted to bound a narrower search. Visit each touched inode once.
+    fn btrfs_validate_extent_owners(
+        alloc: &BtrfsAllocState,
+        actions: impl IntoIterator<Item = BtrfsExtentDisposition>,
     ) -> Result<(), FfsError> {
-        let (
-            _,
-            BtrfsExtentDisposition::Release {
+        let mut inodes = BTreeMap::<u64, BTreeMap<u64, (u64, u64, u8)>>::new();
+        for action in actions {
+            if let BtrfsExtentDisposition::Release {
+                objectid,
                 disk_bytenr,
                 disk_num_bytes,
-                objectid,
-                ref_offset,
-            },
-        ) = action
-        else {
-            return Ok(());
-        };
-        alloc
-            .extent_alloc
-            .validate_data_extent_reference(
-                *disk_bytenr,
-                *disk_num_bytes,
-                alloc.fs_root_objectid,
-                *objectid,
-                *ref_offset,
-            )
-            .map_err(|error| FfsError::Corruption {
-                block: *disk_bytenr,
-                detail: format!(
-                    "btrfs orphan {objectid} lacks valid ownership of data extent \
-                     {disk_bytenr}+{disk_num_bytes}: {error}"
-                ),
-            })
+                backing_span,
+                compression,
+                ..
+            } = action
+            {
+                let geometry = (disk_num_bytes, backing_span, compression);
+                let old = inodes
+                    .entry(objectid)
+                    .or_default()
+                    .insert(disk_bytenr, geometry);
+                if backing_span == 0 || old.is_some_and(|prior| prior != geometry) {
+                    return Err(FfsError::Corruption {
+                        block: disk_bytenr,
+                        detail: "file extent views have inconsistent backing geometry".into(),
+                    });
+                }
+            }
+        }
+        for (inode, allocations) in inodes {
+            let key = |offset| BtrfsKey {
+                objectid: inode,
+                item_type: BTRFS_ITEM_EXTENT_DATA,
+                offset,
+            };
+            let mut views = BTreeMap::new();
+            let mut error = None;
+            alloc
+                .fs_tree
+                .range_until(&key(0), &key(u64::MAX), |file_key, bytes| {
+                    let extent = match parse_extent_data(bytes) {
+                        Ok(extent) => extent,
+                        Err(e) => {
+                            error = Some(parse_to_ffs_error(&e));
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    };
+                    if let BtrfsExtentDisposition::Release {
+                        disk_bytenr,
+                        disk_num_bytes,
+                        ref_offset,
+                        backing_span,
+                        compression,
+                        ..
+                    } = BtrfsExtentDisposition::file_mapping(file_key, &extent)
+                        && let Some(&geometry) = allocations.get(&disk_bytenr)
+                    {
+                        if (disk_num_bytes, backing_span, compression) != geometry {
+                            error = Some(FfsError::Corruption {
+                                block: disk_bytenr,
+                                detail: "file extent views disagree on shared allocation geometry"
+                                    .into(),
+                            });
+                            return std::ops::ControlFlow::Break(());
+                        }
+                        *views
+                            .entry((disk_bytenr, disk_num_bytes, ref_offset))
+                            .or_insert(0_u64) += 1;
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            if let Some(error) = error {
+                return Err(error);
+            }
+            for ((bytenr, len, offset), needed) in views {
+                let count = alloc
+                    .extent_alloc
+                    .data_extent_reference_count(bytenr, len, alloc.fs_root_objectid, inode, offset)
+                    .map_err(|error| FfsError::Corruption {
+                        block: bytenr,
+                        detail: format!(
+                            "btrfs inode {inode} lacks ownership of extent {bytenr}+{len}: {error}"
+                        ),
+                    })?;
+                if u64::from(count) < needed {
+                    return Err(FfsError::Corruption {
+                        block: bytenr,
+                        detail: format!(
+                            "btrfs inode {inode} has {needed} mappings but only {count} references"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// bd-pgnsk: the COW FS tree is seeded through the tree-log overlay, so
@@ -16650,7 +16923,6 @@ impl OpenFs {
                     num_bytes,
                     key.objectid,
                     ref_offset,
-                    true,
                 )?;
             }
         }
@@ -16754,10 +17026,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, inode, true)?;
         Ok(())
     }
 
@@ -17944,10 +18213,6 @@ impl OpenFs {
         objectid: u64,
         offset: u64,
     ) -> Result<u64, FfsError> {
-        alloc
-            .extent_alloc
-            .validate_data_extent_reference(bytenr, num_bytes, root_id, objectid, offset)
-            .map_err(|error| btrfs_mutation_to_ffs(&error))?;
         let refs = alloc
             .extent_alloc
             .extent_item_refs(bytenr, num_bytes)
@@ -17966,6 +18231,11 @@ impl OpenFs {
             alloc
                 .extent_alloc
                 .remove_data_extent_ref(bytenr, num_bytes, root_id, objectid, offset)
+                .map_err(|error| btrfs_mutation_to_ffs(&error))?;
+        } else {
+            alloc
+                .extent_alloc
+                .validate_data_extent_reference(bytenr, num_bytes, root_id, objectid, offset)
                 .map_err(|error| btrfs_mutation_to_ffs(&error))?;
         }
         Ok(refs - 1)
@@ -21536,21 +21806,7 @@ impl OpenFs {
     /// verified read, O(filesystem) per read: copying files on btrfs spent
     /// half its time there (xfstests generic/273, 1178 s against 89 s on
     /// ext4). A read-only mount keeps its cached whole-tree walk.
-    fn btrfs_read_csum_items_covering(
-        &self,
-        cx: &Cx,
-        ranges: &[(u64, u64)],
-    ) -> ffs_error::Result<std::sync::Arc<BtrfsCsumItems>> {
-        let Some(alloc_mutex) = self.btrfs_alloc_state.as_ref() else {
-            return self.btrfs_read_csum_items(cx);
-        };
-        let alloc = alloc_mutex.read();
-        Self::btrfs_csum_items_covering(&alloc, ranges)
-    }
-
-    /// Gather checksums from an already-held allocator view. Mutation paths
-    /// must verify retained bytes against this same view without reacquiring
-    /// the allocator lock they already hold exclusively.
+    /// The caller holds the allocator view that supplied the extent mappings.
     fn btrfs_csum_items_covering(
         alloc: &BtrfsAllocState,
         ranges: &[(u64, u64)],
@@ -22087,6 +22343,7 @@ impl OpenFs {
     /// error if the inode, extents, or csum tree cannot be read.
     pub fn btrfs_verify_file_data_csums(&self, cx: &Cx, ino: InodeNumber) -> ffs_error::Result<()> {
         let _view = self.btrfs_semantic_view_guard()?;
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         let canonical = self.btrfs_canonical_inode(ino)?;
         let sectorsize = {
             let sb = self
@@ -22099,39 +22356,22 @@ impl OpenFs {
             return Err(FfsError::Format("btrfs sectorsize is zero".into()));
         }
 
-        // When writes are enabled, read the inode, its live EXTENT_DATA items,
-        // and the covering EXTENT_CSUM items atomically from the in-memory COW
-        // trees under one read guard so uncommitted creates/writes verify
-        // against the live filesystem view rather than stale on-disk trees.
-        if let Some(alloc_mutex) = self.btrfs_alloc_state.as_ref() {
-            let (extents, csum_items) = {
-                let alloc = alloc_mutex.read();
-                let inode = self.btrfs_read_inode_from_tree(&alloc, canonical)?;
-                if inode.flags & BTRFS_INODE_NODATASUM != 0 {
-                    return Ok(());
-                }
-                let extents = Self::btrfs_extent_data_items(&alloc, canonical)?;
-                let mut ranges = Vec::new();
-                for (_, extent) in &extents {
-                    if let Some((logical, length)) = Self::btrfs_data_extent_csum_range(extent)?
-                        && length != 0
-                    {
-                        ranges.push((logical, length));
-                    }
-                }
-                if ranges.is_empty() {
-                    return Ok(());
-                }
-                let csums = Self::btrfs_csum_items_covering(&alloc, &ranges)?;
-                (extents, csums)
-            };
-            for (_, extent) in &extents {
-                self.btrfs_verify_one_extent_csum(cx, &csum_items, sectorsize, extent)?;
-            }
-            return Ok(());
-        }
-
-        let items = self.walk_btrfs_fs_tree_object(cx, canonical)?;
+        // A newly created or overwritten inode can exist only in the writable
+        // COW trees. Verify the inode, mappings, checksums and physical bytes
+        // under one allocator view, including protection against block reuse.
+        let alloc = self.btrfs_alloc_state.as_ref().map(RwLock::read);
+        let items = if let Some(alloc) = alloc.as_deref() {
+            let (lo, hi) = Self::btrfs_objectid_key_range(canonical);
+            alloc
+                .fs_tree
+                .range(&lo, &hi)
+                .map_err(|e| btrfs_mutation_to_ffs(&e))?
+                .into_iter()
+                .map(|(key, data)| BtrfsLeafEntry { key, data })
+                .collect()
+        } else {
+            self.walk_btrfs_fs_tree_object(cx, canonical)?
+        };
         let inode_entry = Self::btrfs_find_inode_item(&items, canonical)?;
         let inode = parse_inode_item(&inode_entry.data).map_err(|e| parse_to_ffs_error(&e))?;
         if inode.flags & BTRFS_INODE_NODATASUM != 0 {
@@ -22186,25 +22426,23 @@ impl OpenFs {
         // the in-memory csum tree; otherwise a targeted descent of the on-disk
         // csum tree. Missing coverage must reach the same per-sector refusal
         // whether the entire tree or only one entry is absent.
-        let csum_items: Vec<(BtrfsKey, Vec<u8>)> =
-            if let Some(alloc_mutex) = self.btrfs_alloc_state.as_ref() {
-                let alloc = alloc_mutex.read();
-                alloc
-                    .csum_tree
-                    .range(&csum_lo, &csum_hi)
-                    .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            } else {
-                let committed = match self.btrfs_fs_tree_root_bytenr(cx, BTRFS_CSUM_TREE_OBJECTID) {
-                    Ok(bytenr) => self
-                        .walk_btrfs_tree_range(cx, bytenr, csum_lo, csum_hi)?
-                        .into_iter()
-                        .map(|entry| (entry.key, entry.data))
-                        .collect(),
-                    Err(FfsError::NotFound(_)) => Vec::new(),
-                    Err(e) => return Err(e),
-                };
-                self.btrfs_overlay_read_csums(committed)?
+        let csum_items: Vec<(BtrfsKey, Vec<u8>)> = if let Some(alloc) = alloc.as_deref() {
+            alloc
+                .csum_tree
+                .range(&csum_lo, &csum_hi)
+                .map_err(|e| btrfs_mutation_to_ffs(&e))?
+        } else {
+            let committed = match self.btrfs_fs_tree_root_bytenr(cx, BTRFS_CSUM_TREE_OBJECTID) {
+                Ok(bytenr) => self
+                    .walk_btrfs_tree_range(cx, bytenr, csum_lo, csum_hi)?
+                    .into_iter()
+                    .map(|entry| (entry.key, entry.data))
+                    .collect(),
+                Err(FfsError::NotFound(_)) => Vec::new(),
+                Err(e) => return Err(e),
             };
+            self.btrfs_overlay_read_csums(committed)?
+        };
 
         for item in &items {
             if item.key.objectid != canonical || item.key.item_type != BTRFS_ITEM_EXTENT_DATA {
@@ -22341,32 +22579,21 @@ impl OpenFs {
         } else {
             1
         };
-        for attempt in 0..max_attempts {
+        for _ in 0..max_attempts {
             let start_epoch = self.btrfs_unpin_epoch.load(Ordering::Acquire);
-            match self.btrfs_read_file_into_once(cx, ino, offset, size, dst, allow_symlink) {
-                Ok(n) => {
-                    if self.btrfs_alloc_state.is_some()
-                        && self.btrfs_unpin_epoch.load(Ordering::Acquire) != start_epoch
-                    {
-                        continue;
-                    }
-                    return Ok(n);
-                }
-                Err(err) => {
-                    if self.btrfs_alloc_state.is_some()
-                        && self.btrfs_unpin_epoch.load(Ordering::Acquire) != start_epoch
-                        && attempt + 1 < max_attempts
-                    {
-                        continue;
-                    }
-                    return Err(err);
-                }
+            let result =
+                self.btrfs_read_file_into_once(cx, ino, offset, size, dst, allow_symlink, false);
+            if self.btrfs_unpin_epoch.load(Ordering::Acquire) == start_epoch {
+                return result;
             }
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         }
-        self.btrfs_read_file_into_once(cx, ino, offset, size, dst, allow_symlink)
+        // Under sustained commits the last attempt must still protect its
+        // physical mappings, including reads of NODATASUM files.
+        self.btrfs_read_file_into_once(cx, ino, offset, size, dst, allow_symlink, true)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn btrfs_read_file_into_once(
         &self,
         cx: &Cx,
@@ -22379,6 +22606,7 @@ impl OpenFs {
         // syscall paths must still reject symlinks (POSIX EINVAL), so they pass
         // `false`; only the readlink path passes `true`.
         allow_symlink: bool,
+        hold_mapping_through_io: bool,
     ) -> Result<usize, FfsError> {
         // read_started only feeds the `duration_us` field of the two trace!
         // read_complete records below; capture the clock read only when TRACE is
@@ -22398,18 +22626,12 @@ impl OpenFs {
         trace!(inode = canonical, offset, length = size, "btrfs read_start");
 
         // Fetch the inode and extent items from either the COW tree (when
-        // writes are enabled) or the on-disk FS tree. On writable mounts with
-        // verified reads, also snapshot the covering EXTENT_CSUM items under
-        // the SAME `alloc.read()` guard so a concurrent overwrite deleting old
-        // csums between extent lookup and csum lookup cannot cause a spurious
-        // missing-checksum Corruption error (bd-xfh0k).
-        let (inode, extents, preloaded_csums): (
-            BtrfsInodeItem,
-            BtrfsReadExtents,
-            Option<std::sync::Arc<BtrfsCsumItems>>,
-        ) = if let Some(alloc_mutex) = self.btrfs_alloc_state.as_ref() {
-            let alloc = alloc_mutex.read();
-            let inode = self.btrfs_read_inode_from_tree(&alloc, canonical)?;
+        // writes are enabled) or the on-disk FS tree.
+        let mut mapping = self.btrfs_alloc_state.as_ref().map(RwLock::read);
+        let (inode, extents): (BtrfsInodeItem, BtrfsReadExtents) = if let Some(alloc) =
+            mapping.as_deref()
+        {
+            let inode = self.btrfs_read_inode_from_tree(alloc, canonical)?;
             // Fetch only the EXTENT_DATA items that can overlap the requested
             // read window [offset, offset+size), bounding BOTH edges so the
             // query is O(log N + overlapping) instead of an O(extents) scan
@@ -22469,62 +22691,9 @@ impl OpenFs {
                 })
                 .map_err(|e| btrfs_mutation_to_ffs(&e))?;
             if let Some(e) = cb_err {
-                drop(alloc);
                 return Err(e);
             }
-            let preloaded = if self.btrfs_verify_data_on_read
-                && (inode.flags & BTRFS_INODE_NODATASUM == 0)
-                && offset < inode.size
-                && let Some(sec_u64) = self
-                    .btrfs_superblock()
-                    .map(|sb| u64::from(sb.sectorsize))
-                    .filter(|s| *s != 0)
-            {
-                let win_len = (inode.size - offset).min(u64::from(size));
-                let win_end = offset.saturating_add(win_len);
-                let ranges: Vec<(u64, u64)> = exts
-                    .iter()
-                    .filter_map(|(logical_start, extent)| match extent {
-                        BtrfsExtentData::Regular {
-                            extent_type,
-                            compression,
-                            disk_bytenr,
-                            disk_num_bytes,
-                            extent_offset,
-                            num_bytes,
-                            ..
-                        } if *disk_bytenr != 0
-                            && *extent_type != BTRFS_FILE_EXTENT_PREALLOC
-                            && *logical_start < win_end
-                            && logical_start.saturating_add(*num_bytes) > offset =>
-                        {
-                            if *compression != 0 {
-                                Some((*disk_bytenr, *disk_num_bytes))
-                            } else {
-                                let win_lo = (*logical_start).max(offset);
-                                let win_hi = logical_start.saturating_add(*num_bytes).min(win_end);
-                                let raw_lo = disk_bytenr
-                                    .saturating_add(*extent_offset)
-                                    .saturating_add(win_lo - logical_start);
-                                let raw_hi = raw_lo.saturating_add(win_hi - win_lo);
-                                let floor_lo = raw_lo - (raw_lo % sec_u64);
-                                let ceil_hi = raw_hi.div_ceil(sec_u64).saturating_mul(sec_u64);
-                                Some((floor_lo, ceil_hi.saturating_sub(floor_lo)))
-                            }
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                if ranges.is_empty() {
-                    Some(std::sync::Arc::new(Vec::new()))
-                } else {
-                    Some(Self::btrfs_csum_items_covering(&alloc, &ranges)?)
-                }
-            } else {
-                None
-            };
-            drop(alloc);
-            (inode, BtrfsReadExtents::Owned(exts), preloaded)
+            (inode, BtrfsReadExtents::Owned(exts))
         } else if let Some(index) = self.btrfs_cached_read_plan_index() {
             let inode = index.inodes.get(&canonical).copied().ok_or_else(|| {
                 FfsError::NotFound(format!("btrfs INODE_ITEM for objectid {canonical}"))
@@ -22537,7 +22706,7 @@ impl OpenFs {
                 },
                 None => BtrfsReadExtents::Owned(Vec::new()),
             };
-            (inode, exts, None)
+            (inode, exts)
         } else if !self.btrfs_tree_log_overlay_active.load(Ordering::Acquire) {
             // bd-n5w92: per-inode read-only extent cache. With no pending
             // tree log the on-disk fs tree is the complete, immutable extent
@@ -22582,7 +22751,7 @@ impl OpenFs {
                 entry: Arc::clone(entry),
                 indices: Self::btrfs_window_extent_indices(&entry.1, offset, read_end)?,
             };
-            (entry.0, exts, None)
+            (entry.0, exts)
         } else {
             // Bound the on-disk walk to the read window on BOTH edges so a
             // read of a large fragmented file fetches the inode item and only
@@ -22643,7 +22812,7 @@ impl OpenFs {
                         .map_err(|e| parse_to_ffs_error(&e))
                 })
                 .collect::<Result<_, _>>()?;
-            (inode, BtrfsReadExtents::Owned(exts), None)
+            (inode, BtrfsReadExtents::Owned(exts))
         };
 
         match Self::btrfs_mode_to_file_type(inode.mode) {
@@ -22787,13 +22956,18 @@ impl OpenFs {
         };
         let lazy_csums: std::sync::OnceLock<Result<std::sync::Arc<BtrfsCsumItems>, FfsError>> =
             std::sync::OnceLock::new();
-        if let Some(items) = preloaded_csums {
+        // Overwrites remove the old checksums immediately, even though the
+        // physical data stays pinned until the next superblock commit. Capture
+        // the checksums while the extent mappings above are still authoritative.
+        if should_verify && let Some(alloc) = mapping.as_deref() {
+            let items = Self::btrfs_csum_items_covering(alloc, &csum_disk_ranges)?;
             let _ = lazy_csums.set(Ok(items));
         }
+        if !hold_mapping_through_io {
+            drop(mapping.take());
+        }
         let load_csums = || -> Result<&[(BtrfsKey, Vec<u8>)], FfsError> {
-            match lazy_csums
-                .get_or_init(|| self.btrfs_read_csum_items_covering(cx, &csum_disk_ranges))
-            {
+            match lazy_csums.get_or_init(|| self.btrfs_read_csum_items(cx)) {
                 Ok(items) => Ok(items.as_slice()),
                 Err(FfsError::Cancelled) => Err(FfsError::Cancelled),
                 Err(FfsError::Corruption { block, detail }) => Err(FfsError::Corruption {
@@ -31808,6 +31982,9 @@ const BTRFS_INO_PATHS_MAX_BYTES_U64: u64 = 4096;
 pub const BTRFS_SUBVOL_ROOTREF_ARGS_SIZE: usize = 4096;
 /// Native extended inode back-reference item type.
 const BTRFS_ITEM_INODE_EXTREF: u8 = 13;
+// linux/uapi/linux/btrfs_tree.h: inline fs-verity metadata in the FS tree.
+const BTRFS_ITEM_VERITY_DESC: u8 = 36;
+const BTRFS_ITEM_VERITY_MERKLE: u8 = 37;
 
 /// One name linking an inode to a parent, in either on-disk reference format.
 /// Extended references retain the directory index as well as the full parent
@@ -35439,22 +35616,6 @@ impl OpenFs {
                 errno: libc::EINVAL,
                 detail: format!("strict ext4 casefold directory rejected filename: {err}"),
             });
-        }
-        Ok(())
-    }
-
-    fn ext4_create_duplicate_precheck(
-        &self,
-        cx: &Cx,
-        parent_inode: &Ext4Inode,
-        name: &[u8],
-    ) -> ffs_error::Result<()> {
-        self.ext4_validate_casefold_dir_name(parent_inode, name)?;
-        let htree_dedup_covers = parent_inode.has_htree_index()
-            && parent_inode.flags & ffs_types::EXT4_CASEFOLD_FL == 0
-            && Self::htree_create_dedup_enabled();
-        if !htree_dedup_covers && self.lookup_name(cx, parent_inode, name)?.is_some() {
-            return Err(FfsError::Exists);
         }
         Ok(())
     }
@@ -45108,7 +45269,11 @@ impl OpenFs {
         let Some(original) = alloc.fs_tree.get(&key) else {
             return Ok(false);
         };
-        let Ok(BtrfsExtentData::Regular {
+        let Ok(extent) = parse_extent_data(&original) else {
+            return Ok(false);
+        };
+        let ownership = BtrfsExtentDisposition::file_mapping(key, &extent);
+        let BtrfsExtentData::Regular {
             generation,
             ram_bytes,
             extent_type,
@@ -45117,7 +45282,7 @@ impl OpenFs {
             disk_num_bytes,
             extent_offset,
             num_bytes,
-        }) = parse_extent_data(&original)
+        } = extent
         else {
             return Ok(false);
         };
@@ -45150,6 +45315,7 @@ impl OpenFs {
             return Ok(false);
         }
 
+        Self::btrfs_validate_extent_owners(alloc, [ownership])?;
         let view = extent_offset + (aligned_start - key.offset);
         let target = disk_bytenr
             .checked_add(view)
@@ -45706,6 +45872,7 @@ impl OpenFs {
             // is a data COPY: (dst_file_offset, sliced logical bytes) written to dst
             // as a fresh extent after the destination window is cleared (bd-iypb9).
             let mut inline_copies: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut source_owners = Vec::new();
             for (key, data) in &src_extents {
                 let extent = parse_extent_data(data).map_err(|e| parse_to_ffs_error(&e))?;
                 let logical_len = Self::btrfs_extent_logical_len(&extent)?;
@@ -45718,6 +45885,7 @@ impl OpenFs {
                 if overlap_start >= overlap_end {
                     continue;
                 }
+                source_owners.push(BtrfsExtentDisposition::file_mapping(*key, &extent));
                 match extent {
                     BtrfsExtentData::Regular {
                         generation,
@@ -45816,6 +45984,10 @@ impl OpenFs {
                 }
             }
 
+            Self::btrfs_validate_extent_owners(alloc, source_owners)?;
+            let displaced =
+                Self::btrfs_plan_extent_removal(alloc, dst_canonical, dest_offset, carve_dest_end)?;
+
             // Inline copies need fresh data, unlike reference-only shares. Reject
             // a latched allocation refusal before removing destination mappings.
             if !inline_copies.is_empty() {
@@ -45894,13 +46066,8 @@ impl OpenFs {
 
             // Replace any existing dst data in the destination window (sector-aligned
             // bounds), then graft in the shared extents.
-            if let Err(error) = self.btrfs_remove_overlapping_extent_data(
-                cx,
-                alloc,
-                dst_canonical,
-                dest_offset,
-                carve_dest_end,
-            ) {
+            if let Err(error) = self.btrfs_apply_extent_removal(cx, alloc, dst_canonical, displaced)
+            {
                 release(alloc, &reservations);
                 return Err(error);
             }
@@ -45987,10 +46154,7 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
-            alloc
-                .fs_tree
-                .update(&dst_inode_key, &dst_inode.to_bytes())
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&dst_inode_key, &dst_inode, true)?;
             Ok(())
         })();
         if let Some((fs_tree, snapshot)) = checkpoint {
@@ -46192,8 +46356,8 @@ impl OpenFs {
     /// (`EXTENT_ITEM.refs > 1`: reflink / snapshot / CoW) drop only the calling
     /// inode's `EXTENT_DATA_REF` (refs N -> N-1) via `remove_data_extent_ref`,
     /// leaving the space and its csums live for the remaining references. A sole
-    /// reference (refs == 1, or no EXTENT_ITEM) frees the space and — when
-    /// `remove_csums` — its csum items, as before. `ref_offset` is the backref
+    /// validated reference (refs == 1) frees the space and its csum items.
+    /// `ref_offset` is the backref
     /// key offset (`file_offset - extent_offset`, the `add_data_extent_ref`
     /// convention). Used by every data-extent free path (purge inlines the same
     /// classification): delete, overwrite-split, punch/collapse/insert.
@@ -46203,39 +46367,24 @@ impl OpenFs {
         disk_num_bytes: u64,
         objectid: u64,
         ref_offset: u64,
-        remove_csums: bool,
     ) -> ffs_error::Result<()> {
         if disk_bytenr == 0 {
             return Ok(());
         }
-        let refs = alloc
-            .extent_alloc
-            .extent_item_refs(disk_bytenr, disk_num_bytes)
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?
-            .unwrap_or(1);
-        if refs > 1 {
-            let root = alloc.fs_root_objectid;
-            alloc
-                .extent_alloc
-                .remove_data_extent_ref(disk_bytenr, disk_num_bytes, root, objectid, ref_offset)
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-        } else {
-            alloc
-                .extent_alloc
-                .free_extent(disk_bytenr, disk_num_bytes, false)
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
-            // bd-xfh0k: not reusable until this transaction's superblock lands.
-            alloc
-                .extent_alloc
-                .pin_freed_extent(disk_bytenr, disk_num_bytes);
-            if remove_csums {
-                Self::btrfs_remove_extent_csums(alloc, disk_bytenr, disk_num_bytes)?;
-            }
+        let remaining = Self::btrfs_drop_root_data_ref(
+            alloc,
+            disk_bytenr,
+            disk_num_bytes,
+            alloc.fs_root_objectid,
+            objectid,
+            ref_offset,
+        )?;
+        if remaining == 0 {
+            Self::btrfs_retire_data_extent(alloc, disk_bytenr, disk_num_bytes)?;
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)] // materialize/re-insert loop
     fn btrfs_remove_overlapping_extent_data(
         &self,
         cx: &Cx,
@@ -46244,8 +46393,18 @@ impl OpenFs {
         range_start: u64,
         range_end: u64,
     ) -> ffs_error::Result<i128> {
+        let overlaps = Self::btrfs_plan_extent_removal(alloc, canonical, range_start, range_end)?;
+        self.btrfs_apply_extent_removal(cx, alloc, canonical, overlaps)
+    }
+
+    fn btrfs_plan_extent_removal(
+        alloc: &BtrfsAllocState,
+        canonical: u64,
+        range_start: u64,
+        range_end: u64,
+    ) -> ffs_error::Result<Vec<BtrfsExtentOverlap>> {
         if range_start >= range_end {
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
         // Bound the scan to the extents that can overlap [range_start,
@@ -46293,7 +46452,7 @@ impl OpenFs {
         // regular and preallocated remnants keep the original extent as narrower
         // views. Entirely removed items drop their reference, freeing space and
         // checksums only when no references remain.
-        let mut nbytes_delta = 0_i128;
+        let mut overlaps = Vec::with_capacity(extents.len());
         for (key, extent_bytes) in extents {
             let extent = parse_extent_data(&extent_bytes).map_err(|e| parse_to_ffs_error(&e))?;
             let logical_len = Self::btrfs_extent_logical_len(&extent)?;
@@ -46306,6 +46465,42 @@ impl OpenFs {
             if overlap_start >= overlap_end {
                 continue;
             }
+            overlaps.push(BtrfsExtentOverlap {
+                key,
+                extent_bytes,
+                extent,
+                logical_end,
+                overlap_start,
+                overlap_end,
+            });
+        }
+        Self::btrfs_validate_extent_owners(
+            alloc,
+            overlaps
+                .iter()
+                .map(|item| BtrfsExtentDisposition::file_mapping(item.key, &item.extent)),
+        )?;
+        Ok(overlaps)
+    }
+
+    #[allow(clippy::too_many_lines)] // materialize/re-insert loop
+    fn btrfs_apply_extent_removal(
+        &self,
+        cx: &Cx,
+        alloc: &mut BtrfsAllocState,
+        canonical: u64,
+        overlaps: Vec<BtrfsExtentOverlap>,
+    ) -> ffs_error::Result<i128> {
+        let mut nbytes_delta = 0_i128;
+        for BtrfsExtentOverlap {
+            key,
+            extent_bytes,
+            extent,
+            logical_end,
+            overlap_start,
+            overlap_end,
+        } in overlaps
+        {
             Self::btrfs_accumulate_nbytes_delta(
                 &mut nbytes_delta,
                 -i128::from(Self::btrfs_extent_nbytes_contribution(&extent)),
@@ -46474,7 +46669,6 @@ impl OpenFs {
                     disk_num_bytes,
                     canonical,
                     ref_offset,
-                    true,
                 )?;
             }
         }
@@ -46620,7 +46814,6 @@ impl OpenFs {
                 disk_num_bytes,
                 canonical,
                 ref_offset,
-                true,
             );
         }
         let _ = alloc.fs_tree.delete(&key);
@@ -46657,6 +46850,12 @@ impl OpenFs {
         alloc: &mut BtrfsAllocState,
         extents: &[(BtrfsKey, BtrfsExtentData)],
     ) -> ffs_error::Result<()> {
+        Self::btrfs_validate_extent_owners(
+            alloc,
+            extents
+                .iter()
+                .map(|(key, extent)| BtrfsExtentDisposition::file_mapping(*key, extent)),
+        )?;
         // Each removed extent is freed refcount-aware (bd-xkvcm): a SHARED extent
         // (reflink/snapshot/CoW, EXTENT_ITEM.refs > 1) has only this inode's
         // EXTENT_DATA_REF dropped (refs N -> N-1), leaving the space live for the
@@ -46678,20 +46877,12 @@ impl OpenFs {
             {
                 // u64-wrapping backref offset (matches the clone path).
                 let ref_offset = key.offset.wrapping_sub(*extent_offset);
-                // remove_csums = true: when this extent is the sole reference
-                // (refs == 1) and its space is freed, drop its EXTENT_CSUM items
-                // too — otherwise they orphan a disk range with no EXTENT_ITEM
-                // (bd-juj73). Matches the sibling free paths
-                // (btrfs_remove_overlapping_extent_data, btrfs_purge_inode);
-                // free_or_drop only removes csums on the refs == 1 branch, so
-                // shared/reflinked extents keep their csums.
                 Self::btrfs_free_or_drop_extent_ref(
                     alloc,
                     *disk_bytenr,
                     *disk_num_bytes,
                     key.objectid,
                     ref_offset,
-                    true,
                 )?;
             }
         }
@@ -52207,6 +52398,17 @@ impl OpenFs {
                     })?;
                     let pure_append = aligned_start >= inode.size
                         && Self::btrfs_last_extent_end(&alloc, canonical)? <= aligned_start;
+                    let overlaps = if pure_append {
+                        // A KEEP_SIZE preallocation can extend beyond i_size.
+                        Vec::new()
+                    } else {
+                        Self::btrfs_plan_extent_removal(
+                            &alloc,
+                            canonical,
+                            aligned_start,
+                            aligned_end,
+                        )?
+                    };
                     let reserved_bytenr = self
                         .btrfs_alloc_data_with_growth(&mut alloc, merged_len)?
                         .bytenr;
@@ -52217,33 +52419,18 @@ impl OpenFs {
                         is_datasum,
                         reserved_bytenr,
                     )?;
-                    let removed_nbytes_delta = if pure_append {
-                        // Pure append: no EXTENT_DATA item reaches the aligned write
-                        // range, so the removal query would only prove an empty
-                        // intersection. Decided from the inode's last extent, not
-                        // from `nbytes > size`: holes earlier in the file lower
-                        // nbytes and hid a KEEP_SIZE preallocation past EOF, and the
-                        // write then overlapped it (fsx, xfstests generic/091).
-                        0
-                    } else {
-                        match self.btrfs_remove_overlapping_extent_data(
-                            cx,
-                            &mut alloc,
-                            canonical,
-                            aligned_start,
-                            aligned_end,
-                        ) {
-                            Ok(delta) => delta,
-                            Err(e) => {
-                                // Nothing was destroyed, so give the reservation back
-                                // rather than leaking it for the life of the mount.
-                                let _ = alloc.extent_alloc.free_extent(
-                                    reserved_bytenr,
-                                    merged_len,
-                                    false,
-                                );
-                                return Err(e);
-                            }
+                    let removed_nbytes_delta = match self
+                        .btrfs_apply_extent_removal(cx, &mut alloc, canonical, overlaps)
+                    {
+                        Ok(delta) => delta,
+                        Err(e) => {
+                            // Nothing was destroyed, so give the reservation back
+                            // rather than leaking it for the life of the mount.
+                            let _ =
+                                alloc
+                                    .extent_alloc
+                                    .free_extent(reserved_bytenr, merged_len, false);
+                            return Err(e);
                         }
                     };
                     let nbytes_after_remove =
@@ -52304,11 +52491,7 @@ impl OpenFs {
             inode.mtime_nsec = nanos;
             inode.ctime_sec = secs;
             inode.ctime_nsec = nanos;
-            let inode_bytes = inode.to_bytes();
-            alloc
-                .fs_tree
-                .update(&inode_key, &inode_bytes)
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&inode_key, &inode, true)?;
             trace!(
                 target: "ffs::write",
                 op = "btrfs_write",
@@ -52547,6 +52730,7 @@ impl OpenFs {
             // inserts via insert_many_then_update. All parent-side ops (DIR_ITEM,
             // DIR_INDEX, the INODE_ITEM update) then COW the parent subtree once.
             let (parent_key, parent_bytes) = Self::btrfs_batch_parent_dir_update(
+                &alloc,
                 parent_oid,
                 name.len(),
                 validated_parent_inode,
@@ -52581,6 +52765,7 @@ impl OpenFs {
     /// parent-side ops COW the parent subtree once. The caller supplies the
     /// already-read parent inode; returns the parent key and patched bytes.
     fn btrfs_batch_parent_dir_update(
+        alloc: &BtrfsAllocState,
         parent_oid: u64,
         name_len: usize,
         mut parent_inode: BtrfsInodeItem,
@@ -52608,7 +52793,8 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        Ok((parent_key, parent_inode.to_bytes()))
+        let bytes = alloc.updated_inode_bytes(&parent_key, &parent_inode, true)?;
+        Ok((parent_key, bytes))
     }
 
     /// Create a directory in a btrfs filesystem.
@@ -52722,6 +52908,7 @@ impl OpenFs {
                 offset: parent_oid,
             };
             let (parent_key, parent_bytes) = Self::btrfs_batch_parent_dir_update(
+                &alloc,
                 parent_oid,
                 name.len(),
                 validated_parent_inode,
@@ -53544,7 +53731,16 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
-            let parent_bytes = parent_inode.to_bytes();
+            let parent_bytes = alloc.updated_inode_bytes(&parent_key, &parent_inode, true)?;
+            let child_bytes = if can_batch_pinned_orphan {
+                let mut child_inode = victim_inode;
+                child_inode.nlink = 0;
+                child_inode.ctime_sec = secs;
+                child_inode.ctime_nsec = nanos;
+                Some(alloc.updated_inode_bytes(&inode_key, &child_inode, true)?)
+            } else {
+                None
+            };
             // Batchable unlink only mutates `alloc.fs_tree`,
             // `btrfs_tree_log_has_deletions`, and (when pinned)
             // `btrfs_pending_orphans`, so use the lightweight FS-tree
@@ -53556,12 +53752,7 @@ impl OpenFs {
                 can_batch_pinned_orphan.then_some(child_oid),
             );
             alloc.btrfs_tree_log_has_deletions = true;
-            if can_batch_pinned_orphan {
-                let mut child_inode = victim_inode;
-                child_inode.nlink = 0;
-                child_inode.ctime_sec = secs;
-                child_inode.ctime_nsec = nanos;
-                let child_bytes = child_inode.to_bytes();
+            if let Some(child_bytes) = child_bytes {
                 alloc
                     .fs_tree
                     .remove_many_then_insert_many_then_update(
@@ -53789,7 +53980,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        let parent_bytes = parent_inode.to_bytes();
+        let parent_bytes = alloc.updated_inode_bytes(&parent_key, &parent_inode, true)?;
         let inserts: [(BtrfsKey, &[u8]); 3] = [
             (new_dir_item_key, new_dir_bytes.as_slice()),
             (new_dir_index_key, new_dir_bytes.as_slice()),
@@ -54758,10 +54949,7 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
-            alloc
-                .fs_tree
-                .update(&inode_key, &inode.to_bytes())
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&inode_key, &inode, true)?;
             Ok(self.btrfs_inode_to_attr(canonical, &inode))
         })();
         if let Some((fs_tree, snapshot)) = checkpoint {
@@ -55238,10 +55426,7 @@ impl OpenFs {
                 item_type: BTRFS_ITEM_INODE_ITEM,
                 offset: 0,
             };
-            alloc
-                .fs_tree
-                .update(&inode_key, &inode.to_bytes())
-                .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+            alloc.update_inode(&inode_key, &inode, true)?;
 
             info!(
                 target: "ffs::btrfs::rw",
@@ -55638,10 +55823,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&inode_key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&inode_key, &inode, true)?;
         drop(alloc);
 
         Ok(())
@@ -55696,10 +55878,7 @@ impl OpenFs {
                         item_type: BTRFS_ITEM_INODE_ITEM,
                         offset: 0,
                     };
-                    alloc
-                        .fs_tree
-                        .update(&inode_key, &inode.to_bytes())
-                        .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                    alloc.update_inode(&inode_key, &inode, true)?;
                     Ok(true)
                 }
                 Err(BtrfsMutationError::MissingNode(_)) => Ok(false),
@@ -55718,10 +55897,7 @@ impl OpenFs {
                     item_type: BTRFS_ITEM_INODE_ITEM,
                     offset: 0,
                 };
-                alloc
-                    .fs_tree
-                    .update(&inode_key, &inode.to_bytes())
-                    .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+                alloc.update_inode(&inode_key, &inode, true)?;
                 Ok(true)
             }
         };
@@ -56397,10 +56573,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -56436,10 +56609,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -56479,27 +56649,14 @@ impl OpenFs {
             // a sole reference (refs == 1) is freed as before. EXTENT_ITEM.refs
             // is the authoritative refcount (inline + keyed backrefs).
             let disposition = if key.item_type == BTRFS_ITEM_EXTENT_DATA {
-                match parse_extent_data(&data).map_err(|e| parse_to_ffs_error(&e))? {
-                    BtrfsExtentData::Regular {
-                        disk_bytenr,
-                        disk_num_bytes,
-                        extent_offset,
-                        ..
-                    } if disk_bytenr > 0 => BtrfsExtentDisposition::Release {
-                        disk_bytenr,
-                        disk_num_bytes,
-                        objectid,
-                        // u64-wrapping backref offset (matches the clone path).
-                        ref_offset: key.offset.wrapping_sub(extent_offset),
-                    },
-                    _ => BtrfsExtentDisposition::Keep,
-                }
+                let extent = parse_extent_data(&data).map_err(|e| parse_to_ffs_error(&e))?;
+                BtrfsExtentDisposition::file_mapping(key, &extent)
             } else {
                 BtrfsExtentDisposition::Keep
             };
             plan.push((key, disposition));
         }
-
+        Self::btrfs_validate_extent_owners(alloc, plan.iter().map(|(_, action)| *action))?;
         Ok(plan)
     }
 
@@ -56523,13 +56680,13 @@ impl OpenFs {
                     disk_num_bytes,
                     objectid,
                     ref_offset,
+                    ..
                 } => Self::btrfs_free_or_drop_extent_ref(
                     alloc,
                     disk_bytenr,
                     disk_num_bytes,
                     objectid,
                     ref_offset,
-                    true,
                 )?,
             }
             alloc
@@ -57211,10 +57368,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -57236,10 +57390,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, true)?;
         Ok(())
     }
 
@@ -57286,10 +57437,7 @@ impl OpenFs {
             item_type: BTRFS_ITEM_INODE_ITEM,
             offset: 0,
         };
-        alloc
-            .fs_tree
-            .update(&key, &inode.to_bytes())
-            .map_err(|e| btrfs_mutation_to_ffs(&e))?;
+        alloc.update_inode(&key, &inode, false)?;
         Ok(true)
     }
 
@@ -57735,6 +57883,21 @@ impl OpenFs {
         }
         drop(closing);
         Some(BoundaryGateGuard(self))
+    }
+
+    #[cfg(test)]
+    fn mutation_gate_in_flight_count(&self) -> u64 {
+        self.mutation_gate_shards
+            .iter()
+            .map(|shard| {
+                shard.word.load(std::sync::atomic::Ordering::Acquire) & !MUTATION_GATE_CLOSING_BIT
+            })
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn mutation_gate_closing_count(&self) -> u32 {
+        *self.mutation_gate_closing.lock()
     }
 
     fn namespace_gen_now(&self) -> u64 {
@@ -78542,8 +78705,8 @@ mod tests {
             result.unwrap().unwrap();
         });
         assert_eq!(fs.mvcc_active_snapshot_count(), 0);
-        assert_eq!(fs.mutation_gate.lock().in_flight, 0);
-        assert_eq!(fs.mutation_gate.lock().closing, 0);
+        assert_eq!(fs.mutation_gate_in_flight_count(), 0);
+        assert_eq!(fs.mutation_gate_closing_count(), 0);
         assert_eq!(fs.mvcc_tracked_block_count(), 2);
         fs.evict_durable_mvcc_chains_quiesced();
         assert_eq!(fs.mvcc_tracked_block_count(), 1);
@@ -79964,6 +80127,9 @@ mod tests {
     fn btrfs_missing_data_csums_preserve_native_exemptions_and_full_replacement() {
         for kind in ["nodatasum", "inline", "hole", "prealloc", "replacement"] {
             let mut image = build_btrfs_csum_image();
+            if !matches!(kind, "inline" | "hole") {
+                add_btrfs_test_file_extent_owner(&mut image);
+            }
             write_btrfs_test_data_csums(&mut image, &[]);
             let original = b"hello from btrfs fsops";
             let mut expected = original.to_vec();
@@ -80019,22 +80185,16 @@ mod tests {
                 let encoded = fs
                     .btrfs_encoded_read(&cx, &mut RequestScope::empty(), ino.0, &args)
                     .unwrap();
-                assert_eq!(&encoded[32..], expected, "{kind}: encoded read");
+                let mut expected_encoded = expected.clone();
+                if matches!(kind, "nodatasum" | "prealloc") {
+                    // The allocated extent spans a full sector. The request
+                    // returns its first 128 bytes, including the zero padding.
+                    expected_encoded.resize(128, 0);
+                }
+                assert_eq!(&encoded[8..16], &(expected.len() as u64).to_le_bytes());
+                assert_eq!(&encoded[32..], expected_encoded, "{kind}: encoded read");
             }
             fs.enable_writes(&cx).unwrap();
-            if matches!(kind, "nodatasum" | "prealloc" | "replacement") {
-                // `build_btrfs_csum_image` carries an empty EXTENT_TREE leaf, so
-                // register fixture file 257's pre-existing extent before replacing it.
-                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
-                OpenFs::btrfs_register_data_extent_backref(
-                    &mut alloc,
-                    BTRFS_TEST_FILE_DATA_LOGICAL as u64,
-                    original.len() as u64,
-                    257,
-                    0,
-                )
-                .unwrap();
-            }
             if kind == "replacement" {
                 expected = vec![0xA5; BTRFS_TEST_NODESIZE];
                 fs.write(&cx, ino, 0, &expected)
@@ -80244,28 +80404,60 @@ mod tests {
         check_view(&reopened);
     }
 
+    /// Give the imported file a native sector allocation and its inline owner
+    /// reference. The read-only fixture's empty extent tree cannot support an
+    /// overwrite, which must retire the old reference before publishing data.
+    fn add_btrfs_test_file_extent_owner(image: &mut [u8]) {
+        let sector = BTRFS_TEST_NODESIZE as u64;
+        set_btrfs_test_extent_lengths(image, sector);
+        let nbytes = BTRFS_TEST_FS_TREE_LOGICAL + BTRFS_TEST_FILE_INODE_OFF + 24;
+        image[nbytes..nbytes + 8].copy_from_slice(&sector.to_le_bytes());
+        stamp_btrfs_test_tree_block_crc32c(image, BTRFS_TEST_FS_TREE_LOGICAL);
+
+        let leaf = 0x18_000;
+        let mut owner = ffs_btrfs::BtrfsExtentItem {
+            refs: 1,
+            generation: 1,
+            flags: ffs_btrfs::BtrfsExtentItem::FLAG_DATA,
+        }
+        .to_bytes();
+        owner.push(ffs_btrfs::BTRFS_ITEM_EXTENT_DATA_REF);
+        owner.extend_from_slice(
+            &ffs_btrfs::BtrfsExtentDataRef {
+                root: BTRFS_FS_TREE_OBJECTID,
+                objectid: 257,
+                offset: 0,
+                count: 1,
+            }
+            .to_bytes(),
+        );
+        let payload = 4000;
+        image[leaf + 0x60..leaf + 0x64].copy_from_slice(&1_u32.to_le_bytes());
+        write_btrfs_leaf_item(
+            image,
+            leaf,
+            0,
+            BTRFS_TEST_FILE_DATA_LOGICAL as u64,
+            ffs_btrfs::BTRFS_ITEM_EXTENT_ITEM,
+            sector,
+            u32::try_from(payload).unwrap(),
+            u32::try_from(owner.len()).unwrap(),
+        );
+        image[leaf + payload..leaf + payload + owner.len()].copy_from_slice(&owner);
+        stamp_btrfs_test_tree_block_crc32c(image, leaf);
+    }
+
     fn btrfs_rewrite_integrity_image(compressed: bool) -> (Vec<u8>, usize, Vec<u8>) {
         let cx = Cx::for_testing();
-        let dev = TestDevice::from_vec(build_btrfs_csum_image());
+        let mut image = build_btrfs_csum_image();
+        add_btrfs_test_file_extent_owner(&mut image);
+        let dev = TestDevice::from_vec(image);
         let opts = OpenOptions {
             btrfs_rw_ephemeral_ok: true,
             ..OpenOptions::default()
         };
         let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).unwrap();
         fs.enable_writes(&cx).unwrap();
-        {
-            // `build_btrfs_csum_image` carries an empty EXTENT_TREE leaf, so
-            // register fixture file 257's pre-existing extent before replacing it.
-            let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
-            OpenFs::btrfs_register_data_extent_backref(
-                &mut alloc,
-                BTRFS_TEST_FILE_DATA_LOGICAL as u64,
-                b"hello from btrfs fsops".len() as u64,
-                257,
-                0,
-            )
-            .unwrap();
-        }
         let payload: Vec<u8> = (0..3 * 4096).map(|i| 0x31 + (i / 4096) as u8).collect();
         fs.write(&cx, InodeNumber(257), 0, &payload).unwrap();
         let disk_bytenr = {
@@ -80614,26 +80806,15 @@ mod tests {
     fn btrfs_retained_data_collapse_checks_survivors_and_discards_corrupt_middle() {
         const BS: usize = 4096;
         let cx = Cx::for_testing();
-        let dev = TestDevice::from_vec(build_btrfs_csum_image());
+        let mut image = build_btrfs_csum_image();
+        add_btrfs_test_file_extent_owner(&mut image);
+        let dev = TestDevice::from_vec(image);
         let opts = OpenOptions {
             btrfs_rw_ephemeral_ok: true,
             ..OpenOptions::default()
         };
         let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &opts).unwrap();
         fs.enable_writes(&cx).unwrap();
-        {
-            // `build_btrfs_csum_image` carries an empty EXTENT_TREE leaf, so
-            // register fixture file 257's pre-existing extent before replacing it.
-            let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
-            OpenFs::btrfs_register_data_extent_backref(
-                &mut alloc,
-                BTRFS_TEST_FILE_DATA_LOGICAL as u64,
-                b"hello from btrfs fsops".len() as u64,
-                257,
-                0,
-            )
-            .unwrap();
-        }
         let ino = InodeNumber(257);
         for index in 0..3 {
             fs.write(&cx, ino, (index * BS) as u64, &[0x31 + index as u8; BS])
@@ -109183,7 +109364,6 @@ mod tests {
                     },
                 )
                 .expect("extents");
-            drop(alloc);
             for (_, value) in items {
                 let Ok(BtrfsExtentData::Regular {
                     disk_bytenr,
@@ -109196,9 +109376,9 @@ mod tests {
                 if disk_bytenr == 0 {
                     continue;
                 }
-                let covering = fs
-                    .btrfs_read_csum_items_covering(&cx, &[(disk_bytenr, disk_num_bytes)])
-                    .expect("covering");
+                let covering =
+                    OpenFs::btrfs_csum_items_covering(&alloc, &[(disk_bytenr, disk_num_bytes)])
+                        .expect("covering");
                 assert!(covering.len() <= full.len());
                 for block in (disk_bytenr..disk_bytenr + disk_num_bytes).step_by(sector) {
                     assert_eq!(
@@ -120345,13 +120525,13 @@ pub(crate) mod scrub;\n";
             // append exclusion. Release that exclusion before any join/assert
             // so the negative control cannot strand its worker on a failure.
             let late_cancel = Cx::for_testing();
-            assert_eq!(fs.mutation_gate.lock().closing, 0);
+            assert_eq!(fs.mutation_gate_closing_count(), 0);
             let log = fs.metadata_log.as_ref().unwrap().lock();
             let (admitted, result) = std::thread::scope(|scope| {
                 let worker = scope.spawn(|| fs.fsync(&late_cancel, second, 0, false));
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let admitted = loop {
-                    if fs.mutation_gate.lock().closing > 0 {
+                    if fs.mutation_gate_closing_count() > 0 {
                         break true;
                     }
                     if worker.is_finished() || Instant::now() >= deadline {
@@ -128880,6 +129060,26 @@ pub(crate) mod scrub;\n";
                     }
                 });
             }
+            scope.spawn(|| {
+                let cx = Cx::for_testing();
+                let mut args = [0_u8; 64];
+                args[32..40].copy_from_slice(&(LEN as u64).to_le_bytes());
+                loop {
+                    fs.btrfs_verify_file_data_csums(&cx, a)
+                        .expect("verify current mappings of a");
+                    let encoded = fs
+                        .btrfs_encoded_read(&cx, &mut RequestScope::empty(), a.0, &args)
+                        .expect("encoded read of a");
+                    assert_eq!(&encoded[24..28], &0_u32.to_le_bytes());
+                    let data = &encoded[32..];
+                    assert_eq!(data.len(), LEN);
+                    assert!((0xA0..=0xA7).contains(&data[0]));
+                    assert!(data.iter().all(|&byte| byte == data[0]));
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                }
+            });
         });
         assert_eq!(
             foreign.load(std::sync::atomic::Ordering::Relaxed),
@@ -129435,6 +129635,58 @@ pub(crate) mod scrub;\n";
         (fs, cx, device)
     }
 
+    #[test]
+    fn btrfs_native_inode_metadata_survives_mounted_writes_and_reopen() {
+        let (fs, cx, device) = open_writable_btrfs_csum_with_device();
+        let root = InodeNumber(1);
+        let ino = fs
+            .create(&cx, root, OsStr::new("native-metadata"), 0o600, 0, 0)
+            .unwrap()
+            .ino;
+        fs.sync_all_to_device(&cx).unwrap();
+        let key = BtrfsKey {
+            objectid: ino.0,
+            item_type: BTRFS_ITEM_INODE_ITEM,
+            offset: 0,
+        };
+        let (generation, birth) = {
+            let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+            let mut bytes = alloc.fs_tree.get(&key).unwrap();
+            bytes[8..16].copy_from_slice(&alloc.generation.to_le_bytes());
+            bytes[72..80].copy_from_slice(&100_u64.to_le_bytes());
+            let birth = bytes[148..160].to_vec();
+            let generation = bytes[..8].to_vec();
+            alloc.fs_tree.update(&key, &bytes).unwrap();
+            (generation, birth)
+        };
+        fs.btrfs_full_transaction_commit(&cx, "native-inode-seed")
+            .unwrap();
+        drop(fs);
+        let options = OpenOptions {
+            btrfs_rw_ephemeral_ok: true,
+            ..OpenOptions::default()
+        };
+        let mut writer = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+        writer.enable_writes(&cx).unwrap();
+        let txid = writer
+            .require_btrfs_alloc_state()
+            .unwrap()
+            .read()
+            .generation
+            + 1;
+        writer.write(&cx, ino, 0, b"changed").unwrap();
+        writer.sync_all_to_device(&cx).unwrap();
+        drop(writer);
+        let reader = OpenFs::from_device(&cx, Box::new(device), &options).unwrap();
+        let alloc = reader.load_btrfs_alloc_state(&cx).unwrap();
+        let bytes = alloc.fs_tree.get(&key).unwrap();
+        assert_eq!(&bytes[..8], generation.as_slice());
+        assert_eq!(&bytes[148..160], birth.as_slice());
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), txid);
+        assert_eq!(u64::from_le_bytes(bytes[72..80].try_into().unwrap()), 101);
+        assert_eq!(reader.read(&cx, ino, 0, 7).unwrap(), b"changed");
+    }
+
     fn btrfs_cold_orphan_seed() -> (TestDevice, Cx, [InodeNumber; 3]) {
         let (fs, cx, device) = open_writable_btrfs_csum_with_device();
         fs.set_btrfs_dirty_bytes_threshold(0);
@@ -129672,6 +129924,84 @@ pub(crate) mod scrub;\n";
     }
 
     #[test]
+    fn btrfs_cold_linked_orphan_keeps_data_links_and_native_inode() {
+        for interrupted_verity in [false, true] {
+            let (writer, cx, device) = open_writable_btrfs_csum_with_device();
+            let name = OsStr::new("linked-orphan");
+            let other = OsStr::new("second-name");
+            let root = InodeNumber(1);
+            let ino = writer.create(&cx, root, name, 0o600, 0, 0).unwrap().ino;
+            writer.write(&cx, ino, 0, &[0x71; 7000]).unwrap();
+            writer.link(&cx, ino, root, other).unwrap();
+            writer.sync_all_to_device(&cx).unwrap();
+            let marker = OpenFs::btrfs_orphan_item_key(ino.0);
+            let inode_items = |tree: &InMemoryCowBtrfsTree| {
+                btrfs_orphan_test_tree_items(tree)
+                    .into_iter()
+                    .filter(|(key, _)| key.objectid == ino.0)
+                    .collect::<Vec<_>>()
+            };
+            let before = {
+                let mut alloc = writer.require_btrfs_alloc_state().unwrap().write();
+                let before = inode_items(&alloc.fs_tree);
+                alloc.fs_tree.insert(marker, &[]).unwrap();
+                if interrupted_verity {
+                    for (item_type, offset) in [
+                        (BTRFS_ITEM_VERITY_DESC, 0),
+                        (BTRFS_ITEM_VERITY_MERKLE, 0),
+                        (BTRFS_ITEM_VERITY_MERKLE, 4096),
+                    ] {
+                        alloc
+                            .fs_tree
+                            .insert(
+                                BtrfsKey {
+                                    objectid: ino.0,
+                                    item_type,
+                                    offset,
+                                },
+                                &[0x55; 80],
+                            )
+                            .unwrap();
+                    }
+                }
+                before
+            };
+            writer
+                .btrfs_full_transaction_commit(&cx, "linked-orphan-fixture")
+                .unwrap();
+            drop(writer);
+            let options = OpenOptions {
+                btrfs_rw_ephemeral_ok: true,
+                ..OpenOptions::default()
+            };
+            for recovering in [true, false] {
+                let mut fs = OpenFs::from_device(&cx, Box::new(device.clone()), &options).unwrap();
+                let prior = fs.load_btrfs_alloc_state(&cx).unwrap();
+                assert_eq!(prior.fs_tree.get(&marker).is_some(), recovering);
+                let used = prior.extent_alloc.total_used();
+                let checksums = btrfs_orphan_test_tree_items(&prior.csum_tree);
+                fs.install_open_handle_oracle(Arc::new(move |id| u64::from(id == ino)));
+                let image = device.snapshot_bytes();
+                fs.enable_writes(&cx).unwrap();
+                assert_eq!(device.snapshot_bytes(), image);
+                {
+                    let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                    assert!(alloc.fs_tree.get(&marker).is_none());
+                    assert_eq!(inode_items(&alloc.fs_tree), before);
+                    assert_eq!(alloc.extent_alloc.total_used(), used);
+                    assert_eq!(btrfs_orphan_test_tree_items(&alloc.csum_tree), checksums);
+                }
+                assert!(!fs.btrfs_pending_orphans.lock().contains(&ino.0));
+                for name in [name, other] {
+                    assert_eq!(fs.lookup(&cx, root, name).unwrap().ino, ino);
+                }
+                assert_eq!(fs.read(&cx, ino, 0, 7000).unwrap(), vec![0x71; 7000]);
+                fs.sync_all_to_device(&cx).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn btrfs_cold_orphan_admission_refuses_ambiguous_markers_without_publication() {
         let (seed, cx, [gone, temporary, linked]) = btrfs_cold_orphan_seed();
         let original = seed.snapshot_bytes();
@@ -129688,7 +130018,9 @@ pub(crate) mod scrub;\n";
             "dangling",
             "inode_body",
             "inode_mode",
+            "missing_links",
             "linked_truncate",
+            "linked_sealed",
             "inode_ref",
             "inode_extref",
             "dir_item",
@@ -129742,7 +130074,20 @@ pub(crate) mod scrub;\n";
                 "inode_body" => {
                     alloc.fs_tree.update(&inode_key, &[0; 8]).unwrap();
                 }
-                "inode_mode" | "linked_truncate" => {
+                "linked_truncate" | "linked_sealed" => {
+                    let mut inode = writer.btrfs_read_inode_from_tree(&alloc, linked.0).unwrap();
+                    if fault == "linked_truncate" {
+                        inode.size = 0;
+                    } else {
+                        inode.flags |= 1 << 32;
+                    }
+                    OpenFs::btrfs_store_inode_item(&mut alloc, linked.0, &inode).unwrap();
+                    alloc
+                        .fs_tree
+                        .insert(OpenFs::btrfs_orphan_item_key(linked.0), &[])
+                        .unwrap();
+                }
+                "inode_mode" | "missing_links" => {
                     let mut inode = writer
                         .btrfs_read_inode_from_tree(&alloc, temporary.0)
                         .unwrap();
@@ -129842,7 +130187,9 @@ pub(crate) mod scrub;\n";
                 .total_used();
             for _ in 0..2 {
                 let error = fs.enable_writes(&cx).expect_err(fault);
-                if fault == "linked_truncate" {
+                if fault == "linked_sealed" {
+                    assert!(matches!(error, FfsError::UnsupportedFeature(_)), "{error}");
+                } else if fault == "linked_truncate" {
                     assert!(matches!(error, FfsError::UnsupportedFeature(_)), "{error}");
                     assert!(
                         error.to_string().contains("interrupted-truncate"),
@@ -152784,6 +153131,254 @@ pub(crate) mod scrub;\n";
         assert!(err.is_err(), "expected NotFound for purged inode");
     }
 
+    #[test]
+    fn btrfs_data_mutations_refuse_foreign_extents_before_releasing_any_owner() {
+        for shared in [false, true] {
+            let (fs, cx, dev) = open_writable_btrfs_with_device();
+            fs.set_btrfs_dirty_bytes_threshold(0);
+            let root = InodeNumber(1);
+            let create = |name: &str| {
+                fs.create(&cx, root, OsStr::new(name), 0o644, 0, 0)
+                    .unwrap()
+                    .ino
+            };
+            let target = create("target");
+            let owner = create("owner");
+            let peer = create("peer");
+            let dst = create("dest");
+            fs.write(&cx, target, 0, &[0x41; 4096]).unwrap();
+            fs.write(&cx, target, 4096, &[0x42; 4096]).unwrap();
+            fs.write(&cx, owner, 0, &[0x73; 4096]).unwrap();
+            if shared {
+                fs.clone_file_range(&cx, &mut RequestScope::empty(), peer, owner, 0, 0, 0)
+                    .unwrap();
+            }
+            let bad_key = BtrfsKey {
+                objectid: target.0,
+                item_type: BTRFS_ITEM_EXTENT_DATA,
+                offset: 4096,
+            };
+            // The first sector is legitimately owned. Only the second points
+            // at another file's perfectly checksummed allocation.
+            let original = {
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                let original = alloc.fs_tree.get(&bad_key).unwrap();
+                let foreign = alloc
+                    .fs_tree
+                    .get(&BtrfsKey {
+                        objectid: owner.0,
+                        offset: 0,
+                        ..bad_key
+                    })
+                    .unwrap();
+                alloc.fs_tree.update(&bad_key, &foreign).unwrap();
+                original
+            };
+            let snapshot = || {
+                let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                let lo = BtrfsKey {
+                    objectid: 0,
+                    item_type: 0,
+                    offset: 0,
+                };
+                let hi = BtrfsKey {
+                    objectid: u64::MAX,
+                    item_type: u8::MAX,
+                    offset: u64::MAX,
+                };
+                (
+                    alloc.fs_tree.range(&lo, &hi).unwrap(),
+                    alloc.csum_tree.range(&lo, &hi).unwrap(),
+                    alloc.extent_alloc.extent_tree().range(&lo, &hi).unwrap(),
+                    alloc.extent_alloc.space_info(),
+                    alloc.extent_alloc.pinned_bytes_in(BTRFS_BLOCK_GROUP_DATA),
+                    fs.mvcc_store.current_snapshot().high.0,
+                    dev.snapshot_bytes(),
+                )
+            };
+            let before = snapshot();
+            for operation in [
+                "overwrite",
+                "partial",
+                "punch",
+                "collapse",
+                "truncate",
+                "clone-from",
+                "clone-over",
+                "unlink",
+            ] {
+                let mut scope = RequestScope::empty();
+                let result = match operation {
+                    "overwrite" => fs.write(&cx, target, 0, &[0x90; 8192]).map(|_| ()),
+                    "partial" => fs.write(&cx, target, 5000, &[0x90]).map(|_| ()),
+                    "punch" => fs.fallocate(&cx, target, 0, 8192, 0x03),
+                    "collapse" => fs.fallocate(&cx, target, 0, 4096, 0x08),
+                    "truncate" => fs
+                        .setattr(
+                            &cx,
+                            target,
+                            &SetAttrRequest {
+                                size: Some(0),
+                                ..Default::default()
+                            },
+                        )
+                        .map(|_| ()),
+                    "clone-from" => fs.clone_file_range(&cx, &mut scope, dst, target, 0, 0, 0),
+                    "clone-over" => {
+                        fs.clone_file_range(&cx, &mut scope, target, owner, 0, 4096, 4096)
+                    }
+                    "unlink" => fs.unlink(&cx, root, OsStr::new("target")),
+                    _ => unreachable!(),
+                };
+                assert!(
+                    matches!(result, Err(FfsError::Corruption { .. })),
+                    "{operation}, shared={shared}: {result:?}"
+                );
+                assert_eq!(snapshot(), before, "{operation}, shared={shared}");
+                assert_eq!(fs.read(&cx, owner, 0, 4096).unwrap(), [0x73; 4096]);
+                fs.btrfs_verify_file_data_csums(&cx, owner).unwrap();
+                if shared {
+                    assert_eq!(fs.read(&cx, peer, 0, 4096).unwrap(), [0x73; 4096]);
+                }
+            }
+            fs.require_btrfs_alloc_state()
+                .unwrap()
+                .write()
+                .fs_tree
+                .update(&bad_key, &original)
+                .unwrap();
+            fs.write(&cx, target, 0, &[0x90; 8192]).unwrap();
+            assert_eq!(fs.read(&cx, owner, 0, 4096).unwrap(), [0x73; 4096]);
+        }
+    }
+
+    #[test]
+    fn btrfs_split_views_cannot_spend_the_same_backreference_twice() {
+        for shared in [false, true] {
+            let (fs, cx) = open_writable_btrfs();
+            let (target, original, bytenr, len) = btrfs_make_shared_extent_file(&fs, &cx, "split");
+            let peer = fs
+                .lookup(&cx, InodeNumber(1), OsStr::new("split.clone"))
+                .unwrap()
+                .ino;
+            if !shared {
+                fs.unlink(&cx, InodeNumber(1), OsStr::new("split.clone"))
+                    .unwrap();
+            }
+            {
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                let key = BtrfsKey {
+                    objectid: target.0,
+                    item_type: BTRFS_ITEM_EXTENT_DATA,
+                    offset: 0,
+                };
+                let mut first = parse_extent_data(&alloc.fs_tree.get(&key).unwrap()).unwrap();
+                let mut second = first.clone();
+                let BtrfsExtentData::Regular { num_bytes, .. } = &mut first else {
+                    unreachable!()
+                };
+                *num_bytes = 4096;
+                let BtrfsExtentData::Regular {
+                    extent_offset,
+                    num_bytes,
+                    ..
+                } = &mut second
+                else {
+                    unreachable!()
+                };
+                *extent_offset = 4096;
+                *num_bytes = 4096;
+                alloc.fs_tree.update(&key, &first.to_bytes()).unwrap();
+                alloc
+                    .fs_tree
+                    .insert(
+                        BtrfsKey {
+                            offset: 4096,
+                            ..key
+                        },
+                        &second.to_bytes(),
+                    )
+                    .unwrap();
+            }
+            for (start, length) in [(0, 4096), (4096, 4096), (0, 8192)] {
+                assert!(matches!(
+                    fs.fallocate(&cx, target, start, length, 0x03),
+                    Err(FfsError::Corruption { .. })
+                ));
+                assert_eq!(fs.read(&cx, target, 0, 8192).unwrap(), original);
+            }
+            assert_extent_refs(
+                &fs,
+                bytenr,
+                len,
+                if shared { 2 } else { 1 },
+                "no owner was spent on the rejected batch",
+            );
+            assert_eq!(fs.read(&cx, target, 0, 8192).unwrap(), original);
+            // Supply the missing native count; both views can now be dropped
+            // without consuming the other inode's independent keyed reference.
+            {
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                let root = alloc.fs_root_objectid;
+                alloc
+                    .extent_alloc
+                    .add_data_extent_ref(bytenr, len, root, target.0, 0)
+                    .unwrap();
+            }
+            // A contradictory codec can put an equal-backref sibling outside
+            // the selected item's apparent backing span. Even with sufficient
+            // counts, its geometry cannot authorize a partial punch.
+            let key = BtrfsKey {
+                objectid: target.0,
+                item_type: BTRFS_ITEM_EXTENT_DATA,
+                offset: 4096,
+            };
+            let beyond = BtrfsKey { offset: len, ..key };
+            let saved = {
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                let saved = alloc.fs_tree.get(&key).unwrap();
+                let mut altered = parse_extent_data(&saved).unwrap();
+                let BtrfsExtentData::Regular {
+                    extent_offset,
+                    ram_bytes,
+                    compression,
+                    ..
+                } = &mut altered
+                else {
+                    unreachable!()
+                };
+                *extent_offset = len;
+                *ram_bytes = 2 * len;
+                *compression = ffs_btrfs::BTRFS_COMPRESS_ZLIB;
+                alloc.fs_tree.delete(&key).unwrap();
+                alloc.fs_tree.insert(beyond, &altered.to_bytes()).unwrap();
+                saved
+            };
+            assert!(matches!(
+                fs.fallocate(&cx, target, 0, 4096, 0x03),
+                Err(FfsError::Corruption { .. })
+            ));
+            {
+                let mut alloc = fs.require_btrfs_alloc_state().unwrap().write();
+                alloc.fs_tree.delete(&beyond).unwrap();
+                alloc.fs_tree.insert(key, &saved).unwrap();
+            }
+            fs.fallocate(&cx, target, 0, 8192, 0x03).unwrap();
+            if shared {
+                assert_extent_refs_dropped_to_one(&fs, bytenr, len);
+                assert_eq!(fs.read(&cx, peer, 0, 8192).unwrap(), original);
+                fs.btrfs_verify_file_data_csums(&cx, peer).unwrap();
+            } else {
+                let alloc = fs.require_btrfs_alloc_state().unwrap().read();
+                assert_eq!(
+                    alloc.extent_alloc.extent_item_refs(bytenr, len).unwrap(),
+                    None
+                );
+                assert!(alloc.extent_alloc.is_pinned(bytenr));
+            }
+        }
+    }
+
     /// bd-xkvcm: deleting a file whose data extent is SHARED (reflink/snapshot,
     /// EXTENT_DATA_REF refcount > 1) drops only that inode's reference (refs
     /// 2 -> 1) via the refcount-aware purge path — it must NOT free the extent's
@@ -152794,95 +153389,12 @@ pub(crate) mod scrub;\n";
         let (fs, cx) = open_writable_btrfs();
         let ops: &dyn FsOps = &fs;
 
-        let attr = ops
-            .create(
-                &cx,
-                &mut RequestScope::empty(),
-                InodeNumber(1),
-                OsStr::new("shared.bin"),
-                0o644,
-                0,
-                0,
-            )
-            .unwrap();
-        // Two full sectors so the data lands in a regular (non-inline) extent.
-        let payload = vec![0x5A_u8; 8192];
-        ops.write(&cx, &mut RequestScope::empty(), attr.ino, 0, &payload)
-            .unwrap();
-        let canonical = fs.btrfs_canonical_inode(attr.ino).unwrap();
-
-        // Find the file's data extent and inject a SECOND EXTENT_DATA_REF,
-        // simulating a reflink / another referencing inode (refcount -> 2).
-        let (disk_bytenr, disk_num_bytes) = {
-            let alloc_mutex = fs.btrfs_alloc_state.as_ref().expect("btrfs alloc state");
-            let mut alloc = alloc_mutex.write();
-            let start = BtrfsKey {
-                objectid: canonical,
-                item_type: BTRFS_ITEM_EXTENT_DATA,
-                offset: 0,
-            };
-            let end = BtrfsKey {
-                objectid: canonical,
-                item_type: BTRFS_ITEM_EXTENT_DATA,
-                offset: u64::MAX,
-            };
-            let items = alloc.fs_tree.range(&start, &end).unwrap();
-            let (_, data) = items.into_iter().next().expect("file has an extent");
-            let (disk_bytenr, disk_num_bytes) = match parse_extent_data(&data).unwrap() {
-                BtrfsExtentData::Regular {
-                    disk_bytenr,
-                    disk_num_bytes,
-                    ..
-                } => (disk_bytenr, disk_num_bytes),
-                other => panic!("expected a regular extent, got {other:?}"),
-            };
-            assert!(disk_bytenr > 0, "regular extent has an on-disk bytenr");
-            assert_eq!(
-                alloc
-                    .extent_alloc
-                    .extent_item_refs(disk_bytenr, disk_num_bytes)
-                    .unwrap(),
-                Some(1),
-                "a FrankenFS-written extent starts at refcount 1"
-            );
-
-            // Bump the EXTENT_ITEM refcount to 2 (simulating a reflink/snapshot
-            // sharing this extent with another file).
-            let ei_key = BtrfsKey {
-                objectid: disk_bytenr,
-                item_type: ffs_btrfs::BTRFS_ITEM_EXTENT_ITEM,
-                offset: disk_num_bytes,
-            };
-            let mut ei_data = alloc
-                .extent_alloc
-                .extent_tree_mut()
-                .range(&ei_key, &ei_key)
-                .unwrap()
-                .into_iter()
-                .next()
-                .expect("EXTENT_ITEM present")
-                .1;
-            ei_data[0..8].copy_from_slice(&2u64.to_le_bytes());
-            alloc
-                .extent_alloc
-                .extent_tree_mut()
-                .delete(&ei_key)
-                .unwrap();
-            alloc
-                .extent_alloc
-                .extent_tree_mut()
-                .insert(ei_key, &ei_data)
-                .unwrap();
-            assert_eq!(
-                alloc
-                    .extent_alloc
-                    .extent_item_refs(disk_bytenr, disk_num_bytes)
-                    .unwrap(),
-                Some(2),
-                "extent is now shared (refcount 2)"
-            );
-            (disk_bytenr, disk_num_bytes)
-        };
+        let (_, original, disk_bytenr, disk_num_bytes) =
+            btrfs_make_shared_extent_file(&fs, &cx, "shared.bin");
+        let peer = fs
+            .lookup(&cx, InodeNumber(1), OsStr::new("shared.bin.clone"))
+            .unwrap()
+            .ino;
 
         // Refcount-aware free (bd-xkvcm): deleting one sharer drops just its
         // reference (refs 2 -> 1) instead of the old UnsupportedFeature refusal.
@@ -152894,6 +153406,7 @@ pub(crate) mod scrub;\n";
         )
         .expect("deleting one sharer of a shared extent drops a ref, not refused");
 
+        assert_eq!(fs.read(&cx, peer, 0, 8192).unwrap(), original);
         let alloc_mutex = fs.btrfs_alloc_state.as_ref().expect("btrfs alloc state");
         let alloc = alloc_mutex.read();
         assert_eq!(
@@ -152969,14 +153482,8 @@ pub(crate) mod scrub;\n";
         );
     }
 
-    /// Test helper: create a btrfs file with an 8 KiB regular data extent and
-    /// force its EXTENT_ITEM refcount to 2 (simulating a reflink/snapshot
-    /// sharing the extent). Returns (inode, original bytes, disk_bytenr,
-    /// disk_num_bytes) — the last two locate the shared EXTENT_ITEM so a test
-    /// can assert the refcount dropped to 1 (drop, not free). NOTE: this only
-    /// bumps refs without a second backref, so it validates the in-memory
-    /// drop/free DECISION, not on-disk backref consistency — the latter needs a
-    /// real reflink fixture (see btrfs_overwrite_shared_extent_passes_btrfs_check).
+    /// Create a file and a second inode with a native reflink to its 8 KiB
+    /// extent. Either file can release its mapping while the peer remains live.
     fn btrfs_make_shared_extent_file(
         fs: &OpenFs,
         cx: &Cx,
@@ -152997,10 +153504,22 @@ pub(crate) mod scrub;\n";
         let original = vec![0x5A_u8; 8192];
         ops.write(cx, &mut RequestScope::empty(), attr.ino, 0, &original)
             .unwrap();
+        let peer = fs
+            .create(
+                cx,
+                InodeNumber(1),
+                OsStr::new(&format!("{name}.clone")),
+                0o644,
+                0,
+                0,
+            )
+            .unwrap();
+        fs.clone_file_range(cx, &mut RequestScope::empty(), peer.ino, attr.ino, 0, 0, 0)
+            .unwrap();
         let canonical = fs.btrfs_canonical_inode(attr.ino).unwrap();
         let (disk_bytenr, disk_num_bytes) = {
             let alloc_mutex = fs.btrfs_alloc_state.as_ref().expect("btrfs alloc state");
-            let mut alloc = alloc_mutex.write();
+            let alloc = alloc_mutex.read();
             let start = BtrfsKey {
                 objectid: canonical,
                 item_type: BTRFS_ITEM_EXTENT_DATA,
@@ -153026,33 +153545,15 @@ pub(crate) mod scrub;\n";
                 } => (disk_bytenr, disk_num_bytes),
                 other => panic!("expected a regular extent, got {other:?}"),
             };
-            let ei_key = BtrfsKey {
-                objectid: disk_bytenr,
-                item_type: ffs_btrfs::BTRFS_ITEM_EXTENT_ITEM,
-                offset: disk_num_bytes,
-            };
-            let mut ei_data = alloc
-                .extent_alloc
-                .extent_tree_mut()
-                .range(&ei_key, &ei_key)
-                .unwrap()
-                .into_iter()
-                .next()
-                .expect("EXTENT_ITEM present")
-                .1;
-            ei_data[0..8].copy_from_slice(&2u64.to_le_bytes());
-            alloc
-                .extent_alloc
-                .extent_tree_mut()
-                .delete(&ei_key)
-                .unwrap();
-            alloc
-                .extent_alloc
-                .extent_tree_mut()
-                .insert(ei_key, &ei_data)
-                .unwrap();
             (disk_bytenr, disk_num_bytes)
         };
+        assert_extent_refs(
+            fs,
+            disk_bytenr,
+            disk_num_bytes,
+            2,
+            "both reflink owners are present",
+        );
         (attr.ino, original, disk_bytenr, disk_num_bytes)
     }
 
@@ -153172,10 +153673,8 @@ pub(crate) mod scrub;\n";
         );
     }
 
-    /// bd-xkvcm: fallocate PUNCH_HOLE over a SHARED data extent drops only this
-    /// inode's reference (refs 2 -> 1) — the punched region reads zero, the rest
-    /// stays intact. Exercises the btrfs_delete_extent_data_items path (via
-    /// btrfs_fallocate -> btrfs_rewrite_extent_data_segments).
+    /// A partial punch leaves one surviving view of the shared allocation.
+    /// Punching its remaining sector drops exactly this file's reference.
     #[test]
     fn btrfs_punch_hole_drops_shared_extent_ref_bd_xkvcm() {
         let (fs, cx) = open_writable_btrfs();
@@ -153195,17 +153694,13 @@ pub(crate) mod scrub;\n";
         )
         .expect("punch_hole on a shared extent must succeed (split by ref, not refuse)");
 
-        {
-            let alloc = fs.btrfs_alloc_state.as_ref().unwrap().read();
-            assert_eq!(
-                alloc
-                    .extent_alloc
-                    .extent_item_refs(disk_bytenr, disk_num_bytes)
-                    .unwrap(),
-                Some(2),
-                "surviving head view must keep its reference on the shared extent"
-            );
-        }
+        assert_extent_refs(
+            &fs,
+            disk_bytenr,
+            disk_num_bytes,
+            2,
+            "the surviving head view and its peer are live",
+        );
 
         let read = ops
             .read(&cx, &mut RequestScope::empty(), ino, 0, 8192)
@@ -153216,7 +153711,6 @@ pub(crate) mod scrub;\n";
             "head before the hole intact"
         );
         assert_eq!(&read[4096..8192], &[0u8; 4096], "punched region reads zero");
-
         // Punching the remaining head [0, 4096) removes this file's final view
         // of the shared extent and must drop refs from 2 -> 1 without freeing
         // the sibling's copy.
@@ -153231,6 +153725,10 @@ pub(crate) mod scrub;\n";
             &[0u8; 8192],
             "fully punched file reads zero"
         );
+        let peer = fs
+            .lookup(&cx, InodeNumber(1), OsStr::new("shared_punch.bin.clone"))
+            .unwrap();
+        assert_eq!(fs.read(&cx, peer.ino, 0, 8192).unwrap(), [0x5A; 8192]);
     }
 
     /// bd-juj73: freeing a SOLE-reference datasum extent via a fallocate op must
@@ -153338,6 +153836,7 @@ pub(crate) mod scrub;\n";
             1,
             "freeing the last view of a sole-reference extent must remove all of its csums (bd-juj73)"
         );
+        assert_eq!(fs.read(&cx, attr.ino, 0, 16_384).unwrap(), [0; 16_384]);
     }
 
     /// bd-xkvcm: fallocate COLLAPSE_RANGE and INSERT_RANGE over a SHARED data

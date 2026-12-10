@@ -4,7 +4,7 @@
 //! KEEP_SIZE reserves capacity without exposing bytes beyond logical EOF.
 
 use super::super::super::super::{FatVolume, checkpoint};
-use super::{FileSource, Update, apply_update, modified_timestamp, validate_edit_state};
+use super::{EntryAttributes, FileSource, Update, apply_update, validate_edit_state};
 use anyhow::Result;
 use asupersync::Cx;
 use ffs_block::ByteDevice;
@@ -87,7 +87,7 @@ pub(super) fn apply(
         .checked_add(length)
         .filter(|end| u32::try_from(*end).is_ok())
         .ok_or_else(|| FfsError::Io(std::io::Error::from_raw_os_error(libc::EFBIG)))?;
-    let modified = Some(modified_timestamp(now)?);
+    let attrs = EntryAttributes::new(None, Some(now), None)?;
     validate_edit_state(cx, volume)?;
     let entry = volume.resolve(cx, path)?.ok_or(FfsError::IsDirectory)?;
     let original = FileSource {
@@ -117,7 +117,7 @@ pub(super) fn apply(
         &source,
         Update {
             capacity: u32::try_from(end.max(size))?,
-            modified,
+            attrs,
             changed,
         },
     )

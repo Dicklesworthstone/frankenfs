@@ -9,8 +9,9 @@ mod native;
 
 use super::super::{FatVolume, FileChain};
 use super::{
-    EXPECT_END, HASH_BYTES, NativeMutation, Replacement, allocate, change_fat, checkpoint,
-    hash_device, modified_timestamp, set_dirty, set_hints, validate_boot_state, write_volume,
+    EXPECT_END, EntryAttributes, HASH_BYTES, NativeMutation, Replacement, allocate, change_fat,
+    checkpoint, hash_device, modified_timestamp, set_dirty, set_entry_attributes, set_hints,
+    validate_boot_state, write_volume,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use asupersync::Cx;
@@ -186,9 +187,14 @@ fn validate_edit_state(cx: &Cx, volume: &FatVolume) -> Result<()> {
 /// shrink. Publish and verify the shorter directory record before cutting the
 /// chain; sync the cut before freeing its tail. Interruption may leave excess
 /// allocation, but no successfully published length refers to freed storage.
-fn shrink_in_volume(cx: &Cx, volume: &FatVolume, path: &str, size: u32, now: u64) -> Result<()> {
+fn shrink_in_volume(
+    cx: &Cx,
+    volume: &FatVolume,
+    path: &str,
+    size: u32,
+    attrs: EntryAttributes,
+) -> Result<()> {
     checkpoint(cx)?;
-    let (date, time) = modified_timestamp(now)?;
     validate_edit_state(cx, volume)?;
     let entry = volume.resolve(cx, path)?.ok_or(FfsError::IsDirectory)?;
     if entry.native.is_directory() {
@@ -250,8 +256,7 @@ fn shrink_in_volume(cx: &Cx, volume: &FatVolume, path: &str, size: u32, now: u64
     // FAT16 bytes 20..22 may contain an OS/2 EA index; do not clear them.
     updated[26..28].copy_from_slice(&(first as u16).to_le_bytes());
     updated[28..32].copy_from_slice(&size.to_le_bytes());
-    updated[22..24].copy_from_slice(&time.to_le_bytes());
-    updated[24..26].copy_from_slice(&date.to_le_bytes());
+    attrs.apply(&mut updated);
     updated[11] |= 0x20;
     let plan = Replacement {
         path: path.to_owned(),
@@ -422,7 +427,15 @@ pub fn write_range_in_volume(
         offset,
         data,
     )?;
-    native::apply(cx, volume, path, &entry, &original.chain, &source, now)?;
+    native::apply(
+        cx,
+        volume,
+        path,
+        &entry,
+        &original.chain,
+        &source,
+        EntryAttributes::new(None, Some(now), None)?,
+    )?;
     Ok(data.len())
 }
 
@@ -432,6 +445,20 @@ pub fn truncate_in_volume(
     path: &str,
     size: u64,
     now: u64,
+) -> Result<()> {
+    truncate_with_attrs_in_volume(cx, volume, path, size, now, EntryAttributes::default())
+}
+
+/// Include the requested mode and times in the same native entry publication
+/// as the new EOF. An unchanged length must preserve the original mtime unless
+/// the caller supplied one.
+pub fn truncate_with_attrs_in_volume(
+    cx: &Cx,
+    volume: &FatVolume,
+    path: &str,
+    size: u64,
+    now: u64,
+    mut attrs: EntryAttributes,
 ) -> Result<()> {
     checkpoint(cx)?;
     let entry = volume
@@ -445,10 +472,16 @@ pub fn truncate_in_volume(
     }
     let size_u32 = u32::try_from(size).context("FAT regular file truncate exceeds 4 GiB - 1")?;
     if size_u32 == entry.native.size {
-        return Ok(());
+        if attrs == EntryAttributes::default() {
+            return Ok(());
+        }
+        return set_entry_attributes(cx, volume, path, attrs);
+    }
+    if attrs.modified.is_none() {
+        attrs.modified = Some(modified_timestamp(now)?);
     }
     if size_u32 < entry.native.size {
-        return shrink_in_volume(cx, volume, path, size_u32, now);
+        return shrink_in_volume(cx, volume, path, size_u32, attrs);
     }
     validate_edit_state(cx, volume)?;
     let original = FileSource {
@@ -456,7 +489,7 @@ pub fn truncate_in_volume(
         chain: volume.file_chain(cx, &entry)?,
     };
     let source = EditSource::new(&original, size, 0, &[])?;
-    native::apply(cx, volume, path, &entry, &original.chain, &source, now)
+    native::apply(cx, volume, path, &entry, &original.chain, &source, attrs)
 }
 
 companion_bin_tests! {

@@ -35,6 +35,46 @@ fn validate_reserved_state(cx: &Cx, volume: &FatVolume) -> Result<()> {
     Ok(())
 }
 
+/// Native directory fields prepared before the first dirty-state write.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntryAttributes {
+    read_only: Option<bool>,
+    pub(super) modified: Option<(u16, u16)>,
+    accessed: Option<u16>,
+}
+
+impl EntryAttributes {
+    pub fn new(
+        read_only: Option<bool>,
+        mtime_secs: Option<u64>,
+        atime_secs: Option<u64>,
+    ) -> Result<Self> {
+        let modified = mtime_secs.map(modified_timestamp).transpose()?;
+        let accessed = atime_secs
+            .map(modified_timestamp)
+            .transpose()?
+            .map(|(date, _)| date);
+        Ok(Self {
+            read_only,
+            modified,
+            accessed,
+        })
+    }
+
+    pub(super) fn apply(self, entry: &mut [u8; 32]) {
+        if let Some(read_only) = self.read_only {
+            entry[11] = (entry[11] & !1) | u8::from(read_only);
+        }
+        if let Some((date, time)) = self.modified {
+            entry[22..24].copy_from_slice(&time.to_le_bytes());
+            entry[24..26].copy_from_slice(&date.to_le_bytes());
+        }
+        if let Some(date) = self.accessed {
+            entry[18..20].copy_from_slice(&date.to_le_bytes());
+        }
+    }
+}
+
 pub fn set_attr_in_volume(
     cx: &Cx,
     volume: &FatVolume,
@@ -42,6 +82,21 @@ pub fn set_attr_in_volume(
     read_only: Option<bool>,
     mtime_secs: Option<u64>,
     atime_secs: Option<u64>,
+) -> Result<()> {
+    checkpoint(cx)?;
+    let attrs = EntryAttributes::new(
+        read_only,
+        mtime_secs.map(|secs| secs.max(315_532_800)),
+        atime_secs.map(|secs| secs.max(315_532_800)),
+    )?;
+    set_entry_attributes(cx, volume, path, attrs)
+}
+
+pub fn set_entry_attributes(
+    cx: &Cx,
+    volume: &FatVolume,
+    path: &str,
+    attrs: EntryAttributes,
 ) -> Result<()> {
     checkpoint(cx)?;
     let entry = volume
@@ -53,20 +108,7 @@ pub fn set_attr_in_volume(
     let mut original = [0; 32];
     volume.read_exact(cx, entry.offset, &mut original)?;
     let mut updated = original;
-    if let Some(ro) = read_only {
-        updated[11] = (updated[11] & !1) | u8::from(ro);
-    }
-    // Encode every requested field before dirty publication. An invalid later
-    // timestamp must not leave an earlier permission or time update behind.
-    if let Some(secs) = mtime_secs {
-        let (date, time) = modified_timestamp(secs.max(315_532_800))?;
-        updated[22..24].copy_from_slice(&time.to_le_bytes());
-        updated[24..26].copy_from_slice(&date.to_le_bytes());
-    }
-    if let Some(secs) = atime_secs {
-        let (date, _) = modified_timestamp(secs.max(315_532_800))?;
-        updated[18..20].copy_from_slice(&date.to_le_bytes());
-    }
+    attrs.apply(&mut updated);
     if updated == original {
         checkpoint(cx)?;
         return Ok(());

@@ -891,33 +891,57 @@ fn allocation_copy_and_exchange_publish_committed_state_after_late_cancellation(
 }
 
 #[test]
-fn compound_setattr_remains_cancellable_between_native_mutations() {
-    let (fs, device, ino) = fixture("fat16", true);
-    let cx = Cx::for_testing();
-    device.0.lock().unwrap().cancel_after_clean = true;
-    assert!(matches!(
-        fs.setattr(
-            &cx,
-            &mut RequestScope::empty(),
-            ino,
-            &SetAttrRequest {
-                size: Some(1),
-                mode: Some(0o444),
-                ..Default::default()
-            }
-        ),
-        Err(FfsError::Cancelled)
-    ));
-    assert_quarantined(&fs, &device, ino);
-    // The first native commit stands; the separate metadata mutation never
-    // started. An encompassing syscall mask would wrongly apply both.
-    let reopened = device.open();
-    let fresh = Cx::for_testing();
-    let entry = reopened.resolve(&fresh, "/file.bin").unwrap().unwrap();
-    assert_eq!(entry.native.size, 1);
-    assert_eq!(entry.native.attributes & 1, 0);
-    let chain = reopened.file_chain(&fresh, &entry).unwrap();
-    assert_eq!(reopened.read(&fresh, &chain, 0, 8).unwrap(), b"o");
+fn compound_setattr_publishes_size_mode_and_times_before_clean_acknowledgment() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // FAT stores whole days for access time and two-second units for mtime.
+    let atime = UNIX_EPOCH + Duration::from_hours(19_000 * 24);
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_700_100_002);
+    for kind in ["fat16", "fat32"] {
+        for size in [1, 8, 8192] {
+            let (fs, device, ino) = fixture(kind, true);
+            let cx = Cx::for_testing();
+            let mut scope = RequestScope::empty();
+            device.0.lock().unwrap().cancel_after_clean = true;
+            let attr = fs
+                .setattr(
+                    &cx,
+                    &mut scope,
+                    ino,
+                    &SetAttrRequest {
+                        size: Some(size),
+                        mode: Some(0o444),
+                        atime: Some(atime),
+                        mtime: Some(mtime),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                (attr.size, attr.perm, attr.atime, attr.mtime),
+                (size, 0o444, atime, mtime)
+            );
+            assert_late_cancel_preserved(&fs, &device, &cx);
+            let mut expected = b"original".to_vec();
+            expected.resize(usize::try_from(size).unwrap(), 0);
+            assert_mounted_and_reopened_payload(&fs, &device, ino, "/file.bin", &expected);
+
+            let fresh = Cx::for_testing();
+            let reopened = FatFs::new_with_mode(&fresh, device.open(), 1000, 1000, true).unwrap();
+            let persisted = reopened
+                .lookup(&fresh, &mut scope, ROOT, OsStr::new("file.bin"))
+                .unwrap();
+            assert_eq!(
+                (
+                    persisted.size,
+                    persisted.perm,
+                    persisted.atime,
+                    persisted.mtime
+                ),
+                (size, 0o444, atime, mtime)
+            );
+        }
+    }
 }
 
 #[test]

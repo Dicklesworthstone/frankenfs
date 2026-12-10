@@ -4288,7 +4288,6 @@ fn usn_stream_mutations_report_named_data_and_namespace_changes() {
         (8, USN_REASON_STREAM_CHANGE),
         (9, USN_REASON_STREAM_CHANGE),
         (10, USN_REASON_STREAM_CHANGE),
-        (11, USN_REASON_BASIC_INFO_CHANGE),
         (12, USN_REASON_STREAM_CHANGE),
         (13, USN_REASON_DATA_EXTEND | USN_REASON_DATA_OVERWRITE),
         (14, USN_REASON_DATA_OVERWRITE),
@@ -4375,12 +4374,6 @@ fn usn_stream_mutations_report_named_data_and_namespace_changes() {
                     .into_result()
                     .unwrap();
             }
-            11 => {
-                engine
-                    .write_stream_at(&cx, file, &utf16("empty"), u64::MAX, &[], false, timestamp)
-                    .into_result()
-                    .unwrap();
-            }
             12 | 18 => {
                 engine
                     .unlink_stream_at(&cx, file, &utf16("empty"), timestamp)
@@ -4427,6 +4420,31 @@ fn usn_stream_mutations_report_named_data_and_namespace_changes() {
             reason | USN_REASON_CLOSE,
             timestamp,
         );
+        if step == 10 {
+            let volume = engine.volume_view(&cx).unwrap();
+            let original = volume
+                .record(&cx, file.record, Some(file.sequence))
+                .unwrap();
+            let (_, token) = engine
+                .write_stream_at(
+                    &cx,
+                    file,
+                    &utf16("empty"),
+                    u64::MAX,
+                    &[],
+                    false,
+                    timestamp + 1,
+                )
+                .into_result()
+                .unwrap();
+            assert!(token.matches_engine(&engine));
+            let volume = engine.volume_view(&cx).unwrap();
+            assert_eq!(usn_publication_records(&cx, &volume), after);
+            let unchanged = volume
+                .record(&cx, file.record, Some(file.sequence))
+                .unwrap();
+            assert_eq!(unchanged.used_bytes(), original.used_bytes());
+        }
         engine.check_clean_consistency(&cx).unwrap();
 
         // Read a new engine from persisted bytes after every stream mutation.
@@ -4447,7 +4465,7 @@ fn usn_stream_mutations_report_named_data_and_namespace_changes() {
             6 => Some(("audit", b"THREE")),
             7 => Some(("audit", b"FOURS")),
             8 => Some(("renamed", b"FOURS")),
-            10 | 11 | 16 | 17 => Some(("empty", b"")),
+            10 | 16 | 17 => Some(("empty", b"")),
             _ => None,
         };
         let streams = volume.data_streams(&cx, &record).unwrap();

@@ -72,6 +72,12 @@ impl NtfsTransactionEngine {
             &mut visited,
             &mut out,
         )?;
+        if let Some((_, _, bitmap)) = &view.external {
+            let allocated: u64 = bitmap.iter().map(|byte| u64::from(byte.count_ones())).sum();
+            if allocated != visited.len() as u64 {
+                return Err(corrupt(0, "unreachable allocated NTFS view-index block"));
+            }
+        }
         Ok(out)
     }
 
@@ -93,7 +99,7 @@ impl NtfsTransactionEngine {
         }
         for entry in entries {
             if let Some(child_vcn) = entry.child_vcn {
-                let (a0_runs, a0_size, _) = view
+                let (a0_runs, a0_size, bitmap) = view
                     .external
                     .as_ref()
                     .ok_or_else(|| corrupt(0, "view-index child_vcn without INDEX_ALLOCATION"))?;
@@ -106,10 +112,21 @@ impl NtfsTransactionEngine {
                 let byte_off = child_vcn
                     .checked_mul(u64::from(vcn_bytes))
                     .ok_or_else(|| corrupt(0, "view-index child VCN overflow"))?;
-                if byte_off + u64::from(block_bytes) > *a0_size {
+                let block_size = u64::from(block_bytes);
+                if !byte_off.is_multiple_of(block_size)
+                    || byte_off
+                        .checked_add(block_size)
+                        .is_none_or(|end| end > *a0_size)
+                {
                     return Err(corrupt(
                         byte_off,
                         "view-index child VCN exceeds INDEX_ALLOCATION",
+                    ));
+                }
+                if !super::catalog::is_bit_set(bitmap, byte_off / block_size) {
+                    return Err(corrupt(
+                        byte_off,
+                        "NTFS view-index child marked free in BITMAP",
                     ));
                 }
                 let raw_blk = read_mapped_runs(
@@ -135,6 +152,14 @@ impl NtfsTransactionEngine {
                 )?;
             }
             if !entry.is_terminal {
+                if out.last().is_some_and(|previous| {
+                    !view
+                        .collation
+                        .compare_keys(&previous.key, &entry.key)
+                        .is_lt()
+                }) {
+                    return Err(corrupt(0, "NTFS view-index subtrees violate key ordering"));
+                }
                 if out.len() >= MAX_VIEW_ENTRIES {
                     return Err(unsupported("NTFS view-index entry count exceeds 65536"));
                 }

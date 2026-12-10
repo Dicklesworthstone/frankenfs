@@ -671,11 +671,21 @@ fn current_snapshot_shard_index() -> usize {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SnapshotShardState {
     inline: [(CommitSeq, u64); INLINE_SNAPSHOT_SLOTS],
     inline_len: usize,
     overflow: BTreeMap<CommitSeq, u64>,
+}
+
+impl Default for SnapshotShardState {
+    fn default() -> Self {
+        Self {
+            inline: [(CommitSeq(0), 0); INLINE_SNAPSHOT_SLOTS],
+            inline_len: 0,
+            overflow: BTreeMap::new(),
+        }
+    }
 }
 
 impl SnapshotShardState {

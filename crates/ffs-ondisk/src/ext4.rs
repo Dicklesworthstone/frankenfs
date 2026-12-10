@@ -2793,6 +2793,48 @@ pub fn verify_dx_block_checksum(
     computed == stored
 }
 
+/// Return the named-entry iterator for a verified directory leaf. On
+/// metadata_csum filesystems, DX roots and interior nodes have their own
+/// checksum format and return `None` after verification.
+pub fn checksummed_dir_leaf_entries(
+    block: &[u8],
+    csum_seed: u32,
+    ino: u32,
+    generation: u32,
+    indexed: bool,
+    logical: u32,
+) -> Result<Option<DirBlockIter<'_>>, ParseError> {
+    let node = indexed && read_le_u32(block, 0)? == 0 && read_le_u16(block, 6)? == 0 && {
+        let rec_len = read_le_u16(block, 4)?;
+        usize::from(rec_len) == block.len()
+            || (block.len() == 65_536 && matches!(rec_len, 0 | u16::MAX))
+    };
+    let (offset, limit) = if indexed && logical == 0 {
+        (DX_ROOT_COUNT_OFFSET, dx_root_entry_limit(block.len(), true))
+    } else if node {
+        (DX_NODE_COUNT_OFFSET, dx_node_entry_limit(block.len(), true))
+    } else {
+        verify_dir_block_checksum(block, csum_seed, ino, generation)?;
+        let block_size = u32::try_from(block.len()).map_err(|_| ParseError::InvalidField {
+            field: "dir_block",
+            reason: "block size exceeds u32",
+        })?;
+        return Ok(Some(iter_dir_block(block, block_size)));
+    };
+    let count = read_le_u16(block, offset + 2)?;
+    if read_le_u16(block, offset)? != limit
+        || count == 0
+        || count > limit
+        || !verify_dx_block_checksum(block, csum_seed, ino, generation, offset)
+    {
+        return Err(ParseError::InvalidField {
+            field: "dx_checksum",
+            reason: "invalid directory index counts or CRC32C",
+        });
+    }
+    Ok(None)
+}
+
 /// Verify the CRC32C checksum of an extent tree block.
 ///
 /// Extent tree blocks (non-root, stored in separate blocks) have a 4-byte

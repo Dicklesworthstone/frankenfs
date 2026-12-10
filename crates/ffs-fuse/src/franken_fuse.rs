@@ -453,7 +453,9 @@ impl FrankenFuse {
                 if self.every_open_drops_page_cache() {
                     kernel_flags &= !fuse_consts::FOPEN_KEEP_CACHE;
                 }
-                reply.opened(fh, kernel_flags);
+                if reply.try_opened(fh, kernel_flags).is_err() {
+                    self.release_failed_open(InodeNumber(ino), fh, flags);
+                }
             }
             Err(error) => {
                 reply.error(
@@ -493,10 +495,9 @@ impl FrankenFuse {
         if !self.inner.ops.requires_stateful_open() {
             return;
         }
-        // A failed commit/scope must not strand a handle the kernel never
-        // received. Cleanup has its own context, independent of cancellation
-        // of the original request, and does not undo a durable CREATE.
-        let cx = self.cx_for_request();
+        // A failed scope or transport send leaves a handle the kernel cannot
+        // release. Give cleanup its own context after the original interrupt.
+        let cx = self.mount_scope.mint_cleanup_cx();
         let _reclamation = match self.begin_entry_reclamation(&cx) {
             Ok(permit) => permit,
             Err(error) => {
@@ -520,6 +521,14 @@ impl FrankenFuse {
         if let Err(error) = result {
             warn!(ino = ino.0, fh, %error, "failed to release undelivered file handle");
         }
+    }
+
+    /// A rejected CREATE/TMPFILE delivered neither its handle nor its lookup
+    /// reference. Close the handle while the provisional lookup still pins the
+    /// inode, then return that reference and perform any last-link cleanup.
+    fn discard_created_reply(&self, ino: InodeNumber, fh: u64, flags: i32) {
+        self.release_failed_open(ino, fh, flags);
+        self.forget_and_finalize(ino.0, 1);
     }
 
     fn finalize_failed_tmpfile(&self, ino: InodeNumber, fh: u64, flags: i32) {
@@ -862,7 +871,7 @@ impl FrankenFuse {
                 };
                 self.inner.write_priv_clean.note_created_inode(&attr);
                 self.inner.lookup_refcounts.retain(attr.ino.0);
-                reply.created(
+                let delivery = reply.try_created(
                     &entry_ttl,
                     &to_file_attr(&attr),
                     attr.generation,
@@ -871,6 +880,11 @@ impl FrankenFuse {
                 );
                 self.notify_created_entry_invalidation(parent, name);
                 self.notify_parent_invalidation(parent);
+                if delivery.is_err() {
+                    drop(inode_guards);
+                    drop(publication);
+                    self.discard_created_reply(attr.ino, fh, flags);
+                }
             }
             Err(error) => {
                 // Cleanup can reclaim an undelivered inode. Leave publication
@@ -942,13 +956,14 @@ impl FrankenFuse {
             Ok((attr, fh, open_flags)) => {
                 self.inner.write_priv_clean.note_created_inode(&attr);
                 self.inner.lookup_refcounts.retain(attr.ino.0);
-                reply.created(
-                    &ATTR_TTL,
-                    &to_file_attr(&attr),
-                    attr.generation,
-                    fh,
-                    open_flags,
-                );
+                if reply
+                    .try_created(&ATTR_TTL, &to_file_attr(&attr), attr.generation, fh, open_flags)
+                    .is_err()
+                {
+                    drop(inode_guards);
+                    drop(publication);
+                    self.discard_created_reply(attr.ino, fh, flags);
+                }
             }
             Err(error) => {
                 // A committed, unnamed inode has no namespace reference to

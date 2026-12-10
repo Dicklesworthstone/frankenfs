@@ -795,6 +795,22 @@ def main() -> None:
             target.truncate(64 * 1024 * 1024)
         # Force is confined to this newly created regular scratch file, never a user image.
         command("mkntfs", "-F", "-Q", "-s", "512", "-c", "4096", image)
+        # mkntfs emits an empty $Volume label and a ULONGS-collated $ObjId.
+        # Both must pass the structural checks required by offline resize.
+        source_hash = digest(image)
+        checked = json.loads(command(binary, "check", image, "--offline-image"))
+        require(checked["clean"] and checked["complete"] and checked["write_calls"] == 0,
+                "fresh unlabeled mkntfs volume failed structural checking")
+        grown = root / "native-grown.img"
+        receipt = json.loads(command(binary, "resize", image, "--output", grown,
+                                     "--size-mib", "72", "--offline-image"))
+        require(receipt["boot_published"] and receipt["check_clean"] and digest(image) == source_hash,
+                "native resize did not publish a clean copy and preserve its source")
+        probe = root / "native-resize-probe"
+        probe.write_bytes(b"NTFS-3G can modify the resized native image\n")
+        command("ntfscp", grown, probe, "/native-resize-probe")
+        require(command("ntfscat", grown, "/native-resize-probe") == probe.read_bytes(),
+                "native writer/readback on the resized volume disagreed")
         payloads = {"tiny.txt": b"resident!", "empty.bin": b"",
                     "large.bin": (bytes(range(251)) * 9000)[:2 * 1024 * 1024 + 37]}
         for name, payload in payloads.items():

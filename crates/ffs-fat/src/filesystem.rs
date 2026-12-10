@@ -9,8 +9,9 @@ mod immutable;
 mod lifetime;
 
 use super::reader::replacement::{
-    create_in_volume, mkdir_in_volume_with_mode, rename_in_volume, rmdir_in_volume,
-    set_attr_in_volume, sync_volume, truncate_in_volume, unlink_in_volume, write_range_in_volume,
+    EntryAttributes, create_in_volume, mkdir_in_volume_with_mode, rename_in_volume,
+    rmdir_in_volume, set_attr_in_volume, sync_volume, truncate_in_volume,
+    truncate_with_attrs_in_volume, unlink_in_volume, write_range_in_volume,
 };
 use super::reader::{Directory, Entry, FatVolume, FileChain, MAX_CHAIN_CLUSTERS, checkpoint};
 use asupersync::Cx;
@@ -1201,7 +1202,7 @@ impl FsOps for FatFs {
     ) -> Result<InodeAttr> {
         let operation = self.operation(cx, true)?;
         self.ensure_writable()?;
-        let mut node = self.node(cx, ino)?;
+        let node = self.node(cx, ino)?;
         // Ownership is a mount projection, not a field FAT can persist.
         // Accept an explicit no-op, never silently claim a changed owner.
         if attrs.uid.is_some_and(|uid| uid != self.uid)
@@ -1261,21 +1262,20 @@ impl FsOps for FatFs {
         {
             return Err(FfsError::PermissionDenied);
         }
-        // All deterministic policy/calendar/size failures have now been
-        // rejected without writes. The following native operations remain
-        // separately durable, not an atomic multi-attribute transaction.
         let path = self.path_for_inode(ino)?;
-        let native_requested = attrs.size.is_some()
-            || read_only.is_some()
-            || modified_secs.is_some()
-            || accessed_secs.is_some();
         if let Some(new_size) = attrs.size {
-            truncate_in_volume(cx, &self.volume, &path, new_size, now_unix_secs())
+            let fields = EntryAttributes::new(read_only, modified_secs, accessed_secs)
                 .map_err(map_mutation_error)?;
-            // Do not retain the old chain if a later metadata update fails.
-            node = cx.masked(|| self.refresh_node_from_path(cx, ino, &path))?;
-        }
-        if read_only.is_some() || modified_secs.is_some() || accessed_secs.is_some() {
+            truncate_with_attrs_in_volume(
+                cx,
+                &self.volume,
+                &path,
+                new_size,
+                now_unix_secs(),
+                fields,
+            )
+            .map_err(map_mutation_error)?;
+        } else if read_only.is_some() || modified_secs.is_some() || accessed_secs.is_some() {
             set_attr_in_volume(
                 cx,
                 &self.volume,
@@ -1285,13 +1285,13 @@ impl FsOps for FatFs {
                 accessed_secs,
             )
             .map_err(map_mutation_error)?;
-            node = cx.masked(|| self.refresh_node_from_path(cx, ino, &path))?;
-        }
-        if native_requested {
-            operation.publish_committed(cx, || self.attributes(cx, ino, &node))
         } else {
-            operation.complete(self.attributes(cx, ino, &node)?)
+            return operation.complete(self.attributes(cx, ino, &node)?);
         }
+        operation.publish_committed(cx, || {
+            let node = self.refresh_node_from_path(cx, ino, &path)?;
+            self.attributes(cx, ino, &node)
+        })
     }
 
     fn unlink(

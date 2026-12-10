@@ -13,8 +13,8 @@ mod zero;
 use super::super::super::{Entry, FatTable, FatVolume, FileChain, MAX_CHAIN_CLUSTERS};
 use super::super::publication::EntryPublication;
 use super::super::{
-    EXPECT_END, HASH_BYTES, NativeMutation, allocate, change_fat, checkpoint, modified_timestamp,
-    reserve_clusters, set_dirty, set_hints, write_volume,
+    EXPECT_END, EntryAttributes, HASH_BYTES, NativeMutation, allocate, change_fat, checkpoint,
+    modified_timestamp, reserve_clusters, set_dirty, set_hints, write_volume,
 };
 use super::{EditSource, FileSource, validate_edit_state};
 use anyhow::{Context, Result, bail};
@@ -128,9 +128,7 @@ impl FatVolume {
         let source = EditSource::new(&original, size, 0, &[])?;
         // KEEP_SIZE changes neither the recorded length nor modification time.
         // The same is true of an already covered ordinary allocation request.
-        let modified = (size > u64::from(original.chain.size))
-            .then(|| modified_timestamp(now))
-            .transpose()?;
+        let mtime = (size > u64::from(original.chain.size)).then_some(now);
         apply_update(
             cx,
             self,
@@ -141,7 +139,7 @@ impl FatVolume {
             Update {
                 capacity: u32::try_from(end.max(size))
                     .context("FAT reservation exceeds native size")?,
-                modified,
+                attrs: EntryAttributes::new(None, mtime, None)?,
                 changed: changed_range(u64::from(original.chain.size), &source),
             },
         )
@@ -151,7 +149,7 @@ impl FatVolume {
 struct Update {
     /// Allocation capacity and logical EOF are distinct for KEEP_SIZE.
     capacity: u32,
-    modified: Option<(u16, u16)>,
+    attrs: EntryAttributes,
     /// Visible bytes whose expected contents do not depend on overwritten data.
     changed: std::ops::Range<u64>,
 }
@@ -263,7 +261,7 @@ pub(super) fn apply(
     entry: &Entry,
     old: &FileChain,
     source: &EditSource<'_>,
-    now: u64,
+    attrs: EntryAttributes,
 ) -> Result<()> {
     apply_update(
         cx,
@@ -274,7 +272,7 @@ pub(super) fn apply(
         source,
         Update {
             capacity: u32::try_from(source.size).context("FAT range exceeds 4 GiB - 1")?,
-            modified: Some(modified_timestamp(now)?),
+            attrs,
             changed: changed_range(u64::from(old.size), source),
         },
     )
@@ -322,7 +320,7 @@ fn apply_update(
         );
     }
     let allocation = Allocation::prepare(cx, volume, old, update.capacity, before.free_clusters)?;
-    if update.modified.is_none()
+    if update.attrs == EntryAttributes::default()
         && allocation.added.is_empty()
         && changed.is_empty()
         && size == old.size
@@ -348,9 +346,8 @@ fn apply_update(
     }
     updated[26..28].copy_from_slice(&(first as u16).to_le_bytes());
     updated[28..32].copy_from_slice(&size.to_le_bytes());
-    if let Some((date, time)) = update.modified {
-        updated[22..24].copy_from_slice(&time.to_le_bytes());
-        updated[24..26].copy_from_slice(&date.to_le_bytes());
+    update.attrs.apply(&mut updated);
+    if update.attrs.modified.is_some() {
         updated[11] |= 0x20;
     }
     // Reserve scratch before dirty publication; neither payload nor gap size

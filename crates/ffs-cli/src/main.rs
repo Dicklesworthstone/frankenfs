@@ -10279,30 +10279,29 @@ fn open_filesystem_for_mount(image_path: &Path, options: &MountCmdOptions) -> Re
                     image_path.display()
                 )
             })?;
-        let root_ino = match &preflight_fs.flavor {
-            FsFlavor::Ext4(_) => Some(ffs_types::InodeNumber(2)),
+        let has_owner = match &preflight_fs.flavor {
+            FsFlavor::Ext4(_) => preflight_fs
+                .native_ext4_repair_owner(&cx)
+                .map(|ino| ino.is_some()),
             FsFlavor::Btrfs(_) if preflight_fs.btrfs_device_inventory_verified() => {
-                Some(ffs_types::InodeNumber(ffs_btrfs::BTRFS_FIRST_FREE_OBJECTID))
-            }
-            FsFlavor::Btrfs(_) => None,
-        };
-        if let Some(root) = root_ino {
-            match preflight_fs.lookup(&cx, root, std::ffi::OsStr::new(".frankenfs-repair")) {
-                Ok(_) => {
-                    const DEFAULT_NATIVE_REPAIR_WORKING_BYTES: u64 = 512 * 1024 * 1024;
-                    open_opts.native_repair_max_working_bytes =
-                        Some(DEFAULT_NATIVE_REPAIR_WORKING_BYTES);
-                }
-                Err(ffs_error::FfsError::NotFound(_)) => {}
-                Err(error) => {
-                    return Err(anyhow::Error::new(error)).with_context(|| {
-                        format!(
-                            "failed to inspect native repair owner on {}",
-                            image_path.display()
-                        )
-                    });
+                let root = ffs_types::InodeNumber(ffs_btrfs::BTRFS_FIRST_FREE_OBJECTID);
+                match preflight_fs.lookup(&cx, root, std::ffi::OsStr::new(".frankenfs-repair")) {
+                    Ok(_) => Ok(true),
+                    Err(ffs_error::FfsError::NotFound(_)) => Ok(false),
+                    Err(error) => Err(error),
                 }
             }
+            FsFlavor::Btrfs(_) => Ok(false),
+        }
+        .with_context(|| {
+            format!(
+                "failed to inspect native repair owner on {}",
+                image_path.display()
+            )
+        })?;
+        if has_owner {
+            const DEFAULT_NATIVE_REPAIR_WORKING_BYTES: u64 = 512 * 1024 * 1024;
+            open_opts.native_repair_max_working_bytes = Some(DEFAULT_NATIVE_REPAIR_WORKING_BYTES);
         }
     }
     let open_fs = if options.read_write {

@@ -1233,6 +1233,37 @@ pub struct BtrfsInodeItem {
 }
 
 impl BtrfsInodeItem {
+    /// Encode a change to an existing native inode. Its allocation hint,
+    /// reserved words and change counter come from the original record.
+    /// An atime-only update records the transaction without changing i_version.
+    pub fn updated_bytes(
+        &self,
+        previous: &[u8],
+        transid: u64,
+        advance_version: bool,
+    ) -> Result<Vec<u8>, ParseError> {
+        if previous.len() != 160 {
+            return Err(ParseError::InvalidField {
+                field: "inode_item.size",
+                reason: "does not match fixed inode item size",
+            });
+        }
+        if read_u64(previous, 8, "inode_item.transid")? > transid {
+            return Err(ParseError::InvalidField {
+                field: "inode_item.transid",
+                reason: "exceeds updating transaction generation",
+            });
+        }
+        let sequence =
+            read_u64(previous, 72, "inode_item.sequence")?.wrapping_add(u64::from(advance_version));
+        let mut bytes = self.to_bytes();
+        bytes[8..16].copy_from_slice(&transid.to_le_bytes());
+        bytes[32..40].copy_from_slice(&previous[32..40]);
+        bytes[72..80].copy_from_slice(&sequence.to_le_bytes());
+        bytes[80..112].copy_from_slice(&previous[80..112]);
+        Ok(bytes)
+    }
+
     /// Serialize to the 160-byte on-disk representation.
     ///
     /// Layout matches the kernel `btrfs_inode_item` struct. Fields we do not
@@ -9050,268 +9081,6 @@ impl BtrfsExtentAllocator {
         Ok(true)
     }
 
-    /// Add another reference to an existing data extent (reflink / shared
-    /// extent): increment the `EXTENT_ITEM` refcount by one and insert a *keyed*
-    /// `EXTENT_DATA_REF` backref for the new `(root, objectid, offset)`. The
-    /// pre-existing inline backref (written by [`insert_data_extent_item`]) is
-    /// left untouched, and the block group `used` accounting is unchanged —
-    /// sharing an extent allocates no new space. Using a keyed backref item
-    /// (key offset = [`hash_extent_data_ref`]) rather than appending an inline
-    /// ref avoids re-sorting the EXTENT_ITEM's inline backref list. This is the
-    /// exact inverse of the refcount-aware free planned for bd-xkvcm.
-    ///
-    /// # Errors
-    /// Returns `KeyNotFound` if the extent item does not exist,
-    /// `BrokenInvariant` if its value is malformed, `AddressOverflow` if the
-    /// refcount would overflow, or any error from the extent tree.
-    pub fn add_data_extent_ref(
-        &mut self,
-        bytenr: u64,
-        num_bytes: u64,
-        root: u64,
-        objectid: u64,
-        offset: u64,
-    ) -> Result<(), BtrfsMutationError> {
-        const EXTENT_ITEM_HEADER: usize = 24; // refs(8) + generation(8) + flags(8)
-        const DATA_REF_PAYLOAD: usize = 28;
-
-        let item_key = BtrfsKey {
-            objectid: bytenr,
-            item_type: BTRFS_ITEM_EXTENT_ITEM,
-            offset: num_bytes,
-        };
-        let mut value = self
-            .extent_tree
-            .get(&item_key)
-            .ok_or(BtrfsMutationError::KeyNotFound)?;
-        if value.len() < 8 {
-            return Err(BtrfsMutationError::BrokenInvariant(
-                "extent item value too short for refs field",
-            ));
-        }
-        let refs = u64::from_le_bytes(value[0..8].try_into().expect("8 bytes"));
-        let new_refs = refs
-            .checked_add(1)
-            .ok_or(BtrfsMutationError::AddressOverflow)?;
-        value[0..8].copy_from_slice(&new_refs.to_le_bytes());
-
-        // Merge into the INLINE EXTENT_DATA_REF first when it already describes
-        // this exact triple. `insert_data_extent_item` writes the first backref
-        // inline, so a second reference to the same (root, objectid, offset) —
-        // which is exactly what splitting one file extent into two views of the
-        // same disk extent produces (bd-72tn8) — must bump that inline count.
-        // Adding a keyed item beside it instead makes `btrfs check` report
-        // "Extent back ref already exists ... referencer count mismatch": btrfs
-        // wants ONE record with count 2, not two records with count 1.
-        let inline_start = EXTENT_ITEM_HEADER + 1;
-        let inline_end = inline_start + DATA_REF_PAYLOAD;
-        if value.len() >= inline_end
-            && value[EXTENT_ITEM_HEADER] == BTRFS_ITEM_EXTENT_DATA_REF
-            && let Some(inline) = BtrfsExtentDataRef::from_bytes(&value[inline_start..inline_end])
-            && inline.root == root
-            && inline.objectid == objectid
-            && inline.offset == offset
-        {
-            let merged = BtrfsExtentDataRef {
-                root,
-                objectid,
-                offset,
-                count: inline
-                    .count
-                    .checked_add(1)
-                    .ok_or(BtrfsMutationError::AddressOverflow)?,
-            };
-            value[inline_start..inline_end].copy_from_slice(&merged.to_bytes());
-            self.extent_tree.update(&item_key, &value)?;
-            return Ok(());
-        }
-
-        self.extent_tree.update(&item_key, &value)?;
-
-        let ref_key = BtrfsKey {
-            objectid: bytenr,
-            item_type: BTRFS_ITEM_EXTENT_DATA_REF,
-            offset: hash_extent_data_ref(root, objectid, offset),
-        };
-        // If an EXTENT_DATA_REF for this exact (root, objectid, offset) already
-        // exists, the kernel MERGES the new reference by incrementing the
-        // existing item's count rather than failing — multiple file extents in
-        // one inode can legitimately reference the same data extent at the same
-        // backref key (bd-ngt1y). A keyed EXTENT_DATA_REF whose offset is
-        // hash_extent_data_ref(...) can hash-collide with a DIFFERENT
-        // (root, objectid, offset); only merge when the stored triple actually
-        // matches, so a genuine collision still falls through to insert() and
-        // keeps the prior fail-closed behavior (rather than corrupting an
-        // unrelated backref's count).
-        if let Some(existing) = self.extent_tree.get(&ref_key)
-            && let Some(existing_ref) = BtrfsExtentDataRef::from_bytes(&existing)
-            && existing_ref.root == root
-            && existing_ref.objectid == objectid
-            && existing_ref.offset == offset
-        {
-            let merged = BtrfsExtentDataRef {
-                root,
-                objectid,
-                offset,
-                count: existing_ref
-                    .count
-                    .checked_add(1)
-                    .ok_or(BtrfsMutationError::AddressOverflow)?,
-            };
-            self.extent_tree.update(&ref_key, &merged.to_bytes())?;
-            return Ok(());
-        }
-        let data_ref = BtrfsExtentDataRef {
-            root,
-            objectid,
-            offset,
-            count: 1,
-        };
-        self.extent_tree.insert(ref_key, &data_ref.to_bytes())?;
-        Ok(())
-    }
-
-    /// Drop one reference to a SHARED data extent (refcount-aware free, bd-xkvcm)
-    /// — the exact inverse of [`add_data_extent_ref`]. Decrement the
-    /// `EXTENT_ITEM` refcount by one and remove this inode's `EXTENT_DATA_REF`
-    /// backref for `(root, objectid, offset)`, WITHOUT freeing the extent's
-    /// space (other references keep it live). The backref may be either the
-    /// keyed item (the form `add_data_extent_ref` writes, located by
-    /// [`hash_extent_data_ref`]) or the inline ref inside the `EXTENT_ITEM` (the
-    /// form `insert_data_extent_item` writes for the first reference); both are
-    /// handled. Use this only when the extent has more than one reference; a
-    /// refs==1 extent is freed outright via [`free_extent`].
-    ///
-    /// # Errors
-    /// Returns `KeyNotFound` if the extent item is absent, `BrokenInvariant` if
-    /// its value is malformed, the refcount would underflow, no matching backref
-    /// is found, or the inline backref list contains an unsupported ref type.
-    pub fn remove_data_extent_ref(
-        &mut self,
-        bytenr: u64,
-        num_bytes: u64,
-        root: u64,
-        objectid: u64,
-        offset: u64,
-    ) -> Result<(), BtrfsMutationError> {
-        const EXTENT_ITEM_HEADER: usize = 24; // refs(8) + generation(8) + flags(8)
-        const DATA_REF_PAYLOAD: usize = 28;
-
-        let item_key = BtrfsKey {
-            objectid: bytenr,
-            item_type: BTRFS_ITEM_EXTENT_ITEM,
-            offset: num_bytes,
-        };
-        let mut value = self
-            .extent_tree
-            .get(&item_key)
-            .ok_or(BtrfsMutationError::KeyNotFound)?;
-        if value.len() < EXTENT_ITEM_HEADER {
-            return Err(BtrfsMutationError::BrokenInvariant(
-                "extent item value too short for header",
-            ));
-        }
-        let refs = u64::from_le_bytes(value[0..8].try_into().expect("8 bytes"));
-        let new_refs = refs
-            .checked_sub(1)
-            .ok_or(BtrfsMutationError::BrokenInvariant(
-                "extent item refcount underflow",
-            ))?;
-
-        // Prefer the keyed EXTENT_DATA_REF (the add_data_extent_ref form).
-        let ref_key = BtrfsKey {
-            objectid: bytenr,
-            item_type: BTRFS_ITEM_EXTENT_DATA_REF,
-            offset: hash_extent_data_ref(root, objectid, offset),
-        };
-        let removed_keyed = match self.extent_tree.get(&ref_key) {
-            Some(kv) => match BtrfsExtentDataRef::from_bytes(&kv) {
-                Some(dr) if dr.root == root && dr.objectid == objectid && dr.offset == offset => {
-                    // A keyed EXTENT_DATA_REF can hold count > 1 when
-                    // add_data_extent_ref merged duplicate references (bd-ngt1y).
-                    // Decrement the count and keep the item; only delete it when
-                    // this was its last reference — otherwise the backref would
-                    // vanish while EXTENT_ITEM.refs still counts the remaining
-                    // ones, leaving a later decrement with no backref to find
-                    // (bd-vrv1q).
-                    if dr.count > 1 {
-                        let decremented = BtrfsExtentDataRef {
-                            count: dr.count - 1,
-                            ..dr
-                        };
-                        self.extent_tree.update(&ref_key, &decremented.to_bytes())?;
-                    } else {
-                        self.extent_tree.delete(&ref_key)?;
-                    }
-                    true
-                }
-                _ => false,
-            },
-            None => false,
-        };
-
-        if !removed_keyed {
-            // Remove the matching INLINE EXTENT_DATA_REF from the item value.
-            let mut cursor = EXTENT_ITEM_HEADER;
-            let mut found = false;
-            while cursor < value.len() {
-                if value[cursor] != BTRFS_ITEM_EXTENT_DATA_REF {
-                    // A kernel-written extent can carry other inline refs
-                    // (SHARED_DATA_REF after a snapshot or balance, bd-5elw6):
-                    // step over them by their encoded size. An unknown type is
-                    // refused rather than mis-parsed (no change committed yet).
-                    let len = backrefs::inline_ref_len(value[cursor]).ok_or(
-                        BtrfsMutationError::BrokenInvariant(
-                            "unsupported inline backref type in extent item",
-                        ),
-                    )?;
-                    cursor += len;
-                    continue;
-                }
-                let payload_start = cursor + 1;
-                let payload_end = payload_start + DATA_REF_PAYLOAD;
-                if payload_end > value.len() {
-                    return Err(BtrfsMutationError::BrokenInvariant(
-                        "truncated inline EXTENT_DATA_REF",
-                    ));
-                }
-                match BtrfsExtentDataRef::from_bytes(&value[payload_start..payload_end]) {
-                    Some(dr)
-                        if dr.root == root && dr.objectid == objectid && dr.offset == offset =>
-                    {
-                        // Mirror the keyed path: an inline ref can also hold
-                        // count > 1 once add_data_extent_ref has merged into it
-                        // (bd-72tn8). Draining it whole would erase the remaining
-                        // references while EXTENT_ITEM.refs still counts them,
-                        // leaving a later decrement with no backref to find.
-                        if dr.count > 1 {
-                            let decremented = BtrfsExtentDataRef {
-                                count: dr.count - 1,
-                                ..dr
-                            };
-                            value[payload_start..payload_end]
-                                .copy_from_slice(&decremented.to_bytes());
-                        } else {
-                            value.drain(cursor..payload_end);
-                        }
-                        found = true;
-                        break;
-                    }
-                    _ => cursor = payload_end,
-                }
-            }
-            if !found {
-                return Err(BtrfsMutationError::BrokenInvariant(
-                    "no matching EXTENT_DATA_REF backref for decrement",
-                ));
-            }
-        }
-
-        value[0..8].copy_from_slice(&new_refs.to_le_bytes());
-        self.extent_tree.update(&item_key, &value)?;
-        Ok(())
-    }
-
     /// Whether every reference to the data extent `(bytenr, num_bytes)` is an
     /// `EXTENT_DATA_REF` from `root` / `objectid`: no other file, subvolume or
     /// parent-keyed (`SHARED_DATA_REF`) reference, and the per-ref counts add
@@ -9351,7 +9120,13 @@ impl BtrfsExtentAllocator {
         objectid: u64,
         offset: u64,
     ) -> Result<bool, BtrfsMutationError> {
-        self.data_extent_refs_match_owner(bytenr, num_bytes, root, objectid, Some(offset))
+        if !self.data_extent_refs_match_owner(bytenr, num_bytes, root, objectid, Some(offset))? {
+            return Ok(false);
+        }
+        // This answer authorizes an in-place data write. The extent kind and
+        // complete reference inventory must agree with the apparent owner.
+        self.validate_data_extent_reference(bytenr, num_bytes, root, objectid, offset)?;
+        Ok(true)
     }
 
     fn data_extent_refs_match_owner(
@@ -9378,6 +9153,11 @@ impl BtrfsExtentAllocator {
         }
         let refs = u64::from_le_bytes(value[0..8].try_into().expect("8 bytes"));
         let mut counted = 0_u64;
+        if refs == 0 {
+            return Err(BtrfsMutationError::BrokenInvariant(
+                "zero references cannot establish exclusive ownership",
+            ));
+        }
         let owned = |dr: &BtrfsExtentDataRef| {
             dr.root == root
                 && dr.objectid == objectid
@@ -19846,6 +19626,38 @@ mod tests {
             "root_item.level",
             "exceeds maximum btrfs tree level",
         );
+    }
+
+    #[test]
+    fn existing_inode_update_preserves_native_identity_and_advances_change_tracking() {
+        let mut native = vec![0; 160];
+        native[0..8].copy_from_slice(&17_u64.to_le_bytes());
+        native[8..16].copy_from_slice(&23_u64.to_le_bytes());
+        native[32..40].copy_from_slice(&0x6400_u64.to_le_bytes());
+        native[72..80].copy_from_slice(&61_u64.to_le_bytes());
+        for (i, byte) in native[80..112].iter_mut().enumerate() {
+            *byte = u8::try_from(i + 1).unwrap();
+        }
+        for (offset, seconds) in [(112, 11_u64), (124, 12), (136, 13), (148, 14)] {
+            native[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
+            native[offset + 8..offset + 12].copy_from_slice(&999_u32.to_le_bytes());
+        }
+        let mut inode = parse_inode_item(&native).unwrap();
+        inode.size = 4096;
+        let updated = inode.updated_bytes(&native, 24, true).unwrap();
+        let mut expected = native.clone();
+        expected[8..16].copy_from_slice(&24_u64.to_le_bytes());
+        expected[16..24].copy_from_slice(&4096_u64.to_le_bytes());
+        expected[72..80].copy_from_slice(&62_u64.to_le_bytes());
+        assert_eq!(updated, expected);
+
+        inode.atime_nsec = 123;
+        let atime = inode.updated_bytes(&updated, 25, false).unwrap();
+        expected[8..16].copy_from_slice(&25_u64.to_le_bytes());
+        expected[120..124].copy_from_slice(&123_u32.to_le_bytes());
+        assert_eq!(atime, expected);
+        assert!(inode.updated_bytes(&atime, 24, true).is_err());
+        assert!(inode.updated_bytes(&native[..159], 24, true).is_err());
     }
 
     fn assert_inode_item_adversarial_boundaries() {

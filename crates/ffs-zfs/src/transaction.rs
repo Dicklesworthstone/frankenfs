@@ -2603,6 +2603,15 @@ impl ZfsTransactionEngine {
     /// Destroy a native ZFS volume (`DMU_OST_ZVOL = 3`), reclaiming volume blocks,
     /// head-owned unclaimed ZIL tail blocks, and MOS objects.
     pub fn zvol_destroy(&mut self, cx: &Cx, dataset: &[Vec<u8>]) -> ZfsTxOutcome<u64> {
+        self.zvol_destroy_with_leases(cx, dataset, &|_| false)
+    }
+
+    pub(crate) fn zvol_destroy_with_leases(
+        &mut self,
+        cx: &Cx,
+        dataset: &[Vec<u8>],
+        is_held: &dyn Fn(u64) -> bool,
+    ) -> ZfsTxOutcome<u64> {
         let empty_bpobj_id = self.empty_bpobj_id;
         let order = self.order;
         self.execute_staged_txg(
@@ -2613,6 +2622,7 @@ impl ZfsTransactionEngine {
                     cx,
                     mos,
                     dataset,
+                    is_held,
                     mos_dirty_dnodes,
                     draft_features,
                     empty_bpobj_id,
@@ -3121,6 +3131,13 @@ impl ZfsTransactionEngine {
                 Ok(res) => res,
                 Err(err) => return ZfsTxOutcome::NotCommitted(err),
             };
+
+        // The final MOS and space-map blocks also consume pool capacity.
+        // Check the exact committed allocation before writing any member.
+        let required_free = std::mem::take(&mut converged_alloc.required_free_after_txg);
+        if required_free != 0 && converged_alloc.total_free_bytes() < required_free {
+            return ZfsTxOutcome::NotCommitted(FfsError::NoSpace);
+        }
 
         // Extract the new MOS ObjectSet from the last staged `MosRoot` write for state advance.
         let Some(mos_root_write) = staged_writes

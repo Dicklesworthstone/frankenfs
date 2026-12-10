@@ -8,6 +8,7 @@ use asupersync::Cx;
 use ffs_error::{FfsError, Result};
 use ffs_ondisk::ntfs::ea::{NtfsEaInformation, parse_extended_attributes};
 use ffs_ondisk::ntfs::index::NtfsFileName;
+use ffs_ondisk::ntfs::view_index::{ViewCollation, parse_view_index_root};
 use ffs_ondisk::ntfs::{
     ATTRIBUTE_LIST, COMPRESSED, DATA, EA, EA_INFORMATION, NtfsAttrDef, NtfsFileRecord, NtfsValue,
     REPARSE_POINT, SPARSE, VOLUME_INFORMATION, decode_mapping_pairs, parse_attr_def_table,
@@ -691,7 +692,7 @@ fn audit_extend_directory(
                 volume,
                 &child_rec,
                 &DOLLAR_O_NAME,
-                0x11,
+                &[ViewCollation::U32Slice, ViewCollation::RawBytes],
                 "$Extend/$ObjId::$O",
                 report,
             )?;
@@ -701,7 +702,7 @@ fn audit_extend_directory(
                 volume,
                 &child_rec,
                 &DOLLAR_R_NAME,
-                0x13,
+                &[ViewCollation::U32Slice],
                 "$Extend/$Reparse::$R",
                 report,
             )?;
@@ -711,7 +712,7 @@ fn audit_extend_directory(
                 volume,
                 &child_rec,
                 &DOLLAR_Q_NAME,
-                0x10,
+                &[ViewCollation::U32],
                 "$Extend/$Quota::$Q",
                 report,
             )?;
@@ -720,7 +721,7 @@ fn audit_extend_directory(
                 volume,
                 &child_rec,
                 &DOLLAR_O_NAME,
-                0x11,
+                &[ViewCollation::RawBytes],
                 "$Extend/$Quota::$O",
                 report,
             )?;
@@ -860,7 +861,7 @@ fn validate_view_index_root_attr(
     volume: &NtfsVolume,
     record: &NtfsFileRecord,
     index_name: &[u16],
-    expected_collation: u32,
+    allowed_collations: &[ViewCollation],
     label: &str,
     report: &mut NtfsCheckReport,
 ) -> Result<()> {
@@ -899,61 +900,25 @@ fn validate_view_index_root_attr(
         return Ok(());
     }
     let bytes = volume.read(cx, &stream, 0, stream.size as usize)?;
-    let attr_type = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let collation = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let entries_off = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-    let used = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
-    let allocated = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
-    if attr_type != 0
-        || collation != expected_collation
-        || entries_off < 16
-        || !entries_off.is_multiple_of(8)
-        || entries_off > used
-        || used > allocated
-        || 16 + allocated > bytes.len()
-    {
-        report.push_issue(
+    match parse_view_index_root(&bytes, volume.geometry.cluster_bytes(), None) {
+        Ok(root) if allowed_collations.contains(&root.collation) => {}
+        Ok(root) => report.push_issue(
             NtfsCheckCategory::SecondaryIndex,
             "secondary_index_header_corrupt",
             Some(u64::from(record.number)),
             None,
             format!(
-                "{label}: malformed view INDEX_ROOT header (attr_type={attr_type:#x}, collation={collation:#x}, used={used}, alloc={allocated})"
+                "{label}: unexpected collation {:#x}",
+                root.collation.to_raw()
             ),
-        );
-        return Ok(());
-    }
-    // Walk entries until terminal END entry (flag 2).
-    let mut pos = 16 + entries_off;
-    let end = 16 + used;
-    let mut found_end = false;
-    while pos + 16 <= end {
-        let len = usize::from(u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]));
-        let flags = u16::from_le_bytes([bytes[pos + 12], bytes[pos + 13]]);
-        if len < 16 || !len.is_multiple_of(8) || pos + len > end {
-            report.push_issue(
-                NtfsCheckCategory::SecondaryIndex,
-                "secondary_index_entry_corrupt",
-                Some(u64::from(record.number)),
-                None,
-                format!("{label}: malformed index entry length {len} at offset {pos}"),
-            );
-            return Ok(());
-        }
-        if flags & 2 != 0 {
-            found_end = true;
-            break;
-        }
-        pos += len;
-    }
-    if !found_end {
-        report.push_issue(
+        ),
+        Err(err) => report.push_issue(
             NtfsCheckCategory::SecondaryIndex,
-            "secondary_index_missing_end",
+            "secondary_index_entry_corrupt",
             Some(u64::from(record.number)),
             None,
-            format!("{label}: INDEX_ROOT missing terminal END entry"),
-        );
+            format!("{label}: invalid view INDEX_ROOT: {err}"),
+        ),
     }
     Ok(())
 }
@@ -1026,7 +991,11 @@ fn audit_single_record_attributes(
                             ),
                         );
                     }
-                    if def.validate_value_size(val.len() as u64).is_err() {
+                    // mkntfs retains an empty, unnamed $VOLUME_NAME when no
+                    // label is set, despite its $AttrDef declaring a 2-byte minimum.
+                    let empty_volume_label =
+                        slot == 3 && attr.kind == 0x60 && attr.name.is_empty() && val.is_empty();
+                    if !empty_volume_label && def.validate_value_size(val.len() as u64).is_err() {
                         report.push_issue(
                             NtfsCheckCategory::StreamBounds,
                             "attrdef_size_violation",

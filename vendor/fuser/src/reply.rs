@@ -34,7 +34,9 @@ use crate::{FileAttr, FileType};
 
 /// Generic reply callback to send data
 pub trait ReplySender: Send + Sync + Unpin + 'static {
-    /// Send data.
+    /// Transfer a complete reply to the transport. An error means the transport
+    /// refused the reply and the caller still owns any associated resources.
+    /// Asynchronous transports can accept a reply before kernel completion.
     fn send(&self, data: &[IoSlice<'_>]) -> std::io::Result<()>;
     /// Open a backing file
     #[cfg(feature = "abi-7-40")]
@@ -88,16 +90,18 @@ impl Reply for ReplyRaw {
 impl ReplyRaw {
     /// Reply to a request with the given error code and data. Must be called
     /// only once (the `ok` and `error` methods ensure this by consuming `self`)
-    fn send_ll_mut(&mut self, response: &ll::Response<'_>) {
+    fn send_ll_mut(&mut self, response: &ll::Response<'_>) -> std::io::Result<()> {
         assert!(self.sender.is_some());
         let sender = self.sender.take().unwrap();
         let res = response.with_iovec(self.unique, |iov| sender.send(iov));
-        if let Err(err) = res {
+        if let Err(err) = &res {
             error!("Failed to send FUSE reply: {err}");
         }
+        res
     }
+
     fn send_ll(mut self, response: &ll::Response<'_>) {
-        self.send_ll_mut(response)
+        let _ = self.send_ll_mut(response);
     }
 
     /// Reply to a request with the given error code
@@ -114,7 +118,7 @@ impl Drop for ReplyRaw {
                 "Reply not sent for operation {}, replying with I/O error",
                 self.unique.0
             );
-            self.send_ll_mut(&ll::Response::new_error(ll::Errno::EIO));
+            let _ = self.send_ll_mut(&ll::Response::new_error(ll::Errno::EIO));
         }
     }
 }
@@ -194,13 +198,23 @@ impl Reply for ReplyEntry {
 impl ReplyEntry {
     /// Reply to a request with the given entry
     pub fn entry(self, ttl: &Duration, attr: &FileAttr, generation: u64) {
-        self.reply.send_ll(&ll::Response::new_entry(
+        let _ = self.try_entry(ttl, attr, generation);
+    }
+
+    /// Send the entry, returning the transport's acceptance result for lookup accounting.
+    pub fn try_entry(
+        mut self,
+        ttl: &Duration,
+        attr: &FileAttr,
+        generation: u64,
+    ) -> std::io::Result<()> {
+        self.reply.send_ll_mut(&ll::Response::new_entry(
             ll::INodeNo(attr.ino),
             ll::Generation(generation),
             &attr.into(),
             *ttl,
             *ttl,
-        ));
+        ))
     }
 
     /// Reply to a request with the given error code
@@ -320,10 +334,15 @@ impl Reply for ReplyOpen {
 impl ReplyOpen {
     /// Reply to a request with the given open result
     pub fn opened(self, fh: u64, flags: u32) {
+        let _ = self.try_opened(fh, flags);
+    }
+
+    /// Send the open reply so the owner can close a handle the transport refused.
+    pub fn try_opened(mut self, fh: u64, flags: u32) -> std::io::Result<()> {
         #[cfg(feature = "abi-7-40")]
         assert_eq!(flags & FOPEN_PASSTHROUGH, 0);
         self.reply
-            .send_ll(&ll::Response::new_open(ll::FileHandle(fh), flags, 0))
+            .send_ll_mut(&ll::Response::new_open(ll::FileHandle(fh), flags, 0))
     }
 
     /// Registers a fd for passthrough, returning a `BackingId`.  Once you have the backing ID,
@@ -440,9 +459,21 @@ impl Reply for ReplyCreate {
 impl ReplyCreate {
     /// Reply to a request with the given entry
     pub fn created(self, ttl: &Duration, attr: &FileAttr, generation: u64, fh: u64, flags: u32) {
+        let _ = self.try_created(ttl, attr, generation, fh, flags);
+    }
+
+    /// Send the entry and handle, returning the transport's acceptance result.
+    pub fn try_created(
+        mut self,
+        ttl: &Duration,
+        attr: &FileAttr,
+        generation: u64,
+        fh: u64,
+        flags: u32,
+    ) -> std::io::Result<()> {
         #[cfg(feature = "abi-7-40")]
         assert_eq!(flags & FOPEN_PASSTHROUGH, 0);
-        self.reply.send_ll(&ll::Response::new_create(
+        self.reply.send_ll_mut(&ll::Response::new_create(
             ttl,
             &attr.into(),
             ll::Generation(generation),
@@ -662,7 +693,12 @@ impl ReplyDirectoryPlus {
 
     /// Reply to a request with the filled directory buffer
     pub fn ok(self) {
-        self.reply.send_ll(&self.buf.into());
+        let _ = self.try_ok();
+    }
+
+    /// Send the filled directory buffer, returning the result for lookup accounting.
+    pub fn try_ok(mut self) -> std::io::Result<()> {
+        self.reply.send_ll_mut(&self.buf.into())
     }
 
     /// Reply to a request with the given error code

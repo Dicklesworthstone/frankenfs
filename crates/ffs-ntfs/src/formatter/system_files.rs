@@ -1237,7 +1237,8 @@ pub fn build_bootstrap_volume(
             },
             fn_raw.clone(),
         ));
-        let o_root = build_empty_view_index_root(0x11, layout.index_bytes, layout.cluster_bytes)?;
+        // Native $ObjId keys are GUIDs collated as four little-endian words.
+        let o_root = build_empty_view_index_root(0x13, layout.index_bytes, layout.cluster_bytes)?;
         let attrs = vec![
             encode_resident_attr(
                 ATTR_STANDARD_INFORMATION,

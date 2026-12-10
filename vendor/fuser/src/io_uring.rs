@@ -137,6 +137,33 @@ struct Commit {
     commit_id: u64,
 }
 
+/// The consumer takes the same gate before draining commits. A successful
+/// wake therefore cannot be consumed before its commit becomes visible.
+struct CommitQueue {
+    sender: Mutex<Sender<Commit>>,
+}
+
+impl CommitQueue {
+    fn publish(&self, commit: Commit, wake: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        wake()?;
+        sender
+            .send(commit)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "io_uring queue stopped"))
+    }
+
+    fn next(&self, receiver: &Receiver<Commit>) -> Option<Commit> {
+        let _gate = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        receiver.try_recv().ok()
+    }
+}
+
 #[derive(Clone)]
 struct EventFd(Arc<OwnedFd>);
 
@@ -153,23 +180,25 @@ impl EventFd {
 
     fn signal(&self) -> io::Result<()> {
         let value = 1_u64.to_ne_bytes();
-        // SAFETY: the pointer names all eight bytes of `value`; eventfd accepts
-        // exactly one u64 and does not retain the pointer.
-        let rc = unsafe {
-            libc::write(
-                self.0.as_ref().as_raw_fd(),
-                value.as_ptr().cast(),
-                value.len(),
-            )
-        };
-        if rc == value.len() as isize {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(EAGAIN) {
-            Ok(())
-        } else {
-            Err(error)
+        loop {
+            // SAFETY: the pointer names all eight bytes of `value`; eventfd accepts
+            // exactly one u64 and does not retain the pointer.
+            let rc = unsafe {
+                libc::write(
+                    self.0.as_ref().as_raw_fd(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                )
+            };
+            if rc == value.len() as isize {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(EINTR) => continue,
+                Some(EAGAIN) => return Ok(()),
+                _ => return Err(error),
+            }
         }
     }
 
@@ -192,10 +221,11 @@ impl EventFd {
                 return Ok(());
             }
             let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(EAGAIN) {
-                return Ok(());
+            match error.raw_os_error() {
+                Some(EINTR) => continue,
+                Some(EAGAIN) => return Ok(()),
+                _ => return Err(error),
             }
-            return Err(error);
         }
     }
 
@@ -209,7 +239,7 @@ struct RingReplySender {
     slot_index: usize,
     slot: Arc<RingSlot>,
     commit_id: u64,
-    commits: Sender<Commit>,
+    commits: Arc<CommitQueue>,
     eventfd: EventFd,
     classic: ChannelSender,
 }
@@ -224,13 +254,13 @@ impl ReplySender for RingReplySender {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             write_reply(&mut buffers, data)?;
         }
-        self.commits
-            .send(Commit {
+        self.commits.publish(
+            Commit {
                 slot: self.slot_index,
                 commit_id: self.commit_id,
-            })
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "io_uring queue stopped"))?;
-        self.eventfd.signal()
+            },
+            || self.eventfd.signal(),
+        )
     }
 
     #[cfg(feature = "abi-7-40")]
@@ -427,13 +457,14 @@ fn push_event_poll(ring: &mut IoUring<squeue::Entry128>, eventfd: &EventFd) -> i
 
 fn drain_commits(
     ring: &mut IoUring<squeue::Entry128>,
+    queue: &CommitQueue,
     receiver: &Receiver<Commit>,
     fuse_fd: i32,
     qid: u16,
     pending: &mut [PendingCommand],
 ) -> io::Result<usize> {
     let mut count = 0;
-    while let Ok(commit) = receiver.try_recv() {
+    while let Some(commit) = queue.next(receiver) {
         let command = PendingCommand::Commit(commit.commit_id);
         pending[commit.slot] = command;
         push(
@@ -464,7 +495,10 @@ fn run_queue<FS: Filesystem + Clone + Send>(
         builder.setup_cqsize(ring_entries * 2).setup_submit_all();
         let mut ring = builder.build(ring_entries)?;
         let fuse_fd = session.as_fd().as_raw_fd();
-        let (commit_sender, commit_receiver) = mpsc::channel();
+        let (sender, commit_receiver) = mpsc::channel();
+        let commit_queue = Arc::new(CommitQueue {
+            sender: Mutex::new(sender),
+        });
         let pending = vec![PendingCommand::Register; queue_depth];
 
         for (slot_index, slot) in slots.iter().enumerate() {
@@ -486,14 +520,14 @@ fn run_queue<FS: Filesystem + Clone + Send>(
             eventfd,
             slots,
             ring,
-            commit_sender,
+            commit_queue,
             commit_receiver,
             pending,
             fuse_fd,
         ))
     })();
 
-    let (qid, eventfd, slots, mut ring, commit_sender, commit_receiver, mut pending, fuse_fd) =
+    let (qid, eventfd, slots, mut ring, commit_queue, commit_receiver, mut pending, fuse_fd) =
         match started {
             Ok(started) => {
                 let _ = startup.send(Ok(()));
@@ -506,7 +540,15 @@ fn run_queue<FS: Filesystem + Clone + Send>(
         };
 
     loop {
-        if drain_commits(&mut ring, &commit_receiver, fuse_fd, qid, &mut pending)? > 0 {
+        if drain_commits(
+            &mut ring,
+            &commit_queue,
+            &commit_receiver,
+            fuse_fd,
+            qid,
+            &mut pending,
+        )? > 0
+        {
             ring.submit()?;
         }
 
@@ -561,7 +603,7 @@ fn run_queue<FS: Filesystem + Clone + Send>(
                 slot_index,
                 slot: Arc::clone(slot),
                 commit_id,
-                commits: commit_sender.clone(),
+                commits: Arc::clone(&commit_queue),
                 eventfd: eventfd.clone(),
                 classic: session.ch.sender(),
             };
@@ -654,6 +696,74 @@ pub(crate) fn run_hybrid<FS: Filesystem + Clone + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_wake_leaves_no_commit_for_the_ring() {
+        let (sender, receiver) = mpsc::channel();
+        let queue = CommitQueue {
+            sender: Mutex::new(sender),
+        };
+        let error = queue
+            .publish(
+                Commit {
+                    slot: 2,
+                    commit_id: 41,
+                },
+                || Err(io::Error::from_raw_os_error(libc::EBADF)),
+            )
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        assert!(queue.next(&receiver).is_none());
+
+        drop(receiver);
+        let error = queue
+            .publish(
+                Commit {
+                    slot: 2,
+                    commit_id: 42,
+                },
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn woken_consumer_observes_the_new_commit_before_it_can_sleep() {
+        let (sender, receiver) = mpsc::channel();
+        let queue = CommitQueue {
+            sender: Mutex::new(sender),
+        };
+        let (wake, woke) = mpsc::sync_channel(0);
+        let (observed, observation) = mpsc::sync_channel(0);
+        thread::scope(|scope| {
+            let queue_ref = &queue;
+            let worker = scope.spawn(move || {
+                woke.recv().unwrap();
+                assert!(matches!(
+                    queue_ref.sender.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                observed.send(()).unwrap();
+                queue_ref.next(&receiver).unwrap()
+            });
+            queue
+                .publish(
+                    Commit {
+                        slot: 3,
+                        commit_id: 71,
+                    },
+                    || {
+                        wake.send(()).unwrap();
+                        observation.recv().unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let commit = worker.join().unwrap();
+            assert_eq!((commit.slot, commit.commit_id), (3, 71));
+        });
+    }
 
     #[test]
     fn assembles_split_request_without_padding() {

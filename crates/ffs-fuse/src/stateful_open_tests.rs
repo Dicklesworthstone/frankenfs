@@ -342,3 +342,33 @@ fn stateful_scope_failures_release_handles_the_kernel_never_received() {
         ));
     }
 }
+
+#[test]
+fn rejected_open_reply_releases_the_undelivered_handle() {
+    let harness = StatefulLifecycleHarness::new(None, false);
+    let rejected = RecordingSender::rejected();
+    let flags = libc::O_RDWR | libc::O_APPEND;
+    harness.fuse.open_impl(
+        44,
+        flags,
+        <ReplyOpen as fuser::Reply>::new(6, rejected.clone()),
+    );
+    rejected.assert_rejected_positive_reply();
+    assert_eq!(harness.lifetime.lock().unwrap().handles.len(), 0);
+    assert_eq!(
+        harness.calls.lock().unwrap().as_slice(),
+        &[
+            MutationCall::Open {
+                ino: InodeNumber(44),
+                flags,
+            },
+            MutationCall::Release {
+                ino: InodeNumber(44),
+                fh: 9001,
+                flags,
+                lock_owner: None,
+                flush: false,
+            },
+        ]
+    );
+}

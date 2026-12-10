@@ -1942,6 +1942,9 @@ impl NtfsTransactionEngine {
 
     fn resolve_stream_path_reference(&self, cx: &Cx, path: &str) -> Result<NtfsReference> {
         let error = match self.resolve_path_reference(cx, path) {
+            // FILE 5 is the volume root. File-oriented path operations report
+            // its directory type before the reserved-record mutation guard.
+            Ok(reference) if reference.record == 5 => return Err(FfsError::IsDirectory),
             Err(error @ FfsError::Corruption { .. }) => error,
             result => return result,
         };

@@ -995,6 +995,7 @@ impl ZfsTransactionEngine {
                     staging.head_object,
                     leaf_name,
                     crypto.as_ref(),
+                    &|_| false,
                     mos_dirty_dnodes,
                     features,
                     empty_bpobj_id,

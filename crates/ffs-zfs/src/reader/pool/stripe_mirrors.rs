@@ -27,6 +27,8 @@ struct Top {
 pub(super) struct Topology {
     pub(super) config: VdevConfig,
     sources: Vec<Vec<usize>>,
+    // Native child order includes absent mirror members, which have no source index.
+    member_guids: Vec<Vec<u64>>,
     pub(super) supplied_guids: Vec<u64>,
     pub(super) guid_sum: u64,
 }
@@ -293,6 +295,7 @@ impl Pool {
         Ok(Topology {
             config,
             sources,
+            member_guids: tops.into_iter().map(|top| top.guids).collect(),
             supplied_guids,
             guid_sum,
         })
@@ -424,6 +427,32 @@ impl Pool {
                 .ok_or_else(|| corrupt("striped route has no retained physical members"));
         }
         Ok(std::slice::from_ref(&route.supplied_index))
+    }
+
+    /// Native child identities of an admitted top-level vdev, including absent replicas.
+    pub(in crate::reader) fn striped_member_guids<'a>(
+        &'a self,
+        id: usize,
+        route: &'a RaidzMember,
+    ) -> Result<&'a [u64]> {
+        if let Some(topology) = &self.top_levels {
+            if topology
+                .config
+                .raidz_members
+                .as_ref()
+                .and_then(|group| group.members.get(id))
+                != Some(route)
+            {
+                return Err(corrupt("allocation route differs from the selected stripe"));
+            }
+            return topology
+                .member_guids
+                .get(id)
+                .map(Vec::as_slice)
+                .ok_or_else(|| corrupt("striped allocation route has no member identities"));
+        }
+        // An ordinary stripe of standalone leaves needs no retained replica map.
+        Ok(std::slice::from_ref(&route.guid))
     }
 
     /// Conservative multiplicity for whole-tree gang read/audit work admission.

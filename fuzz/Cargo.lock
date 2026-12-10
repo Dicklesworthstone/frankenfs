@@ -958,11 +958,13 @@ dependencies = [
  "ffs-types",
  "fuser",
  "libc",
+ "nix 0.29.0",
  "parking_lot",
  "rayon",
  "serde",
  "thiserror 2.0.21",
  "tracing",
+ "xattr",
 ]
 
 [[package]]

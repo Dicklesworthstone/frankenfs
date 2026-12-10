@@ -4,7 +4,9 @@
 //! allocator admission. Active log space maps and pool checkpoints require
 //! additional state and are explicitly refused, never silently omitted.
 
-use super::super::{NvList, Value, VdevConfig, admit_vdev_state, integer};
+use super::super::{
+    NvList, Value, VdevConfig, admit_vdev_state, admit_vdev_state_with_mode, integer,
+};
 use super::{
     CheckedBlock, Cx, FfsError, Object, Objects, Result, checkpoint, corrupt, parse, unsupported,
 };
@@ -515,6 +517,9 @@ impl Objects {
             if matches!(ty, Some("hole" | "indirect"))
                 || child.unsigned("is_hole").unwrap_or(0) != 0
             {
+                if striped.is_some() {
+                    return Err(corrupt("MOS allocation omits an admitted striped vdev"));
+                }
                 // Removed / indirect / hole top-level slots have no metaslabs.
                 continue;
             }
@@ -522,9 +527,7 @@ impl Objects {
                 || child.fields.contains_key("raidz_expand_txgs")
                 || child.fields.contains_key("allocation_bias")
                 || child.unsigned("is_log").unwrap_or(0) != 0;
-            if !allow_adv {
-                admit_vdev_state(child)?;
-            }
+            admit_vdev_state_with_mode(child, allow_adv)?;
             if child
                 .fields
                 .get("nonallocating")
@@ -560,12 +563,14 @@ impl Objects {
                     "MOS metaslab geometry differs from admitted label geometry",
                 ));
             }
-            if ty == Some("draid") {
+            if let Some(group) = striped {
+                let members = self
+                    .pool
+                    .striped_member_guids(index, &group.members[index])?;
+                validate_striped_allocation_members(child, members)?;
+            } else if ty == Some("draid") {
                 let _ = crate::reader::pool::vdev::parse_draid_tree_config(child)?;
-            } else if striped.is_some()
-                || self.pool.leaves().len() == 1
-                || matches!(ty, Some("file" | "disk"))
-            {
+            } else if self.pool.leaves().len() == 1 || matches!(ty, Some("file" | "disk")) {
                 if !allow_adv {
                     physical_leaf(child)?;
                 }
@@ -667,6 +672,38 @@ impl Objects {
         }
         Ok(())
     }
+}
+
+fn validate_striped_allocation_members(tree: &NvList, members: &[u64]) -> Result<()> {
+    if let [guid] = members {
+        if !matches!(tree.text("type"), Some("file" | "disk"))
+            || tree.fields.contains_key("children")
+            || integer(tree, "guid")? != *guid
+        {
+            return Err(corrupt(
+                "MOS allocation leaf differs from the selected stripe",
+            ));
+        }
+        return Ok(());
+    }
+    let Some(Value::Lists(children)) = tree.fields.get("children") else {
+        return Err(corrupt("MOS striped mirror has no child array"));
+    };
+    if tree.text("type") != Some("mirror") || children.len() != members.len() || members.is_empty()
+    {
+        return Err(corrupt(
+            "MOS allocation mirror differs from the selected stripe",
+        ));
+    }
+    for (index, (leaf, guid)) in children.iter().zip(members).enumerate() {
+        physical_leaf(leaf)?;
+        if integer(leaf, "id")? != index as u64 || integer(leaf, "guid")? != *guid {
+            return Err(corrupt(
+                "MOS allocation mirror child differs from its selected native slot",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn physical_leaf(tree: &NvList) -> Result<()> {

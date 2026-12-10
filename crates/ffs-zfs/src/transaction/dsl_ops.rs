@@ -377,12 +377,6 @@ fn unconsumed_reservations(
     directory: &Dnode,
 ) -> Result<(u64, u64)> {
     let order = directory.order();
-    let used = order
-        .u64(directory.bonus(), 40)
-        .map_err(|e| parse_err(&e))?;
-    let reservation = order
-        .u64(directory.bonus(), 72)
-        .map_err(|e| parse_err(&e))?;
     let properties = order
         .u64(directory.bonus(), 80)
         .map_err(|e| parse_err(&e))?;
@@ -392,6 +386,17 @@ fn unconsumed_reservations(
         effective_local_numeric_prop(&mos.zap_values(cx, properties)?, "refreservation")?
             .unwrap_or(0)
     };
+    reservation_slack(head, directory, refreservation)
+}
+
+fn reservation_slack(head: &Dnode, directory: &Dnode, refreservation: u64) -> Result<(u64, u64)> {
+    let order = directory.order();
+    let used = order
+        .u64(directory.bonus(), 40)
+        .map_err(|e| parse_err(&e))?;
+    let reservation = order
+        .u64(directory.bonus(), 72)
+        .map_err(|e| parse_err(&e))?;
     let unique = head
         .order()
         .u64(head.bonus(), 96)
@@ -416,6 +421,49 @@ pub(super) fn enforce_pool_reservations_for_growth(
     post_alloc_free_bytes: u64,
     order: Endian,
 ) -> Result<()> {
+    let required = pool_reservation_demand(
+        cx,
+        mos,
+        mos_dirty_dnodes,
+        target_head_object,
+        target_directory_object,
+        target_used_add,
+        extra_reserved_demand,
+        None,
+        order,
+    )?;
+    if required > post_alloc_free_bytes {
+        return Err(FfsError::NoSpace);
+    }
+    Ok(())
+}
+
+/// Preserve commitments after an existing head and its ancestors have staged
+/// their final space counters. The MOS and space maps still need allocation.
+fn retain_pool_reservations(
+    cx: &Cx,
+    mos: &mut Objects,
+    mos_dirty_dnodes: &BTreeMap<u64, Vec<u8>>,
+    alloc: &mut PoolSpaceAllocator,
+    order: Endian,
+) -> Result<()> {
+    alloc.required_free_after_txg =
+        pool_reservation_demand(cx, mos, mos_dirty_dnodes, 0, 0, 0, 0, None, order)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pool_reservation_demand(
+    cx: &Cx,
+    mos: &mut Objects,
+    mos_dirty_dnodes: &BTreeMap<u64, Vec<u8>>,
+    target_head_object: u64,
+    target_directory_object: u64,
+    target_used_add: u64,
+    extra_reserved_demand: u64,
+    replaced_head: Option<u64>,
+    order: Endian,
+) -> Result<u64> {
     let mos_meta = mos.meta_dnode().clone();
     let mos_ceiling = mos.root_birth_txg();
 
@@ -468,7 +516,7 @@ pub(super) fn enforce_pool_reservations_for_growth(
 
     let mut total_reserved_slack = extra_reserved_demand;
     for ds in mos.datasets(cx)? {
-        if ds.objectset_kind.is_none() {
+        if ds.objectset_kind.is_none() || replaced_head == Some(ds.head_object) {
             continue;
         }
         let (h_dn, _) = read_staged_or_committed_dnode(
@@ -505,10 +553,7 @@ pub(super) fn enforce_pool_reservations_for_growth(
             .saturating_add(dir_slack.saturating_sub(dir_growth));
     }
 
-    if total_reserved_slack > post_alloc_free_bytes {
-        return Err(FfsError::NoSpace);
-    }
-    Ok(())
+    Ok(total_reserved_slack)
 }
 
 pub(super) fn effective_local_numeric_prop(
@@ -1865,7 +1910,7 @@ pub(super) fn stage_head_space(
     freed: SpaceDelta,
     retained: SpaceDelta,
     retired_snap_bps: &[BlockPointer],
-    pool_free_bytes: u64,
+    alloc: &mut PoolSpaceAllocator,
     order: Endian,
 ) -> Result<()> {
     let meta = mos.meta_dnode().clone();
@@ -1989,22 +2034,10 @@ pub(super) fn stage_head_space(
         uncomp_delta,
         order,
     )?;
-    if unique_delta > 0 {
-        // Use the staged counters. The same physical bytes can satisfy a head
-        // refreservation and several nested directory reservations.
-        enforce_pool_reservations_for_growth(
-            cx,
-            mos,
-            mos_dirty_dnodes,
-            0,
-            0,
-            0,
-            0,
-            pool_free_bytes,
-            order,
-        )?;
-    }
-    Ok(())
+    // Logical refunds need not be physical frees: a checkpoint can still own
+    // the old blocks of a same-size rewrite or a truncate. Check the promised
+    // space against the final allocator using these newly staged counters.
+    retain_pool_reservations(cx, mos, mos_dirty_dnodes, alloc, order)
 }
 
 /// Propagate signed `(dsize, comp, uncomp)` + breakdown deltas up `dsl_dir` and its ancestors.
@@ -2426,6 +2459,7 @@ pub(super) fn stage_dsl_mutation(
                 cx,
                 mos,
                 dataset,
+                &|_| false,
                 mos_dirty_dnodes,
                 features,
                 empty_bpobj_id,
@@ -3612,17 +3646,7 @@ fn stage_rollback_dataset(
         &mut restored_allocations,
         new_txg,
     )?;
-    enforce_pool_reservations_for_growth(
-        cx,
-        mos,
-        mos_dirty_dnodes,
-        0,
-        0,
-        0,
-        0,
-        alloc.total_free_bytes(),
-        order,
-    )?;
+    retain_pool_reservations(cx, mos, mos_dirty_dnodes, alloc, order)?;
     Ok(head_obj)
 }
 
@@ -4029,23 +4053,9 @@ pub(super) fn stage_create_snapshot(
         staged_writes,
     )?;
 
-    if refrsrv_add > 0 {
-        // The snapshot made all previously unique head blocks shared. Its
-        // newly unconsumed refreservation must fit alongside the commitments
-        // of other heads, including after this directory consumed any slack
-        // it had already reserved from its parent.
-        enforce_pool_reservations_for_growth(
-            cx,
-            mos,
-            mos_dirty_dnodes,
-            0,
-            0,
-            0,
-            0,
-            alloc.total_free_bytes(),
-            order,
-        )?;
-    }
+    // Snapshot metadata consumes pool space even without a refreservation on
+    // this head. Other heads keep their commitments through final allocation.
+    retain_pool_reservations(cx, mos, mos_dirty_dnodes, alloc, order)?;
     Ok(snap_ds_obj)
 }
 
@@ -6838,21 +6848,6 @@ fn stage_create_dataset(
         staged_writes,
     )?;
 
-    // The new child's allocations increase directory usage up its ancestry.
-    // Its parent's head has acquired no unique data. Use the staged directory
-    // counters so each reservation is consumed only where the charge reached.
-    enforce_pool_reservations_for_growth(
-        cx,
-        mos,
-        mos_dirty_dnodes,
-        0,
-        0,
-        0,
-        0,
-        alloc.total_free_bytes(),
-        order,
-    )?;
-
     let mut effective_props = initial_props.to_vec();
     if let Some(loc) = root_keylocation_prop
         && !effective_props.iter().any(|(k, _)| k == "keylocation")
@@ -7601,6 +7596,7 @@ pub(super) fn stage_destroy_dataset(
     cx: &Cx,
     mos: &mut Objects,
     dataset: &[Vec<u8>],
+    is_held: &dyn Fn(u64) -> bool,
     mos_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
     features: &mut MosFeatureState,
     empty_bpobj_id: Option<u64>,
@@ -7622,6 +7618,7 @@ pub(super) fn stage_destroy_dataset(
         head_obj,
         leaf_name,
         dataset_crypto.as_ref(),
+        is_held,
         mos_dirty_dnodes,
         features,
         empty_bpobj_id,
@@ -7640,6 +7637,7 @@ pub(super) fn stage_destroy_dataset_by_ids(
     head_obj: u64,
     leaf_name: &[u8],
     dataset_crypto: Option<&ZfsDatasetCryptoInfo>,
+    is_held: &dyn Fn(u64) -> bool,
     mos_dirty_dnodes: &mut BTreeMap<u64, Vec<u8>>,
     features: &mut MosFeatureState,
     empty_bpobj_id: Option<u64>,
@@ -7686,6 +7684,14 @@ pub(super) fn stage_destroy_dataset_by_ids(
         head_obj,
         order,
     )?;
+    if is_held(
+        head_dn
+            .order()
+            .u64(head_dn.bonus(), 112)
+            .map_err(|e| parse_err(&e))?,
+    ) {
+        return Err(reject_busy("active sessions hold the ZVOL head open"));
+    }
     let prev_snap_txg = order.u64(head_dn.bonus(), 16).map_err(|e| parse_err(&e))?;
     let snapmap_obj = order.u64(head_dn.bonus(), 32).map_err(|e| parse_err(&e))?;
     let deadlist_obj = order.u64(head_dn.bonus(), 64).map_err(|e| parse_err(&e))?;
@@ -8079,6 +8085,15 @@ pub(super) fn stage_destroy_dataset_by_ids(
             && new_o_children == 1
             && !o_held
         {
+            let guid = updated_o_snap
+                .order()
+                .u64(updated_o_snap.bonus(), 112)
+                .map_err(|e| parse_err(&e))?;
+            if is_held(guid) {
+                return Err(reject_busy(
+                    "active sessions hold the deferred origin snapshot open",
+                ));
+            }
             stage_destroy_snapshot_by_id(
                 cx,
                 mos,
@@ -8363,6 +8378,7 @@ pub(super) fn apply_properties_batch_on_ids(
     } else {
         Vec::new()
     };
+    let mut check_reservations = existing_pz.is_none();
 
     for &(name, value) in updates {
         if name.is_empty()
@@ -8556,17 +8572,7 @@ pub(super) fn apply_properties_batch_on_ids(
                         let new_excess = num.saturating_sub(dd_used);
                         let add = new_excess.saturating_sub(old_excess);
                         if add > 0 {
-                            enforce_pool_reservations_for_growth(
-                                cx,
-                                mos,
-                                mos_dirty_dnodes,
-                                head_obj,
-                                dd_obj,
-                                0,
-                                add,
-                                alloc.total_free_bytes(),
-                                order,
-                            )?;
+                            check_reservations = true;
                             if parent_dd != 0 {
                                 enforce_dataset_quotas_for_growth(
                                     cx,
@@ -8590,17 +8596,7 @@ pub(super) fn apply_properties_batch_on_ids(
                         let new_charge = num.saturating_sub(head_unique);
                         let add = new_charge.saturating_sub(old_charge);
                         if add > 0 {
-                            enforce_pool_reservations_for_growth(
-                                cx,
-                                mos,
-                                mos_dirty_dnodes,
-                                head_obj,
-                                dd_obj,
-                                0,
-                                add,
-                                alloc.total_free_bytes(),
-                                order,
-                            )?;
+                            check_reservations = true;
                             enforce_dataset_quotas_for_growth(
                                 cx,
                                 mos,
@@ -8797,6 +8793,42 @@ pub(super) fn apply_properties_batch_on_ids(
         staged_writes,
     )?;
 
+    if check_reservations {
+        // The committed MOS still has the old property ZAP (or no new head).
+        // Count this head once with its final properties and directory usage.
+        // Ancestors' staged counters already include its propagated charges.
+        let (head, _) = read_staged_or_committed_dnode(
+            cx,
+            mos,
+            &mos_meta,
+            mos_ceiling,
+            mos_dirty_dnodes,
+            head_obj,
+            order,
+        )?;
+        let (directory, _) = read_staged_or_committed_dnode(
+            cx,
+            mos,
+            &mos_meta,
+            mos_ceiling,
+            mos_dirty_dnodes,
+            dd_obj,
+            order,
+        )?;
+        let refreservation = effective_local_numeric_prop(&rows, "refreservation")?.unwrap_or(0);
+        let (head_slack, dir_slack) = reservation_slack(&head, &directory, refreservation)?;
+        alloc.required_free_after_txg = pool_reservation_demand(
+            cx,
+            mos,
+            mos_dirty_dnodes,
+            0,
+            0,
+            0,
+            head_slack.saturating_add(dir_slack),
+            Some(head_obj),
+            order,
+        )?;
+    }
     Ok(())
 }
 
