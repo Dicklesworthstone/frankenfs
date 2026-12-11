@@ -2097,7 +2097,9 @@ fn free_probe_zvol_streams(cx: &Cx, size: u64, writes: &[(u64, Vec<u8>)]) -> (Ve
 fn receive_free_preserves_partial_blocks_and_prior_snapshot_bytes() {
     const BLOCK: usize = 4096;
     let cx = Cx::for_testing();
-    let original: Vec<u8> = (0..3 * BLOCK).map(|index| (index % 251 + 1) as u8).collect();
+    let original: Vec<u8> = (0..3 * BLOCK)
+        .map(|index| (index % 251 + 1) as u8)
+        .collect();
     let (full, incremental) =
         free_probe_zvol_streams(&cx, original.len() as u64, &[(0, original.clone())]);
     let destination = vec![b"data".to_vec(), b"free_ranges".to_vec()];
@@ -2147,7 +2149,9 @@ fn receive_free_preserves_partial_blocks_and_prior_snapshot_bytes() {
         let end = if length == u64::MAX {
             expected.len()
         } else {
-            usize::try_from(offset + length).unwrap().min(expected.len())
+            usize::try_from(offset + length)
+                .unwrap()
+                .min(expected.len())
         };
         expected[start..end].fill(0);
         let stream = incremental_free_probe(&incremental, false, 1, offset, length);
@@ -2182,7 +2186,11 @@ fn receive_free_preserves_partial_blocks_and_prior_snapshot_bytes() {
         for snapshot in [None, Some(b"next".as_slice())] {
             let mut view = mos.zvol(&cx, &destination, snapshot).unwrap();
             assert_eq!(view.info().size_bytes, original.len() as u64, "{name}");
-            assert_eq!(view.read(&cx, 0, original.len()).unwrap(), expected, "{name}");
+            assert_eq!(
+                view.read(&cx, 0, original.len()).unwrap(),
+                expected,
+                "{name}"
+            );
             assert!(view.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
         }
         let mut previous = mos.zvol(&cx, &destination, Some(b"base")).unwrap();
@@ -2273,7 +2281,10 @@ fn receive_free_spans_sparse_indirect_trees_without_materializing_holes() {
     expected_last[..200].fill(0);
     let mut view = mos.zvol(&cx, &destination, None).unwrap();
     assert_eq!(view.read(&cx, 0, BLOCK as usize).unwrap(), expected_first);
-    assert_eq!(view.read(&cx, DISTANT, BLOCK as usize).unwrap(), expected_last);
+    assert_eq!(
+        view.read(&cx, DISTANT, BLOCK as usize).unwrap(),
+        expected_last
+    );
     for offset in [BLOCK, DISTANT / 2, DISTANT - BLOCK] {
         assert_eq!(
             view.read(&cx, offset, BLOCK as usize).unwrap(),
@@ -2283,7 +2294,10 @@ fn receive_free_spans_sparse_indirect_trees_without_materializing_holes() {
     assert!(view.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
     let mut previous = mos.zvol(&cx, &destination, Some(b"base")).unwrap();
     for (offset, expected) in [(0, first), (DISTANT / 2, middle), (DISTANT, last)] {
-        assert_eq!(previous.read(&cx, offset, BLOCK as usize).unwrap(), expected);
+        assert_eq!(
+            previous.read(&cx, offset, BLOCK as usize).unwrap(),
+            expected
+        );
     }
     let node = native_zpl_file_dnode(&cx, &reopened, &durable[0], &destination, 1);
     assert_eq!(native_plain_leaf_pointers(&durable[0], &node).len(), 2);
@@ -2404,16 +2418,12 @@ fn receive_free_edits_pending_plain_compressed_and_embedded_writes() {
             let mut inserted = false;
             for (_, record, payload) in checked_substream_records(&encoded, false) {
                 let after_last_write = match &record {
-                    DrrRecord::Write(write) => {
-                        (write.object == 1
-                            && write.offset + write.logical_size == original.len() as u64)
-                            .then_some(write.toguid)
-                    }
-                    DrrRecord::WriteEmbedded(write) => {
-                        (write.object == 1
-                            && write.offset + write.length == original.len() as u64)
-                            .then_some(write.toguid)
-                    }
+                    DrrRecord::Write(write) => (write.object == 1
+                        && write.offset + write.logical_size == original.len() as u64)
+                        .then_some(write.toguid),
+                    DrrRecord::WriteEmbedded(write) => (write.object == 1
+                        && write.offset + write.length == original.len() as u64)
+                        .then_some(write.toguid),
                     _ => None,
                 };
                 let mut header = record.encode_header(Endian::Little).unwrap();
@@ -2728,6 +2738,151 @@ impl ByteDevice for RecvDnodeReadFaultDevice {
     fn abort_durability_commit(&self) {
         self.member.abort_durability_commit();
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn assert_receive_begin_lookup_failure_is_not_absence(corruption: bool) {
+    let cx = Cx::for_testing();
+    let streams = receive_outcome_streams(&cx);
+    let parent = vec![b"data".to_vec()];
+    let destination = vec![b"data".to_vec(), b"begin_lookup_fault".to_vec()];
+    let target = build_clean_zfs_pool(&send_recv_pool_spec(32 * 1024 * 1024));
+    let devices: Vec<_> = target
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    assert_eq!(devices.len(), 1);
+
+    let mut mos = open_mos(&cx, &devices, target.pool_guid, target.initial_slot);
+    assert!(
+        mos.datasets(&cx)
+            .unwrap()
+            .iter()
+            .all(|row| row.components != destination)
+    );
+    let (parent_objectset, _) = raw_dataset_objectset(&cx, &mut mos, &devices[0], &parent, None);
+    let dvas = parent_objectset.data_dvas().unwrap();
+    assert_eq!(dvas.len(), 1, "fault must exhaust all ObjectSet copies");
+    let fault_offset = DATA_OFFSET + dvas[0].offset;
+    drop(mos);
+
+    let fault = Arc::new(Mutex::new(None));
+    let device = RecvDnodeReadFaultDevice {
+        member: devices[0].clone(),
+        fault: Arc::clone(&fault),
+    };
+    let mut receiver = ZfsTransactionEngine::from_devices(
+        &cx,
+        vec![Box::new(device)],
+        default_write_opts(target.pool_guid, target.initial_slot),
+    )
+    .unwrap();
+    let initial_txg = receiver.committed_txg();
+    let initial_slot = receiver.committed_slot();
+    let initial_allocated = receiver.allocated_bytes();
+    let initial_writes = devices[0].write_calls();
+    let initial_media = snapshot_media_bytes(&devices);
+    let diagnostic = "injected receive BEGIN dataset lookup failure";
+    let error = if corruption {
+        FfsError::Corruption {
+            block: fault_offset,
+            detail: diagnostic.into(),
+        }
+    } else {
+        FfsError::Io(std::io::Error::other(diagnostic))
+    };
+    // Arm after writer admission, which itself inventories datasets. The first
+    // recv_begin lookup only follows DSL metadata to the absent destination.
+    // Its subsequent resolve_dataset_ids inventory reads this parent's
+    // ObjectSet; that error must not be converted into a missing destination.
+    *fault.lock().unwrap() = Some((fault_offset, error));
+    let mut request = ZfsRecvRequest::new(destination.clone());
+    request.resumable = true;
+    match receiver.receive_stream(&cx, &request, &mut Cursor::new(&streams.full)) {
+        ZfsRecvOutcome::NotCommitted(error) => assert!(
+            error.to_string().contains(diagnostic),
+            "original dataset lookup error was replaced: {error}"
+        ),
+        outcome => panic!("unreadable dataset inventory was treated as absence: {outcome:?}"),
+    }
+    assert!(
+        fault.lock().unwrap().is_none(),
+        "lookup fault was not reached"
+    );
+    assert_eq!(receiver.committed_txg(), initial_txg);
+    assert_eq!(receiver.committed_slot(), initial_slot);
+    assert_eq!(receiver.allocated_bytes(), initial_allocated);
+    assert_eq!(devices[0].write_calls(), initial_writes);
+    assert_media_unchanged(&devices, &initial_media);
+    assert!(!receiver.requires_recovery());
+
+    // A failed BEGIN must leave neither a visible target nor hidden resumable
+    // staging. Inspect a fresh writer over durable bytes, not cached state.
+    let fresh_devices: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let fresh = open_engine_on_devices(
+        &cx,
+        &fresh_devices,
+        default_write_opts(target.pool_guid, initial_slot),
+    )
+    .unwrap();
+    assert_eq!(fresh.committed_txg(), initial_txg);
+    assert!(
+        fresh
+            .inspect_receive_resume_state(&cx, &destination)
+            .unwrap()
+            .is_none()
+    );
+    let mut fresh_mos = fresh.open_read_objects(&cx).unwrap();
+    assert!(
+        fresh_mos
+            .datasets(&cx)
+            .unwrap()
+            .iter()
+            .all(|row| row.components != destination)
+    );
+    drop(fresh_mos);
+    drop(fresh);
+
+    // The same writer remains usable once the transient read fault is gone.
+    // A genuine missing target must still be accepted by a complete retry.
+    let (report, token) = receiver
+        .receive_stream(&cx, &request, &mut Cursor::new(&streams.full))
+        .into_result()
+        .unwrap();
+    assert_eq!(report.final_snapshot_guid, streams.first_guid);
+    receiver.verify_token(&token).unwrap();
+    assert!(
+        receiver
+            .inspect_receive_resume_state(&cx, &destination)
+            .unwrap()
+            .is_none()
+    );
+    let mut mos = receiver.open_read_objects(&cx).unwrap();
+    let mut received = mos.zpl_snapshot(&cx, &destination, b"first").unwrap();
+    assert_eq!(
+        received.read(&cx, 4, 0, streams.first_data.len()).unwrap(),
+        streams.first_data
+    );
+    assert!(
+        received
+            .scrub(&cx, ScrubLimits::default())
+            .unwrap()
+            .is_clean()
+    );
+}
+
+#[test]
+fn receive_begin_dataset_io_failure_prevents_publication() {
+    assert_receive_begin_lookup_failure_is_not_absence(false);
+}
+
+#[test]
+fn receive_begin_dataset_corruption_prevents_publication() {
+    assert_receive_begin_lookup_failure_is_not_absence(true);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5088,7 +5243,9 @@ fn raw_encrypted_send_recv_is_keyless_and_verifies_macs_on_unlock() {
                 cleanup_error: None,
                 ..
             } => assert!(
-                reason.to_string().contains("raw receive cannot partially free"),
+                reason
+                    .to_string()
+                    .contains("raw receive cannot partially free"),
                 "unexpected raw FREE refusal: {reason}"
             ),
             outcome => panic!("partial raw FREE was accepted: {outcome:?}"),
@@ -5104,12 +5261,9 @@ fn raw_encrypted_send_recv_is_keyless_and_verifies_macs_on_unlock() {
             .iter()
             .map(FaultableMemberDevice::fresh_from_durable)
             .collect();
-        let mut reopened = open_engine_on_devices(
-            &cx,
-            &durable,
-            default_write_opts(dst_built.pool_guid, slot),
-        )
-        .unwrap();
+        let mut reopened =
+            open_engine_on_devices(&cx, &durable, default_write_opts(dst_built.pool_guid, slot))
+                .unwrap();
         let state = reopened
             .inspect_receive_resume_state(&cx, &vault_dst)
             .unwrap()

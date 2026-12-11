@@ -1,5 +1,14 @@
 # FEATURE_PARITY
 
+> **ZFS receive destination lookup failures (bd-jbo9q):** Receive setup now
+> treats only a missing dataset as absence. I/O, corruption and cancellation
+> errors from destination inventory propagate before any receive-begin writes.
+> Authored one-shot I/O and corruption regressions require the original error,
+> unchanged durable bytes/TXG/allocation state, no hidden receive staging after
+> reopening, and a successful complete retry on the same writer. Syntax parsing,
+> targeted rustfmt 1.8.0 and source review passed; native and workspace gates remain pending
+> because the pinned toolchain and RCH are unavailable in this executor.
+
 > **ZFS receive byte-range FREE and truncation (bd-jbo9q):** Native receive
 > preserves bytes outside unaligned FREE ranges, rewrites partial boundary
 > blocks, and visits allocated leaves instead of expanding sparse logical
@@ -12,8 +21,8 @@
 > encoding variants, allocation accounting, truncation/regrowth and raw refusal.
 > Each FREE is bounded to 65,536 allocated or pending leaves and 16 MiB of
 > indirect metadata; larger dense operations can be refused without publication.
-> Rust syntax parsing and independent source review passed; the pinned compiler,
-> runtime tests, formatting and workspace Clippy gates remain unavailable in this
+> Rust syntax parsing, targeted rustfmt 1.8.0 and independent source review passed;
+> the pinned compiler, runtime tests and workspace Clippy gates remain unavailable in this
 > executor. The send/receive bead and native interoperability acceptance stay open.
 
 > **Validation status for the 2026-12-01 changes:** Focused regression

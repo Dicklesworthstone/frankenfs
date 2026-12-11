@@ -535,7 +535,8 @@ impl ObjDraft {
                         "raw receive cannot partially free an allocated data block",
                     ));
                 }
-                let mut bytes = self.free_edge_bytes(cx, view, ceiling, block, order, staged_writes)?;
+                let mut bytes =
+                    self.free_edge_bytes(cx, view, ceiling, block, order, staged_writes)?;
                 bytes[start..stop].fill(0);
                 if bytes.iter().all(|&byte| byte == 0) {
                     StagedLeafUpdate::Hole
@@ -638,11 +639,15 @@ fn discard_received_prebuilt(
             continue;
         }
         if bp.birth() != new_txg || bp.level() != 0 {
-            return Err(corrupt("superseded received leaf is not a new leaf allocation"));
+            return Err(corrupt(
+                "superseded received leaf is not a new leaf allocation",
+            ));
         }
         for dva in bp.data_dvas().map_err(|e| parse_err(&e))? {
             if dva.gang || !discarded.insert((dva.vdev, dva.offset, dva.allocated_bytes)) {
-                return Err(corrupt("superseded received leaf has an invalid staged DVA"));
+                return Err(corrupt(
+                    "superseded received leaf has an invalid staged DVA",
+                ));
             }
         }
     }
@@ -656,7 +661,9 @@ fn discard_received_prebuilt(
         })
         .count();
     if matched != discarded.len() {
-        return Err(corrupt("superseded received leaf has no unique staged write"));
+        return Err(corrupt(
+            "superseded received leaf has no unique staged write",
+        ));
     }
     staged_writes.retain(|write| {
         !discarded.contains(&(write.vdev_id, write.dva_offset, write.allocated_bytes))
@@ -2537,7 +2544,11 @@ impl ZfsTransactionEngine {
                 }
                 let mos_meta = mos.meta_dnode().clone();
                 let mos_ceiling = mos.root_birth_txg();
-                let existing_target = resolve_dataset_ids(cx, mos, &target_dataset).ok();
+                let existing_target = match resolve_dataset_ids(cx, mos, &target_dataset) {
+                    Ok(target) => Some(target),
+                    Err(FfsError::NotFound(_)) => None,
+                    Err(error) => return Err(error),
+                };
 
                 let mut resume_zap: Vec<RawZapEntry> = vec![
                     zap_u64_entry(DS_FIELD_RESUME_TOGUID, begin_cloned.toguid),
