@@ -452,6 +452,31 @@ struct ObjDraft {
 }
 
 impl ObjDraft {
+    /// A replaced or erased draft never reaches final COW. Release only the
+    /// allocations it made in this TXG; predecessor ownership stays with COW
+    /// or FREEOBJECTS, including any snapshot-pinned spill.
+    fn discard_pending_allocations(
+        self,
+        cx: &Cx,
+        alloc: &mut PoolSpaceAllocator,
+        new_txg: u64,
+        staged_writes: &mut Vec<StagedBlockWrite>,
+    ) -> Result<()> {
+        let mut discarded = Vec::new();
+        for update in self.leaves.into_values() {
+            checkpoint(cx)?;
+            if let StagedLeafUpdate::Prebuilt(bp) = update {
+                discarded.push(bp);
+            }
+        }
+        if let Some(spill) = self.spill
+            && spill.birth() == new_txg
+        {
+            discarded.push(spill);
+        }
+        discard_received_prebuilt(cx, &discarded, alloc, new_txg, staged_writes)
+    }
+
     /// Clear only allocated data in the requested byte interval. Whole leaves
     /// become holes; at most two boundary leaves need their payload decoded.
     #[allow(clippy::too_many_arguments)]
@@ -3461,13 +3486,12 @@ impl ZfsTransactionEngine {
                             let spill = if rec.flags & DRR_OBJECT_SPILL != 0 {
                                 existing.as_ref().and_then(|d| d.spill().cloned())
                             } else {
-                                if let Some(old_spill) = existing.as_ref().and_then(Dnode::spill) {
-                                    retired_bps.push(old_spill.clone());
-                                }
+                                // Final COW compares against the predecessor
+                                // and retires its spill exactly once.
                                 None
                             };
                             let prev_max = existing.as_ref().map_or(0, Dnode::max_block);
-                            drafts.insert(
+                            if let Some(superseded) = drafts.insert(
                                 rec.object,
                                 ObjDraft {
                                     object_type: u8::try_from(rec.object_type)
@@ -3489,7 +3513,11 @@ impl ZfsTransactionEngine {
                                     existing,
                                     leaves: BTreeMap::new(),
                                 },
-                            );
+                            ) {
+                                superseded.discard_pending_allocations(
+                                    cx, alloc, new_txg, staged_writes,
+                                )?;
+                            }
                         }
                         RecvOp::FreeObjects(f) => {
                             let end = f
@@ -3497,7 +3525,15 @@ impl ZfsTransactionEngine {
                                 .checked_add(f.numobjs)
                                 .ok_or_else(|| corrupt("DRR_FREEOBJECTS overflow"))?;
                             for obj_id in f.firstobj..end {
-                                drafts.remove(&obj_id);
+                                // Newly received objects may own pending
+                                // physical writes without a committed dnode.
+                                // Reclaim those before a NotFound can skip the
+                                // predecessor retirement path below.
+                                if let Some(discarded) = drafts.remove(&obj_id) {
+                                    discarded.discard_pending_allocations(
+                                        cx, alloc, new_txg, staged_writes,
+                                    )?;
+                                }
                                 let (dn, dn_ceil) = match read_staged_or_committed_dnode(
                                     cx,
                                     &mut os_view,
@@ -3735,6 +3771,17 @@ impl ZfsTransactionEngine {
                             } else {
                                 2
                             };
+                            // A repeated SPILL supersedes an uncommitted
+                            // allocation. Release it before reserving its
+                            // replacement; inherited spills are retired by
+                            // final COW against draft.existing.
+                            if let Some(previous) = d.spill.take()
+                                && previous.birth() == new_txg
+                            {
+                                discard_received_prebuilt(
+                                    cx, &[previous], alloc, new_txg, staged_writes,
+                                )?;
+                            }
                             let dva = alloc.allocate(payload.len())?;
                             let bp = if stage_cloned.is_raw_encrypted {
                                 let is_enc = dmu_ot_is_encrypted(obj_type);

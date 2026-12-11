@@ -3620,6 +3620,444 @@ fn compressed_send_exports_logical_metadata_and_native_untyped_sa_spills() {
     );
 }
 
+struct ReceiveSpillStreams {
+    full: Vec<u8>,
+    removed: Vec<u8>,
+    data: Vec<u8>,
+    xattr: Vec<u8>,
+}
+
+fn receive_spill_streams(cx: &Cx) -> ReceiveSpillStreams {
+    let timestamp = Timestamp {
+        seconds: 1_730_000_712,
+        nanos: 0,
+    };
+    let source = vec![b"data".to_vec()];
+    let built = build_clean_zfs_pool(&PoolFixtureSpec {
+        ashift: 9,
+        ..send_recv_pool_spec(32 * 1024 * 1024)
+    });
+    let devices: Vec<_> = built
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut sender = open_engine_on_devices(
+        cx,
+        &devices,
+        default_write_opts(built.pool_guid, built.initial_slot),
+    )
+    .unwrap();
+    let data = vec![0x45; 8192];
+    let xattr = vec![0x6A; 12 * 1024];
+    sender
+        .write_file_data(
+            cx,
+            &source,
+            4,
+            0,
+            &data,
+            timestamp,
+            ZfsDataChecksum::Fletcher4,
+        )
+        .into_result()
+        .unwrap();
+    sender
+        .set_xattr(
+            cx,
+            &source,
+            4,
+            "user.receive-spill",
+            &xattr,
+            ZfsXattrSetMode::Create,
+            timestamp,
+        )
+        .into_result()
+        .unwrap();
+    assert!(
+        native_zpl_file_dnode(cx, &sender, &devices[0], &source, 4)
+            .spill()
+            .is_some()
+    );
+    sender
+        .create_snapshot(cx, &source, b"with_spill", timestamp)
+        .into_result()
+        .unwrap();
+    sender
+        .remove_xattr(cx, &source, 4, "user.receive-spill", timestamp)
+        .into_result()
+        .unwrap();
+    assert!(
+        native_zpl_file_dnode(cx, &sender, &devices[0], &source, 4)
+            .spill()
+            .is_none()
+    );
+    sender
+        .create_snapshot(cx, &source, b"without_spill", timestamp)
+        .into_result()
+        .unwrap();
+    let mut mos = sender.open_read_objects(cx).unwrap();
+    let mut request = ZfsSendRequest::full(source.clone(), b"with_spill".to_vec());
+    request.compressed = true;
+    let mut full = Vec::new();
+    send_stream(cx, &mut mos, &request, &mut full).unwrap();
+    let mut request = ZfsSendRequest::full(source, b"without_spill".to_vec());
+    request.from = Some(ZfsSendFrom::Snapshot(b"with_spill".to_vec()));
+    request.compressed = true;
+    let mut removed = Vec::new();
+    send_stream(cx, &mut mos, &request, &mut removed).unwrap();
+    ReceiveSpillStreams {
+        full,
+        removed,
+        data,
+        xattr,
+    }
+}
+
+fn encode_receive_records(records: &[(DrrRecord, Vec<u8>)]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut rolling = Fletcher4Stream::new(Endian::Little);
+    for (record, payload) in records {
+        assert_eq!(record.expected_payload_len(false).unwrap(), payload.len());
+        let mut header = record.encode_header(Endian::Little).unwrap();
+        rolling
+            .stamp_record(&mut header, payload, record.record_type())
+            .unwrap();
+        output.extend_from_slice(&header);
+        output.extend_from_slice(payload);
+    }
+    checked_substream_records(&output, false);
+    output
+}
+
+#[test]
+fn receive_reclaims_duplicate_spills_and_discarded_new_object_allocations() {
+    use ffs_ondisk::zfs::send_stream::DrrFreeObjects;
+
+    let cx = Cx::for_testing();
+    let streams = receive_spill_streams(&cx);
+    let records: Vec<_> = checked_substream_records(&streams.full, false)
+        .into_iter()
+        .map(|(_, record, payload)| (record, payload))
+        .collect();
+    let spill_at = records
+        .iter()
+        .position(|(record, _)| matches!(record, DrrRecord::Spill(spill) if spill.object == 4))
+        .unwrap();
+    let mut duplicate = records.clone();
+    duplicate.insert(spill_at + 1, records[spill_at].clone());
+
+    // This object is created and erased before a dnode is ever published.
+    // Its compressed data and spill both reserve real physical blocks.
+    const TEMPORARY_OBJECT: u64 = 4096;
+    let mut ephemeral = records.clone();
+    let end = ephemeral.pop().unwrap();
+    assert!(matches!(&end.0, DrrRecord::End(_)));
+    let mut copied_object = false;
+    let mut copied_writes = 0;
+    let mut copied_spill = false;
+    let mut toguid = 0;
+    for (record, payload) in &records {
+        let temporary = match record {
+            DrrRecord::Object(object) if object.object == 4 => {
+                let mut object = object.clone();
+                object.object = TEMPORARY_OBJECT;
+                toguid = object.toguid;
+                copied_object = true;
+                Some(DrrRecord::Object(object))
+            }
+            DrrRecord::Write(write) if write.object == 4 => {
+                assert_ne!(write.compressiontype, 0);
+                let mut write = *write;
+                write.object = TEMPORARY_OBJECT;
+                copied_writes += 1;
+                Some(DrrRecord::Write(write))
+            }
+            DrrRecord::Spill(spill) if spill.object == 4 => {
+                let mut spill = *spill;
+                spill.object = TEMPORARY_OBJECT;
+                copied_spill = true;
+                Some(DrrRecord::Spill(spill))
+            }
+            _ => None,
+        };
+        if let Some(record) = temporary {
+            ephemeral.push((record, payload.clone()));
+        }
+    }
+    assert!(copied_object && copied_writes > 0 && copied_spill);
+    ephemeral.push((
+        DrrRecord::FreeObjects(DrrFreeObjects {
+            firstobj: TEMPORARY_OBJECT,
+            numobjs: 1,
+            toguid,
+        }),
+        Vec::new(),
+    ));
+    ephemeral.push(end);
+
+    let target = build_clean_zfs_pool(&PoolFixtureSpec {
+        ashift: 9,
+        ..send_recv_pool_spec(32 * 1024 * 1024)
+    });
+    let destination = vec![b"data".to_vec(), b"spill_lifecycle".to_vec()];
+    let mut request = ZfsRecvRequest::new(destination.clone());
+    request.checkpoint_bytes = u64::MAX;
+    let mut control_allocated = None;
+    for (name, records) in [
+        ("control", records),
+        ("duplicate-spill", duplicate),
+        ("discard-new-object", ephemeral),
+    ] {
+        let devices: Vec<_> = target
+            .members
+            .iter()
+            .cloned()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut receiver = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(target.pool_guid, target.initial_slot),
+        )
+        .unwrap();
+        receiver
+            .receive_stream(
+                &cx,
+                &request,
+                &mut Cursor::new(encode_receive_records(&records)),
+            )
+            .into_result()
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let slot = receiver.committed_slot();
+        drop(receiver);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened =
+            open_engine_on_devices(&cx, &durable, default_write_opts(target.pool_guid, slot))
+                .unwrap();
+        let mut mos = reopened.open_read_objects(&cx).unwrap();
+        for snapshot in [None, Some(b"with_spill".as_slice())] {
+            let mut view = if let Some(snapshot) = snapshot {
+                mos.zpl_snapshot(&cx, &destination, snapshot).unwrap()
+            } else {
+                mos.zpl(&cx, &destination).unwrap()
+            };
+            assert_eq!(
+                view.read(&cx, 4, 0, streams.data.len()).unwrap(),
+                streams.data,
+                "{name}"
+            );
+            assert_eq!(
+                view.getxattr(&cx, 4, "user.receive-spill")
+                    .unwrap()
+                    .as_deref(),
+                Some(streams.xattr.as_slice()),
+                "{name}"
+            );
+            assert!(view.stat(&cx, TEMPORARY_OBJECT).is_err(), "{name}");
+            assert!(view.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
+        }
+        assert_pool_scrub_and_allocation_clean(&cx, &durable, target.pool_guid, Some(slot));
+        let allocated = pool_allocated_bytes(&cx, &durable, target.pool_guid, slot);
+        if let Some(expected) = control_allocated {
+            assert_eq!(
+                allocated, expected,
+                "{name}: unreferenced pending allocations leaked"
+            );
+        } else {
+            control_allocated = Some(allocated);
+        }
+    }
+}
+
+#[test]
+fn receive_spill_removal_retires_snapshot_owned_storage_once() {
+    use ffs_ondisk::zfs::send_stream::DRR_OBJECT_SPILL;
+
+    let cx = Cx::for_testing();
+    let streams = receive_spill_streams(&cx);
+    let removed_records: Vec<_> = checked_substream_records(&streams.removed, false)
+        .into_iter()
+        .map(|(_, record, payload)| (record, payload))
+        .collect();
+    let object_at = removed_records
+        .iter()
+        .position(|(record, _)| matches!(record, DrrRecord::Object(object) if object.object == 4))
+        .unwrap();
+    let DrrRecord::Object(object) = &removed_records[object_at].0 else {
+        unreachable!();
+    };
+    assert_eq!(object.flags & DRR_OBJECT_SPILL, 0);
+    assert!(
+        !removed_records
+            .iter()
+            .any(|(record, _)| { matches!(record, DrrRecord::Spill(spill) if spill.object == 4) })
+    );
+    let mut preceding_writes = Vec::new();
+    for (_, record, payload) in checked_substream_records(&streams.full, false) {
+        match record {
+            DrrRecord::Write(mut write) if write.object == 4 => {
+                assert_ne!(write.compressiontype, 0);
+                write.toguid = object.toguid;
+                preceding_writes.push((DrrRecord::Write(write), payload));
+            }
+            DrrRecord::Spill(mut spill) if spill.object == 4 => {
+                spill.toguid = object.toguid;
+                preceding_writes.push((DrrRecord::Spill(spill), payload));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        preceding_writes
+            .iter()
+            .any(|(record, _)| matches!(record, DrrRecord::Write(_)))
+    );
+    assert!(
+        preceding_writes
+            .iter()
+            .any(|(record, _)| matches!(record, DrrRecord::Spill(_)))
+    );
+    // A first OBJECT can replace a draft loaded by earlier WRITE/SPILL records.
+    // This must have the same final ownership as the ordinary incremental.
+    let mut replaced_draft = removed_records.clone();
+    drop(replaced_draft.splice(object_at..object_at, preceding_writes));
+
+    let target = build_clean_zfs_pool(&PoolFixtureSpec {
+        ashift: 9,
+        ..send_recv_pool_spec(32 * 1024 * 1024)
+    });
+    let baseline_devices: Vec<_> = target
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let destination = vec![b"data".to_vec(), b"spill_removal".to_vec()];
+    let mut request = ZfsRecvRequest::new(destination.clone());
+    request.checkpoint_bytes = u64::MAX;
+    let mut baseline = open_engine_on_devices(
+        &cx,
+        &baseline_devices,
+        default_write_opts(target.pool_guid, target.initial_slot),
+    )
+    .unwrap();
+    baseline
+        .receive_stream(&cx, &request, &mut Cursor::new(&streams.full))
+        .into_result()
+        .unwrap();
+    let baseline_slot = baseline.committed_slot();
+    drop(baseline);
+    let mut control_allocated = None;
+    for (name, records) in [
+        ("control", removed_records),
+        ("replaced-draft", replaced_draft),
+    ] {
+        let devices: Vec<_> = baseline_devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let mut receiver = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(target.pool_guid, baseline_slot),
+        )
+        .unwrap();
+        receiver
+            .receive_stream(
+                &cx,
+                &request,
+                &mut Cursor::new(encode_receive_records(&records)),
+            )
+            .into_result()
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let slot = receiver.committed_slot();
+        drop(receiver);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let mut reopened =
+            open_engine_on_devices(&cx, &durable, default_write_opts(target.pool_guid, slot))
+                .unwrap();
+        let mut mos = reopened.open_read_objects(&cx).unwrap();
+        let mut previous = mos.zpl_snapshot(&cx, &destination, b"with_spill").unwrap();
+        assert_eq!(
+            previous
+                .getxattr(&cx, 4, "user.receive-spill")
+                .unwrap()
+                .as_deref(),
+            Some(streams.xattr.as_slice()),
+            "{name}"
+        );
+        assert_eq!(
+            previous.read(&cx, 4, 0, streams.data.len()).unwrap(),
+            streams.data
+        );
+        for snapshot in [None, Some(b"without_spill".as_slice())] {
+            let mut view = if let Some(snapshot) = snapshot {
+                mos.zpl_snapshot(&cx, &destination, snapshot).unwrap()
+            } else {
+                mos.zpl(&cx, &destination).unwrap()
+            };
+            assert_eq!(view.getxattr(&cx, 4, "user.receive-spill").unwrap(), None);
+            assert_eq!(
+                view.read(&cx, 4, 0, streams.data.len()).unwrap(),
+                streams.data
+            );
+            assert!(view.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
+        }
+        assert!(
+            native_zpl_file_dnode(&cx, &reopened, &durable[0], &destination, 4)
+                .spill()
+                .is_none()
+        );
+        assert_pool_scrub_and_allocation_clean(&cx, &durable, target.pool_guid, Some(slot));
+        let allocated = pool_allocated_bytes(&cx, &durable, target.pool_guid, slot);
+        if let Some(expected) = control_allocated {
+            assert_eq!(allocated, expected, "{name}: replaced draft leaked storage");
+        } else {
+            control_allocated = Some(allocated);
+        }
+        drop(previous);
+        drop(mos);
+        reopened
+            .destroy_snapshot(&cx, &destination, b"with_spill", false)
+            .into_result()
+            .unwrap_or_else(|error| panic!("{name}: duplicate spill retirement: {error:?}"));
+        let slot = reopened.committed_slot();
+        drop(reopened);
+        let after_destroy: Vec<_> = durable
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened = open_engine_on_devices(
+            &cx,
+            &after_destroy,
+            default_write_opts(target.pool_guid, slot),
+        )
+        .unwrap();
+        let mut mos = reopened.open_read_objects(&cx).unwrap();
+        assert!(
+            mos.snapshots(&cx, &destination)
+                .unwrap()
+                .iter()
+                .all(|snapshot| snapshot.name != b"with_spill")
+        );
+        let mut view = mos
+            .zpl_snapshot(&cx, &destination, b"without_spill")
+            .unwrap();
+        assert_eq!(view.getxattr(&cx, 4, "user.receive-spill").unwrap(), None);
+        assert_eq!(
+            view.read(&cx, 4, 0, streams.data.len()).unwrap(),
+            streams.data
+        );
+        assert_pool_scrub_and_allocation_clean(&cx, &after_destroy, target.pool_guid, Some(slot));
+    }
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn receive_preserves_native_checksum_policy_across_incremental_updates_and_rewrites() {

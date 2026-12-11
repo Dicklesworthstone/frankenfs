@@ -1,5 +1,17 @@
 # FEATURE_PARITY
 
+> **ZFS receive object and spill allocation ownership (bd-jbo9q):** Replacing
+> or erasing an uncommitted object draft now reclaims its pending physical data
+> and spill writes, including objects absent from the predecessor dnode table.
+> Repeated SPILL records release their pending predecessor before allocating a
+> replacement. Final COW owns retirement of an inherited spill exactly once;
+> removing its OBJECT spill flag no longer duplicates snapshot deadlist entries.
+> Authored regressions compare duplicate-spill, temporary-object and replaced-draft
+> streams with equivalent controls, reopen durable bytes, preserve the old xattr
+> snapshot, and destroy that snapshot after incremental spill removal. Syntax,
+> targeted formatting and source review passed; native execution and pinned
+> workspace gates remain pending in this executor. The broader bead stays open.
+
 > **ZFS receive destination lookup failures (bd-jbo9q):** Receive setup now
 > treats only a missing dataset as absence. I/O, corruption and cancellation
 > errors from destination inventory propagate before any receive-begin writes.
