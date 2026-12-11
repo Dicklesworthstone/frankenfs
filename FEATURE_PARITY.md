@@ -1,5 +1,27 @@
 # FEATURE_PARITY
 
+> **Owned FAT orphan recovery on clean writable reopen (2026-12-11):**
+> FAT16/FAT32 retained deletions normally move into a hidden/system FFSORPHN
+> directory with an OWNER.FFS marker bound to the volume boot identity and
+> exact native container location. Creation publishes the directory and marker
+> together. A clean writable reopen validates ownership and the complete native
+> allocation map, durably retires the container binding, then reclaims its
+> owned file/directory chains. Read-only opens hide the container and preserve
+> backing bytes. Live retention preserves file I/O, original parent pins and
+> held-directory `..` identities; public names and guessed private inode IDs
+> cannot populate or overwrite the container. Final release retires an idle
+> container and marker together. Ordinary recovery-looking names, unmarked
+> directories and invalid/foreign markers remain unclaimed. Strict pre-write
+> capacity refusals retain the existing allocation-free legacy path; those
+> runtime-only records remain outside cold reclamation. Shared FAT32 root
+> directory growth remains allocated. Authored native regressions cover clean
+> reopen, publication boundaries, handles/parent identity, capacity fallback,
+> ownership refusal and exact space accounting. Pinned formatting and source
+> review passed; runtime/compiler/Clippy qualification remains pending after
+> both bounded builds were SIGKILLed in unchanged `asupersync`. Dirty-volume
+> admission is unchanged: arbitrary interrupted storage mutations still need
+> native recovery, and the broader orphan-recovery work remains open.
+
 > **Sharded MVCC checkpoint snapshot retention (2026-12-11):**
 > Checkpoints now atomically capture and register their published snapshot,
 > retaining it through cloned, borrowed and vectored block collection, device

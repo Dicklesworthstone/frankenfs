@@ -1,5 +1,8 @@
 //! Formatter-backed FsOps regressions. These do not claim a kernel FUSE mount.
 
+#[path = "tests/owned_orphans.rs"]
+mod owned_orphans;
+
 use super::*;
 use crate::filesystem::ROOT;
 use crate::reader::{FatVolume, ImageArgs};
@@ -436,7 +439,7 @@ fn removed_directory_keeps_identity_allocation_and_parent_until_last_transport_r
         fs.rmdir(&cx, &mut scope, parent, OsStr::new("HELD"))
             .unwrap();
         assert_held_directory(&fs, held, parent);
-        assert_eq!(clean(&fs), free);
+        assert_eq!(clean(&fs), free - 2, "private directory and owner marker");
         assert_eq!(fs.getattr(&cx, &mut scope, parent).unwrap().nlink, 2);
         expect_errno(
             fs.lookup(&cx, &mut scope, parent, OsStr::new("HELD")),
@@ -538,7 +541,7 @@ fn removed_directory_keeps_identity_allocation_and_parent_until_last_transport_r
         let free = clean(&fs);
         pins.store(0, Ordering::SeqCst);
         assert!(fs.finalize_unlinked_inode(&cx, &mut scope, held).unwrap());
-        assert_eq!(clean(&fs), free + 1);
+        assert_eq!(clean(&fs), free + 3, "held directory and private container");
         expect_errno(fs.getattr(&cx, &mut scope, held), libc::ENOENT);
         assert!(!fs.finalize_unlinked_inode(&cx, &mut scope, held).unwrap());
         assert_eq!(
@@ -592,13 +595,13 @@ fn overwritten_directory_preserves_original_parent_and_reaps_implicit_parent_pin
         );
         assert_eq!(
             fs.node(&cx, held).unwrap().parent,
-            from,
-            "native recovery location"
+            locked(&fs.lifetime).unwrap().orphans.unwrap().0,
+            "native recovery location is the private container"
         );
         assert_held_directory(&fs, held, to);
         assert_eq!(fs.getattr(&cx, &mut scope, from).unwrap().nlink, 2);
         assert_eq!(fs.getattr(&cx, &mut scope, to).unwrap().nlink, 3);
-        assert_eq!(clean(&fs), free);
+        assert_eq!(clean(&fs), free - 2);
         assert_eq!(read(&fs, child), b"source child survives");
         fs.rename(
             &cx,
@@ -615,14 +618,18 @@ fn overwritten_directory_preserves_original_parent_and_reaps_implicit_parent_pin
         assert_held_directory(&fs, to, ROOT);
         assert_held_directory(&fs, held, to);
         assert!(!fs.finalize_unlinked_inode(&cx, &mut scope, to).unwrap());
-        assert_eq!(clean(&fs), free);
+        assert_eq!(clean(&fs), free - 2);
         let replacement_parent = mkdir(&fs, ROOT, "TO");
         assert_ne!(replacement_parent, to);
         assert_held_directory(&fs, held, to);
         let free = clean(&fs);
         pins.store(0, Ordering::SeqCst);
         assert!(fs.finalize_unlinked_inode(&cx, &mut scope, held).unwrap());
-        assert_eq!(clean(&fs), free + 2, "child and original parent reclaimed");
+        assert_eq!(
+            clean(&fs),
+            free + 4,
+            "child, original parent and private container reclaimed"
+        );
         expect_errno(fs.getattr(&cx, &mut scope, held), libc::ENOENT);
         expect_errno(fs.getattr(&cx, &mut scope, to), libc::ENOENT);
         assert_eq!(read(&fs, child), b"source child survives");
@@ -690,7 +697,9 @@ fn directory_retention_preflight_refusals_preserve_the_native_namespace() {
                     slot: u64::MAX - index as u64,
                     visible_to_handles: false,
                     physical_parent: ROOT,
+                    origin_parent: ROOT,
                     directory_parent: None,
+                    owned: false,
                 },
             );
         }
@@ -744,28 +753,31 @@ fn directory_retention_preflight_refusals_preserve_the_native_namespace() {
 }
 
 #[test]
-fn directory_recovery_records_survive_reopen_and_destroy_uses_only_live_ownership() {
+fn clean_reopen_reclaims_owned_directory_and_preserves_ordinary_directory() {
     let (_directory, args, fs) = fixture("fat16");
     let cx = Cx::for_testing();
     let mut scope = RequestScope::empty();
     let ordinary = mkdir(&fs, ROOT, "F0000000.DEL");
     create(&fs, ordinary, "KEEP.BIN", b"ordinary user directory");
+    let free_with_users = clean(&fs);
     let held = mkdir(&fs, ROOT, "HELD");
     let _pins = pin_directory(&fs, held);
     fs.rmdir(&cx, &mut scope, ROOT, OsStr::new("HELD")).unwrap();
-    let recovery = fs.node(&cx, held).unwrap().entry.unwrap().name().unwrap();
-    assert_ne!(recovery, "F0000000.DEL");
-    clean(&fs);
+    assert_held_directory(&fs, held, ROOT);
+    assert_eq!(clean(&fs), free_with_users - 3);
     // Successful native mutation followed by dropping the mount, not a
     // storage-cut or live kernel-mount qualification claim.
     drop(fs);
     let fs = mount(&args);
-    let restored = fs
-        .lookup(&cx, &mut scope, ROOT, OsStr::new(&recovery))
-        .unwrap();
-    assert_eq!(restored.nlink, 2);
+    assert_eq!(clean(&fs), free_with_users);
+    expect_errno(
+        fs.lookup(&cx, &mut scope, ROOT, OsStr::new("HELD")),
+        libc::ENOENT,
+    );
+    assert!(fs.volume.owned_orphan_directory(&cx).unwrap().is_none());
+    let before = std::fs::read(&args.image).unwrap();
     fs.flush_on_destroy(&cx).unwrap();
-    assert_eq!(fs.getattr(&cx, &mut scope, restored.ino).unwrap().nlink, 2);
+    assert_eq!(std::fs::read(&args.image).unwrap(), before);
     let ordinary = fs
         .lookup(&cx, &mut scope, ROOT, OsStr::new("F0000000.DEL"))
         .unwrap()
@@ -774,14 +786,6 @@ fn directory_recovery_records_survive_reopen_and_destroy_uses_only_live_ownershi
         .lookup(&cx, &mut scope, ordinary, OsStr::new("KEEP.BIN"))
         .unwrap()
         .ino;
-    assert_eq!(read(&fs, child), b"ordinary user directory");
-    let _pins = pin_directory(&fs, restored.ino);
-    fs.rmdir(&cx, &mut scope, ROOT, OsStr::new(&recovery))
-        .unwrap();
-    let free = clean(&fs);
-    fs.flush_on_destroy(&cx).unwrap();
-    assert_eq!(clean(&fs), free + 1);
-    expect_errno(fs.getattr(&cx, &mut scope, restored.ino), libc::ENOENT);
     assert_eq!(read(&fs, child), b"ordinary user directory");
     assert!(locked(&fs.lifetime).unwrap().retained.is_empty());
 }
@@ -804,7 +808,11 @@ fn unlinked_file_survives_two_handles_and_all_native_data_mutations_until_last_c
             fs.lookup(&cx, &mut scope, ROOT, OsStr::new("open.bin")),
             libc::ENOENT,
         );
-        assert_eq!(clean(&fs), free, "unlink must not reclaim live allocation");
+        assert_eq!(
+            clean(&fs),
+            free - 2,
+            "unlink retains data and allocates only private ownership storage"
+        );
         assert_eq!(fs.getattr(&cx, &mut scope, old).unwrap().nlink, 0);
         assert_eq!(read(&fs, old), b"original");
         let new = create(&fs, ROOT, "OPEN.BIN", b"replacement");
@@ -855,7 +863,7 @@ fn unlinked_file_survives_two_handles_and_all_native_data_mutations_until_last_c
         release(&fs, old, second).unwrap();
         expect_errno(fs.getattr(&cx, &mut scope, old), libc::ENOENT);
         let cluster_sectors = u64::from(fs.volume.geometry.cluster_bytes()) / 512;
-        assert_eq!(clean(&fs), free + blocks / cluster_sectors);
+        assert_eq!(clean(&fs), free + blocks / cluster_sectors + 2);
         assert!(!fs.finalize_unlinked_inode(&cx, &mut scope, old).unwrap());
         assert_eq!(read(&fs, new), b"replacement");
     }
@@ -939,8 +947,7 @@ fn recovery_records_are_unreachable_by_public_names_and_cannot_be_clobbered() {
         OsStr::new("Detailed long original name.bin"),
     )
     .unwrap();
-    let recovery = fs.node(&cx, held).unwrap().entry.unwrap();
-    assert_ne!(recovery.name().unwrap(), "F0000000.DEL");
+    let recovery = fs.volume.owned_orphan_directory(&cx).unwrap().unwrap();
     let intruder = create(&fs, ROOT, "INTRUDER.BIN", b"must not replace retained data");
     let before = std::fs::read(&args.image).unwrap();
     let hidden = recovery.name().unwrap();
@@ -1052,7 +1059,7 @@ fn pinned_rename_overwrite_preserves_both_objects_across_directories_and_aliases
         assert_eq!(read(&fs, source), b"new version");
         assert_eq!(read(&fs, target), b"old version");
         assert_eq!(fs.getattr(&cx, &mut scope, target).unwrap().nlink, 0);
-        assert_eq!(clean(&fs), free);
+        assert_eq!(clean(&fs), free - 2);
         fs.write(&cx, &mut scope, target, 0, b"OLD").unwrap();
         assert_eq!(read(&fs, source), b"new version");
         assert_eq!(read(&fs, target), b"OLD version");
@@ -1187,7 +1194,7 @@ fn retained_children_follow_parent_rename_and_readonly_metadata_does_not_prevent
     assert_eq!(read(&fs, child), b"retained after move");
     let free = clean(&fs);
     release(&fs, child, handle).unwrap();
-    assert_eq!(clean(&fs), free + 2);
+    assert_eq!(clean(&fs), free + 4, "child, parent and private container");
     expect_errno(fs.getattr(&cx, &mut scope, parent), libc::ENOENT);
 }
 
@@ -1218,7 +1225,7 @@ fn reclaim_preserves_readonly_live_parent_and_ordinary_child() {
         libc::EACCES,
     );
     release(&fs, held, handle).unwrap();
-    assert_eq!(clean(&fs), before + 1);
+    assert_eq!(clean(&fs), before + 3, "held file and private container");
     assert_eq!(fs.getattr(&cx, &mut scope, parent).unwrap().perm, 0o555);
     assert_eq!(read(&fs, keep), b"ordinary");
     expect_errno(
@@ -1314,8 +1321,8 @@ fn nested_recovery_records_pin_both_parents_until_last_close_or_destroy() {
             assert!(locked(&fs.lifetime).unwrap().retained.is_empty());
             assert_eq!(
                 clean(&fs),
-                free + 4,
-                "child, old directory and both parents"
+                free + 6,
+                "child, old directory, both parents and private container"
             );
             drop(fs);
 
@@ -1336,35 +1343,36 @@ fn nested_recovery_records_pin_both_parents_until_last_close_or_destroy() {
 }
 
 #[test]
-fn abrupt_mount_drop_keeps_exact_recovery_records_and_new_mount_never_autodeletes_by_prefix() {
+fn abrupt_mount_drop_reclaims_owned_records_but_never_user_prefixes() {
     let (_directory, args, fs) = fixture("fat16");
     let cx = Cx::for_testing();
     let mut scope = RequestScope::empty();
     create(&fs, ROOT, "F0000000.DEL", b"unrelated user data");
+    let free_with_users = clean(&fs);
     let ino = create(&fs, ROOT, "LOSTNAME.BIN", b"acknowledged contents");
     open(&fs, ino);
     fs.unlink(&cx, &mut scope, ROOT, OsStr::new("LOSTNAME.BIN"))
         .unwrap();
     fs.write(&cx, &mut scope, ino, 21, b" retained").unwrap();
-    let payload = read(&fs, ino);
-    let recovery = fs.node(&cx, ino).unwrap().entry.unwrap().name().unwrap();
-    clean(&fs);
+    assert_eq!(read(&fs, ino), b"acknowledged contents retained");
+    assert_eq!(clean(&fs), free_with_users - 3);
     // Drop without the transport's orderly destroy callback. Native mutation
     // itself was successful and synchronized; this is not a storage-cut model.
     drop(fs);
     let fs = mount(&args);
-    let restored = fs
-        .lookup(&cx, &mut scope, ROOT, OsStr::new(&recovery))
-        .unwrap();
-    assert_eq!(restored.nlink, 1);
-    assert_eq!(read(&fs, restored.ino), payload);
+    assert_eq!(clean(&fs), free_with_users);
+    assert!(fs.volume.owned_orphan_directory(&cx).unwrap().is_none());
+    expect_errno(
+        fs.lookup(&cx, &mut scope, ROOT, OsStr::new("LOSTNAME.BIN")),
+        libc::ENOENT,
+    );
     let ordinary = fs
         .lookup(&cx, &mut scope, ROOT, OsStr::new("F0000000.DEL"))
         .unwrap();
     assert_eq!(read(&fs, ordinary.ino), b"unrelated user data");
     fs.flush_on_destroy(&cx).unwrap();
-    assert_eq!(read(&fs, restored.ino), payload);
-    clean(&fs);
+    assert_eq!(read(&fs, ordinary.ino), b"unrelated user data");
+    assert_eq!(clean(&fs), free_with_users);
 }
 
 #[test]
@@ -1380,7 +1388,11 @@ fn orderly_destroy_reclaims_only_records_created_by_this_mount() {
     }
     let free = clean(&fs);
     fs.flush_on_destroy(&cx).unwrap();
-    assert_eq!(clean(&fs), free + 2);
+    assert_eq!(
+        clean(&fs),
+        free + 4,
+        "two retained files and private container"
+    );
     assert_eq!(read(&fs, ordinary), b"keep");
     assert!(locked(&fs.lifetime).unwrap().retained.is_empty());
 }
@@ -1413,7 +1425,9 @@ fn handle_and_retention_capacity_refuse_before_destructive_operations() {
                     slot: u64::MAX - index as u64,
                     visible_to_handles: false,
                     physical_parent: ROOT,
+                    origin_parent: ROOT,
                     directory_parent: None,
+                    owned: false,
                 },
             );
         }
@@ -1552,6 +1566,13 @@ fn every_directory_retention_cut_fences_the_mount_and_keeps_initialized_clusters
         remove(&success).unwrap();
         assert_held_directory(&success, ino, ROOT);
         clean(&success);
+        let private_cluster = success
+            .volume
+            .owned_orphan_directory(&cx)
+            .unwrap()
+            .unwrap()
+            .native
+            .first_cluster;
         let total = device.0.lock().unwrap().attempts;
         assert!(total > 4);
         for cut in 1..=total {
@@ -1569,8 +1590,20 @@ fn every_directory_retention_cut_fences_the_mount_and_keeps_initialized_clusters
             );
             let state = device.0.lock().unwrap();
             assert_eq!(state.attempts, cut, "no implicit cleanup after failure");
-            for span in &spans {
-                assert_eq!(&state.bytes[span.clone()], &baseline[span.clone()]);
+            for (index, span) in spans.iter().enumerate() {
+                let actual = &state.bytes[span.clone()];
+                let expected = &baseline[span.clone()];
+                if index == 0 {
+                    // Moving the held directory into private storage may
+                    // update only its native '..' parent. No directory data
+                    // or initialized dot entry may be lost at a failure cut.
+                    let parent = u32::from(u16::from_le_bytes([actual[58], actual[59]]));
+                    assert!(parent == 0 || parent == private_cluster);
+                    assert_eq!(&actual[..58], &expected[..58]);
+                    assert_eq!(&actual[60..], &expected[60..]);
+                } else {
+                    assert_eq!(actual, expected);
+                }
             }
         }
         let (fs, device, ino, pins) = prepare();

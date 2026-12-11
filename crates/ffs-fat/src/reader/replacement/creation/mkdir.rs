@@ -5,6 +5,7 @@
 //! Parent long-name and growth ordering is shared with file creation.
 
 mod exchange;
+mod orphans;
 mod rename_in_place;
 mod spelling;
 

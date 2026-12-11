@@ -170,6 +170,19 @@ impl FatFs {
         volume.directory_size(cx, Directory::Root)?;
         let entries = volume.list(cx, Directory::Root)?;
         let _ = Self::checked_names(&entries)?;
+        // Ordinary native admission has already rejected dirty volumes. Only
+        // a verified, volume-bound private container is eligible for cold
+        // reclamation; a read-only mount preserves it without exposing it.
+        let orphan_directory = if writable {
+            volume
+                .reclaim_owned_orphans(cx, false)
+                .map_err(map_mutation_error)?;
+            None
+        } else {
+            volume
+                .owned_orphan_directory(cx)
+                .map_err(map_mutation_error)?
+        };
         let mut state = State::default();
         state.nodes.insert(
             ROOT,
@@ -180,7 +193,7 @@ impl FatFs {
         );
         checkpoint(cx)?;
         let (volume, epoch) = volume.with_mutation_observer();
-        Ok(Self {
+        let filesystem = Self {
             volume,
             operations: RwLock::new(()),
             health: MountHealth::new(epoch),
@@ -190,7 +203,11 @@ impl FatFs {
             uid,
             gid,
             writable,
-        })
+        };
+        if let Some(entry) = orphan_directory {
+            filesystem.install_orphan_directory(cx, entry)?;
+        }
+        Ok(filesystem)
     }
 
     fn operation(&self, cx: &Cx, mutation: bool) -> Result<OperationGuard<'_>> {
@@ -224,6 +241,11 @@ impl FatFs {
 
     fn node(&self, cx: &Cx, ino: InodeNumber) -> Result<Node> {
         checkpoint(cx)?;
+        // The private directory must not become a user namespace parent even
+        // for a caller supplying a guessed cached inode instead of LOOKUP.
+        if self.is_orphan_directory(ino)? {
+            return Err(FfsError::NotFound(format!("FAT inode {}", ino.0)));
+        }
         let node = self
             .state()?
             .nodes
@@ -263,7 +285,7 @@ impl FatFs {
     fn child_path(&self, parent: InodeNumber, name: &OsStr) -> Result<(String, String)> {
         // A held directory inode remains readable after rmdir/overwrite, but
         // its recovery record must never become a new namespace parent.
-        if self.retained(parent)? {
+        if self.retained(parent)? || self.is_orphan_directory(parent)? {
             return Err(FfsError::NotFound(format!(
                 "FAT directory {} has been removed",
                 parent.0
