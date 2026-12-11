@@ -3202,10 +3202,10 @@ mod tests {
         device: &D,
         flushed_through: CommitSeq,
     ) -> FfsResult<(usize, CommitSeq)> {
-        match mode {
-            None => store.flush_to_device_after(cx, device, flushed_through),
-            Some(mode) => store.flush_to_device_after_with_mode(cx, device, flushed_through, mode),
-        }
+        mode.map_or_else(
+            || store.flush_to_device_after(cx, device, flushed_through),
+            |mode| store.flush_to_device_after_with_mode(cx, device, flushed_through, mode),
+        )
     }
 
     #[test]

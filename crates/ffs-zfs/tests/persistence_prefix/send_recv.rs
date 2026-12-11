@@ -2203,7 +2203,9 @@ fn receive_free_preserves_partial_blocks_and_prior_snapshot_bytes() {
         assert_eq!(
             native_plain_leaf_pointers(&durable[0], &node).len(),
             expected
-                .chunks_exact(BLOCK)
+                .as_chunks::<BLOCK>()
+                .0
+                .iter()
                 .filter(|bytes| bytes.iter().any(|&byte| byte != 0))
                 .count(),
             "{name}: wholly freed blocks must be holes"
@@ -2487,7 +2489,9 @@ fn receive_free_edits_pending_plain_compressed_and_embedded_writes() {
             }
             let node = native_zpl_file_dnode(&cx, &reopened, &durable[0], &destination, 1);
             let nonzero_blocks = expected
-                .chunks_exact(BLOCK)
+                .as_chunks::<BLOCK>()
+                .0
+                .iter()
                 .filter(|bytes| bytes.iter().any(|&byte| byte != 0))
                 .count();
             assert_eq!(
@@ -2862,13 +2866,15 @@ fn assert_receive_begin_lookup_failure_is_not_absence(corruption: bool) {
             .is_none()
     );
     let mut mos = receiver.open_read_objects(&cx).unwrap();
-    let mut received = mos.zpl_snapshot(&cx, &destination, b"first").unwrap();
+    let mut snapshot_view = mos.zpl_snapshot(&cx, &destination, b"first").unwrap();
     assert_eq!(
-        received.read(&cx, 4, 0, streams.first_data.len()).unwrap(),
+        snapshot_view
+            .read(&cx, 4, 0, streams.first_data.len())
+            .unwrap(),
         streams.first_data
     );
     assert!(
-        received
+        snapshot_view
             .scrub(&cx, ScrubLimits::default())
             .unwrap()
             .is_clean()
