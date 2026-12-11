@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use asupersync::Cx;
 use clap::Args;
 use ffs_ntfs::efs::{NtfsEfsKey, StaticEfsKeyScope};
-use ffs_ntfs::security_policy::{NtfsSecurityPatch, NtfsSidMap, NtfsSidPolicy, build_simple_ace};
+use ffs_ntfs::security_policy::{NtfsSecurityPatch, build_simple_ace};
 use ffs_ntfs::transaction::{DEFAULT_NTFS_FILETIME, NtfsObjectIdData};
 use ffs_ntfs::{NtfsTxOutcome, StreamName};
 use ffs_ondisk::ntfs::reparse::{MOUNT_POINT_TAG, NtfsReparseData, NtfsReparsePoint, SYMLINK_TAG};
@@ -18,6 +18,7 @@ use ffs_ondisk::ntfs_security::{
 };
 
 use super::{ImageArgs, PayloadArgs, TxWriteArgs, emit_tx_outcome, json, select_write_stream};
+pub use crate::ntfs_mount_policy::build_mount_sid_policy;
 
 fn parse_hex_bytes(hex: &str, expected_len: Option<usize>) -> Result<Vec<u8>> {
     let raw_trimmed = hex.trim();
@@ -91,49 +92,6 @@ fn load_efs_key_from_file(path: &Path) -> Result<NtfsEfsKey> {
     let text = std::str::from_utf8(&raw)
         .context("NTFS EFS key file must contain 32 raw bytes or 64 hex chars")?;
     Ok(NtfsEfsKey::from_hex(text)?)
-}
-
-/// Build an [`NtfsSidPolicy`] for `mount-write` from CLI arguments.
-pub fn build_mount_sid_policy(
-    uid: u32,
-    gid: u32,
-    sid_map: bool,
-    enforce_acl: bool,
-    uid_maps: &[String],
-    gid_maps: &[String],
-) -> Result<NtfsSidPolicy> {
-    if !sid_map && !enforce_acl && uid_maps.is_empty() && gid_maps.is_empty() {
-        return Ok(NtfsSidPolicy::Synthetic { uid, gid });
-    }
-    let mut map = NtfsSidMap {
-        enforce_acl,
-        fallback_uid: uid,
-        fallback_gid: gid,
-        ..NtfsSidMap::default()
-    };
-    for spec in uid_maps {
-        let (u_str, s_str) = spec
-            .split_once('=')
-            .with_context(|| format!("invalid --uid-map {spec:?} (expected <uid>=<SID>)"))?;
-        let u: u32 = u_str
-            .parse()
-            .with_context(|| format!("invalid uid in --uid-map {spec:?}"))?;
-        map.uid_to_sid.insert(u, parse_sid_string(s_str)?);
-    }
-    for spec in gid_maps {
-        let (g_str, s_str) = spec
-            .split_once('=')
-            .with_context(|| format!("invalid --gid-map {spec:?} (expected <gid>=<SID>)"))?;
-        let g: u32 = g_str
-            .parse()
-            .with_context(|| format!("invalid gid in --gid-map {spec:?}"))?;
-        map.gid_to_sid.insert(g, parse_sid_string(s_str)?);
-    }
-    Ok(NtfsSidPolicy::Mapped {
-        caller_uid: uid,
-        caller_gid: gid,
-        map,
-    })
 }
 
 #[derive(Debug, Args)]

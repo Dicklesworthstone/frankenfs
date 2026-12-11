@@ -74,6 +74,18 @@ pub struct SixFormatCliArgs {
     /// Use NTFS `$I30` branch-selective lookup instead of full sibling verification.
     #[arg(long = "ntfs-indexed-lookup", global = true)]
     pub ntfs_indexed_lookup: bool,
+    /// Project native NTFS SIDs to host IDs on `mount --rw`, including native chmod/chown.
+    #[arg(long = "sid-map", global = true)]
+    pub sid_map: bool,
+    /// Enforce native NTFS DACLs on `mount --rw`; also enables SID projection.
+    #[arg(long = "enforce-acl", global = true)]
+    pub enforce_acl: bool,
+    /// Explicit NTFS `<uid>=<SID>` mapping for `mount --rw` (repeatable).
+    #[arg(long = "uid-map", global = true, value_name = "UID=SID")]
+    pub uid_maps: Vec<String>,
+    /// Explicit NTFS `<gid>=<SID>` mapping for `mount --rw` (repeatable).
+    #[arg(long = "gid-map", global = true, value_name = "GID=SID")]
+    pub gid_maps: Vec<String>,
     /// Automatically select the highest-TXG active/exported ZFS uberblock across labels.
     #[arg(long = "zfs-auto-import", global = true)]
     pub zfs_auto_import: bool,
@@ -154,13 +166,36 @@ impl SixFormatCliArgs {
 
     #[must_use]
     pub const fn has_ntfs_flags(&self) -> bool {
-        self.recover_logfile || self.ntfs_indexed_lookup
+        self.recover_logfile || self.ntfs_indexed_lookup || self.has_ntfs_security_flags()
+    }
+
+    #[must_use]
+    pub const fn has_ntfs_security_flags(&self) -> bool {
+        self.sid_map || self.enforce_acl || !self.uid_maps.is_empty() || !self.gid_maps.is_empty()
+    }
+
+    pub fn validate_ntfs_security_command(
+        &self,
+        writable_mount: bool,
+        allow_other: bool,
+    ) -> Result<()> {
+        if self.has_ntfs_security_flags() && !writable_mount {
+            bail!(
+                "NTFS SID/ACL flags (--sid-map, --enforce-acl, --uid-map, --gid-map) require mount --rw"
+            );
+        }
+        if self.has_ntfs_security_flags() && allow_other {
+            bail!(
+                "NTFS SID/ACL mounts cannot use --allow-other: native policy uses the mount caller's identity"
+            );
+        }
+        Ok(())
     }
 
     pub fn validate_format_compatibility(&self, kind: FsFormatKind) -> Result<()> {
         if self.has_ntfs_flags() && kind != FsFormatKind::Ntfs {
             bail!(
-                "--recover-logfile and --ntfs-indexed-lookup are only valid for NTFS images (detected {})",
+                "NTFS flags (--recover-logfile, --ntfs-indexed-lookup and SID/ACL mappings) are only valid for NTFS images (detected {})",
                 kind.as_str()
             );
         }
@@ -242,6 +277,7 @@ impl SixFormatCliArgs {
         gid: u32,
     ) -> Result<ReadOnlyOpenOptions> {
         self.validate_format_compatibility(kind)?;
+        self.validate_ntfs_security_command(false, false)?;
         let partition = self.partition_selector()?;
         let backend = match kind {
             FsFormatKind::Ext4 => ReadOnlyBackend::Ext4 {
@@ -323,7 +359,14 @@ impl SixFormatCliArgs {
                 }
                 ReadWriteBackend::Ntfs {
                     recover_dirty: false,
-                    security_policy: None,
+                    security_policy: Some(crate::ntfs_mount_policy::build_mount_sid_policy(
+                        uid,
+                        gid,
+                        self.sid_map,
+                        self.enforce_acl,
+                        &self.uid_maps,
+                        &self.gid_maps,
+                    )?),
                 }
             }
             FsFormatKind::Zfs => {
@@ -1761,6 +1804,7 @@ pub fn maybe_route_mount_cmd(
     options: &MountCmdOptions,
     six: &SixFormatCliArgs,
 ) -> Result<bool> {
+    six.validate_ntfs_security_command(options.read_write, options.allow_other)?;
     if six.partition.is_none() && options.runtime.validate().is_err() {
         return Ok(false);
     }
@@ -1838,7 +1882,7 @@ pub fn maybe_route_mount_cmd(
         }
     }
 
-    let fuse_opts = ffs_fuse::MountOptions {
+    let mut fuse_opts = ffs_fuse::MountOptions {
         read_only: !options.read_write,
         allow_other: options.allow_other,
         auto_unmount: options.fuseblk_device.is_none(),
@@ -1850,6 +1894,17 @@ pub fn maybe_route_mount_cmd(
         suid: options.suid,
         ..ffs_fuse::MountOptions::default()
     };
+    if let Some(ReadWriteOpenOptions {
+        backend:
+            ReadWriteBackend::Ntfs {
+                security_policy: Some(policy),
+                ..
+            },
+        ..
+    }) = write_opts.as_ref()
+    {
+        crate::ntfs_mount_policy::restrict_mount_to_caller(policy, &mut fuse_opts)?;
+    }
 
     let before = (!options.read_write)
         .then(|| sha256_regular_file_for_telemetry(image_path))
@@ -3681,6 +3736,207 @@ mod tests {
     struct KeyOptionsCli {
         #[command(flatten)]
         six: SixFormatCliArgs,
+    }
+
+    #[test]
+    fn ntfs_mount_security_flags_route_and_reject_inapplicable_commands() {
+        use ffs_ntfs::NtfsSidPolicy;
+        use ffs_ondisk::ntfs_security::NtfsSid;
+
+        let args = KeyOptionsCli::try_parse_from([
+            "ffs",
+            "--offline-image",
+            "--sid-map",
+            "--enforce-acl",
+            "--uid-map",
+            "1001=S-1-5-21-42-1001",
+            "--uid-map",
+            "1002=S-1-5-21-42-1002",
+            "--gid-map",
+            "2000=S-1-5-32-545",
+        ])
+        .unwrap()
+        .six;
+        let options = args
+            .build_read_write_options(FsFormatKind::Ntfs, None, &[], 1001, 2000)
+            .unwrap();
+        let ReadWriteBackend::Ntfs {
+            recover_dirty: false,
+            security_policy:
+                Some(NtfsSidPolicy::Mapped {
+                    caller_uid,
+                    caller_gid,
+                    map,
+                }),
+        } = options.backend
+        else {
+            panic!("NTFS writable policy must reach the facade")
+        };
+        assert_eq!((caller_uid, caller_gid), (1001, 2000));
+        assert!(map.enforce_acl);
+        assert_eq!(map.uid_to_sid.len(), 2);
+        assert_eq!(
+            map.sid_for_gid(2000).unwrap(),
+            NtfsSid::parse_str("S-1-5-32-545").unwrap()
+        );
+        assert!(args.validate_ntfs_security_command(true, false).is_ok());
+        assert!(args.validate_ntfs_security_command(false, false).is_err());
+        assert!(args.validate_ntfs_security_command(true, true).is_err());
+        assert!(
+            args.build_read_only_options(FsFormatKind::Ntfs, None, &[], 1001, 2000)
+                .unwrap_err()
+                .to_string()
+                .contains("require mount --rw")
+        );
+        for kind in [
+            FsFormatKind::Ext4,
+            FsFormatKind::Btrfs,
+            FsFormatKind::Fat16,
+            FsFormatKind::Fat32,
+            FsFormatKind::Zfs,
+        ] {
+            assert!(
+                args.build_read_write_options(kind, None, &[], 1001, 2000)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("only valid for NTFS")
+            );
+        }
+        let defaults = SixFormatCliArgs {
+            offline_image: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            defaults
+                .build_read_write_options(FsFormatKind::Ntfs, None, &[], 1001, 2000)
+                .unwrap()
+                .backend,
+            ReadWriteBackend::Ntfs {
+                security_policy: Some(NtfsSidPolicy::Synthetic {
+                    uid: 1001,
+                    gid: 2000
+                }),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ntfs_mount_security_routes_native_projection_and_durable_access_denial() {
+        let cx = cli_cx();
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("mapped.ntfs");
+        ffs_ntfs::format_image_file(
+            &cx,
+            &ffs_ntfs::NtfsFormatOptions::new_image(image.clone(), 16),
+            None,
+        )
+        .unwrap();
+        let mut args = KeyOptionsCli::try_parse_from([
+            "ffs",
+            "--offline-image",
+            "--sid-map",
+            "--uid-map",
+            "1001=S-1-5-21-42-1001",
+            "--uid-map",
+            "1002=S-1-5-21-42-1002",
+            "--gid-map",
+            "2000=S-1-5-32-545",
+        ])
+        .unwrap()
+        .six;
+        let options = args
+            .build_read_write_options(FsFormatKind::Ntfs, None, &[], 1001, 2000)
+            .unwrap();
+        let opened = open_read_write(&cx, &image, &options).unwrap();
+        let mut scope = RequestScope::empty();
+        let created = opened
+            .filesystem
+            .create(
+                &cx,
+                &mut scope,
+                InodeNumber(1),
+                OsStr::new("private.txt"),
+                0o600,
+                1001,
+                2000,
+            )
+            .unwrap();
+        assert_eq!(
+            (created.uid, created.gid, created.perm & 0o777),
+            (1001, 2000, 0o600)
+        );
+        opened
+            .filesystem
+            .write(&cx, &mut scope, created.ino, 0, b"private data")
+            .unwrap();
+        opened.sync(&cx).unwrap();
+        drop(opened);
+
+        args.enforce_acl = true;
+        for (caller, allowed) in [(1001, true), (1002, false)] {
+            let options = args
+                .build_read_write_options(FsFormatKind::Ntfs, None, &[], caller, 2000)
+                .unwrap();
+            let opened = open_read_write(&cx, &image, &options).unwrap();
+            let entry = opened
+                .filesystem
+                .lookup(&cx, &mut scope, InodeNumber(1), OsStr::new("private.txt"))
+                .unwrap();
+            assert_eq!(
+                (entry.uid, entry.gid, entry.perm & 0o777),
+                (1001, 2000, 0o600)
+            );
+            let before = sha256_regular_file(&image).unwrap();
+            let read = opened.filesystem.read(&cx, &mut scope, entry.ino, 0, 64);
+            if allowed {
+                assert_eq!(read.unwrap(), b"private data");
+            } else {
+                assert!(matches!(read, Err(FfsError::PermissionDenied)));
+                assert!(matches!(
+                    opened
+                        .filesystem
+                        .write(&cx, &mut scope, entry.ino, 0, b"changed"),
+                    Err(FfsError::PermissionDenied)
+                ));
+            }
+            opened.sync(&cx).unwrap();
+            assert_eq!(sha256_regular_file(&image).unwrap(), before);
+            drop(opened);
+        }
+    }
+
+    #[test]
+    fn ntfs_mount_security_rejects_read_only_dispatch_before_image_io() {
+        for arguments in [
+            vec![
+                "ffs",
+                "mount",
+                "absent.img",
+                "absent.mount",
+                "--enforce-acl",
+            ],
+            vec!["ffs", "inspect", "absent.img", "--uid-map", "1001=S-1-5-18"],
+        ] {
+            let cli = crate::Cli::try_parse_from(arguments).unwrap();
+            let error =
+                crate::execute_command(cli.command, &cli.six_format, crate::LogFormat::Human)
+                    .unwrap_err();
+            assert!(error.to_string().contains("require mount --rw"));
+        }
+        let cli = crate::Cli::try_parse_from([
+            "ffs",
+            "mount",
+            "absent.img",
+            "absent.mount",
+            "--rw",
+            "--sid-map",
+            "--allow-other",
+        ])
+        .unwrap();
+        let error = crate::execute_command(cli.command, &cli.six_format, crate::LogFormat::Human)
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot use --allow-other"));
     }
 
     #[test]

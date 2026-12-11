@@ -5,6 +5,8 @@ mod allocation_commands;
 mod ea_commands;
 mod ea_name;
 mod maintenance_commands;
+#[path = "../../ntfs_mount_policy.rs"]
+mod ntfs_mount_policy;
 mod transform_commands;
 
 #[cfg(test)]
@@ -1481,15 +1483,16 @@ fn main() -> Result<()> {
                 &uid_maps,
                 &gid_maps,
             )?;
-            let engine = target.open(&cx, false)?;
-            let fs = reader::filesystem::NtfsFs::from_engine_with_policy(&cx, engine, policy)?;
-            let options = ffs_fuse::MountOptions {
+            let mut options = ffs_fuse::MountOptions {
                 read_only: false,
                 allow_other: false,
                 auto_unmount: true,
                 atime: ffs_fuse::AtimePolicy::NoAtime,
                 ..ffs_fuse::MountOptions::default()
             };
+            ntfs_mount_policy::restrict_mount_to_caller(&policy, &mut options)?;
+            let engine = target.open(&cx, false)?;
+            let fs = reader::filesystem::NtfsFs::from_engine_with_policy(&cx, engine, policy)?;
             eprintln!(
                 "experimental NTFS native writer: WAL commits; sid_map={sid_map} enforce_acl={enforce_acl}"
             );

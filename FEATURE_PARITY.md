@@ -1,5 +1,22 @@
 # FEATURE_PARITY
 
+> **Unified NTFS mount identity and ACL policy (2026-12-11):**
+> `ffs mount --rw` accepts `--sid-map`, `--enforce-acl`, repeated `--uid-map`
+> and repeated `--gid-map`, and passes the resulting native policy through the
+> writable facade. The native companion shares the policy builder, canonical
+> bounded SID parser and conflicting-mapping checks. Mapping and enforcement
+> remain explicit opt-ins; other formats, read-only and non-mount commands
+> reject these options. Mapped mounts remain restricted to the mount caller:
+> explicit `--allow-other` is refused and implicit sharing through fusermount3
+> `auto_unmount` is disabled in both entry points. Authored regressions cover
+> policy selection, invalid/ambiguous mappings, command refusal before image
+> I/O, native-image ownership/mode projection, durable reopen, owner reads and
+> another mapped identity's read/write denial without byte changes. Pinned
+> formatting and independent source review passed. Native execution and
+> compiler/Clippy qualification remain pending: both bounded compilation
+> attempts were SIGKILLed in the unchanged `asupersync` dependency. This does
+> not close broader unified CLI parity or mounted NTFS qualification.
+
 > **ZFS receive object and spill allocation ownership (bd-jbo9q):** Replacing
 > or erasing an uncommitted object draft now reclaims its pending physical data
 > and spill writes, including objects absent from the predecessor dnode table.

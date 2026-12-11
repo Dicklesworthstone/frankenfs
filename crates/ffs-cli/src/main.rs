@@ -88,6 +88,7 @@ mod cmd_six_format;
 mod loop_device;
 mod mount_console;
 mod mount_worker;
+mod ntfs_mount_policy;
 mod repair_btrfs_parsers;
 mod zfs_key_files;
 
@@ -2809,6 +2810,16 @@ fn execute_command(
     six_format: &cmd_six_format::SixFormatCliArgs,
     log_format: LogFormat,
 ) -> Result<()> {
+    six_format.validate_ntfs_security_command(
+        matches!(&command, Command::Mount { rw: true, .. }),
+        matches!(
+            &command,
+            Command::Mount {
+                allow_other: true,
+                ..
+            }
+        ),
+    )?;
     let command_name = command.name();
     let run_span = info_span!(
         target: "ffs::cli",
