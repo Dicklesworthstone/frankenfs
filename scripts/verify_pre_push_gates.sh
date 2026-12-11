@@ -99,6 +99,81 @@ run_local_cargo_lock_gate() {
     fi
 }
 
+run_local_policy_gate() {
+    local start_ms end_ms rc out first_diag
+    start_ms="$(now_ms)"
+    set +e
+    out="$(python3 - "$REPO_ROOT" <<'PY' 2>&1
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+violations = []
+worktree_re = re.compile(r"\bgit\s+worktree\b")
+allowed_guard_paths = {
+    "scripts/verify_pre_push_gates.sh",
+    "scripts/dsr_quality_gates.sh",
+    "scripts/e2e/ffs_dsr_and_gate_contracts_e2e.sh",
+}
+
+for rel_dir in ("scripts", ".github/workflows"):
+    base = root / rel_dir
+    if not base.exists():
+        continue
+    for path in sorted(base.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel in allowed_guard_paths or rel.startswith("scripts/tests/"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if line.strip().startswith("#"):
+                continue
+            if worktree_re.search(line):
+                violations.append(f"error: {rel}:{lineno}: forbidden git worktree command")
+
+wf_dir = root / ".github" / "workflows"
+if wf_dir.exists():
+    for path in sorted(wf_dir.glob("*.yml")):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if "git hash-object" in text:
+            violations.append(f"error: {rel}: forbidden git hash-object assertion")
+        if "PATCH_SHA" in text:
+            violations.append(f"error: {rel}: forbidden PATCH_SHA pin")
+        if re.search(r"permissions:\s*\n\s*contents:\s*write", text):
+            violations.append(f"error: {rel}: forbidden contents: write permission")
+        in_on = False
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if re.match(r"^on:\s*$", line):
+                in_on = True
+                continue
+            if in_on and line and not line.startswith(" "):
+                in_on = False
+            if in_on and re.match(r"^\s+(push|pull_request|schedule|workflow_run)\s*:", line):
+                violations.append(
+                    f"error: {rel}:{lineno}: active GitHub Actions trigger forbidden (ONLY /dsr)"
+                )
+
+if violations:
+    print("\n".join(violations))
+    sys.exit(1)
+PY
+)"
+    rc=$?
+    set -e
+    end_ms="$(now_ms)"
+    first_diag="$(printf '%s\n' "$out" | head -n 1 || true)"
+    emit_receipt "repo_policy_contracts" "local" "$rc" "$((end_ms - start_ms))" "$first_diag"
+    if [[ "$rc" -ne 0 ]]; then
+        printf '%s\n' "$out" >&2
+        return "$rc"
+    fi
+}
+
 extract_first_cargo_diag() {
     local raw_out="$1"
     local rc="$2"
@@ -478,7 +553,44 @@ assert len(lock_rows) == 1 and lock_rows[0]["exit_code"] == 101, rows
 assert "cannot update the lock file" in lock_rows[0]["first_diagnostic"], lock_rows
 PY
 
-    echo "verify_pre_push_gates.sh --self-test: PASS (6/6 scenarios verified)"
+    # Case 7: Planted forbidden `git worktree` and active GitHub Actions trigger -> MUST fail closed locally.
+    local bad_repo="$tmpdir/bad_policy_repo"
+    mkdir -p "$bad_repo/.github/workflows" "$bad_repo/scripts"
+    cat >"$bad_repo/.github/workflows/bad.yml" <<'EOF'
+name: Bad
+on:
+  push:
+    branches: [main]
+jobs:
+  x:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: git worktree add --detach /tmp/wt HEAD
+EOF
+    set +e
+    FFS_PRE_PUSH_REPO_ROOT="$bad_repo" \
+    FFS_PRE_PUSH_SBH_BIN="$tmpdir/mock_sbh" \
+    FFS_PRE_PUSH_CARGO_BIN="$tmpdir/mock_cargo" \
+    FFS_PRE_PUSH_GIT_BIN="$tmpdir/mock_git_no_trailer" \
+    FFS_PRE_PUSH_RCH_BIN="$tmpdir/mock_rch_retry_ok" \
+    FFS_PRE_PUSH_RCH_WORKERS="w1" \
+    FFS_PRE_PUSH_RECEIPT="$tmpdir/fail_policy.jsonl" \
+        "$0" >/dev/null 2>&1
+    local rc_policy=$?
+    set -e
+    if [[ "$rc_policy" -eq 0 ]]; then
+        echo "self-test failed: expected policy gate refusal on bad_policy_repo, got 0" >&2
+        exit 1
+    fi
+    python3 - "$tmpdir/fail_policy.jsonl" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+pol_rows = [r for r in rows if r["gate_name"] == "repo_policy_contracts"]
+assert len(pol_rows) == 1 and pol_rows[0]["exit_code"] != 0, rows
+assert "forbidden" in pol_rows[0]["first_diagnostic"], pol_rows
+PY
+
+    echo "verify_pre_push_gates.sh --self-test: PASS (7/7 scenarios verified)"
 }
 
 case "${1:-}" in
@@ -526,6 +638,7 @@ if [[ "${FFS_PRE_PUSH_SKIP_SBH:-0}" != "1" ]] && command -v "$SBH_BIN" >/dev/nul
 fi
 run_local_gate "git_diff_check" "$GIT_BIN" diff --check
 run_local_gate "git_diff_cached_check" "$GIT_BIN" diff --cached --check
+run_local_policy_gate
 run_local_gate "cargo_fmt_check" "$CARGO_BIN" fmt --check
 run_local_cargo_lock_gate "cargo_lock_check" "$REPO_ROOT/Cargo.toml"
 if [[ -f "$REPO_ROOT/fuzz/Cargo.toml" ]]; then

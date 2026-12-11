@@ -1,0 +1,57 @@
+# Canonical /dsr (Doodlestein Self-Releaser) configuration for FrankenFS.
+# FrankenFS NEVER uses GitHub Actions for CI, validation, or releases (see AGENTS.md).
+# All builds, quality gates, binary size checks, parity gates, and releases run via /dsr + RCH.
+
+tool_name: frankenfs
+
+repo: Dicklesworthstone/frankenfs
+local_path: /data/projects/frankenfs
+language: rust
+binary_name: ffs-cli
+toolchain_file: rust-toolchain.toml
+pinned_toolchain: nightly-2026-08-31
+
+targets:
+  - linux/amd64
+
+# All six workspace release binaries built and size-gated via /dsr + RCH.
+release_binaries:
+  - name: ffs-cli
+    package: ffs-cli
+  - name: ffs-protected-mount
+    package: ffs-cli
+  - name: ffs-fat
+    package: ffs-cli
+  - name: ffs-ntfs
+    package: ffs-cli
+  - name: ffs-zfs
+    package: ffs-cli
+  - name: ffs-image-repair
+    package: ffs-repair
+
+build_cmd: >-
+  RCH_REQUIRE_REMOTE=1 rch exec -- cargo build --release --locked
+  -p ffs-cli --bin ffs-cli --bin ffs-protected-mount --bin ffs-fat --bin ffs-ntfs --bin ffs-zfs
+  -p ffs-repair --bin ffs-image-repair
+
+# GitHub Actions is permanently disabled for FrankenFS.
+workflow: null
+
+checks:
+  - bash scripts/dsr_quality_gates.sh --mode pre-release
+  - cargo fmt --check
+  - git diff --check
+  - cargo metadata --manifest-path Cargo.toml --locked --format-version 1 >/dev/null
+  - cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+  - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo check --locked --workspace --all-targets
+  - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
+  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p ffs-harness --test ci_workflow_contracts
+
+artifact_naming: "${name}-${version}-${os}-${arch}"
+archive_format:
+  linux: tar.gz
+
+include_files:
+  - README.md
+  - LICENSE
+  - CHANGELOG.md

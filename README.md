@@ -1320,12 +1320,12 @@ live-qualification gaps.
 ### Source inventory
 
 The current source-derived test inventory contains 24 crates under `crates/`,
-68 fuzz targets, 174 Rust benchmark files, 128 tracked E2E scripts and
+68 fuzz targets, 174 Rust benchmark files, 129 tracked E2E scripts and
 226 tracked insta snapshots. The evidence schema declares 26 evidence-event types.
 These are source counts, not executed-test or readiness results.
 The [fuzz inventory](fuzz/fuzz_targets/) has the badge count
 ![68 fuzz targets](https://img.shields.io/badge/fuzz%20targets-68-brightgreen).
-The detailed guide retains [Decision 10: 128 E2E gate scripts](README_EXT4_BTRFS.md#decision-10-128-e2e-gate-scripts).
+The detailed guide retains [Decision 10: 129 E2E gate scripts](README_EXT4_BTRFS.md#decision-10-129-e2e-gate-scripts).
 
 The btrfs reader declares 23 command variants for send streams and item-type
 constants (26 currently). MVCC exposes 4 executable same-block merge mechanisms

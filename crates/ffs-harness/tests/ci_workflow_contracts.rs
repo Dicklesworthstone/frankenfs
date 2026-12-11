@@ -67,9 +67,16 @@ fn audit_workflow_text(filename: &str, text: &str) -> Vec<String> {
             "{filename}: requests unnecessary `contents: write` permission"
         ));
     }
+    if text.contains("dtolnay/rust-toolchain@nightly") {
+        violations.push(format!(
+            "{filename}: uses floating `dtolnay/rust-toolchain@nightly` instead of pinned `rust-toolchain.toml`"
+        ));
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    audit_policy_lines(filename, &lines, &mut violations);
 
     // Detect build-failure or missing-baseline soft-skipping (`exit 0` masking).
-    let lines: Vec<&str> = text.lines().collect();
     for (idx, window) in lines.windows(5).enumerate() {
         let joined = window.join("\n");
         if (joined.contains("cargo build") && joined.contains("|| {") && joined.contains("exit 0"))
@@ -179,73 +186,33 @@ fn every_crate_bench_rs_file_is_registered_in_cargo_toml() {
 #[test]
 fn workflows_have_tracked_nonempty_baselines_and_zero_vacuous_patterns() {
     let root = workspace_root();
+    // Check legacy .github/workflows/*.yml files (if present before RULE 1 deletion) have
+    // ZERO active auto-triggers, ZERO `git worktree`, and ZERO vacuous/broken patterns.
     let workflows_dir = root.join(".github").join("workflows");
-    let mut workflow_files = Vec::new();
-    for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
-        let path = entry.expect("workflow entry").path();
-        if path.extension().and_then(|e| e.to_str()) == Some("yml") {
-            workflow_files.push(path);
+    if workflows_dir.is_dir() {
+        let mut workflow_files = Vec::new();
+        for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
+            let path = entry.expect("workflow entry").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("yml") {
+                workflow_files.push(path);
+            }
         }
-    }
-    workflow_files.sort();
-    assert!(
-        !workflow_files.is_empty(),
-        ".github/workflows must contain workflow YAML files"
-    );
+        workflow_files.sort();
 
-    let mut all_violations = Vec::new();
-    for path in &workflow_files {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let text = fs::read_to_string(path).expect("read workflow file");
-        all_violations.extend(audit_workflow_text(name, &text));
-    }
-    assert!(
-        all_violations.is_empty(),
-        "CI workflow hygiene violations detected:\n{}",
-        all_violations.join("\n")
-    );
-
-    // Check ci.yml enforces strict all-suites parity and builds all six-format companion CLIs.
-    let ci_yml = fs::read_to_string(workflows_dir.join("ci.yml")).expect("read ci.yml");
-    assert!(
-        ci_yml.contains("--strict-all-suites"),
-        "ci.yml must enforce `parity --strict-all-suites`"
-    );
-    for required_bin in [
-        "--bin ffs-cli",
-        "--bin ffs-protected-mount",
-        "--bin ffs-fat",
-        "--bin ffs-ntfs",
-        "--bin ffs-zfs",
-    ] {
+        let mut all_violations = Vec::new();
+        for path in &workflow_files {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let text = fs::read_to_string(path).expect("read workflow file");
+            all_violations.extend(audit_workflow_text(name, &text));
+        }
         assert!(
-            ci_yml.contains(required_bin),
-            "ci.yml fuse-e2e must build companion binary `{required_bin}`"
+            all_violations.is_empty(),
+            "Legacy GitHub Actions workflow contract violations detected:\n{}",
+            all_violations.join("\n")
         );
     }
-    for required_sandbox_token in [
-        "bubblewrap",
-        "ntfs-3g",
-        "zfsutils-linux",
-        "--example native_reader",
-        "test_ffs_inspect_sandbox.py",
-        "ffs_inspect_sandbox_native_e2e.sh",
-        "verify_fat_read.py",
-        "verify_ntfs_read.py",
-        "verify_ntfs_mount.py",
-        "verify_zfs_root.py",
-        "verify_zfs_files.py",
-        "verify_zfs_snapshots.py",
-        "FFS_REQUIRE_SANDBOX: \"1\"",
-        "FFS_REQUIRE_CGROUP: \"1\"",
-        "FFS_REQUIRE_NTFS_TOOLS: \"1\"",
-        "FFS_REQUIRE_ZFS_TOOLS: \"1\"",
-    ] {
-        assert!(
-            ci_yml.contains(required_sandbox_token),
-            "ci.yml fuse-e2e must qualify isolated sandbox & differential gates (`{required_sandbox_token}`)"
-        );
-    }
+
+    assert_dsr_and_policy_contracts(&root);
 
     // Every required baseline referenced by workflows must exist on disk, be non-empty,
     // and not be ignored by git (`git check-ignore -q` must exit non-zero).
@@ -428,6 +395,223 @@ jobs:
 "#;
     let blob_violations = audit_workflow_text("broken-btrfs.yml", broken_blob);
     assert_eq!(blob_violations.len(), 3, "{blob_violations:?}");
+
+    // Planted-red negative controls for INV-CI-1 (NO GIT WORKTREES),
+    // INV-CI-2 (NO ACTIVE GITHUB ACTIONS; ONLY /dsr), and INV-CI-3 (no floating @nightly).
+    let broken_policy_wf = r#"
+name: Unauthorized CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  bad:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: git worktree add --detach "$RUNNER_TEMP/base" HEAD
+"#;
+    let policy_violations = audit_workflow_text("unauthorized-ci.yml", broken_policy_wf);
+    assert!(
+        policy_violations.iter().any(|v| v.contains("push:")),
+        "expected active push trigger violation: {policy_violations:?}"
+    );
+    assert!(
+        policy_violations
+            .iter()
+            .any(|v| v.contains("pull_request:")),
+        "expected active pull_request trigger violation: {policy_violations:?}"
+    );
+    assert!(
+        policy_violations.iter().any(|v| v.contains("git worktree")),
+        "expected forbidden git worktree violation: {policy_violations:?}"
+    );
+    assert!(
+        policy_violations
+            .iter()
+            .any(|v| v.contains("dtolnay/rust-toolchain@nightly")),
+        "expected floating nightly toolchain violation: {policy_violations:?}"
+    );
+}
+
+fn audit_policy_lines(filename: &str, lines: &[&str], violations: &mut Vec<String>) {
+    // INV-CI-1 (AGENTS.md NO GIT WORKTREES) and INV-CI-2 (AGENTS.md NO GITHUB ACTIONS; ONLY /dsr).
+    let mut in_on_block = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.contains("git worktree") {
+            violations.push(format!(
+                "{filename}:{}: invokes forbidden `git worktree` (AGENTS.md NO GIT WORKTREES)",
+                idx + 1
+            ));
+        }
+        if *line == "on:" || line.starts_with("on: ") {
+            in_on_block = true;
+            for active in ["push", "pull_request", "schedule", "workflow_run"] {
+                if line.contains(active) {
+                    violations.push(format!(
+                        "{filename}:{}: active GitHub Actions trigger `{active}` forbidden (AGENTS.md NO GITHUB ACTIONS; ONLY /dsr)",
+                        idx + 1
+                    ));
+                }
+            }
+            continue;
+        }
+        if in_on_block && !line.is_empty() && !line.starts_with(' ') {
+            in_on_block = false;
+        }
+        if in_on_block {
+            let key = trimmed.split(':').next().unwrap_or("").trim();
+            if matches!(key, "push" | "pull_request" | "schedule" | "workflow_run") {
+                violations.push(format!(
+                    "{filename}:{}: active GitHub Actions auto-trigger `{key}:` forbidden (AGENTS.md NO GITHUB ACTIONS; ONLY /dsr)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+}
+
+fn assert_dsr_and_policy_contracts(root: &Path) {
+    // INV-CI-1: Zero `git worktree` commands across scripts/** (excluding explicit policy guard scripts/tests).
+    let script_worktree_violations =
+        audit_scripts_for_forbidden_worktrees(&root.join("scripts"), root);
+    assert!(
+        script_worktree_violations.is_empty(),
+        "Forbidden `git worktree` invocations detected in scripts/:\n{}",
+        script_worktree_violations.join("\n")
+    );
+
+    // INV-CI-3: Single-source pinned toolchain from rust-toolchain.toml honored by /dsr config.
+    let rust_toolchain_raw =
+        fs::read_to_string(root.join("rust-toolchain.toml")).expect("read rust-toolchain.toml");
+    let rust_toolchain: toml::Value =
+        toml::from_str(&rust_toolchain_raw).expect("parse rust-toolchain.toml");
+    let pinned_channel = rust_toolchain["toolchain"]["channel"]
+        .as_str()
+        .expect("rust-toolchain.toml toolchain.channel");
+    assert!(
+        pinned_channel.starts_with("nightly-20"),
+        "rust-toolchain.toml must pin an explicit dated nightly channel, got `{pinned_channel}`"
+    );
+
+    // INV-CI-4 & INV-CI-5: Canonical /dsr config and quality-gate script enforce strict all-suites
+    // parity, all 6 release binaries (including ffs-image-repair), isolated 6-format sandbox and
+    // differential oracles, XFSTESTS_STRICT=1, and pinned toolchain without GitHub Actions.
+    let dsr_yaml = fs::read_to_string(root.join("scripts/dsr/frankenfs.yaml"))
+        .expect("read scripts/dsr/frankenfs.yaml");
+    assert!(
+        dsr_yaml.contains(&format!("pinned_toolchain: {pinned_channel}")),
+        "scripts/dsr/frankenfs.yaml must pin toolchain channel `{pinned_channel}`"
+    );
+    assert!(
+        dsr_yaml.contains("workflow: null"),
+        "scripts/dsr/frankenfs.yaml must set `workflow: null` (NO GitHub Actions; ONLY /dsr)"
+    );
+
+    let dsr_gates = fs::read_to_string(root.join("scripts/dsr_quality_gates.sh"))
+        .expect("read scripts/dsr_quality_gates.sh");
+    assert!(
+        dsr_gates.contains("--strict-all-suites"),
+        "scripts/dsr_quality_gates.sh must enforce `parity --strict-all-suites`"
+    );
+    assert!(
+        dsr_gates.contains("XFSTESTS_STRICT=1"),
+        "scripts/dsr_quality_gates.sh must enforce `XFSTESTS_STRICT=1` strict-subset xfstests gate"
+    );
+    for required_bin in [
+        "--bin ffs-cli",
+        "--bin ffs-protected-mount",
+        "--bin ffs-fat",
+        "--bin ffs-ntfs",
+        "--bin ffs-zfs",
+        "--bin ffs-image-repair",
+    ] {
+        assert!(
+            dsr_gates.contains(required_bin) && dsr_yaml.contains(required_bin),
+            "/dsr config and scripts/dsr_quality_gates.sh must build release binary `{required_bin}`"
+        );
+    }
+    for required_sandbox_token in [
+        "bubblewrap",
+        "ntfs-3g",
+        "zfsutils-linux",
+        "--example native_reader",
+        "test_ffs_inspect_sandbox.py",
+        "ffs_inspect_sandbox_native_e2e.sh",
+        "verify_fat_read.py",
+        "verify_ntfs_read.py",
+        "verify_ntfs_mount.py",
+        "verify_zfs_root.py",
+        "verify_zfs_files.py",
+        "verify_zfs_snapshots.py",
+        "FFS_REQUIRE_SANDBOX=\"1\"",
+        "FFS_REQUIRE_CGROUP=\"1\"",
+        "FFS_REQUIRE_NTFS_TOOLS=\"1\"",
+        "FFS_REQUIRE_ZFS_TOOLS=\"1\"",
+    ] {
+        assert!(
+            dsr_gates.contains(required_sandbox_token),
+            "scripts/dsr_quality_gates.sh must qualify isolated sandbox & differential gates (`{required_sandbox_token}`)"
+        );
+    }
+
+    // INV-CI-6: Pre-push gate enforces local policy contracts (zero worktrees, zero active GH Actions).
+    let pre_push = fs::read_to_string(root.join("scripts/verify_pre_push_gates.sh"))
+        .expect("read scripts/verify_pre_push_gates.sh");
+    assert!(
+        pre_push.contains("repo_policy_contracts"),
+        "scripts/verify_pre_push_gates.sh must enforce local `repo_policy_contracts` gate"
+    );
+}
+
+fn audit_scripts_for_forbidden_worktrees(dir: &Path, root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return violations;
+    };
+    let allowed_guard_paths = [
+        "scripts/verify_pre_push_gates.sh",
+        "scripts/dsr_quality_gates.sh",
+        "scripts/e2e/ffs_dsr_and_gate_contracts_e2e.sh",
+    ];
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            violations.extend(audit_scripts_for_forbidden_worktrees(&path, root));
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if allowed_guard_paths.contains(&rel.as_str()) || rel.starts_with("scripts/tests/") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.contains("git worktree") {
+                violations.push(format!(
+                    "{rel}:{}: invokes forbidden `git worktree` (AGENTS.md NO GIT WORKTREES)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    violations
 }
 
 #[test]

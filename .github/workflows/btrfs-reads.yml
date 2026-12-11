@@ -1,114 +1,17 @@
-name: Btrfs Read Recovery
-
+# Legacy GitHub Actions workflow — PERMANENTLY DISABLED (see AGENTS.md).
+# FrankenFS NEVER uses GitHub Actions for CI, validation, or releases.
+# Use /dsr (scripts/dsr/frankenfs.yaml) and scripts/dsr_quality_gates.sh via RCH instead.
+# Retained as a disabled placeholder pending explicit RULE 1 removal authorization.
+name: "Disabled Legacy Workflow (btrfs-reads — use /dsr)"
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'crates/ffs-core/**'
-      - 'crates/ffs-alloc/**'
-      - 'crates/ffs-btrfs/**'
-      - 'crates/ffs-ondisk/**'
-      - 'crates/ffs-block/**'
-      - 'crates/ffs-mvcc/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'scripts/fixtures/make_ext4_fixtures.sh'
-      - '.github/workflows/btrfs-reads.yml'
-  pull_request:
-    branches: [main]
-
+  workflow_dispatch:
 permissions:
   contents: read
-
 jobs:
-  btrfs-reads:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
+  disabled:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Install filesystem fixture tools
+      - name: Refuse GitHub Actions execution
         run: |
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs btrfs-progs
-      - name: Generate native ext4 unit-test inputs
-        run: |
-          ./scripts/fixtures/make_ext4_fixtures.sh --images-only
-          for image in tests/fixtures/images/ext4_*.img; do
-            e2fsck -fn "$image"
-          done
-      - name: Data chunk growth authority regression
-        env:
-          FFS_REQUIRE_ORACLES: "1"
-        run: |
-          mkdir -p artifacts/btrfs-growth-seed
-          FFS_BTRFS_GROWTH_SEED_EXPORT="$GITHUB_WORKSPACE/artifacts/btrfs-growth-seed/seed.btrfs" cargo test -p ffs-core --locked --lib tests::btrfs_data_chunk_growth_requires_complete_device_tree_bd_a136s -- --exact --nocapture
-          git rev-parse HEAD > artifacts/btrfs-growth-seed/source-revision.txt
-          (
-            cd artifacts/btrfs-growth-seed
-            sha256sum seed.btrfs source-revision.txt > sha256sums.txt
-          )
-      - uses: actions/upload-artifact@v4
-        with:
-          name: btrfs-growth-seed-${{ matrix.runner }}-${{ github.sha }}
-          path: artifacts/btrfs-growth-seed/
-          if-no-files-found: error
-      - name: Core library regressions
-        env:
-          FFS_REQUIRE_ORACLES: "1"
-        run: |
-          cargo test -p ffs-core --locked --lib tests::btrfs_truncate_recorded_full_sequence_succeeds_bd_wcbvk -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::btrfs_growth_model_requires_hole_zero_tail_and_spare_space_success_bd_wcbvk -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::btrfs_reflink_random_matches_reference_model -- --exact --nocapture
-          cargo test -p ffs-alloc --locked --lib
-          cargo test -p ffs-error --locked --lib
-          cargo test -p ffs-alloc --locked --lib --features bhh0i_sharded_alloc
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc ext4_file_ -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc ext4_repair_tail_ -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc ext4_sdk_write_ -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc ext4_special_files_pass_e2fsck -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc immutable_and_append_attributes_enforced_on_writes_bd_hbld5 -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc write_past_max_file_size_returns_efbig -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc ext4_write_at_the_last_logical_block_and_one_past_it -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc ext4_eager_concurrent_storm_is_consistent_bd_hyysq -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc writer_snapshot_reads_reject_newer_ancestors_and_preserve_staged_bytes -- --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc tests::ext4_sharded_birth_cross_group_fallback_passes_native_checker -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc tests::ext4_repeated_enable_preserves_live_allocators_and_deferred_scope -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::btrfs_repeated_enable_preserves_pending_cow_and_reservations_native -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::btrfs_sync_ioctls_publish_full_boundaries_bd_8u2a5 -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::btrfs_latched_enospc_allows_reuse_but_preserves_allocation_refusals -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc tests::ext4_managed_publication_refuses_abort_for_data_and_namespace -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib --features bhh0i_sharded_alloc tests::ext4_revoked_flush_preserves_committed_allocation_and_retries_sync -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::ext4_flush_sync_failure_retains_cursor_and_teardown_retries_after_abort -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::ext4_revoked_metadata_log_checkpoints_and_resumes_without_stale_replay -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::metadata_log_checkpoint_fences_old_compaction_and_resumes_after_retry -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::metadata_log_requires_owned_durable_admission -- --exact --nocapture
-          set -o pipefail
-          wal_admission_test="$(cargo test -p ffs-core --locked --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "ffs_core" and .profile.test and .executable != null) | .executable')"
-          test -n "$wal_admission_test"
-          test -x "$wal_admission_test"
-          sudo -- "$wal_admission_test" --exact tests::metadata_log_requires_owned_durable_admission --nocapture --test-threads=1
-          cargo test -p ffs-core --locked --lib tests::append_only_metadata_log_replays_then_checkpoints_clean -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::open_fs_mvcc_stage_block_write_and_commit -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::btrfs_subvol_create_ioctl_commit_failure_is_reported_and_pending_tree_can_sync -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::acl_stored_corruption_preserves_error_origin_and_aborts_metadata_mutation -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::ext4_exchange_rechecks_protected_parents_and_inodes -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::ext4_exchange_batch_preserves_staged_entries_when_moving_their_directory -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::ext4_exchange_batch_rejects_a_cycle_through_staged_indexed_dotdot -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::ext4_write_extent_cache_obeys_pristine_snapshot_and_staged_mappings -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::ext4_write_cross_call_extent_snapshot_golden_bd_pqzev -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib tests::write_fallocate_punch_hole_without_keep_size_returns_einval -- --exact --nocapture
-          cargo test -p ffs-core --locked --lib
-      - name: Core Clippy
-        run: cargo clippy -p ffs-core --locked --all-targets -- -D warnings
-      - name: Core formatting
-        run: cargo fmt -p ffs-core --check
+          echo "GitHub Actions is permanently disabled for FrankenFS (AGENTS.md). Use /dsr and scripts/dsr_quality_gates.sh." >&2
+          exit 1

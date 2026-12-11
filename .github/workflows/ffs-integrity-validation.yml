@@ -1,128 +1,17 @@
-name: Filesystem integrity validation
+# Legacy GitHub Actions workflow — PERMANENTLY DISABLED (see AGENTS.md).
+# FrankenFS NEVER uses GitHub Actions for CI, validation, or releases.
+# Use /dsr (scripts/dsr/frankenfs.yaml) and scripts/dsr_quality_gates.sh via RCH instead.
+# Retained as a disabled placeholder pending explicit RULE 1 removal authorization.
+name: "Disabled Legacy Workflow (ffs-integrity-validation — use /dsr)"
 on:
-  push:
-    branches:
-      - validation/ffs-integrity-20261112
-      - validation/native-writers-20261114
-      - validation/ntfs-replacement-20261115
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  workflow_dispatch:
 permissions:
   contents: read
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_BUILD_JOBS: "2"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_INCREMENTAL: "0"
-  CFLAGS: "-g0 -O2"
 jobs:
-  required-gates:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  disabled:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned toolchain
-        run: rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: "true"
-          cache-workspace-crates: "true"
-      - name: Source identity
+      - name: Refuse GitHub Actions execution
         run: |
-          git rev-parse HEAD
-          rustc -Vv
-          git diff --check
-          free -h
-          df -h .
-      - name: Workspace formatting
-        run: cargo fmt --check
-      - name: Workspace compiler check
-        if: ${{ !cancelled() }}
-        run: cargo check --locked --workspace --all-targets
-      - name: Workspace clippy
-        if: ${{ !cancelled() }}
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Install native filesystem oracles
-        if: ${{ !cancelled() }}
-        run: sudo apt-get update && sudo apt-get install -y ntfs-3g zfsutils-linux
-      - name: Native NTFS journal reservation tests
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-ondisk ntfs::logfile_writer::tests
-      - name: Native NTFS security descriptor and change journal regression tests
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test --locked -p ffs-ondisk --lib ntfs_security -- --nocapture
-          cargo test --locked -p ffs-ondisk --lib ntfs::usn -- --nocapture
-      - name: Complete MVCC tests
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-mvcc
-      - name: Repair refresh capture and publication regressions
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test --locked -p ffs-repair --lib refresh_ -- --test-threads=1
-          cargo test --locked -p ffs-repair --lib source_block_digest_manifest_roundtrip_and_tamper_detection_bd_jufod -- --test-threads=1
-      - name: Repair CLI publication regressions
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-cli --bin ffs-cli repair_rebuild_ -- --test-threads=1
-      - name: Complete ZFS tests, persistence cuts, and native zdb oracle
-        if: ${{ !cancelled() }}
-        env:
-          FFS_REQUIRE_ORACLES: "1"
-        run: cargo test --locked -p ffs-zfs
-      - name: ZFS CLI file range and authority tests
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-cli --bin ffs-zfs cli_file_range -- --nocapture
-      - name: Native ZPL metadata codec tests
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-ondisk --lib zfs_zpl::tests
-      - name: Complete NTFS tests and persistence cuts
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-ntfs
-      - name: NTFS CLI consumer tests
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-cli --bin ffs-ntfs
-      - name: Native NTFS CLI range and truncate round trip
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-cli --test cli_e2e native_ntfs_range_edit_cli_preserves_bytes_bounds_and_volume_selection -- --ignored --exact --nocapture
-      - name: Native NTFS named stream persistence and volume bounds
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          test_name=native_ntfs_named_stream_edits_preserve_other_data_and_volume_bounds
-          cargo test --locked -p ffs-cli --test cli_e2e "$test_name" -- --ignored --exact --list | tee "$RUNNER_TEMP/ntfs-named-stream-tests.txt"
-          grep -Fx "$test_name: test" "$RUNNER_TEMP/ntfs-named-stream-tests.txt"
-          cargo test --locked -p ffs-cli --test cli_e2e "$test_name" -- --ignored --exact --nocapture
-      - name: Native NTFS named stream creation and removal
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-cli --test cli_e2e native_ntfs_named_stream_catalog_cli_preserves_native_data_and_allocation -- --ignored --exact --nocapture
-      - name: Native NTFS hard-link lifecycle and volume bounds
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          test_name=native_ntfs_hardlinks_preserve_identity_data_and_volume_bounds
-          cargo test --locked -p ffs-cli --test cli_e2e "$test_name" -- --ignored --exact --list | tee "$RUNNER_TEMP/ntfs-hard-link-tests.txt"
-          grep -Fx "$test_name: test" "$RUNNER_TEMP/ntfs-hard-link-tests.txt"
-          cargo test --locked -p ffs-cli --test cli_e2e "$test_name" -- --ignored --exact --nocapture
-
-      - name: Native NTFS replacement rename and stream reclamation
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          test_name=native_ntfs_replace_rename_preserves_aliases_and_reclaims_retired_streams
-          cargo test --locked -p ffs-cli --test cli_e2e "$test_name" -- --ignored --exact --list | tee "$RUNNER_TEMP/ntfs-replacement-tests.txt"
-          grep -Fx "$test_name: test" "$RUNNER_TEMP/ntfs-replacement-tests.txt"
-          cargo test --locked -p ffs-cli --test cli_e2e "$test_name" -- --ignored --exact --nocapture
-      - name: Native NTFS extended-attribute catalog and reclamation
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p ffs-cli --test cli_e2e ntfs_ea::native_ntfs_ea_cli_preserves_data_allocation_and_volume_bounds -- --ignored --exact --nocapture
-
-      - name: Native NTFS sparse hole punching and reclamation
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          test_name=ntfs_sparse::native_ntfs_hole_punch_cli_preserves_streams_allocation_and_volume_bounds
-          cargo test --locked -p ffs-cli --test cli_e2e "$test_name" -- --ignored --exact --list | tee "$RUNNER_TEMP/ntfs-hole-punch-tests.txt"
-          grep -Fx "$test_name: test" "$RUNNER_TEMP/ntfs-hole-punch-tests.txt"
-          cargo test --locked -p ffs-cli --test cli_e2e "$test_name" -- --ignored --exact --nocapture --test-threads=1
+          echo "GitHub Actions is permanently disabled for FrankenFS (AGENTS.md). Use /dsr and scripts/dsr_quality_gates.sh." >&2
+          exit 1

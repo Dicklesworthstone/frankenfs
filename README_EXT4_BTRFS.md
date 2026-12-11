@@ -1547,7 +1547,7 @@ The project uses `.beads/issues.jsonl` as the canonical task store. Reasons:
 - Git-versioned: every issue change is a diff in `issues.jsonl`, reviewable in PR diffs.
 - Multi-project hygiene: cross-project pollution is detectable via the source-aware queue-state check.
 
-### Decision 10: 128 E2E gate scripts
+### Decision 10: 129 E2E gate scripts
 
 Each E2E script is a single scenario class: writeback-cache audit, repair writeback route, mounted differential oracle, etc. They could be a single mega-test. They are separate scripts because:
 
@@ -4002,7 +4002,7 @@ Rows in the btrfs experimental RW contract can still be `partially supported` or
 - **Writeback-cache.** Epoch-based commit barriers with per-inode staged/visible/durable tracking, deferred visibility for MVCC isolation, dirty-page ordering oracle, 12-point crash/replay matrix artifact gate, runtime guard, and host/lane manifest checks. Kernel option default-off; explicit opt-in is evidence-gated.
 - **Observability.** Evidence ledger with 26 event types and 8 operator presets (`replay-anomalies`, `repair-failures`, `pressure-transitions`, `contention`, `metrics`, `cache`, `mvcc`, `repair-live`), contention metrics, policy-switch detection, structured logging across all subsystems, JSONL audit trail.
 - **Selected CLI commands.** `inspect`, `partitions`, `ls`, `read`, `walk`, `format`, `streams`, `pool`, `dataset`, `mvcc-stats`, `info`, `dump`, `fsck` (`check`), `repair`, `mount`, `scrub`, `parity`, `evidence`, `mkfs`; `ffs-cli --help` lists the full command set, including benchmark commands, and each subcommand's `--help` lists its current flags.
-- **Testing inventory (source-derived).** 25 workspace members (24 crates under `crates/` plus `tools/ffs-ops`), 68 fuzz targets, 174 Rust benchmark files, 128 E2E scripts, and 226 tracked insta snapshots. These counts describe source coverage inventory, not checks executed or passed, and do not prove that every emitted report is covered.
+- **Testing inventory (source-derived).** 25 workspace members (24 crates under `crates/` plus `tools/ffs-ops`), 68 fuzz targets, 174 Rust benchmark files, 129 E2E scripts, and 226 tracked insta snapshots. These counts describe source coverage inventory, not checks executed or passed, and do not prove that every emitted report is covered.
 
 ### Historical bridge closeouts and remaining work
 

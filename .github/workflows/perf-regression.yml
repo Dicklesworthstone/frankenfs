@@ -1,50 +1,17 @@
-name: Perf Regression
-
+# Legacy GitHub Actions workflow — PERMANENTLY DISABLED (see AGENTS.md).
+# FrankenFS NEVER uses GitHub Actions for CI, validation, or releases.
+# Use /dsr (scripts/dsr/frankenfs.yaml) and scripts/dsr_quality_gates.sh via RCH instead.
+# Retained as a disabled placeholder pending explicit RULE 1 removal authorization.
+name: "Disabled Legacy Workflow (perf-regression — use /dsr)"
 on:
   workflow_dispatch:
-
-env:
-  CARGO_TERM_COLOR: always
-  FFS_USE_RCH: "0"
-
+permissions:
+  contents: read
 jobs:
-  perf-regression:
-    name: P99 Regression Gate
-    runs-on: ubuntu-latest
-
+  disabled:
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install benchmark dependencies
+      - name: Refuse GitHub Actions execution
         run: |
-          sudo apt-get update
-          sudo apt-get install -y hyperfine jq
-
-      - name: Record and compare performance baseline
-        run: |
-          scripts/benchmark_record.sh \
-            --compare \
-            --skip-verify-golden \
-            --warmup 1 \
-            --runs 5 \
-            --profile release-perf \
-            --p99-fail-threshold 20
-
-      - name: Upload baseline artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: perf-baseline-artifacts
-          if-no-files-found: warn
-          path: |
-            baselines/baseline-*.md
-            baselines/hyperfine/**/*.json
-            artifacts/baselines/perf_baseline*.json
-            benchmarks/baselines/latest.json
-            benchmarks/baselines/history/*.json
+          echo "GitHub Actions is permanently disabled for FrankenFS (AGENTS.md). Use /dsr and scripts/dsr_quality_gates.sh." >&2
+          exit 1

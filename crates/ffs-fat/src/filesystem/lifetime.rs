@@ -224,7 +224,8 @@ impl FatFs {
             }
             return Ok((origin, false));
         }
-        if let Some((ino, slot)) = locked(&self.lifetime)?.orphans {
+        let orphans = locked(&self.lifetime)?.orphans;
+        if let Some((ino, slot)) = orphans {
             let entry = self
                 .volume
                 .owned_orphan_directory(cx)
