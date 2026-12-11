@@ -17,6 +17,7 @@ use crate::symbol::RepairGroupDescExt;
 use asupersync::Cx;
 use ffs_error::{FfsError, Result};
 use ffs_types::BlockNumber;
+use std::collections::BTreeSet;
 
 const COMMITTED: &[u8; 8] = b"RQHASH01";
 const PENDING: &[u8; 8] = b"RQPEND01";
@@ -225,7 +226,12 @@ fn validate_bootstrap(
         || u32::from(expected.symbol_size) != block_size
         || expected.transfer_length
             != u64::from(expected.source_block_count) * u64::from(block_size)
-        || expected.sub_blocks != 1
+        || crate::codec::StripedSlotPlan::from_descriptor(
+            u32::from(expected.source_block_count),
+            expected.repair_block_count,
+            expected.sub_blocks,
+        )
+        .is_err()
         || expected.symbol_alignment != 4
     {
         return Err(invalid("invalid raw bootstrap source geometry"));
@@ -382,10 +388,41 @@ fn media_error(error: &FfsError) -> bool {
         || (cfg!(target_os = "linux") && error.raw_os_error() == Some(5)))
 }
 
+pub(super) fn read_descriptor(
+    storage: &RepairGroupStorage<'_>,
+    cx: &Cx,
+) -> Result<RepairGroupDescExt> {
+    let manifest = committed_manifest(storage, cx)?;
+    if !is_raw(storage, &manifest.record.descriptor)? {
+        return Err(invalid(
+            "verified raw generation requires full-block parity storage",
+        ));
+    }
+    Ok(manifest.record.descriptor)
+}
+
 pub(super) fn read_generation(
     storage: &RepairGroupStorage<'_>,
     cx: &Cx,
     tolerate_media_errors: bool,
+) -> Result<(RepairGroupDescExt, SymbolBatch)> {
+    read_generation_filtered(storage, cx, tolerate_media_errors, None)
+}
+
+pub(super) fn read_generation_for_slots(
+    storage: &RepairGroupStorage<'_>,
+    cx: &Cx,
+    tolerate_media_errors: bool,
+    needed_slots: &BTreeSet<u32>,
+) -> Result<(RepairGroupDescExt, SymbolBatch)> {
+    read_generation_filtered(storage, cx, tolerate_media_errors, Some(needed_slots))
+}
+
+fn read_generation_filtered(
+    storage: &RepairGroupStorage<'_>,
+    cx: &Cx,
+    tolerate_media_errors: bool,
+    slot_filter: Option<&BTreeSet<u32>>,
 ) -> Result<(RepairGroupDescExt, SymbolBatch)> {
     let manifest = committed_manifest(storage, cx)?;
     let descriptor = &manifest.record.descriptor;
@@ -395,7 +432,9 @@ pub(super) fn read_generation(
         ));
     }
     let block_size = storage.block_size_usize()?;
+    let symbol_size = usize::from(descriptor.symbol_size);
     let mut symbols = Vec::new();
+    let mut bucket_buf: Vec<u8> = Vec::new();
     let mut first = 0_u32;
     let mut bucket = 0_usize;
     while first < descriptor.repair_block_count {
@@ -403,30 +442,72 @@ pub(super) fn read_generation(
         let end = first
             .saturating_add(manifest.bucket_width)
             .min(descriptor.repair_block_count);
+        if let Some(needed) = slot_filter
+            && needed.range(first..end).next().is_none()
+        {
+            first = end;
+            bucket += 1;
+            continue;
+        }
         let mut hash = bucket_hasher(storage, descriptor, first);
         let mut captured = Vec::new();
         let mut readable = true;
-        for index in first..end {
-            checkpoint(cx)?;
-            let block = BlockNumber(descriptor.repair_start_block.0 + u64::from(index));
-            match storage.device.read_block(cx, block) {
-                Ok(bytes) => {
-                    if bytes.len() != block_size {
-                        return Err(invalid("short raw parity buffer without a media error"));
+        let bucket_blocks = (end - first) as usize;
+        let contiguous_loaded = if bucket_blocks > 1 && storage.device.supports_contiguous_reads() {
+            let total_bytes = bucket_blocks * block_size;
+            bucket_buf.resize(total_bytes, 0);
+            let start_block = BlockNumber(descriptor.repair_start_block.0 + u64::from(first));
+            match storage.device.read_contiguous_into_volatile(
+                cx,
+                start_block,
+                &mut bucket_buf[..total_bytes],
+            ) {
+                Ok(()) => {
+                    hash.update(&bucket_buf[..total_bytes]);
+                    for (rel, index) in (first..end).enumerate() {
+                        if index < manifest.symbol_count
+                            && slot_filter.is_none_or(|needed| needed.contains(&index))
+                        {
+                            let esi = u32::from(descriptor.source_block_count)
+                                .checked_add(index)
+                                .ok_or_else(|| invalid("raw repair ESI overflow"))?;
+                            let start = rel * block_size;
+                            captured.push((esi, bucket_buf[start..start + symbol_size].to_vec()));
+                        }
                     }
-                    hash.update(bytes.as_slice());
-                    if index < manifest.symbol_count {
-                        let esi = u32::from(descriptor.source_block_count)
-                            .checked_add(index)
-                            .ok_or_else(|| invalid("raw repair ESI overflow"))?;
-                        captured.push((
-                            esi,
-                            bytes.as_slice()[..usize::from(descriptor.symbol_size)].to_vec(),
-                        ));
-                    }
+                    true
                 }
-                Err(error) if tolerate_media_errors && media_error(&error) => readable = false,
+                Err(error) if tolerate_media_errors && media_error(&error) => {
+                    readable = false;
+                    true
+                }
                 Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        if !contiguous_loaded {
+            for index in first..end {
+                checkpoint(cx)?;
+                let block = BlockNumber(descriptor.repair_start_block.0 + u64::from(index));
+                match storage.device.read_block(cx, block) {
+                    Ok(bytes) => {
+                        if bytes.len() != block_size {
+                            return Err(invalid("short raw parity buffer without a media error"));
+                        }
+                        hash.update(bytes.as_slice());
+                        if index < manifest.symbol_count
+                            && slot_filter.is_none_or(|needed| needed.contains(&index))
+                        {
+                            let esi = u32::from(descriptor.source_block_count)
+                                .checked_add(index)
+                                .ok_or_else(|| invalid("raw repair ESI overflow"))?;
+                            captured.push((esi, bytes.as_slice()[..symbol_size].to_vec()));
+                        }
+                    }
+                    Err(error) if tolerate_media_errors && media_error(&error) => readable = false,
+                    Err(error) => return Err(error),
+                }
             }
         }
         let offset = TABLE_OFFSET + bucket * HASH_BYTES;
@@ -1010,7 +1091,8 @@ mod tests {
             "transfer",
             "symbol",
             "source",
-            "sub-blocks",
+            "sub-blocks-zero",
+            "sub-blocks-exceeds-repair",
             "alignment",
         ] {
             let mut bad = bootstrap.clone();
@@ -1022,7 +1104,8 @@ mod tests {
                     bad.source_block_count = 63;
                     bad.transfer_length = 63 * 256;
                 }
-                "sub-blocks" => bad.sub_blocks = 2,
+                "sub-blocks-zero" => bad.sub_blocks = 0,
+                "sub-blocks-exceeds-repair" => bad.sub_blocks = 5,
                 "alignment" => bad.symbol_alignment = 8,
                 _ => unreachable!(),
             }
@@ -1357,5 +1440,45 @@ mod tests {
             Err(FfsError::Cancelled)
         ));
         assert_eq!(device.0.lock().expect("state").live, before);
+    }
+
+    #[test]
+    fn striped_sub_blocks_raw_integrity_enforces_pending_fence_and_rejects_tampered_bucket() {
+        let cx = Cx::for_testing();
+        let (device, layout, mut bootstrap) = pristine_fixture();
+        // Enable striped sub_blocks = 2 (56 sources, 4 repair blocks => 2 per stripe).
+        bootstrap.sub_blocks = 2;
+        let storage = RepairGroupStorage::new(&device, layout);
+        let gen1 = symbols(4, 9);
+        storage
+            .initialize_raw_repair_symbols(&cx, &bootstrap, &gen1, 1)
+            .expect("striped raw init");
+        let (desc, loaded) = storage
+            .read_verified_raw_generation(&cx, false)
+            .expect("read verified striped gen 1");
+        assert_eq!(desc.sub_blocks, 2);
+        assert_eq!(loaded, gen1);
+
+        // Tamper one parity symbol and verify its bucket is rejected via BLAKE3.
+        device.corrupt(layout.repair_start_block(), 17);
+        let (_, degraded) = storage
+            .read_verified_raw_generation(&cx, false)
+            .expect("degraded read discards corrupt bucket");
+        assert!(degraded.len() < gen1.len());
+
+        // Crash mid-refresh (INV-RQ-2): fail after pending fence writes + sync,
+        // before sealed descriptors are written.
+        let base_events = device.0.lock().expect("state").events;
+        device.0.lock().expect("state").fail_at = Some(base_events + 4);
+        assert!(
+            storage
+                .write_repair_symbols(&cx, &symbols(4, 21), 2)
+                .is_err()
+        );
+        device.crash();
+        assert!(
+            storage.read_verified_raw_generation(&cx, false).is_err(),
+            "INV-RQ-2: interrupted striped refresh must fail closed on pending fence"
+        );
     }
 }

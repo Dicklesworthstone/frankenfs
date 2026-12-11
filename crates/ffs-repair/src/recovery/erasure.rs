@@ -11,7 +11,7 @@ use super::{
     GroupRecoveryOrchestrator, RecoveryAttemptResult, RecoveryDecoderStats, RecoveryEvidence,
     RecoveryOutcome,
 };
-use crate::codec::decode_group_with_owned_repair_symbols;
+use crate::codec::{StripedSlotPlan, decode_flat_repair_symbols};
 use asupersync::Cx;
 use ffs_block::BlockDevice;
 use ffs_error::{FfsError, Result};
@@ -139,13 +139,18 @@ impl GroupRecoveryOrchestrator<'_> {
         evidence.generation = desc.repair_generation;
         evidence.symbols_available = symbols.len();
         evidence.symbols_used = symbols.len();
-        let decode = decode_group_with_owned_repair_symbols(
+        let plan = StripedSlotPlan::from_descriptor(
+            self.source_block_count,
+            desc.repair_block_count,
+            desc.sub_blocks,
+        )?;
+        let decode = decode_flat_repair_symbols(
             cx,
             self.device,
             &self.fs_uuid,
             self.group(),
             self.source_first_block,
-            self.source_block_count,
+            plan,
             indices,
             symbols,
         )?;

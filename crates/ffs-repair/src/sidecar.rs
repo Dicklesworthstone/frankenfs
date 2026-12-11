@@ -15,7 +15,9 @@
 /// Mutable image I/O with external, restart-safe repair coverage.
 pub mod live;
 
-use crate::codec::encode_group;
+use crate::codec::{
+    DEFAULT_MAX_STRIPE_SOURCE_BLOCKS, StripedSlotPlan, encode_group, encode_group_striped_plan,
+};
 use crate::por::{PorKey, compute_authenticator, verify_authenticator};
 use asupersync::Cx;
 use ffs_block::{BlockBuf, BlockDevice};
@@ -29,12 +31,15 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use tempfile::NamedTempFile;
 
-const MAGIC: &[u8; 8] = b"FFSRQSC2";
-const VERSION: u32 = 2;
+const MAGIC_V2: &[u8; 8] = b"FFSRQSC2";
+const VERSION_V2: u32 = 2;
+const MAGIC_V3: &[u8; 8] = b"FFSRQSC3";
+const VERSION_V3: u32 = 3;
 pub(crate) const HEADER_BYTES: usize = 128;
 const GROUP_PREFIX_BYTES: usize = 32;
 const DIGEST_BYTES: usize = 32;
-const MAX_GROUP_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GROUP_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GROUP_BLOCKS: u32 = 32_768;
 
 /// Resource limits and redundancy for a new protection snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,19 +60,30 @@ impl Default for SidecarOptions {
 }
 
 impl SidecarOptions {
+    /// Striped `128 MiB` (`32,768 × 4 KiB`) sidecar group preset using 64-block
+    /// stripes (`4` repair symbols per stripe = `2048` repair symbols per group).
+    #[must_use]
+    pub const fn striped_128mib() -> Self {
+        Self {
+            block_size: 4096,
+            group_blocks: 32_768,
+            repair_symbols: 2048,
+        }
+    }
+
     pub(crate) fn validate(self) -> Result<()> {
         if !(512..=65_536).contains(&self.block_size) || !self.block_size.is_power_of_two() {
             return Err(FfsError::InvalidGeometry(
                 "sidecar block size must be a power of two in 512..=65536".to_owned(),
             ));
         }
-        if !(2..=1024).contains(&self.group_blocks)
+        if !(2..=MAX_GROUP_BLOCKS).contains(&self.group_blocks)
             || self.repair_symbols == 0
             || self.repair_symbols > self.group_blocks
             || u64::from(self.block_size) * u64::from(self.group_blocks) > MAX_GROUP_BYTES
         {
             return Err(FfsError::InvalidGeometry(
-                "sidecar requires 2..=1024 source blocks, 1..=group_blocks repair symbols, and at most 4 MiB per group".to_owned(),
+                "sidecar requires 2..=32768 source blocks, 1..=group_blocks repair symbols, and at most 128 MiB per group".to_owned(),
             ));
         }
         Ok(())
@@ -110,7 +126,10 @@ impl SidecarReport {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Header {
+    pub(crate) format_version: u32,
     pub(crate) options: SidecarOptions,
+    pub(crate) max_stripe_blocks: u32,
+    pub(crate) global_parity_blocks: u32,
     pub(crate) image_bytes: u64,
     pub(crate) groups: u32,
     pub(crate) seed: [u8; 16],
@@ -119,7 +138,52 @@ pub(crate) struct Header {
 
 impl Header {
     fn new(options: SidecarOptions, image_bytes: u64, seed: [u8; 16]) -> Result<Self> {
+        let use_striped =
+            options.group_blocks > DEFAULT_MAX_STRIPE_SOURCE_BLOCKS && options.repair_symbols >= 2;
+        if use_striped {
+            let max_stripe_blocks = DEFAULT_MAX_STRIPE_SOURCE_BLOCKS;
+            let stripes = options
+                .group_blocks
+                .div_ceil(max_stripe_blocks)
+                .min(options.repair_symbols)
+                .min(options.group_blocks)
+                .max(1);
+            let global_parity_blocks =
+                StripedSlotPlan::auto_global_parity_count(options.repair_symbols, stripes);
+            Self::new_with_version(
+                VERSION_V3,
+                options,
+                max_stripe_blocks,
+                global_parity_blocks,
+                image_bytes,
+                seed,
+            )
+        } else {
+            Self::new_with_version(VERSION_V2, options, 0, 0, image_bytes, seed)
+        }
+    }
+
+    fn new_with_version(
+        format_version: u32,
+        options: SidecarOptions,
+        max_stripe_blocks: u32,
+        global_parity_blocks: u32,
+        image_bytes: u64,
+        seed: [u8; 16],
+    ) -> Result<Self> {
         options.validate()?;
+        if format_version == VERSION_V2
+            && (options.group_blocks > 1024
+                || u64::from(options.block_size) * u64::from(options.group_blocks)
+                    > 4 * 1024 * 1024)
+        {
+            return Err(corrupt("v2 sidecar group exceeds 4 MiB legacy bound"));
+        }
+        if format_version == VERSION_V3 && max_stripe_blocks == 0 {
+            return Err(corrupt(
+                "v3 striped sidecar requires nonzero max_stripe_blocks",
+            ));
+        }
         if image_bytes == 0 {
             return Err(FfsError::InvalidGeometry(
                 "cannot protect an empty image".to_owned(),
@@ -129,7 +193,10 @@ impl Header {
         let groups = u32::try_from(blocks.div_ceil(u64::from(options.group_blocks)))
             .map_err(|_| corrupt("sidecar group count exceeds u32"))?;
         let header = Self {
+            format_version,
             options,
+            max_stripe_blocks,
+            global_parity_blocks,
             image_bytes,
             groups,
             seed,
@@ -137,6 +204,38 @@ impl Header {
         };
         header.expected_len()?;
         Ok(header)
+    }
+
+    pub(crate) fn group_slot_plan(&self, source_count: u32) -> Result<StripedSlotPlan> {
+        if self.format_version == VERSION_V2
+            || self.max_stripe_blocks == 0
+            || source_count <= self.max_stripe_blocks
+            || self.options.repair_symbols < 2
+        {
+            return StripedSlotPlan::with_explicit_global_parity(
+                source_count,
+                self.options.repair_symbols,
+                1,
+                0,
+            );
+        }
+        let stripe_count = source_count
+            .div_ceil(self.max_stripe_blocks)
+            .min(self.options.repair_symbols)
+            .min(source_count)
+            .max(1);
+        let global_parity = if stripe_count < 2 {
+            0
+        } else {
+            self.global_parity_blocks
+                .min(self.options.repair_symbols.saturating_sub(stripe_count))
+        };
+        StripedSlotPlan::with_explicit_global_parity(
+            source_count,
+            self.options.repair_symbols,
+            stripe_count,
+            global_parity,
+        )
     }
 
     pub(crate) fn block_count(&self) -> u64 {
@@ -190,8 +289,13 @@ impl Header {
 
     fn encode(&self) -> [u8; HEADER_BYTES] {
         let mut raw = [0; HEADER_BYTES];
-        raw[..8].copy_from_slice(MAGIC);
-        raw[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        let magic = if self.format_version == VERSION_V3 {
+            MAGIC_V3
+        } else {
+            MAGIC_V2
+        };
+        raw[..8].copy_from_slice(magic);
+        raw[8..12].copy_from_slice(&self.format_version.to_le_bytes());
         raw[12..16].copy_from_slice(&self.options.block_size.to_le_bytes());
         raw[16..20].copy_from_slice(&self.options.group_blocks.to_le_bytes());
         raw[20..24].copy_from_slice(&self.options.repair_symbols.to_le_bytes());
@@ -199,21 +303,50 @@ impl Header {
         raw[32..40].copy_from_slice(&u64::from(self.groups).to_le_bytes());
         raw[40..56].copy_from_slice(&self.seed);
         raw[56..88].copy_from_slice(&self.snapshot_digest);
-        let digest = blake3::hash(&raw[..88]);
+        let digest = if self.format_version == VERSION_V3 {
+            raw[120..124].copy_from_slice(&self.max_stripe_blocks.to_le_bytes());
+            raw[124..128].copy_from_slice(&self.global_parity_blocks.to_le_bytes());
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&raw[..88]);
+            hasher.update(&raw[120..128]);
+            hasher.finalize()
+        } else {
+            blake3::hash(&raw[..88])
+        };
         raw[88..120].copy_from_slice(digest.as_bytes());
         raw
     }
 
     fn decode(raw: &[u8; HEADER_BYTES]) -> Result<Self> {
-        if &raw[..8] != MAGIC
-            || read_u32(raw, 8)? != VERSION
-            || raw[120..].iter().any(|&byte| byte != 0)
-            || raw[88..120] != blake3::hash(&raw[..88]).as_bytes()[..]
-        {
-            return Err(corrupt(
-                "invalid, unsupported, or incomplete sidecar header",
-            ));
-        }
+        let version = read_u32(raw, 8)?;
+        let (max_stripe_blocks, global_parity_blocks) = match (&raw[..8], version) {
+            (magic, VERSION_V2) if magic == MAGIC_V2 => {
+                if raw[120..].iter().any(|&byte| byte != 0)
+                    || raw[88..120] != blake3::hash(&raw[..88]).as_bytes()[..]
+                {
+                    return Err(corrupt(
+                        "invalid, unsupported, or incomplete sidecar header",
+                    ));
+                }
+                (0, 0)
+            }
+            (magic, VERSION_V3) if magic == MAGIC_V3 => {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(&raw[..88]);
+                hasher.update(&raw[120..128]);
+                if raw[88..120] != hasher.finalize().as_bytes()[..] {
+                    return Err(corrupt(
+                        "invalid, unsupported, or incomplete sidecar header",
+                    ));
+                }
+                (read_u32(raw, 120)?, read_u32(raw, 124)?)
+            }
+            _ => {
+                return Err(corrupt(
+                    "invalid, unsupported, or incomplete sidecar header",
+                ));
+            }
+        };
         let options = SidecarOptions {
             block_size: read_u32(raw, 12)?,
             group_blocks: read_u32(raw, 16)?,
@@ -221,7 +354,14 @@ impl Header {
         };
         let mut seed = [0; 16];
         seed.copy_from_slice(&raw[40..56]);
-        let mut header = Self::new(options, read_u64(raw, 24)?, seed)?;
+        let mut header = Self::new_with_version(
+            version,
+            options,
+            max_stripe_blocks,
+            global_parity_blocks,
+            read_u64(raw, 24)?,
+            seed,
+        )?;
         if read_u64(raw, 32)? != u64::from(header.groups) {
             return Err(corrupt("sidecar group count disagrees with image geometry"));
         }
@@ -231,7 +371,7 @@ impl Header {
 
     pub(crate) fn info(&self) -> Result<ProtectionInfo> {
         Ok(ProtectionInfo {
-            format_version: VERSION,
+            format_version: self.format_version,
             image_bytes: self.image_bytes,
             block_size: self.options.block_size,
             group_blocks: self.options.group_blocks,
@@ -383,6 +523,72 @@ impl BlockDevice for MemoryGroup {
     fn sync(&self, cx: &Cx) -> Result<()> {
         checkpoint(cx)
     }
+
+    fn supports_contiguous_reads(&self) -> bool {
+        true
+    }
+
+    fn read_contiguous_into(&self, cx: &Cx, start: BlockNumber, dst: &mut [u8]) -> Result<()> {
+        checkpoint(cx)?;
+        let bs = usize::try_from(self.block_size)
+            .map_err(|_| corrupt("sidecar block size exceeds usize"))?;
+        if bs == 0 || !dst.len().is_multiple_of(bs) {
+            return Err(corrupt("unaligned contiguous read on MemoryGroup"));
+        }
+        let first_idx = start
+            .0
+            .checked_sub(self.first)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| corrupt("contiguous read starts outside MemoryGroup"))?;
+        let count = dst.len() / bs;
+        let slice = self
+            .blocks
+            .get(first_idx..first_idx.saturating_add(count))
+            .ok_or_else(|| corrupt("contiguous read extends outside MemoryGroup"))?;
+        for (idx, block) in slice.iter().enumerate() {
+            dst[idx * bs..(idx + 1) * bs].copy_from_slice(block);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) type SidecarSymbolBatch = Vec<(u32, Vec<u8>)>;
+
+pub(crate) fn encode_group_symbols(
+    cx: &Cx,
+    header: &Header,
+    group: u32,
+    source: &MemoryGroup,
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    let source_count = u32::try_from(source.blocks.len())
+        .map_err(|_| corrupt("sidecar group block count exceeds u32"))?;
+    let plan = header.group_slot_plan(source_count)?;
+    if plan.stripe_count > 1 || plan.global_parity_blocks > 0 {
+        let striped = encode_group_striped_plan(
+            cx,
+            source,
+            &header.seed,
+            GroupNumber(group),
+            BlockNumber(source.first),
+            plan,
+        )?;
+        plan.flatten_symbols(&striped)
+    } else {
+        let encoded = encode_group(
+            cx,
+            source,
+            &header.seed,
+            GroupNumber(group),
+            BlockNumber(source.first),
+            source_count,
+            header.options.repair_symbols,
+        )?;
+        Ok(encoded
+            .repair_symbols
+            .into_iter()
+            .map(|symbol| (symbol.esi, symbol.data))
+            .collect())
+    }
 }
 
 pub(crate) fn load_source(
@@ -393,12 +599,37 @@ pub(crate) fn load_source(
     tolerate_errors: bool,
 ) -> Result<(MemoryGroup, Vec<u32>)> {
     let (first, count) = header.group_geometry(index)?;
+    let bs = header.options.block_size as usize;
+    if !tolerate_errors && count > 0 {
+        checkpoint(cx)?;
+        let start_byte = first * u64::from(header.options.block_size);
+        let group_full_bytes = u64::from(count) * u64::from(header.options.block_size);
+        let real_total = header
+            .image_bytes
+            .saturating_sub(start_byte)
+            .min(group_full_bytes) as usize;
+        let mut flat = vec![0_u8; count as usize * bs];
+        image.read_exact_at(&mut flat[..real_total], start_byte)?;
+        checkpoint(cx)?;
+        let mut blocks = Vec::with_capacity(count as usize);
+        for relative in 0..count as usize {
+            blocks.push(flat[relative * bs..(relative + 1) * bs].to_vec());
+        }
+        return Ok((
+            MemoryGroup {
+                first,
+                block_size: header.options.block_size,
+                blocks,
+            },
+            Vec::new(),
+        ));
+    }
     let mut blocks = Vec::with_capacity(count as usize);
     let mut unreadable = Vec::new();
     for relative in 0..count {
         checkpoint(cx)?;
         let block = first + u64::from(relative);
-        let mut bytes = vec![0; header.options.block_size as usize];
+        let mut bytes = vec![0; bs];
         let read = image.read_exact_at(
             &mut bytes[..header.real_block_len(block)],
             block * u64::from(header.options.block_size),
@@ -556,32 +787,18 @@ pub fn protect(
             metadata.extend_from_slice(&source_digest(&header, block, data));
             snapshot.update(&data[..header.real_block_len(block)]);
         }
-        let encoded = encode_group(
-            cx,
-            &source,
-            &header.seed,
-            GroupNumber(index),
-            BlockNumber(source.first),
-            source.blocks.len() as u32,
-            options.repair_symbols,
-        )?;
+        let repair_symbols = encode_group_symbols(cx, &header, index, &source)?;
         checkpoint(cx)?;
-        if encoded.repair_symbols.len() != options.repair_symbols as usize {
+        if repair_symbols.len() != options.repair_symbols as usize {
             return Err(corrupt("encoder returned an incomplete repair symbol set"));
         }
         let group_digest = digest_parts(b"ffs-sidecar-group-v2", &[&header.seed, &metadata]);
         staged.write_all(&metadata)?;
         staged.write_all(&group_digest)?;
-        for symbol in encoded.repair_symbols {
-            staged.write_all(&symbol.esi.to_le_bytes())?;
-            staged.write_all(&symbol.data)?;
-            staged.write_all(&symbol_digest(
-                &header,
-                index,
-                &group_digest,
-                symbol.esi,
-                &symbol.data,
-            ))?;
+        for (esi, data) in repair_symbols {
+            staged.write_all(&esi.to_le_bytes())?;
+            staged.write_all(&data)?;
+            staged.write_all(&symbol_digest(&header, index, &group_digest, esi, &data))?;
         }
     }
     header.snapshot_digest = *snapshot.finalize().as_bytes();
@@ -1462,5 +1679,59 @@ mod tests {
         assert!(!sidecar.exists());
         std::fs::write(&sidecar, [0; HEADER_BYTES]).expect("incomplete");
         assert!(verify(&cx, &image, &sidecar).is_err());
+    }
+
+    #[test]
+    fn sidecar_v3_striped_lifts_4mib_cap_and_recovers_burst_corruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("striped.img");
+        let sidecar = dir.path().join("striped.img.ffs-repair");
+        let restored = dir.path().join("striped.restored.img");
+        // 5 MiB image in ONE group (1280 x 4 KiB > legacy 4 MiB / 1024-block ceiling!).
+        let block_size = 4096_u32;
+        let group_blocks = 1280_u32;
+        let total_bytes = (block_size as usize) * (group_blocks as usize);
+        let mut original = vec![0_u8; total_bytes];
+        for (idx, chunk) in original.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+            let tag = u64::try_from(idx)
+                .unwrap()
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            chunk[0..8].copy_from_slice(&tag.to_le_bytes());
+            chunk[4088..4096].copy_from_slice(&(!tag).to_le_bytes());
+        }
+        std::fs::write(&image, &original).expect("write 5 MiB image");
+
+        let cx = Cx::for_testing();
+        let opts = SidecarOptions {
+            block_size,
+            group_blocks,
+            repair_symbols: 82, // 20 stripes * 4 + 2 global cross-stripe parity
+        };
+        let info = protect(&cx, &image, &sidecar, opts).expect("protect v3 > 4 MiB group");
+        assert_eq!(info.format_version, VERSION_V3);
+        assert_eq!(info.groups, 1);
+
+        let healthy = verify(&cx, &image, &sidecar).expect("verify healthy");
+        assert!(healthy.is_healthy());
+        assert_eq!(healthy.checked_blocks, u64::from(group_blocks));
+
+        // Corrupt 5 blocks all inside stripe 0 (exceeding local r_s = 4 -> rescued by global tier!).
+        let file = File::options().write(true).open(&image).expect("open");
+        for slot in 0..5_u64 {
+            let block = slot * 20;
+            file.write_all_at(&[0xFF; 4096], block * u64::from(block_size))
+                .expect("corrupt");
+        }
+        file.sync_all().expect("sync");
+        drop(file);
+
+        let damaged = verify(&cx, &image, &sidecar).expect("verify damaged");
+        assert!(!damaged.matches_snapshot);
+        assert_eq!(damaged.changed_blocks, 5);
+
+        let report = crate::sidecar_restore::restore(&cx, &image, &sidecar, &restored)
+            .expect("restore v3 striped group with global burst parity");
+        assert_eq!(report.recovered_blocks, 5);
+        assert_eq!(std::fs::read(&restored).expect("read restored"), original);
     }
 }

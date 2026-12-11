@@ -19,10 +19,10 @@ use super::{
     MemoryGroup, NativeCommitBinding, ProtectedViewIdentity, ProtectionInfo, ProvenanceAuth,
     SET_MANIFEST_PREFIX_BYTES, SET_MANIFEST_TRAILER_BYTES, SET_PENDING_MAGIC, SidecarOptions,
     SidecarReport, StorageSetManifest, StorageSetTopology, TrustPolicy, checkpoint, corrupt,
-    digest_parts, hash_image, load_source, parent_path, por_key_id, protect, publish_new,
-    source_digest, symbol_digest, tables_root_digest, verify,
+    digest_parts, encode_group_symbols, hash_image, load_source, parent_path, por_key_id, protect,
+    publish_new, source_digest, symbol_digest, tables_root_digest, verify,
 };
-use crate::codec::{decode_group_with_owned_repair_symbols, encode_group};
+use crate::codec::{BlockDelta, update_striped_group_delta};
 use crate::decision::{
     AutomaticRepairVerdict, MandatoryRepairPreconditions, RepairLossCalibration,
     evaluate_automatic_repair_gate,
@@ -31,7 +31,8 @@ use crate::evidence::{
     EvidenceLedger, EvidenceRecord, ProtectedCommitAckDetail, ProtectedRepairGateDetail,
 };
 use crate::por::PorKey;
-use crate::sidecar_restore::decode_missing_group;
+use crate::sidecar_restore::decode_sidecar_group;
+use crate::symbol::repair_seed;
 use asupersync::Cx;
 use ffs_block::{ByteDevice, VolumeDevice};
 use ffs_error::{FfsError, Result};
@@ -47,6 +48,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
 const PENDING_MAGIC: &[u8; 8] = b"FFSRQPD2";
+const MAX_LIVE_DELTA_BEFOREIMAGES: usize = 1024;
 
 /// An inode lock protects the opened file, not a name later rebound by rename.
 /// Never fence an unlinked predecessor while leaving the published name sealed.
@@ -204,6 +206,8 @@ struct State {
     /// Digests of intended complete blocks, including partial-write preservation.
     /// Unchanged blocks retain the checksums in the previous archive.
     changed: BTreeMap<u64, [u8; 32]>,
+    /// Verified pre-mutation block bytes for `O(|deltas|)` striped delta refresh.
+    beforeimages: BTreeMap<u64, Vec<u8>>,
     /// One hash per source-digest table, attested against the admitted image.
     /// This prevents a valid table from another snapshot from authorizing a
     /// rollback merely because its own local checksum is internally consistent.
@@ -462,6 +466,7 @@ impl SidecarImageDevice {
                 phase: Phase::Clean,
                 protection_epoch: Arc::new(()),
                 changed: BTreeMap::new(),
+                beforeimages: BTreeMap::new(),
                 tables,
                 cached_hashes: None,
                 defer_seal_depth: 0,
@@ -607,6 +612,49 @@ impl SidecarImageDevice {
             .ok_or_else(|| corrupt("live repair source digest is missing"))
     }
 
+    fn expected_hash_without_evicting_cache(
+        cx: &Cx,
+        state: &State,
+        block: u64,
+    ) -> Result<[u8; 32]> {
+        if let Some(hash) = state.changed.get(&block) {
+            return Ok(*hash);
+        }
+        let header = &state.archive.header;
+        let group = (block / u64::from(header.options.group_blocks)) as u32;
+        let relative = (block % u64::from(header.options.group_blocks)) as usize;
+        if let Some((cached_group, hashes)) = &state.cached_hashes
+            && *cached_group == group
+        {
+            return hashes
+                .get(relative)
+                .copied()
+                .ok_or_else(|| corrupt("live repair source digest is missing"));
+        }
+        let (_, count) = header.group_geometry(group)?;
+        let mut metadata = vec![0; GROUP_PREFIX_BYTES + count as usize * DIGEST_BYTES];
+        let offset = header.group_offset(group)?;
+        state.archive.file.read_exact_at(&mut metadata, offset)?;
+        let mut digest = [0; DIGEST_BYTES];
+        state
+            .archive
+            .file
+            .read_exact_at(&mut digest, offset + metadata.len() as u64)?;
+        checkpoint(cx)?;
+        if metadata[..GROUP_PREFIX_BYTES] != header.prefix(group)?
+            || digest != digest_parts(b"ffs-sidecar-group-v2", &[&header.seed, &metadata])
+            || state.tables.get(group as usize) != Some(&digest)
+        {
+            return Err(corrupt("live repair source digest metadata is corrupt"));
+        }
+        metadata[GROUP_PREFIX_BYTES..]
+            .as_chunks::<DIGEST_BYTES>()
+            .0
+            .get(relative)
+            .copied()
+            .ok_or_else(|| corrupt("live repair source digest is missing"))
+    }
+
     fn read_source_block(&self, header: &Header, block: u64) -> Result<Vec<u8>> {
         let mut bytes = vec![0; header.options.block_size as usize];
         self.image.read_exact_at(
@@ -705,29 +753,8 @@ impl SidecarImageDevice {
             block_size: header.options.block_size,
             blocks,
         };
-        let recovered_blocks = if damaged.len() == count as usize {
-            // The archived digest table is already bound to this admitted
-            // generation. Complete group loss, including a one-block tail,
-            // can therefore use parity alone without trusting damaged source.
-            decode_missing_group(cx, header, group, &source, record.symbols)?
-        } else {
-            let decoded = decode_group_with_owned_repair_symbols(
-                cx,
-                &source,
-                &header.seed,
-                GroupNumber(group),
-                BlockNumber(first),
-                count,
-                &damaged,
-                record.symbols,
-            )?;
-            if !decoded.complete {
-                return Err(corrupt(
-                    "live repair could not reconstruct every damaged block",
-                ));
-            }
-            decoded.recovered
-        };
+        let recovered_blocks =
+            decode_sidecar_group(cx, header, group, &source, &damaged, record.symbols)?;
         checkpoint(cx)?;
         let mut seen = BTreeSet::new();
         if recovered_blocks.len() != damaged.len() {
@@ -929,12 +956,13 @@ impl SidecarImageDevice {
         checkpoint(cx)
     }
 
-    fn write_group(
+    fn write_group_with_symbols(
         cx: &Cx,
         staged: &mut NamedTempFile,
         header: &Header,
         group: u32,
         source: &MemoryGroup,
+        repair_symbols: Vec<(u32, Vec<u8>)>,
     ) -> Result<()> {
         let mut metadata = header.prefix(group)?.to_vec();
         for (relative, bytes) in source.blocks.iter().enumerate() {
@@ -944,34 +972,88 @@ impl SidecarImageDevice {
                 bytes,
             ));
         }
-        let encoded = encode_group(
-            cx,
-            source,
-            &header.seed,
-            GroupNumber(group),
-            BlockNumber(source.first),
-            source.blocks.len() as u32,
-            header.options.repair_symbols,
-        )?;
-        if encoded.repair_symbols.len() != header.options.repair_symbols as usize {
+        if repair_symbols.len() != header.options.repair_symbols as usize {
             return Err(corrupt("live encoder returned incomplete protection"));
         }
         let digest = digest_parts(b"ffs-sidecar-group-v2", &[&header.seed, &metadata]);
         staged.write_all(&metadata)?;
         staged.write_all(&digest)?;
-        for symbol in encoded.repair_symbols {
+        for (esi, data) in repair_symbols {
             checkpoint(cx)?;
-            staged.write_all(&symbol.esi.to_le_bytes())?;
-            staged.write_all(&symbol.data)?;
-            staged.write_all(&symbol_digest(
-                header,
-                group,
-                &digest,
-                symbol.esi,
-                &symbol.data,
-            ))?;
+            staged.write_all(&esi.to_le_bytes())?;
+            staged.write_all(&data)?;
+            staged.write_all(&symbol_digest(header, group, &digest, esi, &data))?;
         }
         Ok(())
+    }
+
+    fn write_group(
+        cx: &Cx,
+        staged: &mut NamedTempFile,
+        header: &Header,
+        group: u32,
+        source: &MemoryGroup,
+    ) -> Result<()> {
+        let symbols = encode_group_symbols(cx, header, group, source)?;
+        Self::write_group_with_symbols(cx, staged, header, group, source, symbols)
+    }
+
+    fn try_delta_update_group(
+        header: &Header,
+        group: u32,
+        source: &MemoryGroup,
+        state: &State,
+        existing_symbols: Vec<(u32, Vec<u8>)>,
+    ) -> Result<Option<crate::sidecar::SidecarSymbolBatch>> {
+        let source_count = u32::try_from(source.blocks.len())
+            .map_err(|_| corrupt("sidecar group block count exceeds u32"))?;
+        let plan = header.group_slot_plan(source_count)?;
+        if plan.stripe_count <= 1 && plan.global_parity_blocks == 0 {
+            return Ok(None);
+        }
+        let group_end = source.first + u64::from(source_count);
+        let changed_blocks: Vec<u64> = state
+            .changed
+            .range(source.first..group_end)
+            .map(|(&block, _)| block)
+            .collect();
+        if changed_blocks.is_empty()
+            || changed_blocks
+                .iter()
+                .any(|block| !state.beforeimages.contains_key(block))
+        {
+            return Ok(None);
+        }
+        let max_stripe_k = plan.stripe_source_count(0) as usize;
+        let mut stripe_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for &block in &changed_blocks {
+            let rel = (block - source.first) as u32;
+            *stripe_counts.entry(rel % plan.stripe_count).or_default() += 1;
+        }
+        if stripe_counts.values().any(|&cnt| cnt > max_stripe_k / 2) {
+            return Ok(None);
+        }
+        let seed = repair_seed(&header.seed, GroupNumber(group));
+        let mut striped = plan.unflatten_symbols(
+            GroupNumber(group),
+            BlockNumber(source.first),
+            header.options.block_size,
+            seed,
+            existing_symbols,
+        )?;
+        let deltas: Vec<BlockDelta<'_>> = changed_blocks
+            .iter()
+            .map(|&block| {
+                let rel = (block - source.first) as usize;
+                BlockDelta {
+                    source_index: rel as u32,
+                    old_block: state.beforeimages[&block].as_slice(),
+                    new_block: source.blocks[rel].as_slice(),
+                }
+            })
+            .collect();
+        update_striped_group_delta(&mut striped, &deltas)?;
+        Ok(Some(plan.flatten_symbols(&striped)?))
     }
 
     /// Read one refresh group against the caller's intended generation. Only
@@ -1049,7 +1131,22 @@ impl SidecarImageDevice {
                 .range(source.first..source.first + source.blocks.len() as u64)
                 .next()
                 .is_some();
-            if changed || record.invalid_symbols != 0 {
+            if changed && record.invalid_symbols == 0 {
+                if let Some(delta_symbols) =
+                    Self::try_delta_update_group(&header, group, &source, state, record.symbols)?
+                {
+                    Self::write_group_with_symbols(
+                        cx,
+                        &mut staged,
+                        &header,
+                        group,
+                        &source,
+                        delta_symbols,
+                    )?;
+                } else {
+                    Self::write_group(cx, &mut staged, &header, group, &source)?;
+                }
+            } else if changed || record.invalid_symbols != 0 {
                 Self::write_group(cx, &mut staged, &header, group, &source)?;
             } else {
                 // Validated source/parity records can be copied without re-encoding.
@@ -1116,6 +1213,7 @@ impl SidecarImageDevice {
         state.post_commit_error = None;
         state.epoch_generation = state.epoch_generation.saturating_add(1);
         state.changed.clear();
+        state.beforeimages.clear();
         state.tables = tables;
         state.cached_hashes = None;
         state.protection_epoch = Arc::new(());
@@ -1394,20 +1492,39 @@ impl ByteDevice for SidecarImageDevice {
         self.check_image_len()?;
         let size = u64::from(state.archive.header.options.block_size);
         let mut intended = Vec::new();
+        let mut new_beforeimages = Vec::new();
         for block in offset.0 / size..end.div_ceil(size) {
             checkpoint(cx)?;
             let block_start = block * size;
             let real_len = state.archive.header.real_block_len(block);
             let start = offset.0.max(block_start);
             let stop = end.min(block_start + real_len as u64);
+            let need_beforeimage = state.archive.header.format_version >= 3
+                && !state.changed.contains_key(&block)
+                && state.beforeimages.len() + new_beforeimages.len() < MAX_LIVE_DELTA_BEFOREIMAGES;
             let mut bytes = if start == block_start && stop - start == real_len as u64 {
                 // Every real byte comes from the caller. Do not require old
                 // data that will be discarded to be readable or recoverable.
+                // Opportunistically capture a verified before-image for O(|Δ|)
+                // striped delta refresh without evicting `cached_hashes` or
+                // failing if the old sector is bad.
+                if need_beforeimage
+                    && let Ok(expected_old) =
+                        Self::expected_hash_without_evicting_cache(cx, &state, block)
+                    && let Ok(old_bytes) = self.read_source_block(&state.archive.header, block)
+                    && source_digest(&state.archive.header, block, &old_bytes) == expected_old
+                {
+                    new_beforeimages.push((block, old_bytes));
+                }
                 // A short final block still hashes with zero virtual padding.
                 vec![0; size as usize]
             } else {
                 // A partial write must not preserve corrupt bytes outside its range.
-                self.verified_block(cx, &mut state, block)?
+                let old_bytes = self.verified_block(cx, &mut state, block)?;
+                if need_beforeimage {
+                    new_beforeimages.push((block, old_bytes.clone()));
+                }
+                old_bytes
             };
             bytes[(start - block_start) as usize..(stop - block_start) as usize]
                 .copy_from_slice(&buf[(start - offset.0) as usize..(stop - offset.0) as usize]);
@@ -1423,6 +1540,9 @@ impl ByteDevice for SidecarImageDevice {
         }
         state.native_durable = false;
         state.changed.extend(intended);
+        for (block, old_bytes) in new_beforeimages {
+            state.beforeimages.entry(block).or_insert(old_bytes);
+        }
         // Even a late cancellation retains the intended hashes for an explicit
         // subsequent sync; dropping still leaves a durably pending archive.
         checkpoint(cx)

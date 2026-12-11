@@ -494,6 +494,24 @@ impl<'a> RepairGroupStorage<'a> {
         integrity::read_generation(self, cx, tolerate_media_errors)
     }
 
+    /// Read the sealed raw repair descriptor without reading parity buckets.
+    pub fn read_verified_raw_descriptor(&self, cx: &Cx) -> Result<RepairGroupDescExt> {
+        integrity::read_descriptor(self, cx)
+    }
+
+    /// Read and cryptographically BLAKE3-verify only the parity buckets that
+    /// cover `needed_slots` (0-based offsets into the repair region), skipping
+    /// buckets for untouched stripes while preserving full manifest/descriptor
+    /// generation fencing.
+    pub fn read_verified_raw_generation_for_slots(
+        &self,
+        cx: &Cx,
+        tolerate_media_errors: bool,
+        needed_slots: &std::collections::BTreeSet<u32>,
+    ) -> Result<(RepairGroupDescExt, SymbolBatch)> {
+        integrity::read_generation_for_slots(self, cx, tolerate_media_errors, needed_slots)
+    }
+
     /// Revalidate raw-generation authority after decoding and before writeback.
     /// This is not exclusion against concurrent source or repair writers.
     pub fn ensure_verified_raw_generation(

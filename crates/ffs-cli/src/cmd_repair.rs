@@ -8,7 +8,9 @@ use ffs_ondisk::{
     BtrfsChunkEntry, BtrfsSuperblock, Ext4Superblock, map_logical_to_physical,
     verify_btrfs_superblock_checksum,
 };
-use ffs_repair::codec::{EncodedGroupWithDigests, encode_group_with_digests};
+use ffs_repair::codec::{
+    StripedSlotPlan, encode_group_striped_with_digests, encode_group_with_digests,
+};
 use ffs_repair::ownership::{AcquireResult, OwnershipGuard, RepairOwnership};
 use ffs_repair::recovery::{GroupRecoveryOrchestrator, RecoveryOutcome};
 use ffs_repair::scrub::{BlockValidator, Ext4MetadataValidator, ScrubReport, Scrubber, Severity};
@@ -2630,23 +2632,98 @@ fn check_rebuild_sources(
     Ok(())
 }
 
+struct RebuiltSymbolsPayload {
+    source_first_block: BlockNumber,
+    source_block_count: u32,
+    symbol_size: u32,
+    sub_blocks: u16,
+    symbols: Vec<(u32, Vec<u8>)>,
+    source_digests: Vec<[u8; 32]>,
+}
+
+fn encode_rebuilt_group_symbols(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    fs_uuid: &[u8; 16],
+    group: GroupNumber,
+    layout: RepairGroupLayout,
+    source_first_block: BlockNumber,
+    source_block_count: u32,
+) -> Result<RebuiltSymbolsPayload> {
+    let storage = RepairGroupStorage::new(device, layout);
+    let existing_sub_blocks = storage
+        .read_refresh_descriptor(cx)
+        .ok()
+        .map(|desc| desc.sub_blocks);
+    let sub_blocks = existing_sub_blocks.unwrap_or_else(|| {
+        StripedSlotPlan::default_sub_blocks(source_block_count, layout.repair_block_count)
+    });
+    if sub_blocks > 1 {
+        let plan = StripedSlotPlan::from_descriptor(
+            source_block_count,
+            layout.repair_block_count,
+            sub_blocks,
+        )?;
+        let (striped, source_digests) = encode_group_striped_with_digests(
+            cx,
+            device,
+            fs_uuid,
+            group,
+            source_first_block,
+            plan,
+        )?;
+        let symbols = plan.flatten_symbols(&striped)?;
+        Ok(RebuiltSymbolsPayload {
+            source_first_block,
+            source_block_count,
+            symbol_size: device.block_size(),
+            sub_blocks,
+            symbols,
+            source_digests,
+        })
+    } else {
+        let captured = encode_group_with_digests(
+            cx,
+            device,
+            fs_uuid,
+            group,
+            source_first_block,
+            source_block_count,
+            layout.repair_block_count,
+        )?;
+        let symbols = captured
+            .encoded
+            .repair_symbols
+            .into_iter()
+            .map(|symbol| (symbol.esi, symbol.data))
+            .collect();
+        Ok(RebuiltSymbolsPayload {
+            source_first_block: captured.source_first_block,
+            source_block_count: captured.encoded.source_block_count,
+            symbol_size: captured.encoded.symbol_size,
+            sub_blocks: 1,
+            symbols,
+            source_digests: captured.source_digests,
+        })
+    }
+}
+
 /// Explicit regeneration may advance a pending generation, but may never use
 /// that generation for recovery or erase its high-water mark by bootstrapping.
 fn publish_rebuilt_symbols(
     cx: &Cx,
     device: &dyn BlockDevice,
     layout: RepairGroupLayout,
-    captured: EncodedGroupWithDigests,
+    captured: &RebuiltSymbolsPayload,
 ) -> Result<()> {
     let storage = RepairGroupStorage::new(device, layout);
-    let encoded = captured.encoded;
     let bootstrap = RepairGroupDescExt {
-        transfer_length: u64::from(encoded.source_block_count) * u64::from(encoded.symbol_size),
-        symbol_size: u16::try_from(encoded.symbol_size)
+        transfer_length: u64::from(captured.source_block_count) * u64::from(captured.symbol_size),
+        symbol_size: u16::try_from(captured.symbol_size)
             .context("repair symbol size exceeds u16")?,
-        source_block_count: u16::try_from(encoded.source_block_count)
+        source_block_count: u16::try_from(captured.source_block_count)
             .context("repair source block count exceeds u16")?,
-        sub_blocks: 1,
+        sub_blocks: captured.sub_blocks,
         symbol_alignment: 4,
         repair_start_block: layout.repair_start_block(),
         repair_block_count: layout.repair_block_count,
@@ -2678,11 +2755,6 @@ fn publish_rebuilt_symbols(
     if geometry.to_bytes() != bootstrap.to_bytes() {
         bail!("stored repair geometry differs from regenerated source geometry");
     }
-    let symbols: Vec<_> = encoded
-        .repair_symbols
-        .into_iter()
-        .map(|symbol| (symbol.esi, symbol.data))
-        .collect();
     storage.write_source_digests(
         cx,
         captured.source_first_block,
@@ -2692,7 +2764,7 @@ fn publish_rebuilt_symbols(
     if pristine {
         storage.write_group_desc_ext(cx, &bootstrap)?;
     }
-    storage.write_repair_symbols(cx, &symbols, next)?;
+    storage.write_repair_symbols(cx, &captured.symbols, next)?;
     Ok(())
 }
 
@@ -2740,14 +2812,14 @@ pub fn rebuild_btrfs_repair_symbols(
             continue;
         }
 
-        let encoded = match encode_group_with_digests(
+        let encoded = match encode_rebuilt_group_symbols(
             &cx,
             &block_dev,
             &fs_uuid,
             GroupNumber(group),
+            spec.layout,
             spec.physical_start_block,
             spec.source_block_count,
-            spec.layout.repair_block_count,
         ) {
             Ok(encoded) => encoded,
             Err(error) => {
@@ -2759,7 +2831,7 @@ pub fn rebuild_btrfs_repair_symbols(
             }
         };
 
-        match publish_rebuilt_symbols(&cx, &block_dev, spec.layout, encoded) {
+        match publish_rebuilt_symbols(&cx, &block_dev, spec.layout, &encoded) {
             Ok(()) => {
                 rebuilt_groups = rebuilt_groups.saturating_add(1);
             }
@@ -2820,14 +2892,14 @@ pub fn rebuild_ext4_repair_symbols(
             continue;
         }
 
-        let encoded = match encode_group_with_digests(
+        let encoded = match encode_rebuilt_group_symbols(
             &cx,
             &block_dev,
             &fs_uuid,
             GroupNumber(group),
+            spec.layout,
             spec.source_first_block,
             spec.source_block_count,
-            spec.layout.repair_block_count,
         ) {
             Ok(encoded) => encoded,
             Err(error) => {
@@ -2839,7 +2911,7 @@ pub fn rebuild_ext4_repair_symbols(
             }
         };
 
-        match publish_rebuilt_symbols(&cx, &block_dev, spec.layout, encoded) {
+        match publish_rebuilt_symbols(&cx, &block_dev, spec.layout, &encoded) {
             Ok(()) => {
                 rebuilt_groups = rebuilt_groups.saturating_add(1);
             }
@@ -3853,9 +3925,18 @@ mod coordination_tests {
         (path, device, layout)
     }
 
-    fn repair_rebuild_encoding(cx: &Cx, device: &dyn BlockDevice) -> EncodedGroupWithDigests {
-        encode_group_with_digests(cx, device, &[7; 16], GroupNumber(0), BlockNumber(0), 4, 2)
-            .unwrap()
+    fn repair_rebuild_encoding(cx: &Cx, device: &dyn BlockDevice) -> RebuiltSymbolsPayload {
+        let layout = RepairGroupLayout::new(GroupNumber(0), BlockNumber(0), 16, 0, 2).unwrap();
+        encode_rebuilt_group_symbols(
+            cx,
+            device,
+            &[7; 16],
+            GroupNumber(0),
+            layout,
+            BlockNumber(0),
+            4,
+        )
+        .unwrap()
     }
 
     struct InterruptedParityWrite<'a> {
@@ -3920,7 +4001,7 @@ mod coordination_tests {
                         &cx,
                         &device,
                         layout,
-                        repair_rebuild_encoding(&cx, &device),
+                        &repair_rebuild_encoding(&cx, &device),
                     )
                     .unwrap();
                 }
@@ -3930,7 +4011,7 @@ mod coordination_tests {
                     .unwrap();
                 let before = std::fs::read(&path).unwrap();
 
-                let error = publish_rebuilt_symbols(&cx, &device, layout, captured).unwrap_err();
+                let error = publish_rebuilt_symbols(&cx, &device, layout, &captured).unwrap_err();
                 assert!(matches!(
                     error.downcast_ref::<ffs_error::FfsError>(),
                     Some(ffs_error::FfsError::Corruption { block: 0, .. })
@@ -3945,15 +4026,10 @@ mod coordination_tests {
         let (path, device, layout) = repair_rebuild_fixture();
         let cx = cli_cx();
         let original = std::fs::read(&path).unwrap();
-        publish_rebuilt_symbols(&cx, &device, layout, repair_rebuild_encoding(&cx, &device))
+        publish_rebuilt_symbols(&cx, &device, layout, &repair_rebuild_encoding(&cx, &device))
             .unwrap();
         let encoded = repair_rebuild_encoding(&cx, &device);
-        let expected: Vec<_> = encoded
-            .encoded
-            .repair_symbols
-            .into_iter()
-            .map(|symbol| (symbol.esi, symbol.data))
-            .collect();
+        let expected = encoded.symbols;
         let interrupted = InterruptedParityWrite {
             device: &device,
             first_parity: layout.repair_start_block(),
@@ -3979,7 +4055,7 @@ mod coordination_tests {
             &cx,
             &reopened,
             layout,
-            repair_rebuild_encoding(&cx, &reopened),
+            &repair_rebuild_encoding(&cx, &reopened),
         )
         .unwrap();
         assert_eq!(
@@ -3998,7 +4074,7 @@ mod coordination_tests {
         for case in ["ambiguous", "corrupt", "exhausted", "geometry"] {
             let (path, device, layout) = repair_rebuild_fixture();
             let cx = cli_cx();
-            publish_rebuilt_symbols(&cx, &device, layout, repair_rebuild_encoding(&cx, &device))
+            publish_rebuilt_symbols(&cx, &device, layout, &repair_rebuild_encoding(&cx, &device))
                 .unwrap();
             let storage = RepairGroupStorage::new(&device, layout);
             let mut descriptor = storage.read_refresh_descriptor(&cx).unwrap();
@@ -4033,7 +4109,7 @@ mod coordination_tests {
                 &cx,
                 &device,
                 layout,
-                repair_rebuild_encoding(&cx, &device),
+                &repair_rebuild_encoding(&cx, &device),
             )
             .unwrap_err();
             let expected = match case {
@@ -4071,7 +4147,7 @@ mod coordination_tests {
             fail_read: Some(layout.descriptor_blocks()[1]),
         };
         let error =
-            publish_rebuilt_symbols(&cx, &denied, layout, repair_rebuild_encoding(&cx, &device))
+            publish_rebuilt_symbols(&cx, &denied, layout, &repair_rebuild_encoding(&cx, &device))
                 .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<ffs_error::FfsError>(),
@@ -4081,7 +4157,7 @@ mod coordination_tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let encoded = repair_rebuild_encoding(&cx, &device);
         cx.set_cancel_requested(true);
-        let error = publish_rebuilt_symbols(&cx, &device, layout, encoded).unwrap_err();
+        let error = publish_rebuilt_symbols(&cx, &device, layout, &encoded).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<ffs_error::FfsError>(),
             Some(ffs_error::FfsError::Cancelled)

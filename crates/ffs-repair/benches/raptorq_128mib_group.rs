@@ -88,6 +88,7 @@ fn bench_raptorq_128mib_group(c: &mut Criterion) {
     let config = StripedGroupConfig {
         max_stripe_blocks: 64,
         repair_blocks_per_stripe: 4,
+        global_parity_blocks: 0,
     };
 
     let mut group = c.benchmark_group("raptorq_128mib_group");

@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::autopilot::{DurabilityAutopilot, OverheadDecision};
-use crate::codec::encode_group_with_digests;
+use crate::codec::{
+    BlockDelta, EncodedGroup, StripedSlotPlan, encode_group_striped_with_digests,
+    encode_group_with_digests, update_encoded_group_delta, update_striped_group_delta,
+};
 use crate::evidence::{
     CorruptionDetail, EvidenceLedger, EvidenceRecord, PolicyDecisionDetail, RepairDetail,
     SymbolRefreshDetail,
@@ -38,6 +41,7 @@ use crate::recovery::{
 };
 use crate::scrub::{BlockValidator, ScrubReport, Scrubber, Severity, VilleWaldScrubMonitor};
 use crate::storage::{RepairGroupLayout, RepairGroupStorage};
+use crate::symbol::repair_seed;
 
 // ── Per-group configuration ───────────────────────────────────────────────
 
@@ -337,11 +341,17 @@ struct GroupBlockRange {
 /// `queued_repair_refresh_drain_releases_lock_before_processing` regression
 /// test exercises a callback that re-enters `on_flush_committed` during
 /// processing and asserts no deadlock.
+type GroupBeforeimages = BTreeMap<BlockNumber, Vec<u8>>;
+type QueuedBeforeimageMap = Arc<Mutex<BTreeMap<GroupNumber, GroupBeforeimages>>>;
+type FlatSymbolBatch = Vec<(u32, Vec<u8>)>;
+type DeltaRefreshOutput = (FlatSymbolBatch, Vec<[u8; 32]>);
+
 #[derive(Debug, Clone)]
 pub struct QueuedRepairRefresh {
     group_ranges: Arc<Vec<GroupBlockRange>>,
     group_ranges_are_disjoint: bool,
     queued_groups: Arc<Mutex<HashSet<GroupNumber>>>,
+    queued_beforeimages: QueuedBeforeimageMap,
 }
 
 impl QueuedRepairRefresh {
@@ -373,6 +383,69 @@ impl QueuedRepairRefresh {
             group_ranges: Arc::new(group_ranges),
             group_ranges_are_disjoint,
             queued_groups: Arc::new(Mutex::new(HashSet::new())),
+            queued_beforeimages: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Record pre-mutation block before-images for `O(|deltas|)` linear-delta
+    /// striped parity refresh during [`Self::apply_queued_refreshes`].
+    ///
+    /// Keeps the earliest before-image for each block within an unrefreshed
+    /// epoch so multiple mutations to the same block coalesce cleanly.
+    pub fn record_block_beforeimages(&self, beforeimages: &[(BlockNumber, Vec<u8>)]) -> Result<()> {
+        if beforeimages.is_empty() {
+            return Ok(());
+        }
+        let mut by_group: BTreeMap<GroupNumber, Vec<(BlockNumber, Vec<u8>)>> = BTreeMap::new();
+        for (block, bytes) in beforeimages {
+            for group in self.groups_for_blocks(&[*block]) {
+                by_group
+                    .entry(group)
+                    .or_default()
+                    .push((*block, bytes.clone()));
+            }
+        }
+        if by_group.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .queued_beforeimages
+            .lock()
+            .map_err(|_| FfsError::RepairFailed("queued beforeimages mutex poisoned".to_owned()))?;
+        for (group, entries) in by_group {
+            let group_map = guard.entry(group).or_default();
+            for (block, bytes) in entries {
+                group_map.entry(block).or_insert(bytes);
+            }
+        }
+        drop(guard);
+        Ok(())
+    }
+
+    fn take_group_beforeimages(
+        &self,
+        group: GroupNumber,
+    ) -> Result<BTreeMap<BlockNumber, Vec<u8>>> {
+        let mut guard = self
+            .queued_beforeimages
+            .lock()
+            .map_err(|_| FfsError::RepairFailed("queued beforeimages mutex poisoned".to_owned()))?;
+        Ok(guard.remove(&group).unwrap_or_default())
+    }
+
+    fn restore_group_beforeimages(
+        &self,
+        group: GroupNumber,
+        beforeimages: BTreeMap<BlockNumber, Vec<u8>>,
+    ) {
+        if beforeimages.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.queued_beforeimages.lock() {
+            let entry = guard.entry(group).or_default();
+            for (block, bytes) in beforeimages {
+                entry.entry(block).or_insert(bytes);
+            }
         }
     }
 
@@ -431,12 +504,20 @@ impl QueuedRepairRefresh {
         let mut refreshed_now = 0_usize;
         for (index, &group) in groups.iter().enumerate() {
             let started = Instant::now();
+            let beforeimages = self.take_group_beforeimages(group)?;
             let outcome = cx
                 .checkpoint()
                 .map_err(|_| FfsError::Cancelled)
                 .and_then(|()| pipeline.mark_group_dirty(group))
-                .and_then(|()| pipeline.on_group_flush(cx, group));
+                .and_then(|()| {
+                    if beforeimages.is_empty() {
+                        pipeline.on_group_flush(cx, group)
+                    } else {
+                        pipeline.on_group_flush_with_beforeimages(cx, group, &beforeimages)
+                    }
+                });
             if let Err(error) = outcome {
+                self.restore_group_beforeimages(group, beforeimages);
                 let mut queued = self.queued_groups.lock().map_err(|_| {
                     FfsError::RepairFailed(format!(
                         "refresh failed ({error}); could not restore pending groups because the queue mutex is poisoned"
@@ -444,6 +525,9 @@ impl QueuedRepairRefresh {
                 })?;
                 queued.extend(groups[index..].iter().copied());
                 return Err(error);
+            }
+            if pipeline.is_group_dirty(group) {
+                self.restore_group_beforeimages(group, beforeimages);
             }
 
             if pipeline.is_group_dirty(group) {
@@ -1569,6 +1653,16 @@ impl<'a, W: Write> ScrubWithRecovery<'a, W> {
         group: GroupNumber,
         write_trigger: bool,
     ) -> Result<()> {
+        self.maybe_refresh_dirty_group_with_beforeimages(cx, group, write_trigger, None)
+    }
+
+    fn maybe_refresh_dirty_group_with_beforeimages(
+        &mut self,
+        cx: &Cx,
+        group: GroupNumber,
+        write_trigger: bool,
+        beforeimages: Option<&BTreeMap<BlockNumber, Vec<u8>>>,
+    ) -> Result<()> {
         let group_cfg = self
             .find_group_config(group)
             .ok_or_else(|| FfsError::Format(format!("group {} not configured", group.0)))?;
@@ -1714,7 +1808,13 @@ impl<'a, W: Write> ScrubWithRecovery<'a, W> {
             if refresh_symbol_count == 0 {
                 return Ok(());
             }
-            if let Err(error) = self.refresh_symbols(cx, &group_cfg, refresh_symbol_count, mode) {
+            if let Err(error) = self.refresh_symbols_with_beforeimages(
+                cx,
+                &group_cfg,
+                refresh_symbol_count,
+                mode,
+                beforeimages,
+            ) {
                 error!(
                     target: "ffs::repair::refresh",
                     group = group.0,
@@ -2200,6 +2300,24 @@ impl<'a, W: Write> ScrubWithRecovery<'a, W> {
         orchestrator.recover_from_corrupt_blocks(cx, corrupt_blocks)
     }
 
+    /// Handle a flush notification with pre-mutation block before-images,
+    /// using `O(|deltas|)` linear-delta updates via [`update_striped_group_delta`]
+    /// whenever the refresh policy triggers an immediate refresh.
+    pub fn on_group_flush_with_beforeimages(
+        &mut self,
+        cx: &Cx,
+        group: GroupNumber,
+        beforeimages: &BTreeMap<BlockNumber, Vec<u8>>,
+    ) -> Result<()> {
+        if !self.repair_writes_enabled {
+            return Ok(());
+        }
+        if beforeimages.is_empty() {
+            return self.maybe_refresh_dirty_group(cx, group, true);
+        }
+        self.maybe_refresh_dirty_group_with_beforeimages(cx, group, true, Some(beforeimages))
+    }
+
     /// Re-encode repair symbols for a group after successful recovery.
     fn refresh_symbols(
         &mut self,
@@ -2207,6 +2325,145 @@ impl<'a, W: Write> ScrubWithRecovery<'a, W> {
         group_cfg: &GroupConfig,
         repair_symbol_count: u32,
         mode: RefreshMode,
+    ) -> Result<()> {
+        self.refresh_symbols_with_beforeimages(cx, group_cfg, repair_symbol_count, mode, None)
+    }
+
+    fn try_refresh_symbols_delta(
+        &self,
+        cx: &Cx,
+        storage: &RepairGroupStorage<'_>,
+        group_cfg: &GroupConfig,
+        old_desc: &crate::symbol::RepairGroupDescExt,
+        effective_symbol_count: u32,
+        beforeimages: &BTreeMap<BlockNumber, Vec<u8>>,
+    ) -> Result<Option<DeltaRefreshOutput>> {
+        let Ok(existing_symbols) = storage.read_repair_symbols(cx) else {
+            return Ok(None);
+        };
+        if existing_symbols.len() != effective_symbol_count as usize {
+            return Ok(None);
+        }
+        let group_start = group_cfg.source_first_block;
+        let group_end = BlockNumber(group_start.0 + u64::from(group_cfg.source_block_count));
+        let mut owned_deltas: Vec<(u32, &[u8], Vec<u8>)> = Vec::new();
+        for (&block, old_bytes) in beforeimages.range(group_start..group_end) {
+            let source_index = u32::try_from(block.0 - group_start.0).expect("bounded source");
+            let new_bytes = self.device.read_block(cx, block)?.into_inner();
+            owned_deltas.push((source_index, old_bytes.as_slice(), new_bytes));
+        }
+        if owned_deltas.is_empty() {
+            return Ok(None);
+        }
+        let seed = repair_seed(&self.fs_uuid, group_cfg.layout.group);
+        let updated_symbols = if old_desc.sub_blocks > 1 {
+            let plan = StripedSlotPlan::from_descriptor(
+                group_cfg.source_block_count,
+                effective_symbol_count,
+                old_desc.sub_blocks,
+            )?;
+            // Fall back to full re-encode if more than half a stripe is dirty.
+            let max_stripe_k = plan.stripe_source_count(0) as usize;
+            let mut per_stripe_counts: BTreeMap<u32, usize> = BTreeMap::new();
+            for &(source_index, _, _) in &owned_deltas {
+                *per_stripe_counts
+                    .entry(source_index % plan.stripe_count)
+                    .or_default() += 1;
+            }
+            if per_stripe_counts
+                .values()
+                .any(|&count| count > max_stripe_k / 2)
+            {
+                return Ok(None);
+            }
+            let mut striped = plan.unflatten_symbols(
+                group_cfg.layout.group,
+                group_start,
+                self.device.block_size(),
+                seed,
+                existing_symbols,
+            )?;
+            let delta_refs: Vec<BlockDelta<'_>> = owned_deltas
+                .iter()
+                .map(|(source_index, old_block, new_block)| BlockDelta {
+                    source_index: *source_index,
+                    old_block,
+                    new_block: new_block.as_slice(),
+                })
+                .collect();
+            update_striped_group_delta(&mut striped, &delta_refs)?;
+            plan.flatten_symbols(&striped)?
+        } else {
+            if owned_deltas.len() > (group_cfg.source_block_count as usize) / 2 {
+                return Ok(None);
+            }
+            let mut encoded = EncodedGroup {
+                group: group_cfg.layout.group,
+                source_block_count: group_cfg.source_block_count,
+                symbol_size: self.device.block_size(),
+                seed,
+                repair_symbols: existing_symbols
+                    .into_iter()
+                    .map(
+                        |(esi, data)| asupersync::raptorq::systematic::EmittedSymbol {
+                            esi,
+                            data,
+                            is_source: false,
+                            degree: 0,
+                        },
+                    )
+                    .collect(),
+            };
+            let delta_refs: Vec<BlockDelta<'_>> = owned_deltas
+                .iter()
+                .map(|(source_index, old_block, new_block)| BlockDelta {
+                    source_index: *source_index,
+                    old_block,
+                    new_block: new_block.as_slice(),
+                })
+                .collect();
+            update_encoded_group_delta(&mut encoded, &delta_refs)?;
+            encoded
+                .repair_symbols
+                .into_iter()
+                .map(|sym| (sym.esi, sym.data))
+                .collect()
+        };
+
+        let mut source_digests =
+            if let Some(mut existing_digests) = storage.read_source_digests_for_generation(
+                cx,
+                group_start,
+                group_cfg.source_block_count,
+                old_desc.repair_generation,
+            )? && existing_digests.len() == group_cfg.source_block_count as usize
+            {
+                for &(source_index, _, ref new_bytes) in &owned_deltas {
+                    existing_digests[source_index as usize] = *blake3::hash(new_bytes).as_bytes();
+                }
+                existing_digests
+            } else {
+                Vec::new()
+            };
+        if source_digests.is_empty() && group_cfg.layout.validation_block_count > 0 {
+            source_digests.reserve(group_cfg.source_block_count as usize);
+            for offset in 0..group_cfg.source_block_count {
+                let block = self
+                    .device
+                    .read_block(cx, BlockNumber(group_start.0 + u64::from(offset)))?;
+                source_digests.push(*blake3::hash(block.as_slice()).as_bytes());
+            }
+        }
+        Ok(Some((updated_symbols, source_digests)))
+    }
+
+    fn refresh_symbols_with_beforeimages(
+        &mut self,
+        cx: &Cx,
+        group_cfg: &GroupConfig,
+        repair_symbol_count: u32,
+        mode: RefreshMode,
+        beforeimages: Option<&BTreeMap<BlockNumber, Vec<u8>>>,
     ) -> Result<()> {
         let group_num = group_cfg.layout.group;
         let storage = RepairGroupStorage::new(self.device, group_cfg.layout);
@@ -2240,38 +2497,65 @@ impl<'a, W: Write> ScrubWithRecovery<'a, W> {
             previous_generation = old_gen,
             requested_symbols = repair_symbol_count,
             effective_symbols = effective_symbol_count,
+            sub_blocks = old_desc.sub_blocks,
             "refreshing repair symbols"
         );
 
-        // Capture once so the manifest describes the same bytes as the parity.
-        let captured = encode_group_with_digests(
-            cx,
-            self.device,
-            &self.fs_uuid,
-            group_num,
-            group_cfg.source_first_block,
-            group_cfg.source_block_count,
-            effective_symbol_count,
-        )?;
+        let delta_attempt = if let Some(beforeimages) = beforeimages {
+            self.try_refresh_symbols_delta(
+                cx,
+                &storage,
+                group_cfg,
+                &old_desc,
+                effective_symbol_count,
+                beforeimages,
+            )?
+        } else {
+            None
+        };
 
-        // Write symbols.
-        let symbols: Vec<(u32, Vec<u8>)> = captured
-            .encoded
-            .repair_symbols
-            .into_iter()
-            .map(|s| (s.esi, s.data))
-            .collect();
+        let (symbols, source_digests) = if let Some(delta_res) = delta_attempt {
+            delta_res
+        } else if old_desc.sub_blocks > 1 {
+            let plan = StripedSlotPlan::from_descriptor(
+                group_cfg.source_block_count,
+                effective_symbol_count,
+                old_desc.sub_blocks,
+            )?;
+            let (striped, digests) = encode_group_striped_with_digests(
+                cx,
+                self.device,
+                &self.fs_uuid,
+                group_num,
+                group_cfg.source_first_block,
+                plan,
+            )?;
+            (plan.flatten_symbols(&striped)?, digests)
+        } else {
+            // Capture once so the manifest describes the same bytes as the parity.
+            let captured = encode_group_with_digests(
+                cx,
+                self.device,
+                &self.fs_uuid,
+                group_num,
+                group_cfg.source_first_block,
+                group_cfg.source_block_count,
+                effective_symbol_count,
+            )?;
+            let flat = captured
+                .encoded
+                .repair_symbols
+                .into_iter()
+                .map(|s| (s.esi, s.data))
+                .collect();
+            (flat, captured.source_digests)
+        };
         let symbols_generated = u32::try_from(symbols.len()).unwrap_or(u32::MAX);
 
         // Refuse a changed capture before touching the tail, then persist its
         // digests when validation blocks are reserved. Never hash a different
         // source generation into the manifest paired with this parity.
-        storage.write_source_digests(
-            cx,
-            captured.source_first_block,
-            &captured.source_digests,
-            new_gen,
-        )?;
+        storage.write_source_digests(cx, group_cfg.source_first_block, &source_digests, new_gen)?;
 
         // Storage publishes and syncs the descriptor together with the symbols.
         // A second descriptor write would introduce a new failure after that
@@ -8956,10 +9240,9 @@ mod tests {
                         if cancel_during_retry {
                             asupersync::time::sleep(root_cx.now(), Duration::from_millis(500))
                                 .await;
-                            scrub_region.cx().cancel_with(
-                                asupersync::types::CancelKind::User,
-                                Some("unmount while a new scrub snapshot is pending"),
-                            );
+                            scrub_region.cancel(asupersync::types::CancelReason::user(
+                                "unmount while a new scrub snapshot is pending",
+                            ));
                         }
                         let joined = ffs_block::join_task_uninterruptible(&mut daemon_task)
                             .await

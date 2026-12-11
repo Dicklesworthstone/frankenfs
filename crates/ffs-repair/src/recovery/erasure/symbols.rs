@@ -75,7 +75,12 @@ fn committed_descriptor(
         || source_count == 0
         || u32::from(desc.symbol_size) != device.block_size()
         || desc.transfer_length != u64::from(source_count) * u64::from(device.block_size())
-        || desc.sub_blocks != 1
+        || crate::codec::StripedSlotPlan::from_descriptor(
+            source_count,
+            desc.repair_block_count,
+            desc.sub_blocks,
+        )
+        .is_err()
         || desc.symbol_alignment != 4
         || desc.repair_start_block != layout.repair_start_block()
         || desc.repair_block_count != layout.repair_block_count

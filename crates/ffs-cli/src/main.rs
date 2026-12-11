@@ -465,6 +465,8 @@ struct MountBackgroundScrubConfig {
     repair_writes_enabled: bool,
     interval_secs: u64,
     ledger_path: Option<PathBuf>,
+    repair_sidecar_path: Option<PathBuf>,
+    no_sidecar: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,7 +586,50 @@ impl MountBackgroundScrubConfig {
             repair_writes_enabled: background_repair,
             interval_secs: interval_secs.unwrap_or(DEFAULT_MOUNT_BACKGROUND_SCRUB_INTERVAL_SECS),
             ledger_path,
+            repair_sidecar_path: None,
+            no_sidecar: false,
         })
+    }
+
+    fn with_sidecar_policy(
+        mut self,
+        repair_sidecar_path: Option<PathBuf>,
+        no_sidecar: bool,
+    ) -> Self {
+        self.repair_sidecar_path = repair_sidecar_path;
+        self.no_sidecar = no_sidecar;
+        self
+    }
+
+    fn resolved_sidecar_path(&self, image_path: &Path) -> PathBuf {
+        self.repair_sidecar_path
+            .clone()
+            .unwrap_or_else(|| default_repair_sidecar_path(image_path))
+    }
+}
+
+fn default_repair_sidecar_path(image_path: &Path) -> PathBuf {
+    let mut os = image_path.as_os_str().to_os_string();
+    os.push(".ffs-repair");
+    PathBuf::from(os)
+}
+
+fn compat_rw_sidecar_options(image_bytes: u64) -> ffs_repair::sidecar::SidecarOptions {
+    let block_size = if image_bytes >= 8192 {
+        4096_u32
+    } else {
+        512_u32
+    };
+    let total_blocks = image_bytes.div_ceil(u64::from(block_size)).max(2);
+    let group_blocks = u32::try_from(total_blocks.min(32_768)).unwrap_or(32_768);
+    let repair_symbols = u32::try_from((u64::from(group_blocks) * 625).div_ceil(10_000))
+        .unwrap_or(group_blocks)
+        .max(4)
+        .min(group_blocks);
+    ffs_repair::sidecar::SidecarOptions {
+        block_size,
+        group_blocks,
+        repair_symbols,
     }
 }
 
@@ -1507,6 +1552,14 @@ enum Command {
         /// automatic repair attempt has a durable evidence trail.
         #[arg(long = "background-repair", conflicts_with = "no_background_scrub")]
         background_repair: bool,
+        /// External crash-safe striped RaptorQ sidecar path for compatibility-mode
+        /// read-write `--background-repair` mounts (defaults to `<image>.ffs-repair`).
+        #[arg(long = "repair-sidecar", conflicts_with = "no_sidecar")]
+        repair_sidecar: Option<PathBuf>,
+        /// Refuse external sidecar provisioning on unreserved compatibility-mode
+        /// read-write `--background-repair` mounts (enforces `bd-plamw` fail-closed).
+        #[arg(long = "no-sidecar", conflicts_with = "repair_sidecar")]
+        no_sidecar: bool,
         /// Enable native MVCC mode (allows repair symbols, version store, BLAKE3).
         ///
         /// By default FrankenFS mounts in compatibility mode where only standard
@@ -3121,6 +3174,8 @@ fn execute_command(
             background_scrub_interval_secs,
             background_scrub_ledger,
             background_repair,
+            repair_sidecar,
+            no_sidecar,
             native,
             native_repair_memory_mib,
             ext4_data_err_abort,
@@ -3150,7 +3205,8 @@ fn execute_command(
                 ),
                 background_scrub_interval_secs,
                 background_scrub_ledger,
-            )?;
+            )?
+            .with_sidecar_policy(repair_sidecar, no_sidecar);
             let console = mount_console::MountConsoleConfig::from_cli(
                 console,
                 console_json,
@@ -9425,6 +9481,104 @@ fn run_mount_background_scrub_daemon(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_sidecar_mount_background_scrub_daemon(
+    cx: &Cx,
+    sidecar_dev: &ffs_repair::sidecar::live::SidecarImageDevice,
+    interval: Duration,
+    pipeline_metrics: &ffs_repair::pipeline::RepairPipelineMetrics,
+    operation_id: &str,
+    scenario_id: &str,
+) -> ScrubDaemonMetrics {
+    let mut metrics = ScrubDaemonMetrics::default();
+    let mut cursor = ffs_repair::sidecar::live::ProtectionScrubCursor::default();
+    let tick = Duration::from_millis(100);
+    let mut first_round = true;
+    let mut previous = cx.now();
+
+    info!(
+        target: "ffs::cli::mount",
+        operation_id,
+        scenario_id,
+        repair_storage_mode = "external_sidecar_striped",
+        interval_secs = interval.as_secs(),
+        "sidecar_mount_background_scrub_thread_start"
+    );
+
+    while cx.checkpoint().is_ok() {
+        if !first_round {
+            let now = cx.now();
+            let elapsed = Duration::from_nanos(now.duration_since(previous));
+            let remaining = interval.saturating_sub(elapsed);
+            if !remaining.is_zero() {
+                mount_worker::sleep_with_cx(cx, remaining.min(tick));
+                continue;
+            }
+            if cx.checkpoint().is_err() {
+                break;
+            }
+        }
+        first_round = false;
+
+        let started = Instant::now();
+        loop {
+            if cx.checkpoint().is_err() {
+                break;
+            }
+            match sidecar_dev.scrub_step(cx, &mut cursor) {
+                Ok(ffs_repair::sidecar::live::ProtectionScrubStep::GroupVerified { .. }) => {}
+                Ok(
+                    ffs_repair::sidecar::live::ProtectionScrubStep::Busy
+                    | ffs_repair::sidecar::live::ProtectionScrubStep::PendingWrites,
+                ) => {
+                    mount_worker::sleep_with_cx(cx, tick);
+                    break;
+                }
+                Ok(ffs_repair::sidecar::live::ProtectionScrubStep::Complete(report)) => {
+                    let blocks_checked = report.source_bytes_verified.div_ceil(4096);
+                    metrics.blocks_scanned_total =
+                        metrics.blocks_scanned_total.saturating_add(blocks_checked);
+                    metrics.blocks_corrupt_found = metrics
+                        .blocks_corrupt_found
+                        .saturating_add(report.source_blocks_recovered);
+                    metrics.blocks_recovered = metrics
+                        .blocks_recovered
+                        .saturating_add(report.source_blocks_recovered);
+                    metrics.scrub_rounds_completed =
+                        metrics.scrub_rounds_completed.saturating_add(1);
+                    let secs = started.elapsed().as_secs_f64();
+                    if secs > 0.0 {
+                        metrics.scrub_rate_blocks_per_sec = blocks_checked as f64 / secs;
+                    }
+                    pipeline_metrics.record_external_scrub_round(
+                        u64::from(report.groups_verified),
+                        blocks_checked,
+                        report.source_blocks_recovered,
+                        report.source_blocks_recovered,
+                        0,
+                    );
+                    break;
+                }
+                Err(ffs_error::FfsError::Cancelled) => break,
+                Err(error) => {
+                    warn!(
+                        target: "ffs::cli::mount",
+                        operation_id,
+                        scenario_id,
+                        repair_storage_mode = "external_sidecar_striped",
+                        error = %error,
+                        "sidecar_mount_background_scrub_pass_error"
+                    );
+                    break;
+                }
+            }
+        }
+        previous = cx.now();
+    }
+
+    metrics
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_mount_background_scrub(
     cx: &Cx,
     runtime: &Arc<asupersync::runtime::Runtime>,
@@ -9433,6 +9587,7 @@ fn start_mount_background_scrub(
     config: &MountBackgroundScrubConfig,
     mounted_repair_writeback: Option<Arc<OpenFs>>,
     mounted_rw_scrub: Option<(Arc<OpenFs>, Arc<RwScrubWriteTracker>)>,
+    sidecar_repair_device: Option<Arc<ffs_repair::sidecar::live::SidecarImageDevice>>,
     (operation_id, scenario_id): (&str, &str),
 ) -> Result<Option<MountBackgroundScrubGuard>> {
     if !config.enabled {
@@ -9465,6 +9620,7 @@ fn start_mount_background_scrub(
             operation_id,
             scenario_id,
             outcome = "native_background_scrub_starting",
+            repair_storage_mode = "native_on_image_striped",
             block_size = open_fs.block_size(),
             interval_secs = config.interval_secs,
             repair_writes_enabled,
@@ -9494,15 +9650,68 @@ fn start_mount_background_scrub(
     }
 
     if config.repair_writes_enabled && mounted_repair_writeback.is_some() {
-        // bd-plamw: repair-symbol tails are not reserved from the allocator on
-        // unreserved compatibility mounts, so a new file can land in a tail after
-        // the start-time check and a later symbol refresh would overwrite it.
-        bail!(
-            "--background-repair is not supported on unreserved read-write mounts: repair-symbol \
-             storage is not reserved from the allocator (bd-plamw). Prepare native repair storage \
-             (`ffs-cli repair native-prepare` + `native-validate` + `native-encode`) and mount \
-             with `--native`, or use a read-only mount for mounted repair"
+        if config.no_sidecar {
+            // bd-plamw: repair-symbol tails are not reserved from the allocator on
+            // unreserved compatibility mounts, so when external sidecar routing is
+            // explicitly disabled (`--no-sidecar`), fail closed rather than risk
+            // overwriting newly allocated data in unreserved image tails.
+            bail!(
+                "--background-repair with --no-sidecar is not supported on unreserved read-write \
+                 mounts: repair-symbol storage is not reserved from the allocator (bd-plamw). \
+                 Remove --no-sidecar to route compat RW background repair to an external \
+                 crash-safe striped sidecar (`<image>.ffs-repair` or `--repair-sidecar`), or \
+                 prepare native repair storage (`ffs-cli repair native-prepare` + `native-validate` \
+                 + `native-encode`) and mount with `--native`"
+            );
+        }
+        let sidecar_path = config.resolved_sidecar_path(image_path);
+        let sidecar_dev = if let Some(dev) = sidecar_repair_device {
+            dev
+        } else {
+            provision_and_open_compat_rw_sidecar(
+                cx,
+                image_path,
+                &sidecar_path,
+                config.ledger_path.as_deref(),
+            )?
+        };
+        let interval = Duration::from_secs(config.interval_secs);
+        let pipeline_metrics = ffs_repair::pipeline::RepairPipelineMetrics::new();
+        let thread_pipeline_metrics = pipeline_metrics.clone();
+        let thread_operation_id = operation_id.to_owned();
+        let thread_scenario_id = scenario_id.to_owned();
+
+        info!(
+            target: "ffs::cli::mount",
+            operation_id,
+            scenario_id,
+            outcome = "sidecar_background_scrub_starting",
+            repair_storage_mode = "external_sidecar_striped",
+            sidecar_path = %sidecar_path.display(),
+            block_size = open_fs.block_size(),
+            interval_secs = config.interval_secs,
+            repair_writes_enabled = true,
+            "mount_background_scrub_start"
         );
+
+        let worker = MountIoWorker::start(cx, runtime, move |worker_cx| {
+            Ok(run_sidecar_mount_background_scrub_daemon(
+                worker_cx,
+                &sidecar_dev,
+                interval,
+                &thread_pipeline_metrics,
+                &thread_operation_id,
+                &thread_scenario_id,
+            ))
+        })
+        .context("failed to start external-sidecar mount background scrub daemon")?;
+
+        return Ok(Some(MountBackgroundScrubGuard {
+            worker,
+            pipeline_metrics,
+            operation_id: operation_id.to_owned(),
+            scenario_id: scenario_id.to_owned(),
+        }));
     }
     let plan = match build_mount_background_scrub_plan(
         cx,
@@ -9824,8 +10033,23 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
         scenario_id,
         "mount_start"
     );
+    let compat_rw_sidecar_repair = options.read_write
+        && !options.mount_mode.is_native()
+        && options.background_scrub.repair_writes_enabled;
+    if compat_rw_sidecar_repair && options.background_scrub.no_sidecar {
+        bail!(
+            "--background-repair with --no-sidecar is not supported on unreserved read-write \
+             mounts: repair-symbol storage is not reserved from the allocator (bd-plamw). \
+             Remove --no-sidecar to route compat RW background repair to an external crash-safe \
+             striped sidecar, or mount with `--native`"
+        );
+    }
     // Held until this process exits (the OS drops the lock with the fd).
-    let _image_lock = if options.read_write || options.background_scrub.repair_writes_enabled {
+    // When compat RW sidecar repair is enabled, `SidecarImageDevice` itself owns
+    // the exclusive advisory lock on both the image and sidecar inodes.
+    let _image_lock = if compat_rw_sidecar_repair {
+        None
+    } else if options.read_write || options.background_scrub.repair_writes_enabled {
         Some(lock_image_for_rw_mount(image_path)?)
     } else {
         wait_for_image_writer_to_exit(image_path)?;
@@ -9873,29 +10097,35 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
         scenario_id,
     )?;
 
-    let mut open_fs = match open_filesystem_for_mount(image_path, options) {
-        Ok(open_fs) => open_fs,
-        Err(error) => {
-            if let Some(ffs_error) = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<ffs_error::FfsError>())
-            {
-                log_mount_open_rejected(&operation_id, scenario_id, options.read_write, ffs_error);
-            } else {
-                error!(
-                    target: "ffs::cli::mount",
-                    operation_id,
-                    scenario_id,
-                    outcome = "mount_open_rejected",
-                    error_class = "filesystem_open_failed",
-                    read_write = options.read_write,
-                    reason = %error,
-                    "mount_open_rejected"
-                );
+    let (mut open_fs, sidecar_repair_device) =
+        match open_filesystem_for_mount_with_sidecar(image_path, options) {
+            Ok(opened) => opened,
+            Err(error) => {
+                if let Some(ffs_error) = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<ffs_error::FfsError>())
+                {
+                    log_mount_open_rejected(
+                        &operation_id,
+                        scenario_id,
+                        options.read_write,
+                        ffs_error,
+                    );
+                } else {
+                    error!(
+                        target: "ffs::cli::mount",
+                        operation_id,
+                        scenario_id,
+                        outcome = "mount_open_rejected",
+                        error_class = "filesystem_open_failed",
+                        read_write = options.read_write,
+                        reason = %error,
+                        "mount_open_rejected"
+                    );
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     emit_mount_banner(&open_fs, mountpoint, options.read_write, runtime.mode);
     emit_optional_recovery_banner(&open_fs);
 
@@ -10118,6 +10348,7 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
         &effective_background_scrub,
         mounted_repair_writeback,
         mounted_rw_scrub,
+        sidecar_repair_device,
         (&operation_id, scenario_id),
     )?;
     let mut periodic_commit_guard = options
@@ -10259,6 +10490,89 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
     );
 
     Ok(())
+}
+
+fn provision_and_open_compat_rw_sidecar(
+    cx: &Cx,
+    image_path: &Path,
+    sidecar_path: &Path,
+    ledger_path: Option<&Path>,
+) -> Result<Arc<ffs_repair::sidecar::live::SidecarImageDevice>> {
+    if !sidecar_path.exists() {
+        let image_bytes = std::fs::metadata(image_path)
+            .with_context(|| format!("stat {} for sidecar provisioning", image_path.display()))?
+            .len();
+        let sidecar_opts = compat_rw_sidecar_options(image_bytes);
+        ffs_repair::sidecar::protect(cx, image_path, sidecar_path, sidecar_opts).with_context(
+            || {
+                format!(
+                    "failed to provision striped repair sidecar {} for {}",
+                    sidecar_path.display(),
+                    image_path.display()
+                )
+            },
+        )?;
+    }
+    let mut live_opts = ffs_repair::sidecar::live::SidecarLiveOptions::default();
+    if let Some(ledger) = ledger_path {
+        live_opts.evidence_ledger = Some(
+            ffs_repair::sidecar::live::open_shared_evidence_ledger(ledger).with_context(|| {
+                format!(
+                    "failed to open sidecar evidence ledger {}",
+                    ledger.display()
+                )
+            })?,
+        );
+    }
+    let dev = ffs_repair::sidecar::live::SidecarImageDevice::open_with_options(
+        cx,
+        image_path,
+        sidecar_path,
+        live_opts,
+    )
+    .with_context(|| {
+        format!(
+            "failed to open crash-safe striped sidecar {} for {}",
+            sidecar_path.display(),
+            image_path.display()
+        )
+    })?;
+    Ok(Arc::new(dev))
+}
+
+fn open_filesystem_for_mount_with_sidecar(
+    image_path: &Path,
+    options: &MountCmdOptions,
+) -> Result<(
+    OpenFs,
+    Option<Arc<ffs_repair::sidecar::live::SidecarImageDevice>>,
+)> {
+    let compat_rw_sidecar = options.read_write
+        && !options.mount_mode.is_native()
+        && options.background_scrub.repair_writes_enabled
+        && !options.background_scrub.no_sidecar;
+    if !compat_rw_sidecar {
+        return Ok((open_filesystem_for_mount(image_path, options)?, None));
+    }
+    let cx = cli_cx();
+    let sidecar_path = options.background_scrub.resolved_sidecar_path(image_path);
+    let sidecar_dev = provision_and_open_compat_rw_sidecar(
+        &cx,
+        image_path,
+        &sidecar_path,
+        options.background_scrub.ledger_path.as_deref(),
+    )?;
+    let open_opts = build_mount_open_options(options);
+    let open_fs = OpenFs::from_device(&cx, Box::new(Arc::clone(&sidecar_dev)), &open_opts)
+        .map_err(anyhow::Error::new)
+        .with_context(|| {
+            format!(
+                "failed to open filesystem image {} via external striped sidecar {}",
+                image_path.display(),
+                sidecar_path.display()
+            )
+        })?;
+    Ok((open_fs, Some(sidecar_dev)))
 }
 
 fn open_filesystem_for_mount(image_path: &Path, options: &MountCmdOptions) -> Result<OpenFs> {
@@ -12800,6 +13114,8 @@ mod tests {
             repair_writes_enabled: false,
             interval_secs: super::DEFAULT_MOUNT_BACKGROUND_SCRUB_INTERVAL_SECS,
             ledger_path: None,
+            repair_sidecar_path: None,
+            no_sidecar: false,
         }
     }
 
@@ -17063,6 +17379,7 @@ mod tests {
                 &config,
                 None,
                 None,
+                None,
                 ("seed-write-admission", "bd-hk5w3"),
             )
             .err()
@@ -17434,6 +17751,7 @@ mod tests {
             &cfg,
             None,
             None,
+            None,
             ("unsafe-plan", "bd-plamw"),
         )
         .err()
@@ -17475,9 +17793,11 @@ mod tests {
         }
     }
 
-    /// bd-plamw: repair-symbol tails are not reserved from the allocator, so a
-    /// read-write mount must refuse mounted repair rather than let a later
-    /// symbol refresh overwrite a block allocated during the mount.
+    /// bd-plamw: when `--no-sidecar` is set on an unreserved read-write mount,
+    /// mounted background repair must fail closed rather than write into
+    /// unreserved image tails; without `--no-sidecar`, compat RW mounts route
+    /// cleanly to an external crash-safe striped sidecar without modifying image
+    /// tail blocks (INV-RQ-3).
     #[test]
     fn mount_background_repair_refused_on_read_write_mount_bd_plamw() {
         const EXT4_VALID_FS: u16 = 0x0001;
@@ -17489,7 +17809,42 @@ mod tests {
                     .expect("test ext4 image should open"),
             );
             let ledger = path.with_extension("repair.jsonl");
-            let cfg = MountBackgroundScrubConfig::resolve(
+            let cfg_no_sidecar = MountBackgroundScrubConfig::resolve(
+                MountBackgroundScrubRequest::new(
+                    MountAccessMode::ReadWrite,
+                    MountBackgroundScrubMode::Auto,
+                    MountBackgroundRepairMode::Enabled,
+                ),
+                Some(1),
+                Some(ledger.clone()),
+            )
+            .expect("read-write repair config with a ledger resolves")
+            .with_sidecar_policy(None, true);
+            let runtime = super::mount_background_runtime().unwrap();
+            let err = start_mount_background_scrub(
+                &cx,
+                &runtime,
+                &path,
+                open_fs.as_ref(),
+                &cfg_no_sidecar,
+                Some(Arc::clone(&open_fs)),
+                None,
+                None,
+                (
+                    "mount-bg-repair-rw-test",
+                    "cli_mount_background_repair_rw_refused",
+                ),
+            )
+            .err()
+            .expect("read-write mounted repair with --no-sidecar must be refused");
+            assert!(
+                format!("{err:#}").contains("bd-plamw"),
+                "unexpected error: {err:#}"
+            );
+
+            // Default compat RW `--background-repair` (without `--no-sidecar`) routes
+            // cleanly to an external striped sidecar without mutating the image bytes.
+            let cfg_sidecar = MountBackgroundScrubConfig::resolve(
                 MountBackgroundScrubRequest::new(
                     MountAccessMode::ReadWrite,
                     MountBackgroundScrubMode::Auto,
@@ -17498,27 +17853,39 @@ mod tests {
                 Some(1),
                 Some(ledger),
             )
-            .expect("read-write repair config with a ledger resolves");
-            let runtime = super::mount_background_runtime().unwrap();
-            let err = start_mount_background_scrub(
-                &cx,
+            .expect("read-write sidecar repair config resolves");
+            let sidecar_path = cfg_sidecar.resolved_sidecar_path(&path);
+            let run_cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            let mut guard = start_mount_background_scrub(
+                &run_cx,
                 &runtime,
                 &path,
                 open_fs.as_ref(),
-                &cfg,
+                &cfg_sidecar,
                 Some(Arc::clone(&open_fs)),
                 None,
+                None,
                 (
-                    "mount-bg-repair-rw-test",
-                    "cli_mount_background_repair_rw_refused",
+                    "mount-bg-repair-rw-sidecar-test",
+                    "cli_mount_background_repair_rw_sidecar",
                 ),
             )
-            .err()
-            .expect("read-write mounted repair must be refused");
+            .expect("compat RW background repair should route to external striped sidecar")
+            .expect("sidecar background scrub guard");
+            guard.stop().expect("stop sidecar scrub");
             assert!(
-                format!("{err:#}").contains("bd-plamw"),
-                "unexpected error: {err:#}"
+                sidecar_path.exists(),
+                "expected external sidecar at {}",
+                sidecar_path.display()
             );
+            assert_eq!(
+                std::fs::read(&path).expect("read image"),
+                image,
+                "INV-RQ-3: compat RW sidecar provisioning must never touch image bytes"
+            );
+            let report = ffs_repair::sidecar::verify(&cx, &path, &sidecar_path)
+                .expect("sidecar verifies cleanly");
+            assert!(report.is_healthy());
         });
     }
 
@@ -17723,6 +18090,7 @@ mod tests {
                 &path,
                 &open_fs,
                 &cfg,
+                None,
                 None,
                 None,
                 ("mount-bg-scrub-test", "cli_mount_background_scrub_ro"),

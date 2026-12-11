@@ -24,7 +24,7 @@ use ffs_types::{BlockNumber, GroupNumber};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use crate::codec::{DecodeOutcome, decode_group_with_owned_repair_symbols};
+use crate::codec::{DecodeOutcome, StripedSlotPlan, decode_flat_repair_symbols};
 use crate::scrub::{BlockValidator, BlockVerdict};
 use crate::storage::{RepairGroupLayout, RepairGroupStorage};
 use crate::symbol::RepairGroupDescExt;
@@ -511,56 +511,121 @@ impl<'a> GroupRecoveryOrchestrator<'a> {
             }
         };
 
-        // Metadata and parity come from the SAME sealed generation. A media
-        // failure in parity is useful erasure information even when every
-        // source target remains readable but has a checksum mismatch.
-        let (desc, symbols) = match self.storage.read_verified_raw_generation(cx, true) {
-            Ok(generation) => generation,
-            Err(err) => {
-                return self.failure_result(
-                    0,
-                    normalized.len(),
-                    0,
-                    0,
-                    RecoveryDecoderStats::default(),
-                    &err,
-                );
+        // Metadata and parity come from the SAME sealed generation. For striped
+        // groups (`sub_blocks > 1`), try Stage 1 local striped recovery first by
+        // reading and BLAKE3-verifying ONLY the hash buckets covering the
+        // affected stripe(s)' local repair slots (`O(K_s)` instead of scanning
+        // all 2,048 repair blocks). If local recovery fails (e.g., burst > r_s
+        // or a damaged local parity bucket), seamlessly fall back to loading all
+        // verified raw symbols including cross-stripe global burst parity.
+        let fast_attempt = if let Ok(peek_desc) = self.storage.read_verified_raw_descriptor(cx)
+            && let Ok(peek_plan) = self.validate_recovery_geometry(&peek_desc)
+            && peek_plan.stripe_count > 1
+        {
+            let mut per_stripe_counts: std::collections::BTreeMap<u32, u32> =
+                std::collections::BTreeMap::new();
+            for &idx in normalized {
+                *per_stripe_counts
+                    .entry(idx % peek_plan.stripe_count)
+                    .or_default() += 1;
             }
-        };
-        let generation = desc.repair_generation;
-        let symbols_available = symbols.len();
-        if let Err(err) = self.validate_recovery_geometry(&desc) {
-            return self.failure_result(
-                generation,
-                normalized.len(),
-                symbols_available,
-                0,
-                RecoveryDecoderStats::default(),
-                &err,
-            );
-        }
-        let decode = match decode_group_with_owned_repair_symbols(
-            cx,
-            self.device,
-            &self.fs_uuid,
-            self.group(),
-            self.source_first_block,
-            self.source_block_count,
-            normalized,
-            symbols,
-        ) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                return self.failure_result(
-                    generation,
-                    normalized.len(),
-                    symbols_available,
-                    symbols_available,
-                    RecoveryDecoderStats::default(),
-                    &err,
-                );
+            let local_budget_fits = per_stripe_counts
+                .iter()
+                .all(|(&stripe_idx, &cnt)| cnt <= peek_plan.stripe_repair_count(stripe_idx));
+            if local_budget_fits {
+                let mut needed_slots = BTreeSet::new();
+                for &stripe_idx in per_stripe_counts.keys() {
+                    let start = peek_plan.stripe_slot_start(stripe_idx);
+                    let count = peek_plan.stripe_repair_count(stripe_idx);
+                    for slot in start..start + count {
+                        needed_slots.insert(slot);
+                    }
+                }
+                match self
+                    .storage
+                    .read_verified_raw_generation_for_slots(cx, true, &needed_slots)
+                {
+                    Ok((desc, symbols)) if desc.to_bytes() == peek_desc.to_bytes() => {
+                        let symbols_available = symbols.len();
+                        decode_flat_repair_symbols(
+                            cx,
+                            self.device,
+                            &self.fs_uuid,
+                            self.group(),
+                            self.source_first_block,
+                            peek_plan,
+                            normalized,
+                            symbols,
+                        )
+                        .ok()
+                        .map(|decode| (desc, symbols_available, decode))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             }
+        } else {
+            None
         };
+
+        let (desc, generation, symbols_available, decode) =
+            if let Some((desc, symbols_available, decode)) = fast_attempt {
+                let generation = desc.repair_generation;
+                (desc, generation, symbols_available, decode)
+            } else {
+                let (desc, symbols) = match self.storage.read_verified_raw_generation(cx, true) {
+                    Ok(generation) => generation,
+                    Err(err) => {
+                        return self.failure_result(
+                            0,
+                            normalized.len(),
+                            0,
+                            0,
+                            RecoveryDecoderStats::default(),
+                            &err,
+                        );
+                    }
+                };
+                let generation = desc.repair_generation;
+                let symbols_available = symbols.len();
+                let plan = match self.validate_recovery_geometry(&desc) {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        return self.failure_result(
+                            generation,
+                            normalized.len(),
+                            symbols_available,
+                            0,
+                            RecoveryDecoderStats::default(),
+                            &err,
+                        );
+                    }
+                };
+                let decode = match decode_flat_repair_symbols(
+                    cx,
+                    self.device,
+                    &self.fs_uuid,
+                    self.group(),
+                    self.source_first_block,
+                    plan,
+                    normalized,
+                    symbols,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        return self.failure_result(
+                            generation,
+                            normalized.len(),
+                            symbols_available,
+                            symbols_available,
+                            RecoveryDecoderStats::default(),
+                            &err,
+                        );
+                    }
+                };
+                (desc, generation, symbols_available, decode)
+            };
 
         // A refresh starting after symbol capture invalidates this plan, even
         // when decoding succeeds. Never hand its reconstructed bytes to a
@@ -586,19 +651,27 @@ impl<'a> GroupRecoveryOrchestrator<'a> {
         )
     }
 
-    fn validate_recovery_geometry(&self, desc: &RepairGroupDescExt) -> Result<()> {
+    fn validate_recovery_geometry(&self, desc: &RepairGroupDescExt) -> Result<StripedSlotPlan> {
         if u32::from(desc.source_block_count) != self.source_block_count
             || u32::from(desc.symbol_size) != self.device.block_size()
             || desc.transfer_length
                 != u64::from(self.source_block_count) * u64::from(self.device.block_size())
-            || desc.sub_blocks != 1
             || desc.symbol_alignment != 4
         {
             return Err(FfsError::RepairFailed(
                 "repair descriptor does not match the source geometry".to_owned(),
             ));
         }
-        Ok(())
+        StripedSlotPlan::from_descriptor(
+            self.source_block_count,
+            desc.repair_block_count,
+            desc.sub_blocks,
+        )
+        .map_err(|_| {
+            FfsError::RepairFailed(
+                "repair descriptor does not match the source geometry".to_owned(),
+            )
+        })
     }
 
     /// Recover from absolute corrupt block numbers.

@@ -6,7 +6,7 @@
 //! Unrecoverable corruption, cancellation, or a pre-existing destination leaves
 //! the destination unpublished/unchanged and the original evidence untouched.
 
-use crate::codec::{RecoveredBlock, decode_group_with_owned_repair_symbols};
+use crate::codec::{RecoveredBlock, decode_flat_repair_symbols};
 use crate::sidecar::{
     Archive, Header, MemoryGroup, ProtectionInfo, checkpoint, corrupt, load_source, open_image,
     parent_path, publish_new, source_digest,
@@ -131,6 +131,115 @@ pub(crate) fn decode_missing_group(
         .collect())
 }
 
+/// Reconstruct damaged blocks for either a legacy v2 or striped v3 sidecar group.
+pub(crate) fn decode_sidecar_group(
+    cx: &Cx,
+    header: &Header,
+    group: u32,
+    source: &MemoryGroup,
+    corrupt_indices: &[u32],
+    symbols: Vec<(u32, Vec<u8>)>,
+) -> Result<Vec<RecoveredBlock>> {
+    let source_count = u32::try_from(source.blocks.len())
+        .map_err(|_| corrupt("sidecar group block count exceeds u32"))?;
+    let plan = header.group_slot_plan(source_count)?;
+    if corrupt_indices.len() == source.blocks.len() {
+        if plan.stripe_count == 1 && plan.global_parity_blocks == 0 {
+            return decode_missing_group(cx, header, group, source, symbols);
+        }
+        return decode_missing_striped_group(cx, header, group, source, plan, symbols);
+    }
+    let outcome = decode_flat_repair_symbols(
+        cx,
+        source,
+        &header.seed,
+        GroupNumber(group),
+        BlockNumber(source.first),
+        plan,
+        corrupt_indices,
+        symbols,
+    )?;
+    checkpoint(cx)?;
+    if !outcome.complete {
+        return Err(FfsError::RepairFailed(format!(
+            "sidecar group {group} could not be completely reconstructed"
+        )));
+    }
+    Ok(outcome.recovered)
+}
+
+fn decode_missing_striped_group(
+    cx: &Cx,
+    header: &Header,
+    group: u32,
+    source: &MemoryGroup,
+    plan: crate::codec::StripedSlotPlan,
+    symbols: Vec<(u32, Vec<u8>)>,
+) -> Result<Vec<RecoveredBlock>> {
+    let seed = repair_seed(&header.seed, GroupNumber(group));
+    let striped = plan.unflatten_symbols(
+        GroupNumber(group),
+        BlockNumber(source.first),
+        header.options.block_size,
+        seed,
+        symbols,
+    )?;
+    let mut recovered_by_offset: Vec<Option<Vec<u8>>> = vec![None; source.blocks.len()];
+    for stripe in &striped.stripes {
+        checkpoint(cx)?;
+        let stripe_k = stripe.source_block_count as usize;
+        if stripe.repair_symbols.len() < stripe_k {
+            return Err(FfsError::RepairFailed(format!(
+                "sidecar group {group} stripe {} lost all {stripe_k} blocks with only {} valid repair symbols",
+                stripe.stripe_index,
+                stripe.repair_symbols.len()
+            )));
+        }
+        let decoder =
+            InactivationDecoder::new(stripe_k, header.options.block_size as usize, stripe.seed);
+        let mut received = decoder.constraint_symbols();
+        for sym in &stripe.repair_symbols {
+            checkpoint(cx)?;
+            let (columns, coefficients) = decoder.repair_equation(sym.esi).map_err(|error| {
+                FfsError::RepairFailed(format!(
+                    "sidecar group {group} stripe {} repair equation {} failed: {error:?}",
+                    stripe.stripe_index, sym.esi
+                ))
+            })?;
+            received.push(ReceivedSymbol::repair(
+                sym.esi,
+                columns,
+                coefficients,
+                sym.data.clone(),
+            ));
+        }
+        let reconstructed = decoder.decode_wavefront(&received, 4).map_err(|error| {
+            FfsError::RepairFailed(format!(
+                "sidecar group {group} stripe {} full reconstruction failed: {error:?}",
+                stripe.stripe_index
+            ))
+        })?;
+        if reconstructed.source.len() != stripe_k {
+            return Err(corrupt("striped full-source decoder returned wrong count"));
+        }
+        for (slot, data) in reconstructed.source.into_iter().enumerate() {
+            let offset = stripe.stripe_index as usize + slot * striped.stripe_count as usize;
+            recovered_by_offset[offset] = Some(data);
+        }
+    }
+    recovered_by_offset
+        .into_iter()
+        .enumerate()
+        .map(|(offset, data)| {
+            let data = data.ok_or_else(|| corrupt("missing block after striped reconstruction"))?;
+            Ok(RecoveredBlock {
+                block: BlockNumber(source.first + offset as u64),
+                data,
+            })
+        })
+        .collect()
+}
+
 fn verify_staged_image(cx: &Cx, image: &File, header: &Header) -> Result<()> {
     if image.metadata()?.len() != header.image_bytes {
         return Err(corrupt(
@@ -204,27 +313,8 @@ pub fn restore(
         report.discarded_repair_symbols += record.invalid_symbols;
 
         if !corrupt_indices.is_empty() {
-            let recovered = if corrupt_indices.len() == source.blocks.len() {
-                decode_missing_group(cx, header, group, &source, record.symbols)?
-            } else {
-                let outcome = decode_group_with_owned_repair_symbols(
-                    cx,
-                    &source,
-                    &header.seed,
-                    GroupNumber(group),
-                    BlockNumber(source.first),
-                    source.blocks.len() as u32,
-                    &corrupt_indices,
-                    record.symbols,
-                )?;
-                checkpoint(cx)?;
-                if !outcome.complete {
-                    return Err(FfsError::RepairFailed(format!(
-                        "sidecar group {group} could not be completely reconstructed"
-                    )));
-                }
-                outcome.recovered
-            };
+            let recovered =
+                decode_sidecar_group(cx, header, group, &source, &corrupt_indices, record.symbols)?;
             install_recovered(
                 header,
                 &mut source,

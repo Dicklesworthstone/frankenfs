@@ -456,6 +456,7 @@ fn run_128mib_5pct_striped_repair_elapsed() -> std::time::Duration {
     let config = StripedGroupConfig {
         max_stripe_blocks: 64,
         repair_blocks_per_stripe: 8,
+        global_parity_blocks: 0,
     };
     let encoded = encode_group_striped(
         &cx,
@@ -692,6 +693,7 @@ fn gate6_raptorq_self_healing() {
     let config = StripedGroupConfig {
         max_stripe_blocks: 64,
         repair_blocks_per_stripe: 8,
+        global_parity_blocks: 0,
     };
     let mut encoded = encode_group_striped(
         &cx,

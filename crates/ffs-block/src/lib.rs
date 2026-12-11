@@ -2785,6 +2785,19 @@ pub trait BlockDevice: Send + Sync {
         Ok(())
     }
 
+    /// Like [`read_contiguous_into`](Self::read_contiguous_into), but the caller
+    /// discards `dst` on error and does NOT require destination preservation on
+    /// partial read failure. Byte-backed implementations override this to bypass
+    /// error-preservation staging buffers and read directly into `dst`.
+    fn read_contiguous_into_volatile(
+        &self,
+        cx: &Cx,
+        start: BlockNumber,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        self.read_contiguous_into(cx, start, dst)
+    }
+
     /// Write a block by number. `data.len()` MUST equal `block_size()`.
     fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<()>;
 
@@ -3030,6 +3043,15 @@ impl<D: BlockDevice + ?Sized> BlockDevice for Arc<D> {
 
     fn read_contiguous_into(&self, cx: &Cx, start: BlockNumber, dst: &mut [u8]) -> Result<()> {
         (**self).read_contiguous_into(cx, start, dst)
+    }
+
+    fn read_contiguous_into_volatile(
+        &self,
+        cx: &Cx,
+        start: BlockNumber,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        (**self).read_contiguous_into_volatile(cx, start, dst)
     }
 
     fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<()> {
@@ -3460,6 +3482,44 @@ impl<D: ByteDevice> BlockDevice for ByteBlockDevice<D> {
         cx_checkpoint(cx)?;
         dst.copy_from_slice(read_buf.as_slice());
         Ok(())
+    }
+
+    fn read_contiguous_into_volatile(
+        &self,
+        cx: &Cx,
+        start: BlockNumber,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        cx_checkpoint(cx)?;
+        let block_size = usize::try_from(self.block_size)
+            .map_err(|_| FfsError::Format("block_size does not fit usize".to_owned()))?;
+        if block_size == 0 || !dst.len().is_multiple_of(block_size) {
+            return Err(FfsError::Format(
+                "read_contiguous_into_volatile: dst length must be a multiple of block size"
+                    .to_owned(),
+            ));
+        }
+        if dst.is_empty() {
+            cx_checkpoint(cx)?;
+            return Ok(());
+        }
+        let count = (dst.len() / block_size) as u64;
+        let end = start
+            .0
+            .checked_add(count)
+            .ok_or_else(|| FfsError::Format("block range overflow".to_owned()))?;
+        if end > self.block_count {
+            return Err(FfsError::Format(format!(
+                "block range out of range: start={} count={} block_count={}",
+                start.0, count, self.block_count
+            )));
+        }
+        let offset = start
+            .0
+            .checked_mul(u64::from(self.block_size))
+            .ok_or_else(|| FfsError::Format("block offset overflow".to_owned()))?;
+        self.inner
+            .read_exact_at_volatile(cx, ByteOffset(offset), dst)
     }
 
     fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<()> {

@@ -7831,7 +7831,7 @@ fn cli_mount_native_ext4_and_btrfs_rw_self_healing_sigkill_and_restart_bd_j7a4e(
         .expect("create tempdir");
     let dir = tmp.path();
 
-    // Negative control: unreserved compatibility RW mount with `--background-repair` must fail closed (bd-plamw).
+    // Negative control: unreserved compatibility RW mount with `--background-repair --no-sidecar` must fail closed (bd-plamw).
     {
         let unreserved = dir.join("unreserved.ext4");
         format_ext4_owned_by_caller(&unreserved, 8 << 20);
@@ -7842,6 +7842,7 @@ fn cli_mount_native_ext4_and_btrfs_rw_self_healing_sigkill_and_restart_bd_j7a4e(
             "mount",
             "--rw",
             "--background-repair",
+            "--no-sidecar",
             "--background-scrub-ledger",
             unreserved_ledger.to_str().unwrap(),
             unreserved.to_str().unwrap(),
@@ -7849,7 +7850,7 @@ fn cli_mount_native_ext4_and_btrfs_rw_self_healing_sigkill_and_restart_bd_j7a4e(
         ]);
         assert!(
             !out.status.success(),
-            "unreserved RW --background-repair must fail closed"
+            "unreserved RW --background-repair --no-sidecar must fail closed"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -8522,6 +8523,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     let rq_cfg = StripedGroupConfig {
         max_stripe_blocks: 64,
         repair_blocks_per_stripe: 4,
+        global_parity_blocks: 0,
     };
     let rq_uuid = *b"ffs-sec95-raptor";
     let mut encode_samples_ms = Vec::with_capacity(5);

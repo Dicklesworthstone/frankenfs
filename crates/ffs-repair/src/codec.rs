@@ -27,7 +27,10 @@ use asupersync::raptorq::systematic::{EmittedSymbol, SystematicEncoder, Systemat
 use ffs_block::{BlockBuf, BlockDevice};
 use ffs_error::{FfsError, Result};
 use ffs_types::{BlockNumber, GroupNumber};
-use rayon::prelude::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
+use rayon::prelude::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
+    ParallelSliceMut,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -895,6 +898,186 @@ pub fn warm_group_delta_encoder(source_block_count: u32, seed: u64) {
     }
 }
 
+/// Magic bytes for the versioned striped RaptorQ repair header (`FFSSRG01`).
+pub const STRIPED_REPAIR_HEADER_MAGIC: &[u8; 8] = b"FFSSRG01";
+/// Current schema version for [`StripedRepairHeader`].
+pub const STRIPED_REPAIR_HEADER_VERSION: u32 = 1;
+const STRIPED_HEADER_MAC_DOMAIN: &[u8] = b"ffs-striped-repair-header-v1";
+const GF256_PRIMITIVE_ALPHA: Gf256 = Gf256::new(2);
+const MAX_GLOBAL_BURST_SOLVE_UNKNOWNS: usize = 64;
+
+/// Versioned striped RaptorQ repair metadata header (`FFSSRG01`).
+///
+/// Records stripe geometry, cross-stripe global burst parity count, monotonic
+/// generation, and BLAKE3 source digest root, sealed with a domain-separated
+/// 32-byte BLAKE3 integrity tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripedRepairHeader {
+    pub group_id: u32,
+    pub first_block: u64,
+    pub total_source_blocks: u32,
+    pub max_stripe_blocks: u32,
+    pub repair_blocks_per_stripe: u32,
+    pub global_parity_blocks: u32,
+    pub generation: u64,
+    pub blake3_digest_root: [u8; 32],
+}
+
+impl StripedRepairHeader {
+    /// Serialized size in bytes (`80`-byte body + `32`-byte BLAKE3 MAC).
+    pub const SIZE: usize = 112;
+
+    fn compute_mac(body: &[u8; 80]) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(STRIPED_HEADER_MAC_DOMAIN);
+        hasher.update(body);
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Serialize this header to a fixed `112`-byte buffer with integrity MAC.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut body = [0_u8; 80];
+        body[0..8].copy_from_slice(STRIPED_REPAIR_HEADER_MAGIC);
+        body[8..12].copy_from_slice(&STRIPED_REPAIR_HEADER_VERSION.to_le_bytes());
+        body[12..16].copy_from_slice(&self.group_id.to_le_bytes());
+        body[16..24].copy_from_slice(&self.first_block.to_le_bytes());
+        body[24..28].copy_from_slice(&self.total_source_blocks.to_le_bytes());
+        body[28..32].copy_from_slice(&self.max_stripe_blocks.to_le_bytes());
+        body[32..36].copy_from_slice(&self.repair_blocks_per_stripe.to_le_bytes());
+        body[36..40].copy_from_slice(&self.global_parity_blocks.to_le_bytes());
+        body[40..48].copy_from_slice(&self.generation.to_le_bytes());
+        body[48..80].copy_from_slice(&self.blake3_digest_root);
+        let mac = Self::compute_mac(&body);
+        let mut raw = [0_u8; Self::SIZE];
+        raw[..80].copy_from_slice(&body);
+        raw[80..112].copy_from_slice(&mac);
+        raw
+    }
+
+    /// Parse and authenticate a `112`-byte `FFSSRG01` striped repair header.
+    ///
+    /// # Errors
+    /// Returns [`FfsError::RepairFailed`] if the slice is short, magic/version
+    /// is unsupported, geometry is zero, or the BLAKE3 MAC mismatches.
+    pub fn parse(raw: &[u8]) -> Result<Self> {
+        if raw.len() < Self::SIZE {
+            return Err(FfsError::RepairFailed(format!(
+                "short FFSSRG01 header: need {}, got {}",
+                Self::SIZE,
+                raw.len()
+            )));
+        }
+        if &raw[0..8] != STRIPED_REPAIR_HEADER_MAGIC {
+            return Err(FfsError::RepairFailed(
+                "invalid FFSSRG01 striped header magic".to_owned(),
+            ));
+        }
+        let body: [u8; 80] = raw[0..80]
+            .try_into()
+            .map_err(|_| FfsError::RepairFailed("short FFSSRG01 body".to_owned()))?;
+        let stored_mac = &raw[80..112];
+        if stored_mac != Self::compute_mac(&body) {
+            return Err(FfsError::RepairFailed(
+                "FFSSRG01 striped header BLAKE3 MAC mismatch".to_owned(),
+            ));
+        }
+        let version = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+        if version != STRIPED_REPAIR_HEADER_VERSION {
+            return Err(FfsError::RepairFailed(format!(
+                "unsupported FFSSRG01 striped header version {version}"
+            )));
+        }
+        let total_source_blocks = u32::from_le_bytes(raw[24..28].try_into().expect("4 bytes"));
+        let max_stripe_blocks = u32::from_le_bytes(raw[28..32].try_into().expect("4 bytes"));
+        if total_source_blocks == 0 || max_stripe_blocks == 0 {
+            return Err(FfsError::RepairFailed(
+                "FFSSRG01 striped header requires nonzero source and stripe counts".to_owned(),
+            ));
+        }
+        let mut blake3_digest_root = [0_u8; 32];
+        blake3_digest_root.copy_from_slice(&raw[48..80]);
+        Ok(Self {
+            group_id: u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes")),
+            first_block: u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes")),
+            total_source_blocks,
+            max_stripe_blocks,
+            repair_blocks_per_stripe: u32::from_le_bytes(raw[32..36].try_into().expect("4 bytes")),
+            global_parity_blocks: u32::from_le_bytes(raw[36..40].try_into().expect("4 bytes")),
+            generation: u64::from_le_bytes(raw[40..48].try_into().expect("8 bytes")),
+            blake3_digest_root,
+        })
+    }
+}
+
+/// Pure safe-Rust cache-blocked `GF(256)` multiply-accumulate (`dst[i] ^= coeff * src[i]`)
+/// using 16-byte low/high nibble lookup tables over 64-byte cache-line tiles.
+///
+/// # Panics
+/// Panics if `dst.len() != src.len()`.
+pub fn gf256_addmul_cache_blocked_nibble(dst: &mut [u8], src: &[u8], coeff: Gf256) {
+    assert_eq!(dst.len(), src.len(), "GF(256) slice length mismatch");
+    if coeff.is_zero() {
+        return;
+    }
+    if coeff == Gf256::ONE {
+        gf256_add_slice(dst, src);
+        return;
+    }
+    let mut lo_lut = [0_u8; 16];
+    let mut hi_lut = [0_u8; 16];
+    for nibble in 0_u8..16 {
+        lo_lut[usize::from(nibble)] = (coeff * Gf256::new(nibble)).raw();
+        hi_lut[usize::from(nibble)] = (coeff * Gf256::new(nibble << 4)).raw();
+    }
+    let (dst_lines, dst_rem) = dst.as_chunks_mut::<64>();
+    let (src_lines, src_rem) = src.as_chunks::<64>();
+    for (dst_line, src_line) in dst_lines.iter_mut().zip(src_lines) {
+        for (out_byte, &in_byte) in dst_line.iter_mut().zip(src_line) {
+            let low = lo_lut[usize::from(in_byte & 0x0F)];
+            let high = hi_lut[usize::from(in_byte >> 4)];
+            *out_byte ^= low ^ high;
+        }
+    }
+    for (out_byte, &in_byte) in dst_rem.iter_mut().zip(src_rem) {
+        let low = lo_lut[usize::from(in_byte & 0x0F)];
+        let high = hi_lut[usize::from(in_byte >> 4)];
+        *out_byte ^= low ^ high;
+    }
+}
+
+#[inline]
+fn gf256_pow(mut base: Gf256, mut exp: u32) -> Gf256 {
+    let mut acc = Gf256::ONE;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc *= base;
+        }
+        base *= base;
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Deterministic Vandermonde coefficient over `GF(256)` for cross-stripe global
+/// burst parity symbol `global_idx` at group-relative block `source_offset`.
+///
+/// Row `0` is pure XOR (`1`); row `g >= 1` uses `alpha^(g * (slot + 1) mod 255)`
+/// where `slot = source_offset / stripe_count` is strictly unique in `0..K_s`
+/// within every stripe, guaranteeing full Vandermonde rank over any burst inside
+/// a stripe of up to `254` blocks.
+#[inline]
+#[must_use]
+pub fn global_parity_coeff(global_idx: u32, source_offset: u32, stripe_count: u32) -> Gf256 {
+    if global_idx == 0 {
+        return Gf256::ONE;
+    }
+    let slot = source_offset / stripe_count.max(1);
+    let exp_u64 = (u64::from(global_idx) * u64::from(slot.saturating_add(1))) % 255;
+    let exp = u32::try_from(exp_u64).expect("mod 255 fits u32");
+    gf256_pow(GF256_PRIMITIVE_ALPHA, exp)
+}
+
 /// Configuration for RFC 6330 §4.3 block-interleaved striped RaptorQ encoding of
 /// full `128 MiB` (`32,768 × 4 KiB`) filesystem block groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -903,6 +1086,12 @@ pub struct StripedGroupConfig {
     pub max_stripe_blocks: u32,
     /// Number of repair symbols emitted per stripe (`R_stripe`, default `4`).
     pub repair_blocks_per_stripe: u32,
+    /// Optional cross-stripe global burst parity symbols (`r_g`, default `0`).
+    ///
+    /// When nonzero, `r_g` Vandermonde `GF(256)` super-parity symbols span all
+    /// source blocks in the group, rescuing correlated bursts exceeding `R_stripe`
+    /// inside a stripe without increasing normal single-stripe decode bandwidth.
+    pub global_parity_blocks: u32,
 }
 
 impl Default for StripedGroupConfig {
@@ -910,6 +1099,7 @@ impl Default for StripedGroupConfig {
         Self {
             max_stripe_blocks: DEFAULT_MAX_STRIPE_SOURCE_BLOCKS,
             repair_blocks_per_stripe: 4,
+            global_parity_blocks: 0,
         }
     }
 }
@@ -931,8 +1121,354 @@ impl StripedGroupConfig {
         Self {
             max_stripe_blocks,
             repair_blocks_per_stripe: repair,
+            global_parity_blocks: 0,
         }
     }
+
+    /// Return a copy of this configuration with `global_parity_blocks` cross-stripe
+    /// global burst parity symbols enabled.
+    #[must_use]
+    pub const fn with_global_parity(mut self, global_parity_blocks: u32) -> Self {
+        self.global_parity_blocks = global_parity_blocks;
+        self
+    }
+}
+
+/// Deterministic flat-slot mapping between a block group's `(K, R)` repair region
+/// and its interleaved stripes + optional cross-stripe global burst parity tier.
+///
+/// When `stripe_count == 1` and `global_parity_blocks == 0`, this collapses
+/// bit-for-bit to legacy unstriped RFC 6330 storage (`sub_blocks == 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripedSlotPlan {
+    pub total_source_blocks: u32,
+    pub total_repair_slots: u32,
+    pub stripe_count: u32,
+    pub global_parity_blocks: u32,
+}
+
+impl StripedSlotPlan {
+    /// Compute the canonical `RepairGroupDescExt::sub_blocks` (`Z`) for a group.
+    ///
+    /// Small groups (`K <= 64`) and minimal-parity groups (`R < 2`) remain
+    /// single-stripe (`sub_blocks == 1`). Larger groups partition into stripes
+    /// of at most `DEFAULT_MAX_STRIPE_SOURCE_BLOCKS` (`64`) blocks, bounded so
+    /// every stripe receives at least one local repair slot.
+    #[must_use]
+    pub fn default_sub_blocks(source_block_count: u32, repair_block_count: u32) -> u16 {
+        if source_block_count <= DEFAULT_MAX_STRIPE_SOURCE_BLOCKS || repair_block_count < 2 {
+            return 1;
+        }
+        let ideal = source_block_count.div_ceil(DEFAULT_MAX_STRIPE_SOURCE_BLOCKS);
+        let bounded = ideal
+            .min(repair_block_count)
+            .min(source_block_count)
+            .min(u32::from(u16::MAX))
+            .max(1);
+        u16::try_from(bounded).expect("bounded by u16::MAX")
+    }
+
+    /// Deterministic automatic cross-stripe global burst parity allocation for
+    /// fixed-width `RepairGroupDescExt` descriptors (`sub_blocks > 1`).
+    #[must_use]
+    pub const fn auto_global_parity_count(total_repair_slots: u32, stripe_count: u32) -> u32 {
+        if stripe_count < 2 {
+            return 0;
+        }
+        if total_repair_slots >= stripe_count.saturating_mul(2).saturating_add(2) {
+            2
+        } else if total_repair_slots >= stripe_count.saturating_add(2)
+            && !total_repair_slots.is_multiple_of(stripe_count)
+        {
+            let rem = total_repair_slots % stripe_count;
+            if rem > 2 { 2 } else { rem }
+        } else {
+            0
+        }
+    }
+
+    /// Derive the canonical slot plan for an on-image `RepairGroupDescExt`.
+    ///
+    /// # Errors
+    /// Returns [`FfsError::RepairFailed`] if geometry violates stripe bounds.
+    pub fn from_descriptor(
+        source_block_count: u32,
+        repair_block_count: u32,
+        sub_blocks: u16,
+    ) -> Result<Self> {
+        let stripe_count = u32::from(sub_blocks);
+        if source_block_count == 0 || stripe_count == 0 || stripe_count > source_block_count {
+            return Err(FfsError::RepairFailed(format!(
+                "invalid striped descriptor geometry: sources={source_block_count} sub_blocks={sub_blocks}"
+            )));
+        }
+        if stripe_count > 1 && repair_block_count < stripe_count {
+            return Err(FfsError::RepairFailed(format!(
+                "striped descriptor requires repair_blocks ({repair_block_count}) >= sub_blocks ({stripe_count})"
+            )));
+        }
+        let global_parity_blocks = Self::auto_global_parity_count(repair_block_count, stripe_count);
+        Ok(Self {
+            total_source_blocks: source_block_count,
+            total_repair_slots: repair_block_count,
+            stripe_count,
+            global_parity_blocks,
+        })
+    }
+
+    /// Build a slot plan with explicit stripe count and global parity count
+    /// (used by `FFSRQSC3` sidecars and direct striped callers).
+    ///
+    /// # Errors
+    /// Returns [`FfsError::RepairFailed`] if counts are zero or inconsistent.
+    pub fn with_explicit_global_parity(
+        source_block_count: u32,
+        total_repair_slots: u32,
+        stripe_count: u32,
+        global_parity_blocks: u32,
+    ) -> Result<Self> {
+        if source_block_count == 0 || stripe_count == 0 || stripe_count > source_block_count {
+            return Err(FfsError::RepairFailed(format!(
+                "invalid striped slot plan: sources={source_block_count} stripes={stripe_count}"
+            )));
+        }
+        if global_parity_blocks > total_repair_slots {
+            return Err(FfsError::RepairFailed(format!(
+                "global_parity_blocks ({global_parity_blocks}) exceeds total_repair_slots ({total_repair_slots})"
+            )));
+        }
+        let local_slots = total_repair_slots - global_parity_blocks;
+        if stripe_count > 1 && local_slots < stripe_count {
+            return Err(FfsError::RepairFailed(format!(
+                "local repair slots ({local_slots}) must cover stripe_count ({stripe_count})"
+            )));
+        }
+        Ok(Self {
+            total_source_blocks: source_block_count,
+            total_repair_slots,
+            stripe_count,
+            global_parity_blocks,
+        })
+    }
+
+    /// Number of flat slots dedicated to per-stripe local RaptorQ parity.
+    #[must_use]
+    pub const fn local_repair_slots(&self) -> u32 {
+        self.total_repair_slots - self.global_parity_blocks
+    }
+
+    /// Source block count owned by `stripe_idx`.
+    #[must_use]
+    pub const fn stripe_source_count(&self, stripe_idx: u32) -> u32 {
+        let base = self.total_source_blocks / self.stripe_count;
+        let rem = self.total_source_blocks % self.stripe_count;
+        base + if stripe_idx < rem { 1 } else { 0 }
+    }
+
+    /// Local repair symbol count owned by `stripe_idx`.
+    #[must_use]
+    pub const fn stripe_repair_count(&self, stripe_idx: u32) -> u32 {
+        let local = self.local_repair_slots();
+        let base = local / self.stripe_count;
+        let rem = local % self.stripe_count;
+        base + if stripe_idx < rem { 1 } else { 0 }
+    }
+
+    /// Flat slot index (`0..local_repair_slots`) where `stripe_idx`'s local
+    /// repair symbols begin.
+    #[must_use]
+    pub const fn stripe_slot_start(&self, stripe_idx: u32) -> u32 {
+        let local = self.local_repair_slots();
+        let base = local / self.stripe_count;
+        let rem = local % self.stripe_count;
+        let extra = if stripe_idx < rem { stripe_idx } else { rem };
+        stripe_idx * base + extra
+    }
+
+    /// Map a flat slot index (`0..total_repair_slots`) to either
+    /// `Ok((stripe_idx, repair_ordinal))` or `Err(global_idx)`.
+    pub const fn decode_flat_slot(&self, slot: u32) -> std::result::Result<(u32, u32), u32> {
+        let local = self.local_repair_slots();
+        if slot >= local {
+            return Err(slot - local);
+        }
+        let base = local / self.stripe_count;
+        let rem = local % self.stripe_count;
+        let larger = base + 1;
+        let split = rem * larger;
+        if slot < split {
+            Ok((slot / larger, slot % larger))
+        } else {
+            let tail = slot - split;
+            Ok((rem + tail / base, tail % base))
+        }
+    }
+
+    /// Flatten a [`StripedEncodedGroup`] into canonical contiguous flat-stream
+    /// `(K + slot, bytes)` tuples suitable for `RepairGroupStorage` and sidecars.
+    ///
+    /// # Errors
+    /// Returns [`FfsError::RepairFailed`] if `encoded` does not match this plan.
+    pub fn flatten_symbols(&self, encoded: &StripedEncodedGroup) -> Result<Vec<(u32, Vec<u8>)>> {
+        if encoded.total_source_blocks != self.total_source_blocks
+            || encoded.stripe_count != self.stripe_count
+            || encoded.stripes.len() != self.stripe_count as usize
+            || encoded.global_parity_symbols.len() != self.global_parity_blocks as usize
+        {
+            return Err(FfsError::RepairFailed(
+                "flatten_symbols: striped group geometry disagrees with slot plan".to_owned(),
+            ));
+        }
+        let mut flat = Vec::with_capacity(self.total_repair_slots as usize);
+        let mut next_slot = 0_u32;
+        for (idx, stripe) in encoded.stripes.iter().enumerate() {
+            let stripe_idx = u32::try_from(idx).expect("stripe index fits u32");
+            let expected_r = self.stripe_repair_count(stripe_idx);
+            if stripe.repair_symbols.len() != expected_r as usize {
+                return Err(FfsError::RepairFailed(format!(
+                    "flatten_symbols: stripe {stripe_idx} has {} symbols, expected {expected_r}",
+                    stripe.repair_symbols.len()
+                )));
+            }
+            for sym in &stripe.repair_symbols {
+                let flat_esi =
+                    self.total_source_blocks
+                        .checked_add(next_slot)
+                        .ok_or_else(|| {
+                            FfsError::RepairFailed("flatten_symbols: ESI overflow".to_owned())
+                        })?;
+                flat.push((flat_esi, sym.data.clone()));
+                next_slot += 1;
+            }
+        }
+        for sym in &encoded.global_parity_symbols {
+            let flat_esi = self
+                .total_source_blocks
+                .checked_add(next_slot)
+                .ok_or_else(|| {
+                    FfsError::RepairFailed("flatten_symbols: global ESI overflow".to_owned())
+                })?;
+            flat.push((flat_esi, sym.data.clone()));
+            next_slot += 1;
+        }
+        Ok(flat)
+    }
+
+    /// Reconstruct a [`StripedEncodedGroup`] from flat-stream `(K + slot, bytes)`
+    /// symbols. Missing slots (e.g. from discarded corrupt raw-parity checksum
+    /// buckets) are omitted without renumbering surviving local or global ESIs.
+    ///
+    /// # Errors
+    /// Returns [`FfsError::RepairFailed`] if any symbol has an invalid ESI or size.
+    pub fn unflatten_symbols(
+        &self,
+        group: GroupNumber,
+        first_block: BlockNumber,
+        symbol_size: u32,
+        seed: u64,
+        flat_symbols: Vec<(u32, Vec<u8>)>,
+    ) -> Result<StripedEncodedGroup> {
+        let mut stripes: Vec<StripedRepairStripe> = (0..self.stripe_count)
+            .map(|stripe_idx| StripedRepairStripe {
+                stripe_index: stripe_idx,
+                source_block_count: self.stripe_source_count(stripe_idx),
+                seed,
+                repair_symbols: Vec::new(),
+            })
+            .collect();
+        let mut global_parity_symbols = Vec::with_capacity(self.global_parity_blocks as usize);
+        let sym_len = usize::try_from(symbol_size)
+            .map_err(|_| FfsError::RepairFailed("symbol_size exceeds usize".to_owned()))?;
+        for (flat_esi, data) in flat_symbols {
+            if data.len() != sym_len {
+                return Err(FfsError::RepairFailed(format!(
+                    "unflatten_symbols: symbol {flat_esi} len {} != expected {sym_len}",
+                    data.len()
+                )));
+            }
+            let slot = flat_esi
+                .checked_sub(self.total_source_blocks)
+                .ok_or_else(|| {
+                    FfsError::RepairFailed(format!(
+                        "unflatten_symbols: flat ESI {flat_esi} < K {}",
+                        self.total_source_blocks
+                    ))
+                })?;
+            if slot >= self.total_repair_slots {
+                return Err(FfsError::RepairFailed(format!(
+                    "unflatten_symbols: slot {slot} >= capacity {}",
+                    self.total_repair_slots
+                )));
+            }
+            match self.decode_flat_slot(slot) {
+                Ok((stripe_idx, repair_ordinal)) => {
+                    let stripe = &mut stripes[stripe_idx as usize];
+                    let local_esi = stripe
+                        .source_block_count
+                        .checked_add(repair_ordinal)
+                        .ok_or_else(|| {
+                            FfsError::RepairFailed(
+                                "unflatten_symbols: local ESI overflow".to_owned(),
+                            )
+                        })?;
+                    stripe.repair_symbols.push(EmittedSymbol {
+                        esi: local_esi,
+                        data,
+                        is_source: false,
+                        degree: 0,
+                    });
+                }
+                Err(global_idx) => {
+                    global_parity_symbols.push(EmittedSymbol {
+                        esi: global_idx,
+                        data,
+                        is_source: false,
+                        degree: 0,
+                    });
+                }
+            }
+        }
+        Ok(StripedEncodedGroup {
+            group,
+            first_block,
+            total_source_blocks: self.total_source_blocks,
+            stripe_count: self.stripe_count,
+            symbol_size,
+            stripes,
+            global_parity_symbols,
+        })
+    }
+}
+
+/// Estimate peak working-memory allocation for striped (or legacy `sub_blocks == 1`)
+/// encoding over `source_block_count` blocks.
+///
+/// For `sub_blocks > 1`, matrix memory scales with `(K / sub_blocks)^2` instead
+/// of `K^2`, shrinking a `128 MiB` (`32,768`-block) group from `~3.2 GiB` to
+/// `~172 MiB` (contiguous source buffer + repair output + one `64`-block stripe matrix).
+///
+/// # Errors
+/// Returns [`FfsError::RepairFailed`] if parameters are invalid or overflow `u64`.
+pub fn striped_encode_workspace_bytes(
+    source_block_count: u32,
+    block_size: u32,
+    repair_block_count: u32,
+    sub_blocks: u16,
+) -> Result<u64> {
+    if sub_blocks <= 1 {
+        return direct_encode_workspace_bytes(source_block_count, block_size, repair_block_count);
+    }
+    let plan =
+        StripedSlotPlan::from_descriptor(source_block_count, repair_block_count, sub_blocks)?;
+    let max_stripe_k = plan.stripe_source_count(0);
+    let max_stripe_r = plan.stripe_repair_count(0).max(1);
+    let stripe_work = direct_encode_workspace_bytes(max_stripe_k, block_size, max_stripe_r)?;
+    let source_bytes =
+        direct_workspace_product(u64::from(source_block_count), u64::from(block_size))?;
+    let repair_bytes =
+        direct_workspace_product(u64::from(repair_block_count), u64::from(block_size))?;
+    let base = direct_workspace_sum(&[source_bytes, repair_bytes, stripe_work])?;
+    direct_workspace_sum(&[base, base.div_ceil(4), 64 * 1024])
 }
 
 /// Encoded repair state for a single interleaved sub-block stripe.
@@ -964,79 +1500,483 @@ pub struct StripedEncodedGroup {
     pub symbol_size: u32,
     /// Per-stripe repair symbol sets in `0..stripe_count` order.
     pub stripes: Vec<StripedRepairStripe>,
+    /// Optional cross-stripe global burst parity symbols (`esi = 0..r_g`).
+    pub global_parity_symbols: Vec<EmittedSymbol>,
 }
 
 impl StripedEncodedGroup {
-    /// Total repair symbols emitted across all stripes.
+    /// Total repair symbols emitted across all stripes plus global burst parity.
     #[must_use]
     pub fn total_repair_symbols(&self) -> usize {
-        self.stripes.iter().map(|s| s.repair_symbols.len()).sum()
+        self.stripes
+            .iter()
+            .map(|s| s.repair_symbols.len())
+            .sum::<usize>()
+            + self.global_parity_symbols.len()
     }
 }
 
-enum GroupSourceStorage {
-    Contiguous { bytes: Vec<u8>, block_size: usize },
-    Blocks(Vec<BlockBuf>),
+/// Target cache-resident sequential read chunk size (`8 MiB`) for streaming
+/// striped encoding (4 full 512-stripe rows per read = only 16 `pread`s and 16
+/// Rayon dispatches for a 128 MiB group, eliminating 128 MiB `mmap`/zero-fill
+/// churn and double-buffered staging copies).
+const STRIPED_STREAM_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Number of stripes processed per parallel Rayon task in the streaming encoder.
+const STRIPED_PAR_CHUNK_STRIPES: usize = 32;
+
+struct PrecomputedStripeTable {
+    coeff_rows: Vec<Vec<u8>>,
+    esis: Vec<u32>,
+    degrees: Vec<usize>,
 }
 
-impl GroupSourceStorage {
-    #[inline]
-    fn block_slice(&self, index: usize) -> &[u8] {
-        match self {
-            Self::Contiguous { bytes, block_size } => {
-                let start = index * *block_size;
-                &bytes[start..start + *block_size]
-            }
-            Self::Blocks(blocks) => blocks[index].as_slice(),
+impl PrecomputedStripeTable {
+    fn build(
+        source_count: usize,
+        max_repair_count: usize,
+        seed: u64,
+        group: GroupNumber,
+    ) -> Result<Self> {
+        if source_count == 0 {
+            return Ok(Self {
+                coeff_rows: Vec::new(),
+                esis: Vec::new(),
+                degrees: Vec::new(),
+            });
         }
+        let encoder = build_source_coefficient_encoder(source_count, seed).ok_or_else(|| {
+            FfsError::RepairFailed(format!(
+                "striped constraint matrix singular for group {} (stripe_k={source_count})",
+                group.0
+            ))
+        })?;
+        let start_esi = encoder.next_repair_esi();
+        let params = encoder.params();
+        let valid_count = max_repair_count.min(
+            usize::try_from(u32::MAX - start_esi)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1),
+        );
+        let mut coeff_rows = vec![vec![0_u8; source_count]; valid_count];
+        let mut esis = Vec::with_capacity(valid_count);
+        let mut degrees = Vec::with_capacity(valid_count);
+        for (slot, row) in coeff_rows.iter_mut().enumerate() {
+            let esi = start_esi + u32::try_from(slot).unwrap_or(u32::MAX);
+            encoder.repair_symbol_into(esi, row);
+            esis.push(esi);
+            degrees.push(raptorq_repair_symbol_degree(params, esi));
+        }
+        Ok(Self {
+            coeff_rows,
+            esis,
+            degrees,
+        })
     }
 }
 
-fn read_group_blocks_fast(
+fn read_chunk_into_volatile(
     cx: &Cx,
     device: &dyn BlockDevice,
-    first_block: BlockNumber,
-    source_block_count: u32,
-) -> Result<GroupSourceStorage> {
+    start_block: BlockNumber,
+    block_count: usize,
+    block_size: usize,
+    dst: &mut [u8],
+) -> Result<()> {
     cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-    let count_u64 = u64::from(source_block_count);
+    let count_u64 = u64::try_from(block_count)
+        .map_err(|_| FfsError::Format("striped read chunk count exceeds u64".to_owned()))?;
     if count_u64 == 0 {
-        return Ok(GroupSourceStorage::Blocks(Vec::new()));
+        return Ok(());
     }
-    let last_block = first_block.0.checked_add(count_u64 - 1).ok_or_else(|| {
+    let last_block = start_block.0.checked_add(count_u64 - 1).ok_or_else(|| {
         FfsError::RepairFailed(format!(
-            "encode_group_striped: block address overflow at first_block={} + count={source_block_count}",
-            first_block.0
+            "encode_group_striped: block address overflow at start={} + count={block_count}",
+            start_block.0
         ))
     })?;
-    let block_size = usize::try_from(device.block_size()).map_err(|_| {
-        FfsError::Format("encode_group_striped: block size exceeds usize".to_owned())
-    })?;
-    let source_count = usize::try_from(source_block_count).map_err(|_| {
-        FfsError::Format("encode_group_striped: source count exceeds usize".to_owned())
-    })?;
-
     if count_u64 > 1
         && device.supports_contiguous_reads()
         && last_block < device.block_count()
         && block_size > 0
     {
-        let total_bytes = source_count.checked_mul(block_size).ok_or_else(|| {
-            FfsError::Format("encode_group_striped: group byte length overflows usize".to_owned())
-        })?;
-        let mut bytes = vec![0_u8; total_bytes];
-        device.read_contiguous_into(cx, first_block, &mut bytes)?;
-        return Ok(GroupSourceStorage::Contiguous { bytes, block_size });
+        return device.read_contiguous_into_volatile(cx, start_block, dst);
     }
-
-    let mut blocks = Vec::with_capacity(source_count);
-    for idx in 0..count_u64 {
+    for idx in 0..block_count {
         if idx.trailing_zeros() >= 6 {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         }
-        blocks.push(device.read_block(cx, BlockNumber(first_block.0 + idx))?);
+        let block = device.read_block(cx, BlockNumber(start_block.0 + idx as u64))?;
+        let slice = block.as_slice();
+        if slice.len() != block_size {
+            return Err(FfsError::Format(format!(
+                "encode_group_striped: block size mismatch got={} expected={block_size}",
+                slice.len()
+            )));
+        }
+        dst[idx * block_size..(idx + 1) * block_size].copy_from_slice(slice);
     }
-    Ok(GroupSourceStorage::Blocks(blocks))
+    Ok(())
+}
+
+#[expect(clippy::too_many_lines)]
+fn encode_striped_streaming(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    fs_uuid: &[u8; 16],
+    group: GroupNumber,
+    first_block: BlockNumber,
+    plan: StripedSlotPlan,
+    compute_digests: bool,
+) -> Result<(StripedEncodedGroup, Vec<[u8; 32]>)> {
+    cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+    let block_size = device.block_size();
+    let block_size_usize = usize::try_from(block_size)
+        .map_err(|_| FfsError::RepairFailed("block_size exceeds usize".to_owned()))?;
+    let total_sources = usize::try_from(plan.total_source_blocks)
+        .map_err(|_| FfsError::RepairFailed("source count exceeds usize".to_owned()))?;
+    let stripe_count = plan.stripe_count;
+    let stripe_count_usize = usize::try_from(stripe_count)
+        .map_err(|_| FfsError::RepairFailed("stripe_count exceeds usize".to_owned()))?;
+    let base_seed = repair_seed(fs_uuid, group);
+
+    if total_sources == 0 {
+        let stripes = (0..stripe_count)
+            .map(|stripe_idx| StripedRepairStripe {
+                stripe_index: stripe_idx,
+                source_block_count: 0,
+                seed: base_seed,
+                repair_symbols: Vec::new(),
+            })
+            .collect();
+        let global_parity_symbols = (0..plan.global_parity_blocks)
+            .map(|global_idx| EmittedSymbol {
+                esi: global_idx,
+                data: vec![0_u8; block_size_usize],
+                is_source: false,
+                degree: 0,
+            })
+            .collect();
+        return Ok((
+            StripedEncodedGroup {
+                group,
+                first_block,
+                total_source_blocks: 0,
+                stripe_count,
+                symbol_size: block_size,
+                stripes,
+                global_parity_symbols,
+            },
+            Vec::new(),
+        ));
+    }
+
+    // Validate block range upfront before allocating or reading.
+    let _last_block = first_block
+        .0
+        .checked_add(u64::from(plan.total_source_blocks) - 1)
+        .ok_or_else(|| {
+            FfsError::RepairFailed(format!(
+                "encode_group_striped: block address overflow at first_block={} + count={}",
+                first_block.0, plan.total_source_blocks
+            ))
+        })?;
+
+    let base_k = usize::try_from(plan.total_source_blocks / stripe_count)
+        .map_err(|_| FfsError::RepairFailed("stripe base K exceeds usize".to_owned()))?;
+    let remainder = usize::try_from(plan.total_source_blocks % stripe_count)
+        .map_err(|_| FfsError::RepairFailed("stripe remainder exceeds usize".to_owned()))?;
+    let max_k = base_k + usize::from(remainder > 0);
+    let max_local_r = usize::try_from(plan.stripe_repair_count(0))
+        .map_err(|_| FfsError::RepairFailed("stripe repair count exceeds usize".to_owned()))?;
+
+    // Precompute the (at most two) RaptorQ projection tables ONCE across all stripes!
+    // Every stripe of equal K shares the exact same `base_seed`, so computing the
+    // projection rows once eliminates 511/512 redundant matrix projections and
+    // all per-stripe global cache mutex contention.
+    let base_table = PrecomputedStripeTable::build(base_k, max_local_r, base_seed, group)?;
+    let larger_table = if remainder > 0 {
+        Some(PrecomputedStripeTable::build(
+            base_k + 1,
+            max_local_r,
+            base_seed,
+            group,
+        )?)
+    } else {
+        None
+    };
+
+    // Allocate final stripe repair symbol buffers once.
+    let mut stripe_outputs: Vec<Vec<Vec<u8>>> = (0..stripe_count)
+        .map(|stripe_idx| {
+            let r = usize::try_from(plan.stripe_repair_count(stripe_idx)).expect("u32 fits usize");
+            let table = if (stripe_idx as usize) < remainder {
+                larger_table.as_ref().expect("larger table exists")
+            } else {
+                &base_table
+            };
+            let actual_r = r.min(table.coeff_rows.len());
+            vec![vec![0_u8; block_size_usize]; actual_r]
+        })
+        .collect();
+
+    let global_r = usize::try_from(plan.global_parity_blocks)
+        .map_err(|_| FfsError::RepairFailed("global_parity_blocks exceeds usize".to_owned()))?;
+    let mut global_outputs: Vec<Vec<u8>> = vec![vec![0_u8; block_size_usize]; global_r];
+    let mut digests: Vec<[u8; 32]> = if compute_digests {
+        vec![[0_u8; 32]; total_sources]
+    } else {
+        Vec::new()
+    };
+
+    // Stream source blocks in <= 8 MiB sequential chunks (e.g., 4 stripe rows = 16 reads for 128 MiB).
+    let row_bytes = stripe_count_usize
+        .checked_mul(block_size_usize)
+        .ok_or_else(|| FfsError::Format("striped row bytes overflow".to_owned()))?;
+    let rows_per_chunk = STRIPED_STREAM_CHUNK_BYTES
+        .checked_div(row_bytes)
+        .map_or(1, |rows| rows.clamp(1, max_k.max(1)));
+    let max_chunk_blocks = (rows_per_chunk * stripe_count_usize).min(total_sources);
+    let mut chunk_buf = vec![0_u8; max_chunk_blocks * block_size_usize];
+
+    // Pre-allocate per-worker-chunk global parity accumulators ONCE outside the
+    // streaming loop (`num_par_chunks * global_r * block_size`, ~128 KiB total).
+    // Exploiting GF(256) distributivity: `global_parity_coeff(g, offset, S)` depends
+    // only on `slot = offset / S`, so each worker accumulates ONE pure-XOR `row_xor`
+    // across all stripes in its chunk per row and applies `coeff(g, slot)` ONCE per
+    // row (512x fewer GF(256) multiplies for all `g >= 1` global parity symbols!).
+    let num_par_chunks = stripe_outputs.len().div_ceil(STRIPED_PAR_CHUNK_STRIPES);
+    let mut worker_global_accs: Vec<Vec<u8>> = if global_r > 0 {
+        vec![vec![0_u8; global_r * block_size_usize]; num_par_chunks]
+    } else {
+        Vec::new()
+    };
+    let mut worker_row_xors: Vec<Vec<u8>> = if global_r > 0 {
+        vec![vec![0_u8; block_size_usize]; num_par_chunks]
+    } else {
+        Vec::new()
+    };
+
+    let mut slot_start = 0_usize;
+    while slot_start < max_k {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        let rows_in_chunk = rows_per_chunk.min(max_k - slot_start);
+        let chunk_first_offset = slot_start * stripe_count_usize;
+        let chunk_blocks =
+            (total_sources - chunk_first_offset).min(rows_in_chunk * stripe_count_usize);
+        let chunk_bytes = chunk_blocks * block_size_usize;
+        let active_buf = &mut chunk_buf[..chunk_bytes];
+
+        read_chunk_into_volatile(
+            cx,
+            device,
+            BlockNumber(first_block.0 + chunk_first_offset as u64),
+            chunk_blocks,
+            block_size_usize,
+            active_buf,
+        )?;
+
+        if compute_digests {
+            let chunk_digests = &mut digests[chunk_first_offset..chunk_first_offset + chunk_blocks];
+            chunk_digests
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(idx, slot)| {
+                    let blk = &active_buf[idx * block_size_usize..(idx + 1) * block_size_usize];
+                    *slot = *blake3::hash(blk).as_bytes();
+                });
+        }
+
+        let buf_ref: &[u8] = active_buf;
+        if global_r > 0 {
+            stripe_outputs
+                .par_chunks_mut(STRIPED_PAR_CHUNK_STRIPES)
+                .zip(worker_global_accs.par_iter_mut())
+                .zip(worker_row_xors.par_iter_mut())
+                .enumerate()
+                .for_each(|(chunk_idx, ((out_chunk, g_flat), row_xor))| {
+                    let s_begin = chunk_idx * STRIPED_PAR_CHUNK_STRIPES;
+                    for r_off in 0..rows_in_chunk {
+                        let slot = slot_start + r_off;
+                        let row_offset_in_chunk = r_off * stripe_count_usize;
+                        row_xor.fill(0);
+                        let mut any_in_row = false;
+                        for (local_s, stripe_out) in out_chunk.iter_mut().enumerate() {
+                            let s = s_begin + local_s;
+                            let block_in_chunk = row_offset_in_chunk + s;
+                            if block_in_chunk >= chunk_blocks {
+                                break;
+                            }
+                            any_in_row = true;
+                            let blk = &buf_ref[block_in_chunk * block_size_usize
+                                ..(block_in_chunk + 1) * block_size_usize];
+                            let table = if s < remainder {
+                                larger_table.as_ref().expect("larger table exists")
+                            } else {
+                                &base_table
+                            };
+                            for (out_idx, dst) in stripe_out.iter_mut().enumerate() {
+                                let coeff = Gf256::new(table.coeff_rows[out_idx][slot]);
+                                if coeff == Gf256::ONE {
+                                    gf256_add_slice(dst, blk);
+                                } else if !coeff.is_zero() {
+                                    gf256_addmul_slice(dst, blk, coeff);
+                                }
+                            }
+                            gf256_add_slice(row_xor, blk);
+                        }
+                        if any_in_row {
+                            let row_rep_offset = u32::try_from(slot * stripe_count_usize)
+                                .expect("bounded by total_source_blocks");
+                            for g_idx in 0..global_r {
+                                let g_u32 = u32::try_from(g_idx).expect("global_r fits u32");
+                                let coeff =
+                                    global_parity_coeff(g_u32, row_rep_offset, stripe_count);
+                                let dst = &mut g_flat
+                                    [g_idx * block_size_usize..(g_idx + 1) * block_size_usize];
+                                if coeff == Gf256::ONE {
+                                    gf256_add_slice(dst, row_xor);
+                                } else if !coeff.is_zero() {
+                                    gf256_addmul_slice(dst, row_xor, coeff);
+                                }
+                            }
+                        }
+                    }
+                });
+        } else {
+            stripe_outputs
+                .par_chunks_mut(STRIPED_PAR_CHUNK_STRIPES)
+                .enumerate()
+                .for_each(|(chunk_idx, out_chunk)| {
+                    let s_begin = chunk_idx * STRIPED_PAR_CHUNK_STRIPES;
+                    for r_off in 0..rows_in_chunk {
+                        let slot = slot_start + r_off;
+                        let row_offset_in_chunk = r_off * stripe_count_usize;
+                        for (local_s, stripe_out) in out_chunk.iter_mut().enumerate() {
+                            let s = s_begin + local_s;
+                            let block_in_chunk = row_offset_in_chunk + s;
+                            if block_in_chunk >= chunk_blocks {
+                                break;
+                            }
+                            let blk = &buf_ref[block_in_chunk * block_size_usize
+                                ..(block_in_chunk + 1) * block_size_usize];
+                            let table = if s < remainder {
+                                larger_table.as_ref().expect("larger table exists")
+                            } else {
+                                &base_table
+                            };
+                            for (out_idx, dst) in stripe_out.iter_mut().enumerate() {
+                                let coeff = Gf256::new(table.coeff_rows[out_idx][slot]);
+                                if coeff == Gf256::ONE {
+                                    gf256_add_slice(dst, blk);
+                                } else if !coeff.is_zero() {
+                                    gf256_addmul_slice(dst, blk, coeff);
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+
+        slot_start += rows_in_chunk;
+    }
+
+    if global_r > 0 {
+        for worker_flat in &worker_global_accs {
+            for (g_idx, g_out) in global_outputs.iter_mut().enumerate() {
+                let src = &worker_flat[g_idx * block_size_usize..(g_idx + 1) * block_size_usize];
+                gf256_add_slice(g_out, src);
+            }
+        }
+    }
+
+    let stripes: Vec<StripedRepairStripe> = stripe_outputs
+        .into_iter()
+        .enumerate()
+        .map(|(s, outputs)| {
+            let stripe_idx = u32::try_from(s).expect("stripe_count fits u32");
+            let stripe_k_u32 = plan.stripe_source_count(stripe_idx);
+            let table = if s < remainder {
+                larger_table.as_ref().expect("larger table exists")
+            } else {
+                &base_table
+            };
+            let repair_symbols = outputs
+                .into_iter()
+                .enumerate()
+                .map(|(out_idx, data)| EmittedSymbol {
+                    esi: table.esis[out_idx],
+                    data,
+                    is_source: false,
+                    degree: table.degrees[out_idx],
+                })
+                .collect();
+            StripedRepairStripe {
+                stripe_index: stripe_idx,
+                source_block_count: stripe_k_u32,
+                seed: base_seed,
+                repair_symbols,
+            }
+        })
+        .collect();
+
+    let global_parity_symbols: Vec<EmittedSymbol> = global_outputs
+        .into_iter()
+        .enumerate()
+        .map(|(g_idx, data)| EmittedSymbol {
+            esi: u32::try_from(g_idx).expect("global_r fits u32"),
+            data,
+            is_source: false,
+            degree: total_sources,
+        })
+        .collect();
+
+    Ok((
+        StripedEncodedGroup {
+            group,
+            first_block,
+            total_source_blocks: plan.total_source_blocks,
+            stripe_count,
+            symbol_size: block_size,
+            stripes,
+            global_parity_symbols,
+        },
+        digests,
+    ))
+}
+
+/// Encode a block group according to an explicit [`StripedSlotPlan`].
+///
+/// # Errors
+/// Returns an error if block reads fail, `cx` is cancelled, or any stripe matrix
+/// is singular.
+pub fn encode_group_striped_plan(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    fs_uuid: &[u8; 16],
+    group: GroupNumber,
+    first_block: BlockNumber,
+    plan: StripedSlotPlan,
+) -> Result<StripedEncodedGroup> {
+    encode_striped_streaming(cx, device, fs_uuid, group, first_block, plan, false)
+        .map(|(encoded, _)| encoded)
+}
+
+/// Capture source blocks once, compute per-block BLAKE3 digests, and encode
+/// repair symbols according to `plan`.
+///
+/// # Errors
+/// Returns an error if block reads fail, `cx` is cancelled, or any stripe matrix
+/// is singular.
+pub fn encode_group_striped_with_digests(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    fs_uuid: &[u8; 16],
+    group: GroupNumber,
+    first_block: BlockNumber,
+    plan: StripedSlotPlan,
+) -> Result<(StripedEncodedGroup, Vec<[u8; 32]>)> {
+    encode_striped_streaming(cx, device, fs_uuid, group, first_block, plan, true)
 }
 
 /// Encode an entire block group (including full `128 MiB` = `32,768 × 4 KiB`
@@ -1068,85 +2008,32 @@ pub fn encode_group_striped(
             "encode_group_striped requires nonzero source, stripe, and repair counts".to_owned(),
         ));
     }
-    let block_size = device.block_size();
-    let block_size_usize = usize::try_from(block_size)
-        .map_err(|_| FfsError::RepairFailed("block_size exceeds usize".to_owned()))?;
-    let repair_per_stripe = usize::try_from(config.repair_blocks_per_stripe)
-        .map_err(|_| FfsError::RepairFailed("repair_blocks_per_stripe exceeds usize".to_owned()))?;
-
-    let raw_blocks = read_group_blocks_fast(cx, device, first_block, source_block_count)?;
-    cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
-
     let stripe_count = source_block_count.div_ceil(config.max_stripe_blocks);
-    let stripe_count_usize = usize::try_from(stripe_count)
-        .map_err(|_| FfsError::RepairFailed("stripe_count exceeds usize".to_owned()))?;
-    let base_k = usize::try_from(source_block_count / stripe_count)
-        .map_err(|_| FfsError::RepairFailed("stripe base K exceeds usize".to_owned()))?;
-    let remainder = source_block_count % stripe_count;
-    let base_seed = repair_seed(fs_uuid, group);
-
-    // Pre-warm the (at most two) distinct stripe matrix sizes once before
-    // spawning parallel stripe tasks so worker threads hit the LRU cache.
-    if base_k > 0 {
-        let _ = build_source_coefficient_encoder(base_k, base_seed).ok_or_else(|| {
-            FfsError::RepairFailed(format!(
-                "striped constraint matrix singular for group {} (stripe_k={base_k})",
-                group.0
-            ))
+    let local_repair_slots = stripe_count
+        .checked_mul(config.repair_blocks_per_stripe)
+        .ok_or_else(|| {
+            FfsError::RepairFailed("encode_group_striped: local repair slots overflow".to_owned())
         })?;
-    }
-    if remainder > 0 {
-        let larger_k = base_k + 1;
-        let _ = build_source_coefficient_encoder(larger_k, base_seed).ok_or_else(|| {
-            FfsError::RepairFailed(format!(
-                "striped constraint matrix singular for group {} (stripe_k={larger_k})",
-                group.0
-            ))
+    let total_repair_slots = local_repair_slots
+        .checked_add(config.global_parity_blocks)
+        .ok_or_else(|| {
+            FfsError::RepairFailed("encode_group_striped: total repair slots overflow".to_owned())
         })?;
-    }
-
-    let parallel_inner = stripe_count < 8;
-    let stripes: Result<Vec<StripedRepairStripe>> = (0..stripe_count)
-        .into_par_iter()
-        .map(|stripe_idx| {
-            let stripe_k_u32 =
-                (source_block_count / stripe_count) + u32::from(stripe_idx < remainder);
-            let stripe_k = usize::try_from(stripe_k_u32).expect("u32 fits usize");
-            let stripe_usize = usize::try_from(stripe_idx).expect("u32 fits usize");
-            let mut stripe_refs = Vec::with_capacity(stripe_k);
-            for slot in 0..stripe_k {
-                let offset = stripe_usize + slot * stripe_count_usize;
-                stripe_refs.push(raw_blocks.block_slice(offset));
-            }
-            let repair_symbols = emit_projected_repair_symbols_refs(
-                &stripe_refs,
-                block_size_usize,
-                base_seed,
-                repair_per_stripe,
-                group,
-                parallel_inner,
-            )?;
-            Ok(StripedRepairStripe {
-                stripe_index: stripe_idx,
-                source_block_count: stripe_k_u32,
-                seed: base_seed,
-                repair_symbols,
-            })
-        })
-        .collect();
-
-    Ok(StripedEncodedGroup {
-        group,
-        first_block,
-        total_source_blocks: source_block_count,
+    let plan = StripedSlotPlan::with_explicit_global_parity(
+        source_block_count,
+        total_repair_slots,
         stripe_count,
-        symbol_size: block_size,
-        stripes: stripes?,
-    })
+        config.global_parity_blocks,
+    )?;
+    encode_group_striped_plan(cx, device, fs_uuid, group, first_block, plan)
 }
 
 /// Incrementally update a [`StripedEncodedGroup`] in place for sparse 4 KiB
-/// block mutations in `O(|deltas| * R_stripe)` time.
+/// block mutations in `O(|deltas| * (R_stripe + R_global))` time.
+///
+/// Updates both affected local stripes and any cross-stripe global burst parity
+/// symbols via `GF(256)` linearity, producing bit-for-bit identical symbols to a
+/// fresh [`encode_group_striped`] over the post-mutation image (`INV-RQ-1`).
 ///
 /// # Errors
 ///
@@ -1167,6 +2054,8 @@ pub fn update_striped_group_delta(
     }
 
     let mut per_stripe: BTreeMap<usize, Vec<BlockDelta<'_>>> = BTreeMap::new();
+    let mut coalesced_global: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let has_global = !encoded.global_parity_symbols.is_empty();
     for delta in deltas {
         if delta.source_index >= encoded.total_source_blocks {
             return Err(FfsError::RepairFailed(format!(
@@ -1188,6 +2077,13 @@ pub fn update_striped_group_delta(
             old_block: delta.old_block,
             new_block: delta.new_block,
         });
+        if has_global {
+            let acc = coalesced_global
+                .entry(delta.source_index)
+                .or_insert_with(|| vec![0_u8; symbol_size]);
+            gf256_add_slice(acc, delta.old_block);
+            gf256_add_slice(acc, delta.new_block);
+        }
     }
 
     for (stripe_idx, stripe_deltas) in per_stripe {
@@ -1202,6 +2098,24 @@ pub fn update_striped_group_delta(
         let res = update_encoded_group_delta(&mut temp, &stripe_deltas);
         stripe.repair_symbols = temp.repair_symbols;
         res?;
+    }
+
+    if has_global {
+        let active_global: Vec<(u32, Vec<u8>)> = coalesced_global
+            .into_iter()
+            .filter(|(_, diff)| diff.iter().any(|&b| b != 0))
+            .collect();
+        let stripe_count = encoded.stripe_count;
+        for gsym in &mut encoded.global_parity_symbols {
+            for (offset, diff) in &active_global {
+                let coeff = global_parity_coeff(gsym.esi, *offset, stripe_count);
+                if coeff == Gf256::ONE {
+                    gf256_add_slice(&mut gsym.data, diff);
+                } else if !coeff.is_zero() {
+                    gf256_addmul_slice(&mut gsym.data, diff, coeff);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1240,16 +2154,295 @@ impl BlockDevice for StripeSliceDevice {
     }
 }
 
+struct Gf256Equation {
+    coeffs: Vec<u8>,
+    rhs: Vec<u8>,
+}
+
+fn solve_gf256_linear_system(
+    mut equations: Vec<Gf256Equation>,
+    unknown_count: usize,
+) -> Result<Vec<Vec<u8>>> {
+    if equations.len() < unknown_count {
+        return Err(FfsError::RepairFailed(format!(
+            "global burst decode: insufficient equations ({} < {unknown_count})",
+            equations.len()
+        )));
+    }
+    for col in 0..unknown_count {
+        let pivot_row = (col..equations.len())
+            .find(|&row| equations[row].coeffs[col] != 0)
+            .ok_or_else(|| {
+                FfsError::RepairFailed(format!(
+                    "global burst decode: singular GF(256) system at column {col}"
+                ))
+            })?;
+        equations.swap(col, pivot_row);
+
+        let pivot_val = Gf256::new(equations[col].coeffs[col]);
+        if pivot_val != Gf256::ONE {
+            let inv = pivot_val.inv();
+            gf256_mul_slice(&mut equations[col].coeffs[col..unknown_count], inv);
+            gf256_mul_slice(&mut equations[col].rhs, inv);
+        }
+
+        let (before, rest) = equations.split_at_mut(col);
+        let (pivot_eq, after) = rest.split_first_mut().expect("pivot row exists");
+        for target in before.iter_mut().chain(after.iter_mut()) {
+            let factor = Gf256::new(target.coeffs[col]);
+            if factor.is_zero() {
+                continue;
+            }
+            if factor == Gf256::ONE {
+                gf256_add_slice(
+                    &mut target.coeffs[col..unknown_count],
+                    &pivot_eq.coeffs[col..unknown_count],
+                );
+                gf256_add_slice(&mut target.rhs, &pivot_eq.rhs);
+            } else {
+                gf256_addmul_slice(
+                    &mut target.coeffs[col..unknown_count],
+                    &pivot_eq.coeffs[col..unknown_count],
+                    factor,
+                );
+                gf256_addmul_slice(&mut target.rhs, &pivot_eq.rhs, factor);
+            }
+        }
+    }
+    Ok(equations
+        .into_iter()
+        .take(unknown_count)
+        .map(|eq| eq.rhs)
+        .collect())
+}
+
+fn collect_local_stripe_equations(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    encoded: &StripedEncodedGroup,
+    unsolved_stripes: &[(u32, Vec<u32>)],
+    unknown_col: &BTreeMap<u32, usize>,
+    recovered_by_offset: &BTreeMap<u32, Vec<u8>>,
+) -> Result<Vec<Gf256Equation>> {
+    let unknown_count = unknown_col.len();
+    let mut equations = Vec::new();
+    for (stripe_idx, corrupt_slots) in unsolved_stripes {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        let stripe = &encoded.stripes[*stripe_idx as usize];
+        if stripe.repair_symbols.is_empty() {
+            continue;
+        }
+        let stripe_k = usize::try_from(stripe.source_block_count)
+            .map_err(|_| FfsError::RepairFailed("stripe K exceeds usize".to_owned()))?;
+        let coeff_enc =
+            build_source_coefficient_encoder(stripe_k, stripe.seed).ok_or_else(|| {
+                FfsError::RepairFailed(format!(
+                    "global burst decode: singular stripe encoder for group {} stripe {stripe_idx}",
+                    encoded.group.0
+                ))
+            })?;
+        let mut known_stripe_blocks: Vec<Option<Vec<u8>>> = vec![None; stripe_k];
+        for slot in 0..stripe.source_block_count {
+            if corrupt_slots.contains(&slot) {
+                continue;
+            }
+            let offset = stripe_idx + slot * encoded.stripe_count;
+            let bytes = if let Some(recovered) = recovered_by_offset.get(&offset) {
+                recovered.clone()
+            } else {
+                let phys = BlockNumber(encoded.first_block.0 + u64::from(offset));
+                device.read_block(cx, phys)?.into_inner()
+            };
+            known_stripe_blocks[slot as usize] = Some(bytes);
+        }
+        let mut coeff_row = vec![0_u8; stripe_k];
+        for sym in &stripe.repair_symbols {
+            coeff_row.fill(0);
+            coeff_enc.repair_symbol_into(sym.esi, &mut coeff_row);
+            let mut rhs = sym.data.clone();
+            let mut coeffs = vec![0_u8; unknown_count];
+            for (slot_usize, &raw_coeff) in coeff_row.iter().enumerate() {
+                let coeff = Gf256::new(raw_coeff);
+                if coeff.is_zero() {
+                    continue;
+                }
+                let slot = u32::try_from(slot_usize).expect("bounded stripe slot");
+                let offset = stripe_idx + slot * encoded.stripe_count;
+                if let Some(&col) = unknown_col.get(&offset) {
+                    coeffs[col] = raw_coeff;
+                } else if let Some(known) = known_stripe_blocks[slot_usize].as_deref() {
+                    if coeff == Gf256::ONE {
+                        gf256_add_slice(&mut rhs, known);
+                    } else {
+                        gf256_addmul_slice(&mut rhs, known, coeff);
+                    }
+                }
+            }
+            equations.push(Gf256Equation { coeffs, rhs });
+        }
+    }
+    Ok(equations)
+}
+
+fn collect_global_parity_equations(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    encoded: &StripedEncodedGroup,
+    unknown_col: &BTreeMap<u32, usize>,
+    recovered_by_offset: &BTreeMap<u32, Vec<u8>>,
+) -> Result<Vec<Gf256Equation>> {
+    let unknown_count = unknown_col.len();
+    let mut global_eqs: Vec<Gf256Equation> = encoded
+        .global_parity_symbols
+        .iter()
+        .map(|gsym| {
+            let mut coeffs = vec![0_u8; unknown_count];
+            for (&offset, &col) in unknown_col {
+                coeffs[col] = global_parity_coeff(gsym.esi, offset, encoded.stripe_count).raw();
+            }
+            Gf256Equation {
+                coeffs,
+                rhs: gsym.data.clone(),
+            }
+        })
+        .collect();
+    for offset in 0..encoded.total_source_blocks {
+        if offset.trailing_zeros() >= 6 {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        }
+        if unknown_col.contains_key(&offset) {
+            continue;
+        }
+        let block_owned;
+        let bytes: &[u8] = if let Some(recovered) = recovered_by_offset.get(&offset) {
+            recovered.as_slice()
+        } else {
+            let phys = BlockNumber(encoded.first_block.0 + u64::from(offset));
+            block_owned = device.read_block(cx, phys)?;
+            block_owned.as_slice()
+        };
+        for (gsym, eq) in encoded.global_parity_symbols.iter().zip(&mut global_eqs) {
+            let coeff = global_parity_coeff(gsym.esi, offset, encoded.stripe_count);
+            if coeff == Gf256::ONE {
+                gf256_add_slice(&mut eq.rhs, bytes);
+            } else if !coeff.is_zero() {
+                gf256_addmul_slice(&mut eq.rhs, bytes, coeff);
+            }
+        }
+    }
+    Ok(global_eqs)
+}
+
+fn decode_unsolved_stripes_with_global_parity(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    encoded: &StripedEncodedGroup,
+    unsolved_stripes: &[(u32, Vec<u32>)],
+    recovered_by_offset: &mut BTreeMap<u32, Vec<u8>>,
+) -> Result<()> {
+    let mut unknowns: Vec<u32> = Vec::new();
+    for (stripe_idx, corrupt_slots) in unsolved_stripes {
+        for &slot in corrupt_slots {
+            unknowns.push(stripe_idx + slot * encoded.stripe_count);
+        }
+    }
+    unknowns.sort_unstable();
+    unknowns.dedup();
+    let unknown_count = unknowns.len();
+    if unknown_count == 0 {
+        return Ok(());
+    }
+    if unknown_count > MAX_GLOBAL_BURST_SOLVE_UNKNOWNS {
+        return Err(FfsError::RepairFailed(format!(
+            "global burst decode: {unknown_count} unknowns exceeds limit {MAX_GLOBAL_BURST_SOLVE_UNKNOWNS}"
+        )));
+    }
+    let unknown_col: BTreeMap<u32, usize> = unknowns
+        .iter()
+        .enumerate()
+        .map(|(col, &offset)| (offset, col))
+        .collect();
+
+    let mut equations = collect_local_stripe_equations(
+        cx,
+        device,
+        encoded,
+        unsolved_stripes,
+        &unknown_col,
+        recovered_by_offset,
+    )?;
+    if !encoded.global_parity_symbols.is_empty() {
+        equations.extend(collect_global_parity_equations(
+            cx,
+            device,
+            encoded,
+            &unknown_col,
+            recovered_by_offset,
+        )?);
+    }
+
+    let solved = solve_gf256_linear_system(equations, unknown_count)?;
+    for (offset, data) in unknowns.into_iter().zip(solved) {
+        recovered_by_offset.insert(offset, data);
+    }
+    Ok(())
+}
+
+fn decode_single_stripe_local(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    fs_uuid: &[u8; 16],
+    encoded: &StripedEncodedGroup,
+    stripe_idx: u32,
+    corrupt_slots: &[u32],
+    block_size_usize: usize,
+) -> Result<DecodeOutcome> {
+    let stripe = &encoded.stripes[stripe_idx as usize];
+    let stripe_k = stripe.source_block_count;
+    let mut stripe_blocks = Vec::with_capacity(stripe_k as usize);
+    for slot in 0..stripe_k {
+        if corrupt_slots.contains(&slot) {
+            stripe_blocks.push(BlockBuf::zeroed(block_size_usize));
+        } else {
+            let offset = u64::from(stripe_idx) + u64::from(slot) * u64::from(encoded.stripe_count);
+            let phys = BlockNumber(encoded.first_block.0.checked_add(offset).ok_or_else(|| {
+                FfsError::RepairFailed("decode_group_striped: physical block overflow".to_owned())
+            })?);
+            stripe_blocks.push(device.read_block(cx, phys)?);
+        }
+    }
+    let stripe_dev = StripeSliceDevice {
+        blocks: stripe_blocks,
+        block_size: encoded.symbol_size,
+    };
+    let repair_pairs: Vec<(u32, Vec<u8>)> = stripe
+        .repair_symbols
+        .iter()
+        .map(|sym| (sym.esi, sym.data.clone()))
+        .collect();
+    decode_group(
+        cx,
+        &stripe_dev,
+        fs_uuid,
+        encoded.group,
+        BlockNumber(0),
+        stripe_k,
+        corrupt_slots,
+        &repair_pairs,
+    )
+}
+
 /// Reconstruct corrupt blocks in a block-interleaved [`StripedEncodedGroup`].
 ///
-/// Only stripes containing at least one corrupt block perform device reads or
-/// erasure solving; stripes with up to 16 erasures and `K_s <= 1024` can use
-/// the bounded source-domain solver.
+/// Stage 1 solves every affected stripe whose erasures fit its local repair
+/// budget (touching only `K_s <= 64` blocks per stripe). Stage 2 engages any
+/// available cross-stripe global burst parity symbols (`global_parity_symbols`)
+/// to rescue correlated bursts exceeding a stripe's local parity budget.
 ///
 /// # Errors
 ///
 /// Returns an error if `corrupt_offsets` contains an out-of-range index, device
-/// reads fail, or any affected stripe has insufficient repair symbols.
+/// reads fail, or the surviving local + global repair symbols lack sufficient rank.
 pub fn decode_group_striped(
     cx: &Cx,
     device: &dyn BlockDevice,
@@ -1291,55 +2484,76 @@ pub fn decode_group_striped(
         .map_err(|_| FfsError::RepairFailed("symbol_size exceeds usize".to_owned()))?;
     let mut recovered_by_offset: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut agg_stats = asupersync::raptorq::decoder::DecodeStats::default();
+    let mut unsolved_stripes: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut last_local_error: Option<FfsError> = None;
 
     for (stripe_idx, corrupt_slots) in per_stripe {
         cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         let stripe = &encoded.stripes[stripe_idx as usize];
-        let stripe_k = stripe.source_block_count;
-        let mut stripe_blocks = Vec::with_capacity(stripe_k as usize);
-        for slot in 0..stripe_k {
-            if corrupt_slots.contains(&slot) {
-                stripe_blocks.push(BlockBuf::zeroed(block_size_usize));
-            } else {
-                let offset =
-                    u64::from(stripe_idx) + u64::from(slot) * u64::from(encoded.stripe_count);
-                let phys =
-                    BlockNumber(encoded.first_block.0.checked_add(offset).ok_or_else(|| {
-                        FfsError::RepairFailed(
-                            "decode_group_striped: physical block overflow".to_owned(),
-                        )
-                    })?);
-                stripe_blocks.push(device.read_block(cx, phys)?);
+        if corrupt_slots.len() > stripe.repair_symbols.len() {
+            if !encoded.global_parity_symbols.is_empty() {
+                unsolved_stripes.push((stripe_idx, corrupt_slots));
+                continue;
             }
+            return Err(FfsError::RepairFailed(format!(
+                "decode_group_striped: stripe {stripe_idx} has {} erasures but only {} local repair symbols",
+                corrupt_slots.len(),
+                stripe.repair_symbols.len()
+            )));
         }
-        let stripe_dev = StripeSliceDevice {
-            blocks: stripe_blocks,
-            block_size: encoded.symbol_size,
-        };
-        let repair_pairs: Vec<(u32, Vec<u8>)> = stripe
-            .repair_symbols
-            .iter()
-            .map(|sym| (sym.esi, sym.data.clone()))
-            .collect();
-        let outcome = decode_group(
+        match decode_single_stripe_local(
             cx,
-            &stripe_dev,
+            device,
             fs_uuid,
-            encoded.group,
-            BlockNumber(0),
-            stripe_k,
+            encoded,
+            stripe_idx,
             &corrupt_slots,
-            &repair_pairs,
-        )?;
-        agg_stats.peeled += outcome.stats.peeled;
-        agg_stats.inactivated += outcome.stats.inactivated;
-        agg_stats.gauss_ops += outcome.stats.gauss_ops;
-        for rec in outcome.recovered {
-            let slot = u32::try_from(rec.block.0)
-                .map_err(|_| FfsError::RepairFailed("recovered slot exceeds u32".to_owned()))?;
-            let offset = stripe_idx + slot * encoded.stripe_count;
-            recovered_by_offset.insert(offset, rec.data);
+            block_size_usize,
+        ) {
+            Ok(outcome) if outcome.complete => {
+                agg_stats.peeled += outcome.stats.peeled;
+                agg_stats.inactivated += outcome.stats.inactivated;
+                agg_stats.gauss_ops += outcome.stats.gauss_ops;
+                for rec in outcome.recovered {
+                    let slot = u32::try_from(rec.block.0).map_err(|_| {
+                        FfsError::RepairFailed("recovered slot exceeds u32".to_owned())
+                    })?;
+                    let offset = stripe_idx + slot * encoded.stripe_count;
+                    recovered_by_offset.insert(offset, rec.data);
+                }
+            }
+            Ok(_) if !encoded.global_parity_symbols.is_empty() => {
+                unsolved_stripes.push((stripe_idx, corrupt_slots));
+            }
+            Err(err) if !encoded.global_parity_symbols.is_empty() => {
+                last_local_error = Some(err);
+                unsolved_stripes.push((stripe_idx, corrupt_slots));
+            }
+            Ok(_) => {
+                return Err(FfsError::RepairFailed(format!(
+                    "decode_group_striped: stripe {stripe_idx} returned incomplete recovery"
+                )));
+            }
+            Err(err) => return Err(err),
         }
+    }
+
+    if !unsolved_stripes.is_empty() {
+        if encoded.global_parity_symbols.is_empty() {
+            return Err(last_local_error.unwrap_or_else(|| {
+                FfsError::RepairFailed(
+                    "decode_group_striped: local stripe decode failed".to_owned(),
+                )
+            }));
+        }
+        decode_unsolved_stripes_with_global_parity(
+            cx,
+            device,
+            encoded,
+            &unsolved_stripes,
+            &mut recovered_by_offset,
+        )?;
+        agg_stats.gauss_ops += 1;
     }
 
     let mut recovered = Vec::with_capacity(corrupt_offsets.len());
@@ -1363,6 +2577,44 @@ pub fn decode_group_striped(
         recovered,
         stats: agg_stats,
     })
+}
+
+/// Unified production decode dispatcher over flat repair symbols (`(K + slot, bytes)`).
+///
+/// Dispatches `plan.stripe_count == 1 && plan.global_parity_blocks == 0` to legacy
+/// unstriped [`decode_group_with_owned_repair_symbols`] (preserving 100% compatibility
+/// with pre-striped images), and striped plans to [`decode_group_striped`] (with
+/// automatic cross-stripe global burst parity fallback).
+///
+/// # Errors
+/// Returns an error if symbol unflattening, device I/O, or erasure solving fails.
+#[expect(clippy::too_many_arguments)]
+pub fn decode_flat_repair_symbols(
+    cx: &Cx,
+    device: &dyn BlockDevice,
+    fs_uuid: &[u8; 16],
+    group: GroupNumber,
+    first_block: BlockNumber,
+    plan: StripedSlotPlan,
+    corrupt_offsets: &[u32],
+    flat_symbols: Vec<(u32, Vec<u8>)>,
+) -> Result<DecodeOutcome> {
+    if plan.stripe_count == 1 && plan.global_parity_blocks == 0 {
+        return decode_group_with_owned_repair_symbols(
+            cx,
+            device,
+            fs_uuid,
+            group,
+            first_block,
+            plan.total_source_blocks,
+            corrupt_offsets,
+            flat_symbols,
+        );
+    }
+    let seed = repair_seed(fs_uuid, group);
+    let striped =
+        plan.unflatten_symbols(group, first_block, device.block_size(), seed, flat_symbols)?;
+    decode_group_striped(cx, device, fs_uuid, &striped, corrupt_offsets)
 }
 
 fn raptorq_repair_symbol_degree(params: &SystematicParams, esi: u32) -> usize {
@@ -4892,6 +6144,7 @@ mod tests {
         let config = StripedGroupConfig {
             max_stripe_blocks: 64,
             repair_blocks_per_stripe: 4,
+            global_parity_blocks: 0,
         };
 
         let mut striped =
@@ -5017,6 +6270,200 @@ mod tests {
                     prop_assert_eq!(&lhs.data, &rhs.data);
                 }
             }
+
+            #[test]
+            fn prop_striped_delta_with_global_parity_matches_fresh_encode_inv_rq_1(
+                k_case in prop::sample::select(vec![1_u32, 7, 63, 64, 65, 129, 256]),
+                global_r in 0_u32..=2,
+                mutations in prop::collection::vec((0_usize..256, any::<u8>()), 1..=8),
+            ) {
+                let cx = Cx::for_testing();
+                let uuid = test_uuid();
+                let group = GroupNumber(9);
+                let block_size = 512_u32;
+                let device = setup_device(k_case, block_size);
+                let cfg = StripedGroupConfig {
+                    max_stripe_blocks: 64,
+                    repair_blocks_per_stripe: 2,
+                    global_parity_blocks: global_r,
+                };
+                let mut encoded = encode_group_striped(
+                    &cx,
+                    &device,
+                    &uuid,
+                    group,
+                    BlockNumber(0),
+                    k_case,
+                    cfg,
+                )
+                .expect("initial striped encode");
+
+                let mut owned = Vec::new();
+                for (raw_idx, mask) in mutations {
+                    let idx = u32::try_from(raw_idx % (k_case as usize)).unwrap();
+                    let old_bytes = device
+                        .read_block(&cx, BlockNumber(u64::from(idx)))
+                        .unwrap()
+                        .into_inner();
+                    let new_bytes: Vec<u8> = old_bytes
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, &b)| b ^ mask.wrapping_add(u8::try_from(pos & 0xFF).unwrap()))
+                        .collect();
+                    device
+                        .write_block(&cx, BlockNumber(u64::from(idx)), &new_bytes)
+                        .unwrap();
+                    owned.push((idx, old_bytes, new_bytes));
+                }
+                let refs: Vec<BlockDelta<'_>> = owned
+                    .iter()
+                    .map(|(idx, old_b, new_b)| BlockDelta {
+                        source_index: *idx,
+                        old_block: old_b,
+                        new_block: new_b,
+                    })
+                    .collect();
+                update_striped_group_delta(&mut encoded, &refs).expect("striped delta");
+
+                let fresh = encode_group_striped(
+                    &cx,
+                    &device,
+                    &uuid,
+                    group,
+                    BlockNumber(0),
+                    k_case,
+                    cfg,
+                )
+                .expect("fresh striped encode");
+                prop_assert_eq!(encoded.stripes.len(), fresh.stripes.len());
+                for (lhs_s, rhs_s) in encoded.stripes.iter().zip(&fresh.stripes) {
+                    for (lhs, rhs) in lhs_s.repair_symbols.iter().zip(&rhs_s.repair_symbols) {
+                        prop_assert_eq!(lhs.esi, rhs.esi);
+                        prop_assert_eq!(&lhs.data, &rhs.data);
+                    }
+                }
+                prop_assert_eq!(
+                    encoded.global_parity_symbols.len(),
+                    fresh.global_parity_symbols.len()
+                );
+                for (lhs, rhs) in encoded
+                    .global_parity_symbols
+                    .iter()
+                    .zip(&fresh.global_parity_symbols)
+                {
+                    prop_assert_eq!(lhs.esi, rhs.esi);
+                    prop_assert_eq!(&lhs.data, &rhs.data);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn striped_global_burst_parity_recovers_erasures_exceeding_local_stripe_budget() {
+        let cx = Cx::for_testing();
+        let uuid = test_uuid();
+        let group = GroupNumber(11);
+        let k_total = 192_u32; // 3 stripes x 64 blocks
+        let block_size = 512_u32;
+        let device = setup_device(k_total, block_size);
+        let config = StripedGroupConfig {
+            max_stripe_blocks: 64,
+            repair_blocks_per_stripe: 2,
+            global_parity_blocks: 2,
+        };
+        let encoded =
+            encode_group_striped(&cx, &device, &uuid, group, BlockNumber(0), k_total, config)
+                .expect("striped encode with global burst tier");
+        assert_eq!(encoded.stripe_count, 3);
+        assert_eq!(encoded.global_parity_symbols.len(), 2);
+
+        // Corrupt 4 blocks ALL inside stripe 0 (offsets 0, 3, 6, 9) — exceeding
+        // stripe 0's local repair budget (r_s = 2) — plus 1 block in stripe 1
+        // (locally recovered in Stage 1 before Stage 2 engages global burst parity).
+        let corrupt_offsets = vec![0_u32, 3, 6, 9, 4];
+        let mut expected = Vec::new();
+        let zeroes = vec![0_u8; block_size as usize];
+        for &off in &corrupt_offsets {
+            expected.push(
+                device
+                    .read_block(&cx, BlockNumber(u64::from(off)))
+                    .unwrap()
+                    .into_inner(),
+            );
+            device
+                .write_block(&cx, BlockNumber(u64::from(off)), &zeroes)
+                .unwrap();
+        }
+
+        let decoded = decode_group_striped(&cx, &device, &uuid, &encoded, &corrupt_offsets)
+            .expect("global cross-stripe parity must rescue correlated burst > r_s");
+        assert!(decoded.complete);
+        assert_eq!(decoded.recovered.len(), corrupt_offsets.len());
+        for (rec, exp) in decoded.recovered.iter().zip(&expected) {
+            assert_eq!(&rec.data, exp);
+        }
+
+        // Verify flat-slot round-trip via StripedSlotPlan + decode_flat_repair_symbols.
+        let plan = StripedSlotPlan::with_explicit_global_parity(k_total, 8, 3, 2).unwrap();
+        let flat = plan.flatten_symbols(&encoded).expect("flatten");
+        assert_eq!(flat.len(), 8);
+        let via_flat = decode_flat_repair_symbols(
+            &cx,
+            &device,
+            &uuid,
+            group,
+            BlockNumber(0),
+            plan,
+            &corrupt_offsets,
+            flat,
+        )
+        .expect("flat decode with global burst");
+        assert!(via_flat.complete);
+        for (rec, exp) in via_flat.recovered.iter().zip(&expected) {
+            assert_eq!(&rec.data, exp);
+        }
+    }
+
+    #[test]
+    fn striped_repair_header_ffssrg01_roundtrip_and_tamper_rejection() {
+        let hdr = StripedRepairHeader {
+            group_id: 7,
+            first_block: 32_768,
+            total_source_blocks: 32_768,
+            max_stripe_blocks: 64,
+            repair_blocks_per_stripe: 4,
+            global_parity_blocks: 2,
+            generation: 42,
+            blake3_digest_root: [0xAB; 32],
+        };
+        let bytes = hdr.to_bytes();
+        assert_eq!(&bytes[..8], STRIPED_REPAIR_HEADER_MAGIC);
+        let parsed = StripedRepairHeader::parse(&bytes).expect("parse FFSSRG01");
+        assert_eq!(parsed, hdr);
+
+        // Tamper every section and verify MAC fails closed.
+        for pos in [0, 8, 12, 24, 48, 80, 111] {
+            let mut tampered = bytes;
+            tampered[pos] ^= 0x01;
+            assert!(
+                StripedRepairHeader::parse(&tampered).is_err(),
+                "tamper at byte {pos} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn gf256_nibble_cache_blocked_matches_asupersync_addmul() {
+        let src: Vec<u8> = (0..4111_usize)
+            .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+            .collect();
+        for coeff_raw in [0_u8, 1, 2, 7, 0x53, 0xA9, 0xFF] {
+            let coeff = Gf256::new(coeff_raw);
+            let mut dst_ref: Vec<u8> = (0..src.len()).map(|i| ((i * 17) & 0xFF) as u8).collect();
+            let mut dst_nibble = dst_ref.clone();
+            gf256_addmul_slice(&mut dst_ref, &src, coeff);
+            gf256_addmul_cache_blocked_nibble(&mut dst_nibble, &src, coeff);
+            assert_eq!(dst_nibble, dst_ref, "coeff={coeff_raw:#x}");
         }
     }
 }

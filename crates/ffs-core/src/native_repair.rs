@@ -23,8 +23,9 @@ use asupersync::sync::{
 use ffs_block::{BlockBuf, ByteDevice};
 use ffs_btrfs::{BTRFS_INODE_NODATACOW, BtrfsBTree};
 use ffs_repair::codec::{
-    BlockDelta, DirectEncodeRequest, EncodedGroup, direct_encode_workspace_bytes,
-    encode_group_direct, update_encoded_group_delta,
+    BlockDelta, DirectEncodeRequest, EncodedGroup, StripedSlotPlan, encode_group_direct,
+    encode_group_striped_plan, striped_encode_workspace_bytes, update_encoded_group_delta,
+    update_striped_group_delta,
 };
 use ffs_repair::evidence::AnytimeScrubMonitorDetail;
 use ffs_repair::recovery::{GroupRecoveryOrchestrator, RecoveryWriteback, RecoveryWritebackBlock};
@@ -2533,6 +2534,16 @@ fn native_layout(
     tail: &NativeRepairTail,
 ) -> Result<(RepairGroupLayout, RepairGroupDescExt), FfsError> {
     let (sources, _, _) = validation_sizes(id, tail)?;
+    let sub_blocks = StripedSlotPlan::default_sub_blocks(sources, tail.repair_blocks);
+    native_layout_with_sub_blocks(id, tail, sub_blocks)
+}
+
+fn native_layout_with_sub_blocks(
+    id: &NativeFsIdentity,
+    tail: &NativeRepairTail,
+    sub_blocks: u16,
+) -> Result<(RepairGroupLayout, RepairGroupDescExt), FfsError> {
+    let (sources, _, _) = validation_sizes(id, tail)?;
     let validation_span = tail
         .validation_blocks
         .checked_add(1)
@@ -2572,7 +2583,7 @@ fn native_layout(
             .map_err(|_| validation_error(tail, "native symbol size exceeds u16"))?,
         source_block_count: u16::try_from(sources)
             .map_err(|_| validation_error(tail, "native source count exceeds u16"))?,
-        sub_blocks: 1,
+        sub_blocks,
         symbol_alignment: 4,
         repair_start_block: layout.repair_start_block(),
         repair_block_count: tail.repair_blocks,
@@ -3057,9 +3068,18 @@ fn native_codec_budget(
     let budget = allowed.checked_sub(metadata).ok_or_else(|| {
         validation_error(tail, "native working budget is below metadata estimate")
     })?;
-    let estimate = direct_encode_workspace_bytes(sources, id.block_size, tail.repair_blocks)?
-        .checked_mul(if decoding { 8 } else { 1 })
-        .ok_or_else(|| validation_error(tail, "native codec estimate overflows"))?;
+    let sub_blocks = StripedSlotPlan::default_sub_blocks(sources, tail.repair_blocks);
+    let decode_factor = if !decoding {
+        1
+    } else if sub_blocks > 1 {
+        2
+    } else {
+        8
+    };
+    let estimate =
+        striped_encode_workspace_bytes(sources, id.block_size, tail.repair_blocks, sub_blocks)?
+            .checked_mul(decode_factor)
+            .ok_or_else(|| validation_error(tail, "native codec estimate overflows"))?;
     if estimate > budget {
         return Err(validation_error(
             tail,
@@ -3070,6 +3090,27 @@ fn native_codec_budget(
         ));
     }
     Ok(budget)
+}
+
+fn preflight_native_raw_refresh(
+    cx: &Cx,
+    storage: &RepairGroupStorage<'_>,
+    id: &NativeFsIdentity,
+    tail: &NativeRepairTail,
+    expected: &RepairGroupDescExt,
+) -> Result<RawRefreshAdmission, FfsError> {
+    match storage.preflight_raw_refresh(cx, expected) {
+        Ok(raw) => Ok(raw),
+        Err(striped_err) if expected.sub_blocks > 1 => {
+            // Backward-compatible detection of pre-striped (sub_blocks == 1)
+            // legacy native repair descriptors without silently corrupting them.
+            let (_, legacy_expected) = native_layout_with_sub_blocks(id, tail, 1)?;
+            storage
+                .preflight_raw_refresh(cx, &legacy_expected)
+                .map_err(|_| striped_err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -3103,7 +3144,7 @@ fn admit_native_group_unconstrained_root(
     }
     let (layout, expected) = native_layout(id, tail)?;
     let storage = RepairGroupStorage::new(dev, layout);
-    let raw = storage.preflight_raw_refresh(cx, &expected)?;
+    let raw = preflight_native_raw_refresh(cx, &storage, id, tail, &expected)?;
     if raw.descriptor.repair_generation > intent.generation()
         || (intent == ParityIntent::Prepared && !raw.pristine)
         || (!raw.pristine && raw.descriptor.repair_generation == 0)
@@ -3189,7 +3230,7 @@ fn native_sealed_generation(
     };
     let (layout, expected) = native_layout(id, tail)?;
     let storage = RepairGroupStorage::new(dev, layout);
-    let admission = storage.preflight_raw_refresh(cx, &expected)?;
+    let admission = preflight_native_raw_refresh(cx, &storage, id, tail, &expected)?;
     if !admission.committed
         || admission.descriptor.repair_generation != generation
         || native_manifest(cx, dev, layout, generation)? != manifest
@@ -3240,7 +3281,8 @@ fn publish_native_group(
         ));
     }
     verify_validation_table(cx, dev, id, tail, &table, &root)?;
-    let (layout, expected) = native_layout(id, tail)?;
+    let (layout, expected) =
+        native_layout_with_sub_blocks(id, tail, admission.raw.descriptor.sub_blocks)?;
     let storage = RepairGroupStorage::new(dev, layout);
     if storage.preflight_raw_refresh(cx, &expected)? != admission.raw {
         return Err(validation_error(
@@ -3284,7 +3326,8 @@ fn encode_and_publish_native_group(
         ));
     }
     let root = baseline.roots[tail.group.0 as usize];
-    let (layout, expected) = native_layout(id, tail)?;
+    let (layout, expected) =
+        native_layout_with_sub_blocks(id, tail, admission.raw.descriptor.sub_blocks)?;
     let storage = RepairGroupStorage::new(dev, layout);
     if storage.preflight_raw_refresh(cx, &expected)? != admission.raw {
         return Err(validation_error(
@@ -3299,88 +3342,17 @@ fn encode_and_publish_native_group(
         corrupt: &[],
     };
     let (sources, _, _) = validation_sizes(id, tail)?;
-    let delta_budget_ok = u64::from(sources)
-        .saturating_mul(u64::from(sources))
-        .saturating_mul(3)
-        <= admission.codec_budget;
-    let delta_symbols = if let Some(beforeimages) = beforeimages
-        && beforeimages.len() < MAX_DELTA_BEFOREIMAGE_BLOCKS
-        && admission.raw.committed
-        && matches!(admission.intent, ParityIntent::Sealed { .. })
-        && delta_budget_ok
-    {
-        match storage.read_verified_raw_generation(cx, false) {
-            Ok((descriptor, existing))
-                if descriptor == admission.raw.descriptor
-                    && existing.len() == tail.repair_blocks as usize =>
-            {
-                let mut new_blocks = Vec::new();
-                for (&block, old_bytes) in
-                    beforeimages.range(tail.group_start..tail.source_end_exclusive())
-                {
-                    let source_index =
-                        u32::try_from(block.0 - tail.group_start.0).expect("bounded source index");
-                    let new_bytes = view.read_block(cx, block)?.into_inner();
-                    new_blocks.push((source_index, old_bytes.as_slice(), new_bytes));
-                }
-                let deltas: Vec<BlockDelta<'_>> = new_blocks
-                    .iter()
-                    .map(|(source_index, old_block, new_block)| BlockDelta {
-                        source_index: *source_index,
-                        old_block,
-                        new_block: new_block.as_slice(),
-                    })
-                    .collect();
-                let mut group_encoded = EncodedGroup {
-                    group: tail.group,
-                    source_block_count: sources,
-                    symbol_size: id.block_size,
-                    seed: repair_seed(&id.uuid, tail.group),
-                    repair_symbols: existing
-                        .into_iter()
-                        .map(|(esi, data)| EmittedSymbol {
-                            esi,
-                            data,
-                            is_source: false,
-                            degree: 0,
-                        })
-                        .collect(),
-                };
-                update_encoded_group_delta(&mut group_encoded, &deltas)?;
-                Some(
-                    group_encoded
-                        .repair_symbols
-                        .into_iter()
-                        .map(|symbol| (symbol.esi, symbol.data))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let symbols = if let Some(symbols) = delta_symbols {
-        symbols
-    } else {
-        let encoded = encode_group_direct(
-            cx,
-            &view,
-            &id.uuid,
-            DirectEncodeRequest {
-                group: tail.group,
-                first_block: tail.group_start,
-                source_block_count: sources,
-                repair_count: tail.repair_blocks,
-                max_working_bytes: admission.codec_budget,
-            },
-        )?;
-        encoded
-            .repair_symbols
-            .into_iter()
-            .map(|symbol| (symbol.esi, symbol.data))
-            .collect()
-    };
+    let symbols = compute_native_group_symbols(
+        cx,
+        &storage,
+        &view,
+        id,
+        tail,
+        admission,
+        sources,
+        expected.sub_blocks,
+        beforeimages,
+    )?;
     verify_validation_table(cx, dev, id, tail, table, &root)?;
     write_native_parity_intent(
         cx,
@@ -3430,6 +3402,145 @@ fn encode_and_publish_native_group(
             manifest,
         },
     )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn compute_native_group_symbols(
+    cx: &Cx,
+    storage: &RepairGroupStorage<'_>,
+    view: &NativeDigestDevice<'_>,
+    id: &NativeFsIdentity,
+    tail: &NativeRepairTail,
+    admission: &NativeGroupAdmission,
+    sources: u32,
+    sub_blocks: u16,
+    beforeimages: Option<&BTreeMap<BlockNumber, Vec<u8>>>,
+) -> Result<Vec<(u32, Vec<u8>)>, FfsError> {
+    if sub_blocks > 1 {
+        let plan = StripedSlotPlan::from_descriptor(sources, tail.repair_blocks, sub_blocks)?;
+        let max_stripe_k = plan.stripe_source_count(0);
+        let delta_budget_ok = u64::from(max_stripe_k)
+            .saturating_mul(u64::from(max_stripe_k))
+            .saturating_mul(3)
+            <= admission.codec_budget;
+        if let Some(beforeimages) = beforeimages
+            && beforeimages.len() < MAX_DELTA_BEFOREIMAGE_BLOCKS
+            && admission.raw.committed
+            && matches!(admission.intent, ParityIntent::Sealed { .. })
+            && delta_budget_ok
+            && let Ok((descriptor, existing)) = storage.read_verified_raw_generation(cx, false)
+            && descriptor == admission.raw.descriptor
+            && existing.len() == tail.repair_blocks as usize
+        {
+            let mut new_blocks = Vec::new();
+            let mut per_stripe_dirty: BTreeMap<u32, usize> = BTreeMap::new();
+            for (&block, old_bytes) in
+                beforeimages.range(tail.group_start..tail.source_end_exclusive())
+            {
+                let source_index =
+                    u32::try_from(block.0 - tail.group_start.0).expect("bounded source index");
+                *per_stripe_dirty
+                    .entry(source_index % plan.stripe_count)
+                    .or_default() += 1;
+                let new_bytes = view.read_block(cx, block)?.into_inner();
+                new_blocks.push((source_index, old_bytes.as_slice(), new_bytes));
+            }
+            if !per_stripe_dirty
+                .values()
+                .any(|&count| count > (max_stripe_k as usize) / 2)
+            {
+                let mut striped = plan.unflatten_symbols(
+                    tail.group,
+                    tail.group_start,
+                    id.block_size,
+                    repair_seed(&id.uuid, tail.group),
+                    existing,
+                )?;
+                let deltas: Vec<BlockDelta<'_>> = new_blocks
+                    .iter()
+                    .map(|(source_index, old_block, new_block)| BlockDelta {
+                        source_index: *source_index,
+                        old_block,
+                        new_block: new_block.as_slice(),
+                    })
+                    .collect();
+                update_striped_group_delta(&mut striped, &deltas)?;
+                return plan.flatten_symbols(&striped);
+            }
+        }
+        let encoded =
+            encode_group_striped_plan(cx, view, &id.uuid, tail.group, tail.group_start, plan)?;
+        return plan.flatten_symbols(&encoded);
+    }
+
+    let delta_budget_ok = u64::from(sources)
+        .saturating_mul(u64::from(sources))
+        .saturating_mul(3)
+        <= admission.codec_budget;
+    if let Some(beforeimages) = beforeimages
+        && beforeimages.len() < MAX_DELTA_BEFOREIMAGE_BLOCKS
+        && admission.raw.committed
+        && matches!(admission.intent, ParityIntent::Sealed { .. })
+        && delta_budget_ok
+        && let Ok((descriptor, existing)) = storage.read_verified_raw_generation(cx, false)
+        && descriptor == admission.raw.descriptor
+        && existing.len() == tail.repair_blocks as usize
+    {
+        let mut new_blocks = Vec::new();
+        for (&block, old_bytes) in beforeimages.range(tail.group_start..tail.source_end_exclusive())
+        {
+            let source_index =
+                u32::try_from(block.0 - tail.group_start.0).expect("bounded source index");
+            let new_bytes = view.read_block(cx, block)?.into_inner();
+            new_blocks.push((source_index, old_bytes.as_slice(), new_bytes));
+        }
+        let deltas: Vec<BlockDelta<'_>> = new_blocks
+            .iter()
+            .map(|(source_index, old_block, new_block)| BlockDelta {
+                source_index: *source_index,
+                old_block,
+                new_block: new_block.as_slice(),
+            })
+            .collect();
+        let mut group_encoded = EncodedGroup {
+            group: tail.group,
+            source_block_count: sources,
+            symbol_size: id.block_size,
+            seed: repair_seed(&id.uuid, tail.group),
+            repair_symbols: existing
+                .into_iter()
+                .map(|(esi, data)| EmittedSymbol {
+                    esi,
+                    data,
+                    is_source: false,
+                    degree: 0,
+                })
+                .collect(),
+        };
+        update_encoded_group_delta(&mut group_encoded, &deltas)?;
+        return Ok(group_encoded
+            .repair_symbols
+            .into_iter()
+            .map(|symbol| (symbol.esi, symbol.data))
+            .collect());
+    }
+    let encoded = encode_group_direct(
+        cx,
+        view,
+        &id.uuid,
+        DirectEncodeRequest {
+            group: tail.group,
+            first_block: tail.group_start,
+            source_block_count: sources,
+            repair_count: tail.repair_blocks,
+            max_working_bytes: admission.codec_budget,
+        },
+    )?;
+    Ok(encoded
+        .repair_symbols
+        .into_iter()
+        .map(|symbol| (symbol.esi, symbol.data))
+        .collect())
 }
 
 fn native_repair_report(
@@ -3527,6 +3638,57 @@ impl BlockDevice for NativeDigestDevice<'_> {
         Err(FfsError::RepairFailed(
             "native codec view cannot sync input".into(),
         ))
+    }
+    fn supports_contiguous_reads(&self) -> bool {
+        self.corrupt.is_empty() && self.dev.supports_contiguous_reads()
+    }
+    fn read_contiguous_into(
+        &self,
+        cx: &Cx,
+        start: BlockNumber,
+        dst: &mut [u8],
+    ) -> Result<(), FfsError> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        let bs = usize::try_from(self.block_size())
+            .map_err(|_| validation_error(self.tail, "native block size exceeds usize"))?;
+        if bs == 0 || !dst.len().is_multiple_of(bs) {
+            return Err(validation_error(
+                self.tail,
+                "unaligned contiguous read on native codec view",
+            ));
+        }
+        let count = dst.len() / bs;
+        let end = start
+            .0
+            .checked_add(count as u64)
+            .ok_or_else(|| validation_error(self.tail, "contiguous read range overflow"))?;
+        let source_end = self.tail.source_end_exclusive().0;
+        if start.0 < self.tail.group_start.0 || end > source_end {
+            return Err(validation_error(
+                self.tail,
+                "contiguous codec read outside admitted native source group",
+            ));
+        }
+        self.dev.read_contiguous_into(cx, start, dst)?;
+        for idx in 0..count {
+            if idx.trailing_zeros() >= 6 {
+                cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            }
+            let block = BlockNumber(start.0 + idx as u64);
+            let source_index =
+                u32::try_from(block.0 - self.tail.group_start.0).expect("bounded native group");
+            let offset = VALIDATION_HEADER_BYTES + source_index as usize * 32;
+            let slice = &dst[idx * bs..(idx + 1) * bs];
+            if !self.corrupt.contains(&source_index)
+                && blake3::hash(slice).as_bytes() != &self.table[offset..offset + 32]
+            {
+                return Err(FfsError::Corruption {
+                    block: block.0,
+                    detail: "native codec input differs from sealed source digest".into(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -7164,8 +7326,9 @@ mod tests {
             }],
         };
         let tail = &storage.tails[0];
-        let encoder = direct_encode_workspace_bytes(1024, 1024, 64).unwrap();
-        let decoder = encoder * 8;
+        let sub_blocks = StripedSlotPlan::default_sub_blocks(1024, 64);
+        let encoder = striped_encode_workspace_bytes(1024, 1024, 64, sub_blocks).unwrap();
+        let decoder = encoder * if sub_blocks > 1 { 2 } else { 8 };
         // 33 KiB validation capacity, one group and 16 temporary blocks.
         let metadata = 155_648;
         // Four 1 KiB copies and 256 bytes of bookkeeping for all 1024 sources.
@@ -8079,25 +8242,45 @@ mod tests {
                     table: &state.tables[index],
                     corrupt: &[],
                 };
-                let encoded = encode_group_direct(
-                    cx,
-                    &view,
-                    &device.id.uuid,
-                    DirectEncodeRequest {
-                        group: tail.group,
-                        first_block: tail.group_start,
-                        source_block_count: tail.source_blocks().unwrap(),
-                        repair_count: tail.repair_blocks,
-                        max_working_bytes: NATIVE_DELTA_TEST_BUDGET,
-                    },
-                )
-                .unwrap();
-                let expected: Vec<_> = encoded
-                    .repair_symbols
-                    .into_iter()
-                    .map(|symbol| (symbol.esi, symbol.data))
-                    .collect();
-                let (layout, _) = native_layout(&device.id, tail).unwrap();
+                let (layout, expected_desc) = native_layout(&device.id, tail).unwrap();
+                let sources = tail.source_blocks().unwrap();
+                let expected: Vec<_> = if expected_desc.sub_blocks > 1 {
+                    let plan = StripedSlotPlan::from_descriptor(
+                        sources,
+                        tail.repair_blocks,
+                        expected_desc.sub_blocks,
+                    )
+                    .unwrap();
+                    let striped = encode_group_striped_plan(
+                        cx,
+                        &view,
+                        &device.id.uuid,
+                        tail.group,
+                        tail.group_start,
+                        plan,
+                    )
+                    .unwrap();
+                    plan.flatten_symbols(&striped).unwrap()
+                } else {
+                    let encoded = encode_group_direct(
+                        cx,
+                        &view,
+                        &device.id.uuid,
+                        DirectEncodeRequest {
+                            group: tail.group,
+                            first_block: tail.group_start,
+                            source_block_count: sources,
+                            repair_count: tail.repair_blocks,
+                            max_working_bytes: NATIVE_DELTA_TEST_BUDGET,
+                        },
+                    )
+                    .unwrap();
+                    encoded
+                        .repair_symbols
+                        .into_iter()
+                        .map(|symbol| (symbol.esi, symbol.data))
+                        .collect()
+                };
                 let (_, published) = RepairGroupStorage::new(&raw, layout)
                     .read_verified_raw_generation(cx, false)
                     .unwrap();
