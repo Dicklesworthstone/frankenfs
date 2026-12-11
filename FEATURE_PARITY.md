@@ -1,5 +1,19 @@
 # FEATURE_PARITY
 
+> **Sharded MVCC checkpoint snapshot retention (2026-12-11):**
+> Checkpoints now atomically capture and register their published snapshot,
+> retaining it through cloned, borrowed and vectored block collection, device
+> writes and sync. Concurrent overwrites and safe pruning cannot erase a block
+> version before a later checkpoint run resolves it. Inline and external-registry
+> pruning both honor the checkpoint pin, which is released on success, no-op,
+> I/O failure and cancellation. Deterministic regressions interleave a later
+> overwrite and prune from the first device write, require the complete older
+> snapshot, then verify incremental catch-up, failure retries and pin cleanup.
+> Pinned formatting and source review passed; native tests and compiler/Clippy
+> gates remain pending after both bounded builds were SIGKILLed in unchanged
+> `asupersync`. This fixes the existing checkpoint lifetime gap; the broader
+> sharded JBD2 commit and WAL recovery migration remains open.
+
 > **Unified NTFS mount identity and ACL policy (2026-12-11):**
 > `ffs mount --rw` accepts `--sid-map`, `--enforce-acl`, repeated `--uid-map`
 > and repeated `--gid-map`, and passes the resulting native policy through the

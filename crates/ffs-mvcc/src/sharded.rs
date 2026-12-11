@@ -993,6 +993,25 @@ pub struct ShardedMvccStore {
 /// covered exactly.
 const FLUSH_RUN_BUF_KEEP_BYTES: usize = 64 * 1024 * 1024;
 
+/// Keep every version needed by an in-flight checkpoint visible to GC.
+struct FlushSnapshotPin<'a> {
+    store: &'a ShardedMvccStore,
+    snapshot: Snapshot,
+}
+
+impl Drop for FlushSnapshotPin<'_> {
+    fn drop(&mut self) {
+        let _ = self.store.release_snapshot(self.snapshot);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FlushMode {
+    Cloned,
+    Borrowed,
+    Vectored,
+}
+
 impl ShardedMvccStore {
     /// Take the parked run buffer, or a fresh empty one.
     ///
@@ -2115,7 +2134,31 @@ impl ShardedMvccStore {
         device: &D,
         flushed_through: CommitSeq,
     ) -> FfsResult<(usize, CommitSeq)> {
-        let snapshot = self.current_snapshot();
+        let mode = if crate::flush_vectored_enabled() {
+            FlushMode::Vectored
+        } else if crate::flush_borrow_enabled() {
+            FlushMode::Borrowed
+        } else {
+            FlushMode::Cloned
+        };
+        self.flush_to_device_after_with_mode(cx, device, flushed_through, mode)
+    }
+
+    fn flush_to_device_after_with_mode<D: BlockDevice>(
+        &self,
+        cx: &Cx,
+        device: &D,
+        flushed_through: CommitSeq,
+        mode: FlushMode,
+    ) -> FfsResult<(usize, CommitSeq)> {
+        // Capture and registration must be atomic with respect to GC. A plain
+        // current_snapshot() followed by registration leaves a window in which
+        // pruning can remove versions that this checkpoint still needs.
+        let snapshot = self.register_current_snapshot();
+        let _snapshot_pin = FlushSnapshotPin {
+            store: self,
+            snapshot,
+        };
         if snapshot.high <= flushed_through {
             return Ok((0, snapshot.high));
         }
@@ -2125,11 +2168,17 @@ impl ShardedMvccStore {
         // variant collects block numbers first (no copy), then re-resolves each block
         // under its own shard's read lock and appends the BORROWED bytes straight into
         // the run buffer, dropping the lock before every device write.
-        if crate::flush_vectored_enabled() {
-            return self.flush_to_device_after_vectored(cx, device, flushed_through, snapshot);
-        }
-        if crate::flush_borrow_enabled() {
-            return self.flush_to_device_after_borrowed(cx, device, flushed_through, snapshot);
+        // The pin outlives every path, including device errors and cancellation.
+        // In particular, the two-pass paths may resolve a later block only after
+        // an earlier device write allowed another writer to overwrite and prune.
+        match mode {
+            FlushMode::Vectored => {
+                return self.flush_to_device_after_vectored(cx, device, flushed_through, snapshot);
+            }
+            FlushMode::Borrowed => {
+                return self.flush_to_device_after_borrowed(cx, device, flushed_through, snapshot);
+            }
+            FlushMode::Cloned => {}
         }
 
         // Collect visible (block, bytes) across all shards (each under its read lock,
@@ -2745,16 +2794,22 @@ impl ShardedMvccStore {
 
     /// Safe prune using an external [`SnapshotRegistry`].
     ///
-    /// Holds the registry's read lock while pruning to prevent a TOCTOU race
-    /// where a snapshot is registered between reading the watermark and
-    /// pruning versions older than it.
+    /// Holds both the external registry guard and the inline snapshot locks
+    /// while pruning. Internal checkpoint pins must constrain this GC path too,
+    /// even when the caller tracks ordinary readers in an external registry.
     pub fn prune_safe_with_registry(&self, registry: &SnapshotRegistry) -> CommitSeq {
         let wm = registry.watermark_under_guard(|wm_opt| {
-            let wm = wm_opt.unwrap_or_else(|| self.current_snapshot().high);
-            // Prune while the registry's internal lock is still held,
-            // preventing concurrent snapshot registration below the watermark.
-            self.prune_versions_older_than(wm);
-            wm
+            self.active_snapshots.with_all_locked(|min_active| {
+                let wm = wm_opt
+                    .into_iter()
+                    .chain(min_active)
+                    .min()
+                    .unwrap_or_else(|| self.current_snapshot().high);
+                // Registration in either tracker must stay excluded until all
+                // shards have been pruned using their shared oldest snapshot.
+                self.prune_versions_older_than(wm);
+                wm
+            })
         });
         debug!(watermark = wm.0, "prune_safe_registry");
         wm
@@ -3022,6 +3077,255 @@ mod tests {
             3,
             "public full-checkpoint API must not inherit another device's cursor"
         );
+    }
+
+    const CHECKPOINT_MODES: [Option<FlushMode>; 4] = [
+        None,
+        Some(FlushMode::Cloned),
+        Some(FlushMode::Borrowed),
+        Some(FlushMode::Vectored),
+    ];
+    const CHECKPOINT_BLOCK_SIZE: u32 = 16;
+
+    #[derive(Debug, Clone, Copy)]
+    enum CheckpointFailure {
+        None,
+        Write,
+        Sync,
+        CancelWrite,
+    }
+
+    /// The first device write interleaves a later commit and GC between the
+    /// checkpoint's noncontiguous runs, without timing-dependent worker races.
+    struct PruningCheckpointDevice<'a> {
+        inner: CheckpointDevice,
+        store: &'a ShardedMvccStore,
+        snapshot: Snapshot,
+        registry: Option<SnapshotRegistry>,
+        failure: CheckpointFailure,
+        overwrite_performed: AtomicBool,
+        pinned_during_write: AtomicBool,
+        pinned_during_sync: AtomicBool,
+    }
+
+    impl<'a> PruningCheckpointDevice<'a> {
+        fn new(store: &'a ShardedMvccStore, failure: CheckpointFailure) -> Self {
+            Self {
+                inner: CheckpointDevice::new(CHECKPOINT_BLOCK_SIZE, 64),
+                store,
+                snapshot: store.current_snapshot(),
+                registry: None,
+                failure,
+                overwrite_performed: AtomicBool::new(false),
+                pinned_during_write: AtomicBool::new(false),
+                pinned_during_sync: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl BlockDevice for PruningCheckpointDevice<'_> {
+        fn read_block(
+            &self,
+            cx: &Cx,
+            block: BlockNumber,
+        ) -> ffs_error::Result<ffs_block::BlockBuf> {
+            self.inner.read_block(cx, block)
+        }
+
+        fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> ffs_error::Result<()> {
+            if !self.overwrite_performed.swap(true, Ordering::AcqRel) {
+                self.pinned_during_write.store(
+                    self.store.watermark() == Some(self.snapshot.high),
+                    Ordering::Release,
+                );
+                let mut overwrite = self.store.begin();
+                overwrite.stage_write(BlockNumber(20), vec![0xBB; CHECKPOINT_BLOCK_SIZE as usize]);
+                self.store.commit(overwrite).expect("interleaved overwrite");
+                if let Some(registry) = &self.registry {
+                    let later = self.store.current_snapshot();
+                    registry.register(later);
+                    self.store.prune_safe_with_registry(registry);
+                    assert!(registry.release(later));
+                } else {
+                    self.store.prune_safe();
+                }
+            }
+            match self.failure {
+                CheckpointFailure::Write => {
+                    return Err(ffs_error::FfsError::Io(std::io::Error::other(
+                        "injected checkpoint write failure",
+                    )));
+                }
+                CheckpointFailure::CancelWrite => cx.set_cancel_requested(true),
+                CheckpointFailure::None | CheckpointFailure::Sync => {}
+            }
+            cx.checkpoint()
+                .map_err(|_| ffs_error::FfsError::Cancelled)?;
+            self.inner.write_block(cx, block, data)
+        }
+
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+
+        fn sync(&self, cx: &Cx) -> ffs_error::Result<()> {
+            self.pinned_during_sync.store(
+                self.store.watermark() == Some(self.snapshot.high),
+                Ordering::Release,
+            );
+            if matches!(self.failure, CheckpointFailure::Sync) {
+                return Err(ffs_error::FfsError::Io(std::io::Error::other(
+                    "injected checkpoint sync failure",
+                )));
+            }
+            self.inner.sync(cx)
+        }
+    }
+
+    fn checkpoint_store() -> ShardedMvccStore {
+        let store = make_store(4);
+        let mut initial = store.begin();
+        initial.stage_write(BlockNumber(10), vec![0x10; CHECKPOINT_BLOCK_SIZE as usize]);
+        initial.stage_write(BlockNumber(20), vec![0x20; CHECKPOINT_BLOCK_SIZE as usize]);
+        store.commit(initial).expect("initial checkpoint data");
+        store
+    }
+
+    fn checkpoint_in_mode<D: BlockDevice>(
+        mode: Option<FlushMode>,
+        store: &ShardedMvccStore,
+        cx: &Cx,
+        device: &D,
+        flushed_through: CommitSeq,
+    ) -> FfsResult<(usize, CommitSeq)> {
+        match mode {
+            None => store.flush_to_device_after(cx, device, flushed_through),
+            Some(mode) => store.flush_to_device_after_with_mode(cx, device, flushed_through, mode),
+        }
+    }
+
+    #[test]
+    fn flush_snapshot_pin_preserves_versions_across_overwrite_and_prune() {
+        for mode in CHECKPOINT_MODES {
+            for external_registry in [false, true] {
+                let cx = Cx::for_testing();
+                let store = checkpoint_store();
+                let mut device = PruningCheckpointDevice::new(&store, CheckpointFailure::None);
+                if external_registry {
+                    device.registry = Some(SnapshotRegistry::new());
+                }
+                let snapshot = store.current_snapshot();
+                let (flushed, through) =
+                    checkpoint_in_mode(mode, &store, &cx, &device, CommitSeq(0))
+                        .expect("checkpoint");
+
+                assert_eq!(flushed, 2, "checkpoint must retain both blocks: {mode:?}");
+                assert_eq!(through, snapshot.high);
+                assert!(device.overwrite_performed.load(Ordering::Acquire));
+                let blocks = device.inner.blocks.read();
+                assert_eq!(
+                    blocks.get(&BlockNumber(10)),
+                    Some(&vec![0x10; CHECKPOINT_BLOCK_SIZE as usize])
+                );
+                assert_eq!(
+                    blocks.get(&BlockNumber(20)),
+                    Some(&vec![0x20; CHECKPOINT_BLOCK_SIZE as usize]),
+                    "later overwrite must not replace or erase the captured version: {mode:?}"
+                );
+                drop(blocks);
+                assert!(device.pinned_during_write.load(Ordering::Acquire));
+                assert!(device.pinned_during_sync.load(Ordering::Acquire));
+                assert_eq!(store.active_snapshot_count(), 0);
+                assert_eq!(store.watermark(), None);
+
+                let later = store.current_snapshot();
+                assert!(later.high > through);
+                assert_eq!(store.prune_safe(), later.high);
+                let (flushed, through) =
+                    checkpoint_in_mode(mode, &store, &cx, &device.inner, through)
+                        .expect("checkpoint later overwrite");
+                assert_eq!((flushed, through), (1, later.high));
+                assert_eq!(
+                    device.inner.blocks.read().get(&BlockNumber(20)),
+                    Some(&vec![0xBB; CHECKPOINT_BLOCK_SIZE as usize])
+                );
+                assert_eq!(
+                    checkpoint_in_mode(mode, &store, &cx, &device.inner, through)
+                        .expect("no-op checkpoint"),
+                    (0, through)
+                );
+                assert_eq!(
+                    store.active_snapshot_count(),
+                    0,
+                    "no-op must release its pin"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flush_snapshot_pin_releases_on_write_sync_and_cancellation_errors() {
+        for mode in CHECKPOINT_MODES {
+            for failure in [
+                CheckpointFailure::Write,
+                CheckpointFailure::Sync,
+                CheckpointFailure::CancelWrite,
+            ] {
+                let cx = Cx::for_testing();
+                let store = checkpoint_store();
+                let device = PruningCheckpointDevice::new(&store, failure);
+                let error = checkpoint_in_mode(mode, &store, &cx, &device, CommitSeq(0))
+                    .expect_err("injected checkpoint failure");
+                if matches!(failure, CheckpointFailure::CancelWrite) {
+                    assert!(matches!(error, ffs_error::FfsError::Cancelled));
+                } else {
+                    assert!(matches!(error, ffs_error::FfsError::Io(_)));
+                }
+                assert!(device.overwrite_performed.load(Ordering::Acquire));
+                assert!(device.pinned_during_write.load(Ordering::Acquire));
+                if matches!(failure, CheckpointFailure::Sync) {
+                    assert!(device.pinned_during_sync.load(Ordering::Acquire));
+                }
+                assert_eq!(store.active_snapshot_count(), 0, "{mode:?}: {failure:?}");
+                assert_eq!(store.watermark(), None, "{mode:?}: {failure:?}");
+
+                let later = store.current_snapshot();
+                assert_eq!(store.prune_safe(), later.high);
+                let retry_cx = Cx::for_testing();
+                assert_eq!(
+                    checkpoint_in_mode(mode, &store, &retry_cx, &device.inner, CommitSeq(0))
+                        .expect("failed checkpoint remains retryable"),
+                    (2, later.high)
+                );
+                assert_eq!(
+                    device.inner.blocks.read().get(&BlockNumber(20)),
+                    Some(&vec![0xBB; CHECKPOINT_BLOCK_SIZE as usize])
+                );
+                assert_eq!(store.active_snapshot_count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn flush_snapshot_pin_releases_when_cancelled_before_device_io() {
+        for mode in CHECKPOINT_MODES {
+            let cx = Cx::for_testing();
+            cx.set_cancel_requested(true);
+            let store = checkpoint_store();
+            let device = PruningCheckpointDevice::new(&store, CheckpointFailure::None);
+            assert!(matches!(
+                checkpoint_in_mode(mode, &store, &cx, &device, CommitSeq(0)),
+                Err(ffs_error::FfsError::Cancelled)
+            ));
+            assert!(!device.overwrite_performed.load(Ordering::Acquire));
+            assert!(device.inner.blocks.read().is_empty());
+            assert_eq!(store.active_snapshot_count(), 0);
+            assert_eq!(store.watermark(), None);
+        }
     }
 
     #[test]
