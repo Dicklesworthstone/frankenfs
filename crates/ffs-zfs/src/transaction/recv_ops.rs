@@ -430,6 +430,244 @@ struct ChunkProgress {
     bytes: u64,
 }
 
+/// Pending object state preserves holes until the whole receive chunk commits.
+/// In particular, a tail FREE followed by growth must not resurrect old leaves
+/// from the immutable predecessor dnode.
+struct ObjDraft {
+    object_type: u8,
+    bonus_type: u8,
+    checksum_type: u8,
+    compress_type: u8,
+    data_bytes: usize,
+    indirect_shift: u8,
+    nlevels: u8,
+    slots: usize,
+    nblkptr: usize,
+    max_block: u64,
+    bonus: Vec<u8>,
+    raw_bonus: Option<Vec<u8>>,
+    spill: Option<BlockPointer>,
+    existing: Option<Dnode>,
+    leaves: BTreeMap<u64, StagedLeafUpdate>,
+}
+
+impl ObjDraft {
+    /// Clear only allocated data in the requested byte interval. Whole leaves
+    /// become holes; at most two boundary leaves need their payload decoded.
+    #[allow(clippy::too_many_arguments)]
+    fn free_range(
+        &mut self,
+        cx: &Cx,
+        view: &mut Objects,
+        ceiling: u64,
+        free: &DrrFree,
+        raw: bool,
+        order: Endian,
+        alloc: &mut PoolSpaceAllocator,
+        new_txg: u64,
+        staged_writes: &mut Vec<StagedBlockWrite>,
+    ) -> Result<()> {
+        if free.length == 0 {
+            return Ok(());
+        }
+        if !(512..=MAX_BLOCK_BYTES).contains(&self.data_bytes)
+            || !self.data_bytes.is_multiple_of(512)
+        {
+            return Err(corrupt("DRR_FREE target has invalid data block geometry"));
+        }
+        let block_size = self.data_bytes as u64;
+        let first = free.offset / block_size;
+        let to_end = free.length == u64::MAX;
+        let end = if to_end {
+            (u128::from(self.max_block) + 1) * u128::from(block_size)
+        } else {
+            u128::from(
+                free.offset
+                    .checked_add(free.length)
+                    .ok_or_else(|| corrupt("DRR_FREE offset overflow"))?,
+            )
+        };
+        if u128::from(free.offset) >= end || first > self.max_block {
+            return Ok(());
+        }
+        let last = u64::try_from((end - 1) / u128::from(block_size))
+            .map_err(|_| corrupt("DRR_FREE block range overflow"))?
+            .min(self.max_block);
+        let mut blocks = BTreeSet::new();
+        if let Some(existing) = &self.existing {
+            if existing.data_bytes() != self.data_bytes && !(to_end && free.offset == 0) {
+                return Err(unsupported(
+                    "receive FREE cannot reinterpret changed block geometry",
+                ));
+            }
+            blocks.extend(allocated_leaf_blocks_in_range(
+                cx, view, existing, ceiling, first, last,
+            )?);
+        }
+        // A preceding WRITE can allocate a leaf absent from the predecessor.
+        // Include its pending update without iterating across logical holes.
+        for (&block, _) in self.leaves.range(first..=last) {
+            checkpoint(cx)?;
+            blocks.insert(block);
+            if blocks.len() > 65_536 {
+                return Err(unsupported(
+                    "single receive FREE exceeds 65536 staged or allocated blocks",
+                ));
+            }
+        }
+
+        let mut discarded = Vec::new();
+        for block in blocks {
+            checkpoint(cx)?;
+            if matches!(self.leaves.get(&block), Some(StagedLeafUpdate::Hole)) {
+                continue;
+            }
+            let block_start = u128::from(block) * u128::from(block_size);
+            let start = u128::from(free.offset).saturating_sub(block_start) as usize;
+            let stop = (end - block_start).min(u128::from(block_size)) as usize;
+            let update = if start == 0 && stop == self.data_bytes {
+                StagedLeafUpdate::Hole
+            } else {
+                if raw {
+                    // Ciphertext and authenticated bytes cannot be partially
+                    // rewritten without producing new native authentication.
+                    return Err(unsupported(
+                        "raw receive cannot partially free an allocated data block",
+                    ));
+                }
+                let mut bytes = self.free_edge_bytes(cx, view, ceiling, block, order, staged_writes)?;
+                bytes[start..stop].fill(0);
+                if bytes.iter().all(|&byte| byte == 0) {
+                    StagedLeafUpdate::Hole
+                } else {
+                    StagedLeafUpdate::Plaintext(bytes)
+                }
+            };
+            if let Some(StagedLeafUpdate::Prebuilt(bp)) = self.leaves.insert(block, update) {
+                discarded.push(bp);
+            }
+        }
+        discard_received_prebuilt(cx, &discarded, alloc, new_txg, staged_writes)?;
+        if to_end {
+            self.max_block = self
+                .max_block
+                .min(free.offset.saturating_sub(1) / block_size);
+        }
+        Ok(())
+    }
+
+    fn free_edge_bytes(
+        &self,
+        cx: &Cx,
+        view: &mut Objects,
+        ceiling: u64,
+        block: u64,
+        order: Endian,
+        staged_writes: &[StagedBlockWrite],
+    ) -> Result<Vec<u8>> {
+        let (bytes, payload_order) = match self.leaves.get(&block) {
+            Some(StagedLeafUpdate::Plaintext(bytes)) => (bytes.clone(), order),
+            Some(StagedLeafUpdate::Prebuilt(bp)) => {
+                if bp.protected() {
+                    return Err(unsupported("receive FREE cannot rewrite a protected leaf"));
+                }
+                let bytes = if bp.embedded() {
+                    bp.decode_embedded().map_err(|e| parse_err(&e))?
+                } else {
+                    let dvas = bp.data_dvas().map_err(|e| parse_err(&e))?;
+                    let [dva] = dvas.as_slice() else {
+                        return Err(corrupt("received leaf does not have one staged DVA"));
+                    };
+                    let write = staged_writes
+                        .iter()
+                        .find(|write| {
+                            write.vdev_id == dva.vdev
+                                && write.dva_offset == dva.offset
+                                && write.allocated_bytes == dva.allocated_bytes
+                        })
+                        .ok_or_else(|| corrupt("received leaf has no staged payload"))?;
+                    let physical = write
+                        .bytes
+                        .get(..bp.physical_bytes())
+                        .ok_or_else(|| corrupt("received leaf staged payload is truncated"))?;
+                    bp.decode(physical).map_err(|e| parse_err(&e))?
+                };
+                (bytes, bp.payload_order())
+            }
+            Some(StagedLeafUpdate::Hole) => {
+                return Err(corrupt("receive FREE attempted to read a staged hole"));
+            }
+            None => {
+                let existing = self
+                    .existing
+                    .as_ref()
+                    .ok_or_else(|| corrupt("receive FREE edge has no predecessor"))?;
+                if existing.data_bytes() != self.data_bytes {
+                    return Err(unsupported(
+                        "receive FREE cannot partially reinterpret changed block geometry",
+                    ));
+                }
+                let (bytes, payload_order, _) = view
+                    .object_data_block(cx, existing, ceiling, block)?
+                    .ok_or_else(|| corrupt("allocated receive FREE edge became a hole"))?;
+                (bytes.as_ref().clone(), payload_order)
+            }
+        };
+        validate_received_plain_order(self.object_type, payload_order, order)?;
+        if bytes.len() != self.data_bytes {
+            return Err(corrupt("receive FREE edge length disagrees with its dnode"));
+        }
+        checkpoint(cx)?;
+        Ok(bytes)
+    }
+}
+
+/// Remove superseded allocations before their DVAs can be reused in this TXG.
+/// These leaves have not reached COW, so they have not contributed to born space.
+fn discard_received_prebuilt(
+    cx: &Cx,
+    pointers: &[BlockPointer],
+    alloc: &mut PoolSpaceAllocator,
+    new_txg: u64,
+    staged_writes: &mut Vec<StagedBlockWrite>,
+) -> Result<()> {
+    let mut discarded = BTreeSet::new();
+    for bp in pointers {
+        checkpoint(cx)?;
+        if bp.hole() || bp.embedded() {
+            continue;
+        }
+        if bp.birth() != new_txg || bp.level() != 0 {
+            return Err(corrupt("superseded received leaf is not a new leaf allocation"));
+        }
+        for dva in bp.data_dvas().map_err(|e| parse_err(&e))? {
+            if dva.gang || !discarded.insert((dva.vdev, dva.offset, dva.allocated_bytes)) {
+                return Err(corrupt("superseded received leaf has an invalid staged DVA"));
+            }
+        }
+    }
+    if discarded.is_empty() {
+        return Ok(());
+    }
+    let matched = staged_writes
+        .iter()
+        .filter(|write| {
+            discarded.contains(&(write.vdev_id, write.dva_offset, write.allocated_bytes))
+        })
+        .count();
+    if matched != discarded.len() {
+        return Err(corrupt("superseded received leaf has no unique staged write"));
+    }
+    staged_writes.retain(|write| {
+        !discarded.contains(&(write.vdev_id, write.dva_offset, write.allocated_bytes))
+    });
+    for bp in pointers {
+        checkpoint(cx)?;
+        alloc.free_block_dvas(bp, new_txg)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct StagedSubstreamMeta {
     stage_dd_obj: u64,
@@ -1994,7 +2232,10 @@ impl ZfsTransactionEngine {
                     }
                     last_obj = f.object;
                     if f.length != u64::MAX {
-                        last_offset = last_offset.max(f.offset.saturating_add(f.length));
+                        let Some(end_offset) = f.offset.checked_add(f.length) else {
+                            return cleanup_on_abort(self, corrupt("DRR_FREE offset overflow"));
+                        };
+                        last_offset = last_offset.max(end_offset);
                     }
                     pending_bytes = pending_bytes.saturating_add(128);
                     pending_ops.push(RecvOp::Free(f));
@@ -3076,24 +3317,6 @@ impl ZfsTransactionEngine {
                     .then_some(stage_cloned.crypto_version);
 
                 // Track per-object pending mutations in this chunk.
-                struct ObjDraft {
-                    object_type: u8,
-                    bonus_type: u8,
-                    checksum_type: u8,
-                    compress_type: u8,
-                    data_bytes: usize,
-                    indirect_shift: u8,
-                    nlevels: u8,
-                    slots: usize,
-                    nblkptr: usize,
-                    max_block: u64,
-                    bonus: Vec<u8>,
-                    raw_bonus: Option<Vec<u8>>,
-                    spill: Option<BlockPointer>,
-                    existing: Option<Dnode>,
-                    leaves: BTreeMap<u64, StagedLeafUpdate>,
-                }
-
                 let mut meta_dirty_blocks: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
                 let mut object_ranges: BTreeMap<u64, ObjectRangeMeta> = ranges_seed;
                 let mut drafts: BTreeMap<u64, ObjDraft> = BTreeMap::new();
@@ -3456,22 +3679,17 @@ impl ZfsTransactionEngine {
                                 &mut os_view,
                             )?;
                             let d = drafts.get_mut(&f.object).expect("loaded");
-                            let blksz = d.data_bytes as u64;
-                            let start_bid = f.offset / blksz;
-                            if f.length == u64::MAX {
-                                if start_bid == 0 {
-                                    d.max_block = 0;
-                                    d.leaves.insert(0, StagedLeafUpdate::Hole);
-                                } else {
-                                    d.max_block = d.max_block.min(start_bid - 1);
-                                }
-                            } else if f.length > 0 {
-                                let count = f.length.div_ceil(blksz);
-                                let end_bid = start_bid.saturating_add(count).min(d.max_block + 1);
-                                for bid in start_bid..end_bid {
-                                    d.leaves.insert(bid, StagedLeafUpdate::Hole);
-                                }
-                            }
+                            d.free_range(
+                                cx,
+                                &mut os_view,
+                                old_meta_ceil,
+                                f,
+                                stage_cloned.is_raw_encrypted,
+                                order,
+                                alloc,
+                                new_txg,
+                                staged_writes,
+                            )?;
                         }
                         RecvOp::Spill { rec, payload } => {
                             load_draft(

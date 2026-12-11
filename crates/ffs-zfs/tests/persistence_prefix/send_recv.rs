@@ -6,7 +6,7 @@
 use super::*;
 use ffs_ondisk::zfs::crypto::{ZioEncrypt, verify_objset_macs};
 use ffs_ondisk::zfs::send_stream::{
-    DMU_BACKUP_FEATURE_COMPRESSED, DMU_REPLAY_RECORD_BYTES, DrrRecord, Fletcher4Stream,
+    DMU_BACKUP_FEATURE_COMPRESSED, DMU_REPLAY_RECORD_BYTES, DrrFree, DrrRecord, Fletcher4Stream,
     ReceiveResumeToken, StreamCryptoKeydata, StreamHeaderType, StreamMetaDnode,
 };
 use ffs_zfs::reader::dmu::properties::PropertyValue;
@@ -1992,6 +1992,596 @@ fn restamp_substream(
     // A checksum rejection must not accidentally stand in for payload checks.
     checked_substream_records(&output, raw);
     output
+}
+
+fn incremental_free_probe(
+    stream: &[u8],
+    raw: bool,
+    object: u64,
+    offset: u64,
+    length: u64,
+) -> Vec<u8> {
+    let mut selected = false;
+    let probe = restamp_substream(stream, raw, |record, payload| match record {
+        DrrRecord::Begin(_) | DrrRecord::End(_) => Some((record, payload)),
+        DrrRecord::Object(node) if node.object == object && !selected => {
+            selected = true;
+            Some((
+                DrrRecord::Free(DrrFree {
+                    object,
+                    offset,
+                    length,
+                    toguid: node.toguid,
+                }),
+                Vec::new(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(selected, "incremental fixture must name the freed object");
+    assert_eq!(checked_substream_records(&probe, raw).len(), 3);
+    probe
+}
+
+fn free_probe_zvol_streams(cx: &Cx, size: u64, writes: &[(u64, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
+    let timestamp = Timestamp {
+        seconds: 1_730_100_081,
+        nanos: 0,
+    };
+    let built = build_clean_zfs_pool(&PoolFixtureSpec {
+        ashift: 9,
+        ..send_recv_pool_spec(32 * 1024 * 1024)
+    });
+    let devices: Vec<_> = built
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut sender = open_engine_on_devices(
+        cx,
+        &devices,
+        default_write_opts(built.pool_guid, built.initial_slot),
+    )
+    .unwrap();
+    let source = vec![b"data".to_vec(), b"free_source".to_vec()];
+    sender
+        .zvol_create(
+            cx,
+            &[b"data".to_vec()],
+            b"free_source",
+            &ZfsZvolCreateOptions {
+                volsize: size,
+                volblocksize: 4096,
+                sparse: true,
+                initial_props: vec![("compression".to_owned(), ZfsPropertySetValue::Number(15))],
+                timestamp,
+            },
+        )
+        .into_result()
+        .unwrap();
+    for (offset, bytes) in writes {
+        sender
+            .zvol_write_at(cx, &source, *offset, bytes, ZfsDataChecksum::Fletcher4)
+            .into_result()
+            .unwrap();
+    }
+    sender
+        .create_snapshot(cx, &source, b"base", timestamp)
+        .into_result()
+        .unwrap();
+    // Make the next native stream name object 1. The FREE probes deliberately
+    // keep only its BEGIN/END and replace that OBJECT with a byte-range FREE.
+    sender
+        .zvol_write_at(cx, &source, 0, &[0xF9; 512], ZfsDataChecksum::Fletcher4)
+        .into_result()
+        .unwrap();
+    sender
+        .create_snapshot(cx, &source, b"next", timestamp)
+        .into_result()
+        .unwrap();
+    let mut mos = sender.open_read_objects(cx).unwrap();
+    let mut request = ZfsSendRequest::full(source.clone(), b"base".to_vec());
+    request.compressed = true;
+    request.embedded = true;
+    let mut full = Vec::new();
+    send_stream(cx, &mut mos, &request, &mut full).unwrap();
+    let mut request = ZfsSendRequest::full(source, b"next".to_vec());
+    request.from = Some(ZfsSendFrom::Snapshot(b"base".to_vec()));
+    let mut incremental = Vec::new();
+    send_stream(cx, &mut mos, &request, &mut incremental).unwrap();
+    (full, incremental)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn receive_free_preserves_partial_blocks_and_prior_snapshot_bytes() {
+    const BLOCK: usize = 4096;
+    let cx = Cx::for_testing();
+    let original: Vec<u8> = (0..3 * BLOCK).map(|index| (index % 251 + 1) as u8).collect();
+    let (full, incremental) =
+        free_probe_zvol_streams(&cx, original.len() as u64, &[(0, original.clone())]);
+    let destination = vec![b"data".to_vec(), b"free_ranges".to_vec()];
+    let target = build_clean_zfs_pool(&PoolFixtureSpec {
+        ashift: 9,
+        ..send_recv_pool_spec(32 * 1024 * 1024)
+    });
+    let baseline_devices: Vec<_> = target
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut baseline = open_engine_on_devices(
+        &cx,
+        &baseline_devices,
+        default_write_opts(target.pool_guid, target.initial_slot),
+    )
+    .unwrap();
+    baseline
+        .receive_stream(
+            &cx,
+            &ZfsRecvRequest::new(destination.clone()),
+            &mut Cursor::new(full),
+        )
+        .into_result()
+        .unwrap();
+    let baseline_slot = baseline.committed_slot();
+    let node = native_zpl_file_dnode(&cx, &baseline, &baseline_devices[0], &destination, 1);
+    let leaves = native_plain_leaf_pointers(&baseline_devices[0], &node);
+    assert_eq!(leaves.len(), 3);
+    assert!(leaves.iter().all(|pointer| pointer.compression() == 15));
+    drop(baseline);
+
+    for (name, offset, length) in [
+        ("within-block", 100_u64, 100_u64),
+        ("crossing-blocks", BLOCK as u64 - 96, 200),
+        ("partial-edges-and-whole-block", 100, 2 * BLOCK as u64 + 200),
+        ("whole-block", BLOCK as u64, BLOCK as u64),
+        ("empty", 111, 0),
+        ("past-data", 4 * BLOCK as u64, 512),
+        ("truncate-partial-block-zero", 100, u64::MAX),
+        ("truncate-partial-later-block", BLOCK as u64 + 100, u64::MAX),
+        ("truncate-all", 0, u64::MAX),
+    ] {
+        let mut expected = original.clone();
+        let start = usize::try_from(offset).unwrap().min(expected.len());
+        let end = if length == u64::MAX {
+            expected.len()
+        } else {
+            usize::try_from(offset + length).unwrap().min(expected.len())
+        };
+        expected[start..end].fill(0);
+        let stream = incremental_free_probe(&incremental, false, 1, offset, length);
+        let devices: Vec<_> = baseline_devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let mut receiver = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(target.pool_guid, baseline_slot),
+        )
+        .unwrap();
+        receiver
+            .receive_stream(
+                &cx,
+                &ZfsRecvRequest::new(destination.clone()),
+                &mut Cursor::new(stream),
+            )
+            .into_result()
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let slot = receiver.committed_slot();
+        drop(receiver);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let reopened =
+            open_engine_on_devices(&cx, &durable, default_write_opts(target.pool_guid, slot))
+                .unwrap();
+        let mut mos = reopened.open_read_objects(&cx).unwrap();
+        for snapshot in [None, Some(b"next".as_slice())] {
+            let mut view = mos.zvol(&cx, &destination, snapshot).unwrap();
+            assert_eq!(view.info().size_bytes, original.len() as u64, "{name}");
+            assert_eq!(view.read(&cx, 0, original.len()).unwrap(), expected, "{name}");
+            assert!(view.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
+        }
+        let mut previous = mos.zvol(&cx, &destination, Some(b"base")).unwrap();
+        assert_eq!(
+            previous.read(&cx, 0, original.len()).unwrap(),
+            original,
+            "{name}"
+        );
+        let node = native_zpl_file_dnode(&cx, &reopened, &durable[0], &destination, 1);
+        assert_eq!(
+            native_plain_leaf_pointers(&durable[0], &node).len(),
+            expected
+                .chunks_exact(BLOCK)
+                .filter(|bytes| bytes.iter().any(|&byte| byte != 0))
+                .count(),
+            "{name}: wholly freed blocks must be holes"
+        );
+        assert_pool_scrub_and_allocation_clean(&cx, &durable, target.pool_guid, Some(slot));
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn receive_free_spans_sparse_indirect_trees_without_materializing_holes() {
+    const BLOCK: u64 = 4096;
+    const DISTANT: u64 = 1 << 30;
+    let cx = Cx::for_testing();
+    let first = vec![0x31; BLOCK as usize];
+    let middle = vec![0x72; BLOCK as usize];
+    let last = vec![0xB5; BLOCK as usize];
+    let (full, incremental) = free_probe_zvol_streams(
+        &cx,
+        DISTANT + BLOCK,
+        &[
+            (0, first.clone()),
+            (DISTANT / 2, middle.clone()),
+            (DISTANT, last.clone()),
+        ],
+    );
+    let destination = vec![b"data".to_vec(), b"sparse_free".to_vec()];
+    let target = build_clean_zfs_pool(&PoolFixtureSpec {
+        ashift: 9,
+        ..send_recv_pool_spec(32 * 1024 * 1024)
+    });
+    let devices: Vec<_> = target
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut receiver = open_engine_on_devices(
+        &cx,
+        &devices,
+        default_write_opts(target.pool_guid, target.initial_slot),
+    )
+    .unwrap();
+    receiver
+        .receive_stream(
+            &cx,
+            &ZfsRecvRequest::new(destination.clone()),
+            &mut Cursor::new(full),
+        )
+        .into_result()
+        .unwrap();
+    let node = native_zpl_file_dnode(&cx, &receiver, &devices[0], &destination, 1);
+    assert!(node.levels() >= 2);
+    assert_eq!(native_plain_leaf_pointers(&devices[0], &node).len(), 3);
+    let stream = incremental_free_probe(&incremental, false, 1, 100, DISTANT + 100);
+    receiver
+        .receive_stream(
+            &cx,
+            &ZfsRecvRequest::new(destination.clone()),
+            &mut Cursor::new(stream),
+        )
+        .into_result()
+        .unwrap();
+    let slot = receiver.committed_slot();
+    drop(receiver);
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let reopened =
+        open_engine_on_devices(&cx, &durable, default_write_opts(target.pool_guid, slot)).unwrap();
+    let mut mos = reopened.open_read_objects(&cx).unwrap();
+    let mut expected_first = first.clone();
+    expected_first[100..].fill(0);
+    let mut expected_last = last.clone();
+    expected_last[..200].fill(0);
+    let mut view = mos.zvol(&cx, &destination, None).unwrap();
+    assert_eq!(view.read(&cx, 0, BLOCK as usize).unwrap(), expected_first);
+    assert_eq!(view.read(&cx, DISTANT, BLOCK as usize).unwrap(), expected_last);
+    for offset in [BLOCK, DISTANT / 2, DISTANT - BLOCK] {
+        assert_eq!(
+            view.read(&cx, offset, BLOCK as usize).unwrap(),
+            vec![0; BLOCK as usize]
+        );
+    }
+    assert!(view.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
+    let mut previous = mos.zvol(&cx, &destination, Some(b"base")).unwrap();
+    for (offset, expected) in [(0, first), (DISTANT / 2, middle), (DISTANT, last)] {
+        assert_eq!(previous.read(&cx, offset, BLOCK as usize).unwrap(), expected);
+    }
+    let node = native_zpl_file_dnode(&cx, &reopened, &durable[0], &destination, 1);
+    assert_eq!(native_plain_leaf_pointers(&durable[0], &node).len(), 2);
+    assert_pool_scrub_and_allocation_clean(&cx, &durable, target.pool_guid, Some(slot));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn receive_free_edits_pending_plain_compressed_and_embedded_writes() {
+    use ffs_ondisk::zfs::send_stream::DrrWriteEmbedded;
+
+    const BLOCK: usize = 4096;
+    let cx = Cx::for_testing();
+    let original: Vec<u8> = (0..4 * BLOCK)
+        .map(|index| 0x51 + (index / BLOCK) as u8)
+        .collect();
+    let (full, _) = free_probe_zvol_streams(&cx, original.len() as u64, &[(0, original.clone())]);
+    let destination = vec![b"data".to_vec(), b"pending_free".to_vec()];
+    let target = build_clean_zfs_pool(&PoolFixtureSpec {
+        ashift: 9,
+        ..send_recv_pool_spec(32 * 1024 * 1024)
+    });
+    let mut receive = ZfsRecvRequest::new(destination.clone());
+    // All data WRITEs and the following FREE must be applied in one transaction.
+    receive.checkpoint_bytes = u64::MAX;
+
+    for encoding in ["plain", "compressed", "embedded"] {
+        let mut converted = 0;
+        let encoded = restamp_substream(&full, false, |record, payload| {
+            let DrrRecord::Write(mut write) = record else {
+                return Some((record, payload));
+            };
+            if write.object != 1 {
+                return Some((DrrRecord::Write(write), payload));
+            }
+            assert_eq!(write.logical_size, BLOCK as u64);
+            assert_eq!(write.compressiontype, 15);
+            let logical =
+                ffs_ondisk::zfs::decompress(&payload, write.compressiontype, BLOCK).unwrap();
+            let start = usize::try_from(write.offset).unwrap();
+            assert_eq!(logical, original[start..start + BLOCK]);
+            converted += 1;
+            match encoding {
+                "plain" => {
+                    write.compressiontype = 0;
+                    write.compressed_size = 0;
+                    Some((DrrRecord::Write(write), logical))
+                }
+                "compressed" => Some((DrrRecord::Write(write), payload)),
+                "embedded" => {
+                    // Native LZ4's four-byte prefix identifies the payload
+                    // before the regular block's sector padding.
+                    let body_len = u32::from_be_bytes(payload[..4].try_into().unwrap());
+                    let psize = 4 + usize::try_from(body_len).unwrap();
+                    assert!(psize <= 112, "fixture must fit an embedded BP");
+                    let mut packed = payload[..psize].to_vec();
+                    packed.resize(psize.next_multiple_of(8), 0);
+                    Some((
+                        DrrRecord::WriteEmbedded(DrrWriteEmbedded {
+                            object: write.object,
+                            offset: write.offset,
+                            length: write.logical_size,
+                            toguid: write.toguid,
+                            compression: 15,
+                            etype: 0,
+                            lsize: BLOCK as u32,
+                            psize: u32::try_from(psize).unwrap(),
+                        }),
+                        packed,
+                    ))
+                }
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(converted, 4);
+        let no_data = restamp_substream(&encoded, false, |record, payload| match record {
+            DrrRecord::Write(write) if write.object == 1 => None,
+            DrrRecord::WriteEmbedded(write) if write.object == 1 => None,
+            _ => Some((record, payload)),
+        });
+        let control_devices: Vec<_> = target
+            .members
+            .iter()
+            .cloned()
+            .map(FaultableMemberDevice::new)
+            .collect();
+        let mut control = open_engine_on_devices(
+            &cx,
+            &control_devices,
+            default_write_opts(target.pool_guid, target.initial_slot),
+        )
+        .unwrap();
+        control
+            .receive_stream(&cx, &receive, &mut Cursor::new(no_data))
+            .into_result()
+            .unwrap();
+        let control_allocated = pool_allocated_bytes(
+            &cx,
+            &control_devices,
+            target.pool_guid,
+            control.committed_slot(),
+        );
+
+        for (name, offset, length) in [
+            ("partial", 100_u64, 100_u64),
+            ("whole", 0, original.len() as u64),
+            ("truncate", BLOCK as u64 + 100, u64::MAX),
+        ] {
+            let mut expected = original.clone();
+            let end = if length == u64::MAX {
+                expected.len()
+            } else {
+                usize::try_from(offset + length).unwrap()
+            };
+            expected[usize::try_from(offset).unwrap()..end].fill(0);
+            let mut probe = Vec::new();
+            let mut rolling = Fletcher4Stream::new(Endian::Little);
+            let mut inserted = false;
+            for (_, record, payload) in checked_substream_records(&encoded, false) {
+                let after_last_write = match &record {
+                    DrrRecord::Write(write) => {
+                        (write.object == 1
+                            && write.offset + write.logical_size == original.len() as u64)
+                            .then_some(write.toguid)
+                    }
+                    DrrRecord::WriteEmbedded(write) => {
+                        (write.object == 1
+                            && write.offset + write.length == original.len() as u64)
+                            .then_some(write.toguid)
+                    }
+                    _ => None,
+                };
+                let mut header = record.encode_header(Endian::Little).unwrap();
+                rolling
+                    .stamp_record(&mut header, &payload, record.record_type())
+                    .unwrap();
+                probe.extend_from_slice(&header);
+                probe.extend_from_slice(&payload);
+                if let Some(toguid) = after_last_write {
+                    assert!(!inserted);
+                    inserted = true;
+                    let free = DrrRecord::Free(DrrFree {
+                        object: 1,
+                        offset,
+                        length,
+                        toguid,
+                    });
+                    let mut header = free.encode_header(Endian::Little).unwrap();
+                    rolling
+                        .stamp_record(&mut header, &[], free.record_type())
+                        .unwrap();
+                    probe.extend_from_slice(&header);
+                }
+            }
+            assert!(inserted);
+            checked_substream_records(&probe, false);
+            let devices: Vec<_> = target
+                .members
+                .iter()
+                .cloned()
+                .map(FaultableMemberDevice::new)
+                .collect();
+            let mut receiver = open_engine_on_devices(
+                &cx,
+                &devices,
+                default_write_opts(target.pool_guid, target.initial_slot),
+            )
+            .unwrap();
+            receiver
+                .receive_stream(&cx, &receive, &mut Cursor::new(probe))
+                .into_result()
+                .unwrap_or_else(|error| panic!("{encoding}/{name}: {error:?}"));
+            let slot = receiver.committed_slot();
+            drop(receiver);
+            let durable: Vec<_> = devices
+                .iter()
+                .map(FaultableMemberDevice::fresh_from_durable)
+                .collect();
+            let reopened =
+                open_engine_on_devices(&cx, &durable, default_write_opts(target.pool_guid, slot))
+                    .unwrap();
+            let mut mos = reopened.open_read_objects(&cx).unwrap();
+            for snapshot in [None, Some(b"base".as_slice())] {
+                let mut view = mos.zvol(&cx, &destination, snapshot).unwrap();
+                assert_eq!(
+                    view.read(&cx, 0, original.len()).unwrap(),
+                    expected,
+                    "{encoding}/{name}"
+                );
+                assert!(view.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
+            }
+            let node = native_zpl_file_dnode(&cx, &reopened, &durable[0], &destination, 1);
+            let nonzero_blocks = expected
+                .chunks_exact(BLOCK)
+                .filter(|bytes| bytes.iter().any(|&byte| byte != 0))
+                .count();
+            assert_eq!(
+                native_plain_leaf_pointers(&durable[0], &node).len(),
+                nonzero_blocks
+            );
+            assert_pool_scrub_and_allocation_clean(&cx, &durable, target.pool_guid, Some(slot));
+            if name == "whole" {
+                assert_eq!(
+                    pool_allocated_bytes(&cx, &durable, target.pool_guid, slot),
+                    control_allocated,
+                    "{encoding}: discarded prebuilt WRITEs must release their allocations"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn receive_truncate_then_grow_keeps_discarded_committed_blocks_as_holes() {
+    const BLOCK: usize = 4096;
+    let cx = Cx::for_testing();
+    let original = vec![0x67; 5 * BLOCK];
+    let replacement = vec![0xD3; BLOCK];
+    let (full, incremental) =
+        free_probe_zvol_streams(&cx, original.len() as u64, &[(0, original.clone())]);
+    let mut inserted_free = false;
+    let mut inserted_write = false;
+    let probe = restamp_substream(&incremental, false, |record, payload| match record {
+        DrrRecord::Begin(_) | DrrRecord::End(_) => Some((record, payload)),
+        DrrRecord::Object(node) if node.object == 1 => {
+            assert!(!inserted_free);
+            inserted_free = true;
+            Some((
+                DrrRecord::Free(DrrFree {
+                    object: 1,
+                    offset: 100,
+                    length: u64::MAX,
+                    toguid: node.toguid,
+                }),
+                Vec::new(),
+            ))
+        }
+        DrrRecord::Write(mut write) if write.object == 1 && !inserted_write => {
+            assert!(inserted_free);
+            assert_eq!(write.logical_size, BLOCK as u64);
+            inserted_write = true;
+            write.offset = 4 * BLOCK as u64;
+            write.compressiontype = 0;
+            write.compressed_size = 0;
+            Some((DrrRecord::Write(write), replacement.clone()))
+        }
+        _ => None,
+    });
+    assert!(inserted_free && inserted_write);
+    assert_eq!(checked_substream_records(&probe, false).len(), 4);
+    let destination = vec![b"data".to_vec(), b"truncate_grow".to_vec()];
+    let target = build_clean_zfs_pool(&PoolFixtureSpec {
+        ashift: 9,
+        ..send_recv_pool_spec(32 * 1024 * 1024)
+    });
+    let devices: Vec<_> = target
+        .members
+        .into_iter()
+        .map(FaultableMemberDevice::new)
+        .collect();
+    let mut receiver = open_engine_on_devices(
+        &cx,
+        &devices,
+        default_write_opts(target.pool_guid, target.initial_slot),
+    )
+    .unwrap();
+    let mut receive = ZfsRecvRequest::new(destination.clone());
+    receive.checkpoint_bytes = u64::MAX;
+    receiver
+        .receive_stream(&cx, &receive, &mut Cursor::new(full))
+        .into_result()
+        .unwrap();
+    receiver
+        .receive_stream(&cx, &receive, &mut Cursor::new(probe))
+        .into_result()
+        .unwrap();
+    let slot = receiver.committed_slot();
+    drop(receiver);
+    let durable: Vec<_> = devices
+        .iter()
+        .map(FaultableMemberDevice::fresh_from_durable)
+        .collect();
+    let reopened =
+        open_engine_on_devices(&cx, &durable, default_write_opts(target.pool_guid, slot)).unwrap();
+    let mut expected = original.clone();
+    expected[100..4 * BLOCK].fill(0);
+    expected[4 * BLOCK..].copy_from_slice(&replacement);
+    let mut mos = reopened.open_read_objects(&cx).unwrap();
+    for snapshot in [None, Some(b"next".as_slice())] {
+        let mut view = mos.zvol(&cx, &destination, snapshot).unwrap();
+        assert_eq!(view.read(&cx, 0, expected.len()).unwrap(), expected);
+        assert!(view.scrub(&cx, ScrubLimits::default()).unwrap().is_clean());
+    }
+    let mut previous = mos.zvol(&cx, &destination, Some(b"base")).unwrap();
+    assert_eq!(previous.read(&cx, 0, original.len()).unwrap(), original);
+    let node = native_zpl_file_dnode(&cx, &reopened, &durable[0], &destination, 1);
+    assert_eq!(native_plain_leaf_pointers(&durable[0], &node).len(), 2);
+    assert_pool_scrub_and_allocation_clean(&cx, &durable, target.pool_guid, Some(slot));
 }
 
 fn restamp_raw_keydata(
@@ -4461,6 +5051,96 @@ fn raw_encrypted_send_recv_is_keyless_and_verifies_macs_on_unlock() {
             "raw identity case {case}"
         );
         assert_media_unchanged(&dst_devs, &before);
+    }
+    for length in [1, u64::MAX] {
+        // A keyless raw receiver cannot authenticate a rewritten partial block.
+        // Refusal must preserve the durable zero-progress checkpoint and base.
+        let probe = incremental_free_probe(&raw_e2, true, sec_obj, 1, length);
+        let devices: Vec<_> = dst_devs
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let mut receiver = open_engine_on_devices(
+            &cx,
+            &devices,
+            default_write_opts(dst_built.pool_guid, dst_engine.committed_slot()),
+        )
+        .unwrap();
+        let checkpoint = Arc::new(Mutex::new(None));
+        let checkpoint_for_hook = Arc::clone(&checkpoint);
+        let member_for_hook = devices[0].clone();
+        receiver.with_fault_hook(move |event| {
+            if event.operation == "recv_begin" && event.stage == ZfsPersistenceStage::AckPublished {
+                *checkpoint_for_hook.lock().unwrap() = Some((
+                    event.txg,
+                    member_for_hook.write_calls(),
+                    member_for_hook.durable_snapshot(),
+                ));
+            }
+            Ok(())
+        });
+        let mut request = ZfsRecvRequest::new(vault_dst.clone());
+        request.resumable = true;
+        request.checkpoint_bytes = u64::MAX;
+        match receiver.receive_stream(&cx, &request, &mut Cursor::new(probe)) {
+            ZfsRecvOutcome::Interrupted {
+                reason,
+                cleanup_error: None,
+                ..
+            } => assert!(
+                reason.to_string().contains("raw receive cannot partially free"),
+                "unexpected raw FREE refusal: {reason}"
+            ),
+            outcome => panic!("partial raw FREE was accepted: {outcome:?}"),
+        }
+        let (checkpoint_txg, checkpoint_writes, checkpoint_media) =
+            checkpoint.lock().unwrap().take().unwrap();
+        assert_eq!(receiver.committed_txg(), checkpoint_txg);
+        assert_eq!(devices[0].write_calls(), checkpoint_writes);
+        assert_eq!(devices[0].durable_snapshot(), checkpoint_media);
+        let slot = receiver.committed_slot();
+        drop(receiver);
+        let durable: Vec<_> = devices
+            .iter()
+            .map(FaultableMemberDevice::fresh_from_durable)
+            .collect();
+        let mut reopened = open_engine_on_devices(
+            &cx,
+            &durable,
+            default_write_opts(dst_built.pool_guid, slot),
+        )
+        .unwrap();
+        let state = reopened
+            .inspect_receive_resume_state(&cx, &vault_dst)
+            .unwrap()
+            .unwrap();
+        assert_eq!((state.object, state.offset, state.bytes), (0, 0, 0));
+        let mut mos = reopened.open_read_objects(&cx).unwrap();
+        mos.load_key(&cx, &vault_dst, &wrapping_key).unwrap();
+        assert_eq!(
+            mos.zpl(&cx, &vault_dst)
+                .unwrap()
+                .read(&cx, sec_obj, 0, sec_e1.len())
+                .unwrap(),
+            sec_e1
+        );
+        assert_eq!(
+            mos.zpl_snapshot(&cx, &vault_dst, b"e1")
+                .unwrap()
+                .read(&cx, sec_obj, 0, sec_e1.len())
+                .unwrap(),
+            sec_e1
+        );
+        reopened
+            .abort_receive(&cx, &vault_dst)
+            .into_result()
+            .unwrap();
+        assert_pool_scrub_and_allocation_clean(
+            &cx,
+            &durable,
+            dst_built.pool_guid,
+            Some(reopened.committed_slot()),
+        );
     }
     let mut plain_source = src_engine.open_read_objects(&cx).unwrap();
     plain_source

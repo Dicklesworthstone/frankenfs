@@ -1,5 +1,21 @@
 # FEATURE_PARITY
 
+> **ZFS receive byte-range FREE and truncation (bd-jbo9q):** Native receive
+> preserves bytes outside unaligned FREE ranges, rewrites partial boundary
+> blocks, and visits allocated leaves instead of expanding sparse logical
+> ranges. Tail FREE retains hole tombstones so later writes in the same TXG
+> cannot resurrect discarded predecessor blocks. FREE can edit pending plain,
+> compressed and embedded writes; superseded pending physical allocations and
+> their queued writes are reclaimed together. Partial frees of allocated raw
+> encrypted blocks are refused before chunk publication. Authored persistence
+> regressions cover durable head/snapshot bytes, a 1 GiB sparse range, pending
+> encoding variants, allocation accounting, truncation/regrowth and raw refusal.
+> Each FREE is bounded to 65,536 allocated or pending leaves and 16 MiB of
+> indirect metadata; larger dense operations can be refused without publication.
+> Rust syntax parsing and independent source review passed; the pinned compiler,
+> runtime tests, formatting and workspace Clippy gates remain unavailable in this
+> executor. The send/receive bead and native interoperability acceptance stay open.
+
 > **Validation status for the 2026-12-01 changes:** Focused regression
 > tests are included, but runtime and workspace compiler/Clippy qualification
 > remain pending after repeated executor failures and hosted runner queuing.
