@@ -8745,6 +8745,8 @@ fn log_mount_shutdown_metrics(
         lookup_dispatch_nanos = metrics.lookup_dispatch_nanos,
         readdir_dispatch_count = metrics.readdir_dispatch_count,
         readdir_dispatch_nanos = metrics.readdir_dispatch_nanos,
+        read_dispatch_count = metrics.read_dispatch_count,
+        read_dispatch_nanos = metrics.read_dispatch_nanos,
         requests_throttled = metrics.requests_throttled,
         requests_shed = metrics.requests_shed,
         "managed_mount_shutdown_complete"
@@ -8754,7 +8756,7 @@ fn log_mount_shutdown_metrics(
         Ok("1" | "true")
     ) {
         eprintln!(
-            "mount_dispatch_metrics,filesystem={filesystem},getattr_dispatch_count={},getattr_dispatch_nanos={},getxattr_dispatch_count={},getxattr_request_count={},getxattr_dispatch_nanos={},lookup_dispatch_count={},lookup_dispatch_nanos={},readdir_dispatch_count={},readdir_dispatch_nanos={},mutation_dispatch_count={},mutation_dispatch_nanos={},other_dispatch_count={},other_dispatch_nanos={},handler_total_count={},handler_total_nanos={},forget_nodes={},readdirplus_memo_remembers={},readdirplus_memo_hits={}",
+            "mount_dispatch_metrics,filesystem={filesystem},getattr_dispatch_count={},getattr_dispatch_nanos={},getxattr_dispatch_count={},getxattr_request_count={},getxattr_dispatch_nanos={},lookup_dispatch_count={},lookup_dispatch_nanos={},readdir_dispatch_count={},readdir_dispatch_nanos={},read_dispatch_count={},read_dispatch_nanos={},bytes_read={},mutation_dispatch_count={},mutation_dispatch_nanos={},other_dispatch_count={},other_dispatch_nanos={},handler_total_count={},handler_total_nanos={},forget_nodes={},readdirplus_memo_remembers={},readdirplus_memo_hits={}",
             metrics.getattr_dispatch_count,
             metrics.getattr_dispatch_nanos,
             metrics.getxattr_dispatch_count,
@@ -8764,6 +8766,9 @@ fn log_mount_shutdown_metrics(
             metrics.lookup_dispatch_nanos,
             metrics.readdir_dispatch_count,
             metrics.readdir_dispatch_nanos,
+            metrics.read_dispatch_count,
+            metrics.read_dispatch_nanos,
+            metrics.bytes_read,
             metrics.mutation_dispatch_count,
             metrics.mutation_dispatch_nanos,
             metrics.other_dispatch_count,

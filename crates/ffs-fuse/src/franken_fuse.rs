@@ -51,6 +51,7 @@ impl FrankenFuse {
                 worker_dispatch: options.worker_threads > 0,
                 parallel_dirops: options.worker_threads > 1,
                 read_only: options.read_only,
+                attr_ttl: resolve_attr_ttl_from_env(),
                 atime: options.atime,
                 atime_fresh: crate::AtimeFresh::default(),
                 writeback_cache: options.writeback_cache.is_enabled(),
@@ -957,7 +958,13 @@ impl FrankenFuse {
                 self.inner.write_priv_clean.note_created_inode(&attr);
                 self.inner.lookup_refcounts.retain(attr.ino.0);
                 if reply
-                    .try_created(&ATTR_TTL, &to_file_attr(&attr), attr.generation, fh, open_flags)
+                    .try_created(
+                        &self.inner.attr_ttl,
+                        &to_file_attr(&attr),
+                        attr.generation,
+                        fh,
+                        open_flags,
+                    )
                     .is_err()
                 {
                     drop(inode_guards);
@@ -1395,7 +1402,7 @@ impl FrankenFuse {
                 .ops
                 .directory_has_name_aliases(cx, scope, parent)?
         {
-            Ok(ATTR_TTL)
+            Ok(self.inner.attr_ttl)
         } else {
             Ok(Duration::ZERO)
         }

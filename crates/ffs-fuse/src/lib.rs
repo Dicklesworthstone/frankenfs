@@ -1262,6 +1262,24 @@ fn count_memoized_requests_from_value(value: Option<&str>) -> bool {
 ///
 /// Read-only images are immutable, so a generous TTL is safe.
 const ATTR_TTL: Duration = Duration::from_secs(60);
+
+/// Resolve the FUSE attribute/entry TTL from `FFS_FUSE_ATTR_TTL_MS`.
+///
+/// Unset, empty, or unparseable values keep [`ATTR_TTL`] (60 s). Explicit `"0"`
+/// sets `Duration::ZERO`, disabling kernel VFS attribute/entry caching so every
+/// `stat`/`fstat` crosses `/dev/fuse` into [`FrankenFuse::getattr`] (used by
+/// the §9.5 FUSE-crossing `getattr` latency measurement so VFS cache hits can
+/// never masquerade as daemon latency).
+#[must_use]
+pub fn resolve_attr_ttl_from_value(raw: Option<&str>) -> Duration {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(ATTR_TTL, Duration::from_millis)
+}
+
+#[must_use]
+fn resolve_attr_ttl_from_env() -> Duration {
+    resolve_attr_ttl_from_value(std::env::var("FFS_FUSE_ATTR_TTL_MS").ok().as_deref())
+}
 /// Keep an unsuccessful lookup briefly so repeated misses do not cross FUSE.
 ///
 /// A positive entry is valid for [`ATTR_TTL`]; a negative entry needs a much
@@ -3373,6 +3391,15 @@ pub struct AtomicMetrics {
     pub readdir_dispatch_count: CacheLinePadded<AtomicU64>,
     /// Cumulative daemon dispatch time for `Readdir` request scopes, in ns.
     pub readdir_dispatch_nanos: CacheLinePadded<AtomicU64>,
+    /// Number of `Read` request-scope dispatches completed by the daemon.
+    ///
+    /// Separated from `other_dispatch_count` so FUSE-crossing read benchmarks
+    /// (e.g. §9.5 `O_DIRECT` seq-read and 4K randread) can verify directly
+    /// that reads crossed `/dev/fuse` rather than short-circuiting in the
+    /// Linux kernel page cache.
+    pub read_dispatch_count: CacheLinePadded<AtomicU64>,
+    /// Cumulative daemon dispatch time for `Read` request scopes, in ns.
+    pub read_dispatch_nanos: CacheLinePadded<AtomicU64>,
     /// Requests delayed by backpressure throttling.
     pub requests_throttled: CacheLinePadded<AtomicU64>,
     /// Requests rejected (shed) by backpressure.
@@ -3438,6 +3465,8 @@ impl AtomicMetrics {
             lookup_dispatch_nanos: CacheLinePadded(AtomicU64::new(0)),
             readdir_dispatch_count: CacheLinePadded(AtomicU64::new(0)),
             readdir_dispatch_nanos: CacheLinePadded(AtomicU64::new(0)),
+            read_dispatch_count: CacheLinePadded(AtomicU64::new(0)),
+            read_dispatch_nanos: CacheLinePadded(AtomicU64::new(0)),
             requests_throttled: CacheLinePadded(AtomicU64::new(0)),
             requests_shed: CacheLinePadded(AtomicU64::new(0)),
             readdirplus_memo_remembers: CacheLinePadded(AtomicU64::new(0)),
@@ -3544,6 +3573,10 @@ impl AtomicMetrics {
                 Self::saturating_add(&self.readdir_dispatch_count.0, 1);
                 Self::saturating_add(&self.readdir_dispatch_nanos.0, nanos);
             }
+            RequestOp::Read => {
+                Self::saturating_add(&self.read_dispatch_count.0, 1);
+                Self::saturating_add(&self.read_dispatch_nanos.0, nanos);
+            }
             // bd-i353e: every MUTATING dispatch, aggregated.
             //
             // These all previously fell through the `_ => {}` below and were
@@ -3622,6 +3655,8 @@ impl AtomicMetrics {
             lookup_dispatch_nanos: self.lookup_dispatch_nanos.0.load(Ordering::Relaxed),
             readdir_dispatch_count: self.readdir_dispatch_count.0.load(Ordering::Relaxed),
             readdir_dispatch_nanos: self.readdir_dispatch_nanos.0.load(Ordering::Relaxed),
+            read_dispatch_count: self.read_dispatch_count.0.load(Ordering::Relaxed),
+            read_dispatch_nanos: self.read_dispatch_nanos.0.load(Ordering::Relaxed),
             requests_throttled: self.requests_throttled.0.load(Ordering::Relaxed),
             requests_shed: self.requests_shed.0.load(Ordering::Relaxed),
             readdirplus_memo_remembers: self.readdirplus_memo_remembers.0.load(Ordering::Relaxed),
@@ -3668,6 +3703,8 @@ impl std::fmt::Debug for AtomicMetrics {
             .field("lookup_dispatch_nanos", &s.lookup_dispatch_nanos)
             .field("readdir_dispatch_count", &s.readdir_dispatch_count)
             .field("readdir_dispatch_nanos", &s.readdir_dispatch_nanos)
+            .field("read_dispatch_count", &s.read_dispatch_count)
+            .field("read_dispatch_nanos", &s.read_dispatch_nanos)
             .field("requests_throttled", &s.requests_throttled)
             .field("requests_shed", &s.requests_shed)
             .field("readdirplus_memo_remembers", &s.readdirplus_memo_remembers)
@@ -3708,6 +3745,10 @@ pub struct MetricsSnapshot {
     pub lookup_dispatch_nanos: u64,
     pub readdir_dispatch_count: u64,
     pub readdir_dispatch_nanos: u64,
+    #[serde(default)]
+    pub read_dispatch_count: u64,
+    #[serde(default)]
+    pub read_dispatch_nanos: u64,
     /// Requests delayed by backpressure throttling.
     pub requests_throttled: u64,
     /// Requests rejected (shed) by backpressure.
@@ -5670,6 +5711,8 @@ struct FuseInner {
     worker_dispatch: bool,
     parallel_dirops: bool,
     read_only: bool,
+    /// Effective attribute/entry TTL (`ATTR_TTL` by default, or overridden via `FFS_FUSE_ATTR_TTL_MS`).
+    attr_ttl: Duration,
     /// What READ does to atime ([`AtimePolicy`]).
     atime: AtimePolicy,
     atime_fresh: AtimeFresh,
@@ -8026,7 +8069,7 @@ impl Filesystem for FrankenFuse {
             self.inner.metrics.record_readdirplus_memo_hit();
             GETATTR_MEMO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             record_getattr_subject(&attr);
-            reply.attr(&ATTR_TTL, &to_file_attr(&attr));
+            reply.attr(&self.inner.attr_ttl, &to_file_attr(&attr));
             return;
         }
         let cx = self.cx_for_request();
@@ -8035,7 +8078,7 @@ impl Filesystem for FrankenFuse {
         }) {
             Ok(attr) => {
                 record_getattr_subject(&attr);
-                reply.attr(&ATTR_TTL, &to_file_attr(&attr));
+                reply.attr(&self.inner.attr_ttl, &to_file_attr(&attr));
             }
             Err(e) => {
                 Self::reply_error_attr(
@@ -8091,7 +8134,7 @@ impl Filesystem for FrankenFuse {
         match self.with_request_scope(&cx, RequestOp::Getattr, |cx, scope| {
             self.inner.ops.getattr(cx, scope, InodeNumber(ino))
         }) {
-            Ok(attr) => reply.statx(&ATTR_TTL, &to_file_attr(&attr)),
+            Ok(attr) => reply.statx(&self.inner.attr_ttl, &to_file_attr(&attr)),
             Err(e) => {
                 let ctx = FuseErrorContext {
                     error: &e,
@@ -8632,7 +8675,7 @@ impl Filesystem for FrankenFuse {
             Ok(attr) => {
                 self.inner.invalidate_readdirplus_attrs(InodeNumber(ino));
                 self.inner.atime_fresh.forget(ino);
-                reply.attr(&ATTR_TTL, &to_file_attr(&attr));
+                reply.attr(&self.inner.attr_ttl, &to_file_attr(&attr));
                 self.notify_inode_invalidation(ino);
             }
             Err(e) => {
@@ -9527,7 +9570,7 @@ impl FrankenFuse {
         if is_casefold {
             Duration::ZERO
         } else {
-            ATTR_TTL
+            self.inner.attr_ttl
         }
     }
 
@@ -9566,7 +9609,8 @@ impl FrankenFuse {
                     Ok(attr)
                 };
                 if name == "." {
-                    return entry_for(scope, InodeNumber(parent)).map(|attr| (attr, ATTR_TTL));
+                    return entry_for(scope, InodeNumber(parent))
+                        .map(|attr| (attr, self.inner.attr_ttl));
                 }
                 if name == ".." {
                     let page = self.inner.ops.readdir(cx, scope, InodeNumber(parent), 0)?;
@@ -9581,7 +9625,7 @@ impl FrankenFuse {
                     if up == self.inner.ops.getattr(cx, scope, InodeNumber(1))?.ino {
                         up = InodeNumber(1);
                     }
-                    return entry_for(scope, up).map(|attr| (attr, ATTR_TTL));
+                    return entry_for(scope, up).map(|attr| (attr, self.inner.attr_ttl));
                 }
                 let ttl = self.entry_reply_ttl(cx, scope, InodeNumber(parent))?;
                 match self.inner.ops.lookup(cx, scope, InodeNumber(parent), name) {
@@ -11783,6 +11827,7 @@ mod tests {
             worker_dispatch: false,
             parallel_dirops: false,
             read_only: false,
+            attr_ttl: ATTR_TTL,
             atime: AtimePolicy::NoAtime,
             atime_fresh: AtimeFresh::default(),
             writeback_cache: false,
@@ -11836,6 +11881,7 @@ mod tests {
             worker_dispatch: false,
             parallel_dirops: false,
             read_only: false,
+            attr_ttl: ATTR_TTL,
             atime: AtimePolicy::NoAtime,
             atime_fresh: AtimeFresh::default(),
             writeback_cache: false,
@@ -13075,6 +13121,7 @@ mod tests {
             worker_dispatch: false,
             parallel_dirops: false,
             read_only: false,
+            attr_ttl: ATTR_TTL,
             atime: AtimePolicy::NoAtime,
             atime_fresh: AtimeFresh::default(),
             writeback_cache: false,
@@ -30896,6 +30943,7 @@ mod tests {
             worker_dispatch: true,
             parallel_dirops: true,
             read_only: true,
+            attr_ttl: ATTR_TTL,
             atime: AtimePolicy::NoAtime,
             atime_fresh: AtimeFresh::default(),
             writeback_cache: false,
@@ -31266,6 +31314,7 @@ mod tests {
             "other_dispatch_count: 0, other_dispatch_nanos: 0, ",
             "lookup_dispatch_count: 0, lookup_dispatch_nanos: 0, ",
             "readdir_dispatch_count: 0, readdir_dispatch_nanos: 0, ",
+            "read_dispatch_count: 0, read_dispatch_nanos: 0, ",
             "requests_throttled: 0, requests_shed: 0, ",
             "readdirplus_memo_remembers: 0, readdirplus_memo_hits: 0, ",
             "forget_nodes: 0 }, ",
@@ -33113,6 +33162,7 @@ AllowOther"#;
             + s.getxattr_dispatch_count
             + s.lookup_dispatch_count
             + s.readdir_dispatch_count
+            + s.read_dispatch_count
             + s.mutation_dispatch_count
             + s.other_dispatch_count;
         assert_eq!(
@@ -33147,6 +33197,7 @@ AllowOther"#;
             + s.getxattr_dispatch_nanos
             + s.lookup_dispatch_nanos
             + s.readdir_dispatch_nanos
+            + s.read_dispatch_nanos
             + s.mutation_dispatch_nanos
             + s.other_dispatch_nanos;
         assert_eq!(
@@ -33154,6 +33205,21 @@ AllowOther"#;
             ops.len() as u64,
             "the nanos decomposition must reconcile on the same terms as the counts"
         );
+        // Verify RequestOp::Read lands in read_dispatch_count (not other_dispatch_count)
+        // and resolve_attr_ttl_from_value handles default / 0 / explicit ms cleanly.
+        let solo_read = AtomicMetrics::default();
+        solo_read.record_dispatch_duration(RequestOp::Read, Some(Duration::from_nanos(42)));
+        let sr = solo_read.snapshot();
+        assert_eq!(sr.read_dispatch_count, 1);
+        assert_eq!(sr.read_dispatch_nanos, 42);
+        assert_eq!(sr.other_dispatch_count, 0);
+        assert_eq!(resolve_attr_ttl_from_value(None), ATTR_TTL);
+        assert_eq!(resolve_attr_ttl_from_value(Some("0")), Duration::ZERO);
+        assert_eq!(
+            resolve_attr_ttl_from_value(Some("250")),
+            Duration::from_millis(250)
+        );
+        assert_eq!(resolve_attr_ttl_from_value(Some("bogus")), ATTR_TTL);
     }
 
     /// bd-q0xnl: exactly ONE gate may own `FFS_FUSE_READDIRPLUS_ATTR_MEMO`.
@@ -33315,6 +33381,8 @@ AllowOther"#;
             lookup_dispatch_nanos: 0,
             readdir_dispatch_count: 0,
             readdir_dispatch_nanos: 0,
+            read_dispatch_count: 0,
+            read_dispatch_nanos: 0,
             requests_throttled: 0,
             requests_shed: 0,
             readdirplus_memo_remembers: 0,
@@ -33362,6 +33430,8 @@ AllowOther"#;
             "lookup_dispatch_nanos: 0, ",
             "readdir_dispatch_count: 0, ",
             "readdir_dispatch_nanos: 0, ",
+            "read_dispatch_count: 0, ",
+            "read_dispatch_nanos: 0, ",
             "requests_throttled: 1, ",
             "requests_shed: 0, ",
             "readdirplus_memo_remembers: 0, readdirplus_memo_hits: 0, forget_nodes: 0",
@@ -33550,6 +33620,7 @@ AllowOther"#;
             "other_dispatch_count: 0, other_dispatch_nanos: 0, ",
             "lookup_dispatch_count: 0, lookup_dispatch_nanos: 0, ",
             "readdir_dispatch_count: 0, readdir_dispatch_nanos: 0, ",
+            "read_dispatch_count: 0, read_dispatch_nanos: 0, ",
             "requests_throttled: 0, requests_shed: 0, ",
             "readdirplus_memo_remembers: 0, readdirplus_memo_hits: 0, ",
             "forget_nodes: 0 }, ",
@@ -33568,6 +33639,7 @@ AllowOther"#;
             worker_dispatch: true,
             parallel_dirops: true,
             read_only: false,
+            attr_ttl: ATTR_TTL,
             atime: AtimePolicy::NoAtime,
             atime_fresh: AtimeFresh::default(),
             writeback_cache: false,
