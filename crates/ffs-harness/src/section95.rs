@@ -1,5 +1,5 @@
 //! Authentic PLAN_TO_PORT §9.5 performance gate validators, discrete Zipf($\alpha$)
-//! + scan-pollution harness for `ffs_block::ArcCache`, and proof-class-tagged
+//! and scan-pollution harness for `ffs_block::ArcCache`, and proof-class-tagged
 //! receipt schema (`bd-rc-2026-12-10-bridge-w3vk5.5`).
 //!
 //! Every §9.5 row must carry an explicit [`Section95EvidenceClass`] and pass
@@ -613,8 +613,8 @@ fn measure_pure_zipf_point(
     let measured_ops = capacity_blocks.saturating_mul(16);
     let mut rng = seed ^ alpha.to_bits();
 
-    let total_blocks = u64::try_from(working_set_blocks.saturating_add(capacity_blocks * 8))
-        .unwrap_or(u64::MAX);
+    let total_blocks =
+        u64::try_from(working_set_blocks.saturating_add(capacity_blocks * 8)).unwrap_or(u64::MAX);
     // 64-byte logical block payload exercises the exact `ArcCache` replacement
     // state machine (queues, ghosts, S3-FIFO/ARC adaptation, PageLockTable,
     // CacheMetrics) at full C=4096, N=65536 scale without unnecessary memcpy noise.
@@ -852,11 +852,7 @@ pub fn run_arc_zipf_and_scan_pollution_gate(
     let scan_pollution_4c_alpha_099 =
         measure_scan_pollution_differential(capacity_blocks, working_set_blocks, 0.99, seed)?;
 
-    let cache_implementation = if cfg!(feature = "s3fifo") {
-        "ffs_block::ArcCache (default S3-FIFO scan-resistant mode)".to_owned()
-    } else {
-        "ffs_block::ArcCache (classic ARC T1/T2/B1/B2 mode)".to_owned()
-    };
+    let cache_implementation = "ffs_block::ArcCache".to_owned();
 
     Ok(ArcZipfGateReport {
         evidence_class: Section95EvidenceClass::UnitArcZipfControl,
@@ -953,7 +949,7 @@ pub fn validate_arc_zipf_report(report: &ArcZipfGateReport) -> Result<(), String
 
 /// Top-level proof-class-tagged JSON receipt emitted to
 /// `artifacts/section95/<head-short>/section95_report.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Section95Report {
     pub schema_version: u32,
     pub bead_id: String,
@@ -971,7 +967,7 @@ pub struct Section95Report {
 }
 
 /// Single row receipt in [`Section95Report`] with explicit proof class.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Section95RowReceipt {
     pub row: u8,
     pub name: String,
@@ -1092,11 +1088,10 @@ mod tests {
 
         // Verify the actual workspace §9.5 gate in `crates/ffs-cli/tests/cli_e2e.rs`
         // contains zero `MemGroupDevice` stubs and wires production repair paths.
-        let cli_e2e_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../ffs-cli/tests/cli_e2e.rs");
-        let cli_e2e_src = std::fs::read_to_string(&cli_e2e_path).unwrap_or_else(|err| {
-            panic!("failed to read {}: {err}", cli_e2e_path.display())
-        });
+        let cli_e2e_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ffs-cli/tests/cli_e2e.rs");
+        let cli_e2e_src = std::fs::read_to_string(&cli_e2e_path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", cli_e2e_path.display()));
         validate_section95_raptorq_source_wiring(&cli_e2e_src).expect(
             "crates/ffs-cli/tests/cli_e2e.rs must use real disk-backed production repair APIs (never MemGroupDevice)",
         );
@@ -1114,7 +1109,10 @@ mount_dispatch_metrics,filesystem=ext4,getattr_dispatch_count=10002,getattr_disp
 
         let missing_err = parse_mount_dispatch_metrics("no metrics here")
             .expect_err("missing metrics line must fail");
-        assert!(missing_err.contains("mount_dispatch_metrics"), "{missing_err}");
+        assert!(
+            missing_err.contains("mount_dispatch_metrics"),
+            "{missing_err}"
+        );
     }
 
     #[test]
@@ -1130,9 +1128,8 @@ mount_dispatch_metrics,filesystem=ext4,getattr_dispatch_count=10002,getattr_disp
 
         // 2. Construct a synthetic report where a pure FIFO or pure LRU cache
         //    masquerades as `ArcCache`: validate_arc_zipf_report MUST reject it.
-        let mut real_report =
-            run_arc_zipf_and_scan_pollution_gate(512, 16, DEFAULT_ARC_ZIPF_SEED)
-                .expect("run real ARC gate at C=512");
+        let mut real_report = run_arc_zipf_and_scan_pollution_gate(512, 16, DEFAULT_ARC_ZIPF_SEED)
+            .expect("run real ARC gate at C=512");
         validate_arc_zipf_report(&real_report).expect("genuine ArcCache must pass");
 
         // Planted-red: replace ArcCache scan results with pure FIFO results.

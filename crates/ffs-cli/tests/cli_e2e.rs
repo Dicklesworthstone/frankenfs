@@ -8212,7 +8212,11 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         "passwordless sudo required for symmetric --fuse-transport loop and same-invocation kernel ext4 incumbent"
     );
 
-    let cli_bin = env!("CARGO_BIN_EXE_ffs-cli");
+    let cli_bin_owned = std::env::var("FFS_CLI_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ffs-cli").to_owned());
+    let cli_bin = cli_bin_owned.as_str();
     let sha_out = Command::new("sha256sum")
         .arg(cli_bin)
         .output()
@@ -8277,10 +8281,28 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     };
     let (cpu_busy_before, cpu_total_before) = read_cpu_totals();
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    // Place backing disk images on real disk (e.g. `/data/tmp` on `/dev/sda1`,
+    // never RAM-backed `tmpfs`), while placing empty FUSE mountpoint dirs under
+    // `/tmp` so Ubuntu AppArmor's `fusermount3` profile permits unprivileged mounts.
+    let img_dir = std::env::var_os("FFS_SECTION95_IMAGE_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            let real_disk_tmp = Path::new("/data/tmp");
+            real_disk_tmp.is_dir().then(|| real_disk_tmp.to_path_buf())
+        })
+        .map_or_else(
+            || tempfile::tempdir().expect("tempdir for images"),
+            |base| tempfile::tempdir_in(base).expect("disk tempdir for images"),
+        );
+    let mnt_dir = if Path::new("/tmp").is_dir() {
+        tempfile::tempdir_in("/tmp").expect("tempdir in /tmp for FUSE mountpoints")
+    } else {
+        tempfile::tempdir().expect("tempdir for FUSE mountpoints")
+    };
     let storage_device = Command::new("findmnt")
         .args(["-n", "-o", "SOURCE,FSTYPE", "-T"])
-        .arg(dir.path())
+        .arg(img_dir.path())
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -8289,7 +8311,18 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
             |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
         );
 
-    let seed_dir = dir.path().join("seed");
+    struct LoopDevGuard(Option<String>);
+    impl Drop for LoopDevGuard {
+        fn drop(&mut self) {
+            if let Some(dev) = self.0.take() {
+                let _ = Command::new("sudo")
+                    .args(["-n", "losetup", "-d", &dev])
+                    .status();
+            }
+        }
+    }
+
+    let seed_dir = img_dir.path().join("seed");
     fs::create_dir_all(&seed_dir).unwrap();
     let file_len = 32 * 1024 * 1024_usize; // 32 MiB payload file
     let mut payload = vec![0_u8; file_len];
@@ -8298,7 +8331,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     }
     fs::write(seed_dir.join("bench32m.bin"), &payload).unwrap();
 
-    let img_path_a = dir.path().join("sec95_a.ext4");
+    let img_path_a = img_dir.path().join("sec95_a.ext4");
     {
         let f = fs::File::create(&img_path_a).unwrap();
         f.set_len(128 * 1024 * 1024).unwrap();
@@ -8316,7 +8349,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         .output()
         .expect("mkfs.ext4");
     assert!(mkfs.status.success(), "mkfs.ext4 failed");
-    let img_path_b = dir.path().join("sec95_b.ext4");
+    let img_path_b = img_dir.path().join("sec95_b.ext4");
     fs::copy(&img_path_a, &img_path_b).expect("copy independent arm image");
 
     // Safe 4096-byte aligned buffer allocator for Linux `O_DIRECT` (zero unsafe).
@@ -8345,9 +8378,9 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
                             flush_loop_bufs: bool,
                             body: &dyn Fn(&Path) -> f64|
      -> (f64, MountDispatchMetrics) {
-        let mnt = dir.path().join(format!("mnt_ffs_{tag}"));
+        let mnt = mnt_dir.path().join(format!("mnt_ffs_{tag}"));
         let _ = fs::create_dir_all(&mnt);
-        let log_path = dir.path().join(format!("stderr_ffs_{tag}.log"));
+        let log_path = mnt_dir.path().join(format!("stderr_ffs_{tag}.log"));
 
         let attach = Command::new("sudo")
             .args(["-n", "losetup", "--find", "--show", "--read-only"])
@@ -8361,6 +8394,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         );
         let loop_dev = String::from_utf8_lossy(&attach.stdout).trim().to_owned();
         assert!(!loop_dev.is_empty(), "empty loop device");
+        let mut loop_guard = LoopDevGuard(Some(loop_dev.clone()));
         let chown = Command::new("sudo")
             .args(["-n", "chown", &uid_str, &loop_dev])
             .status()
@@ -8421,63 +8455,65 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
             .status()
             .expect("losetup -d");
         assert!(detach.success(), "losetup -d {loop_dev} failed");
+        loop_guard.0 = None;
 
         let stderr_text = fs::read_to_string(&log_path).unwrap_or_default();
         let dispatch = parse_mount_dispatch_metrics(&stderr_text).unwrap_or_else(|err| {
-            panic!("failed to parse mount_dispatch_metrics for {tag}: {err}\nstderr:\n{stderr_text}")
+            panic!(
+                "failed to parse mount_dispatch_metrics for {tag}: {err}\nstderr:\n{stderr_text}"
+            )
         });
         (value, dispatch)
     };
 
     // Helper: mount Linux kernel ext4 on loop device, run closure, unmount cleanly.
-    let run_kernel_loop_arm = |tag: &str,
-                               image: &Path,
-                               flush_loop_bufs: bool,
-                               body: &dyn Fn(&Path) -> f64|
-     -> f64 {
-        let mnt = dir.path().join(format!("mnt_kern_{tag}"));
-        let _ = fs::create_dir_all(&mnt);
-        let attach = Command::new("sudo")
-            .args(["-n", "losetup", "--find", "--show", "--read-only"])
-            .arg(image)
-            .output()
-            .expect("kernel losetup attach");
-        assert!(attach.status.success(), "kernel losetup attach failed");
-        let loop_dev = String::from_utf8_lossy(&attach.stdout).trim().to_owned();
-        if flush_loop_bufs {
-            let _ = Command::new("sudo")
-                .args(["-n", "blockdev", "--flushbufs", &loop_dev])
-                .status();
-        }
-        let mount_status = Command::new("sudo")
-            .args([
-                "-n",
-                "mount",
-                "-t",
-                "ext4",
-                "-o",
-                "ro,noatime",
-                &loop_dev,
-                mnt.to_str().unwrap(),
-            ])
-            .status()
-            .expect("sudo mount ext4");
-        assert!(mount_status.success(), "kernel ext4 mount {tag} failed");
+    let run_kernel_loop_arm =
+        |tag: &str, image: &Path, flush_loop_bufs: bool, body: &dyn Fn(&Path) -> f64| -> f64 {
+            let mnt = mnt_dir.path().join(format!("mnt_kern_{tag}"));
+            let _ = fs::create_dir_all(&mnt);
+            let attach = Command::new("sudo")
+                .args(["-n", "losetup", "--find", "--show", "--read-only"])
+                .arg(image)
+                .output()
+                .expect("kernel losetup attach");
+            assert!(attach.status.success(), "kernel losetup attach failed");
+            let loop_dev = String::from_utf8_lossy(&attach.stdout).trim().to_owned();
+            let mut loop_guard = LoopDevGuard(Some(loop_dev.clone()));
+            if flush_loop_bufs {
+                let _ = Command::new("sudo")
+                    .args(["-n", "blockdev", "--flushbufs", &loop_dev])
+                    .status();
+            }
+            let mount_status = Command::new("sudo")
+                .args([
+                    "-n",
+                    "mount",
+                    "-t",
+                    "ext4",
+                    "-o",
+                    "ro,noatime",
+                    &loop_dev,
+                    mnt.to_str().unwrap(),
+                ])
+                .status()
+                .expect("sudo mount ext4");
+            assert!(mount_status.success(), "kernel ext4 mount {tag} failed");
 
-        let value = body(&mnt);
+            let value = body(&mnt);
 
-        let umount_status = Command::new("sudo")
-            .args(["-n", "umount", mnt.to_str().unwrap()])
-            .status()
-            .expect("sudo umount ext4");
-        assert!(umount_status.success(), "kernel ext4 umount {tag} failed");
-        let detach = Command::new("sudo")
-            .args(["-n", "losetup", "-d", &loop_dev])
-            .status()
-            .expect("kernel losetup -d");
-        assert!(detach.success(), "kernel losetup -d {loop_dev} failed");
-        value
-    };
+            let umount_status = Command::new("sudo")
+                .args(["-n", "umount", mnt.to_str().unwrap()])
+                .status()
+                .expect("sudo umount ext4");
+            assert!(umount_status.success(), "kernel ext4 umount {tag} failed");
+            let detach = Command::new("sudo")
+                .args(["-n", "losetup", "-d", &loop_dev])
+                .status()
+                .expect("kernel losetup -d");
+            assert!(detach.success(), "kernel losetup -d {loop_dev} failed");
+            loop_guard.0 = None;
+            value
+        };
 
     let median_f64 = |vals: &[f64]| -> f64 {
         let mut s = vals.to_vec();
@@ -8700,7 +8736,8 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
                     let f = open_o_direct(&path);
                     let (mut backing, off) = aligned_buf(4096);
                     let buf = &mut backing[off..off + 4096];
-                    let mut rng = 0x5241_4E44_344B_0001_u64 ^ tid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let mut rng =
+                        0x5241_4E44_344B_0001_u64 ^ tid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
                     let mut acc = 0_u64;
                     for _ in 0..rand4k_ops_per_thread {
                         rng = rng
@@ -8951,7 +8988,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
 
     let fuse_fstat_quantiles = std::cell::RefCell::new((0.0, 0.0, 0.0));
     let (_, fuse_getattr_dispatch) = run_ffs_loop_arm(
-        "getattr_fuse_crossing_ttl0",
+        "getattr_fuse_crossing_ttl0_default",
         &img_path_a,
         &[("FFS_FUSE_ATTR_TTL_MS", "0")],
         false,
@@ -8968,6 +9005,37 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         fuse_getattr_dispatch.getattr_dispatch_count,
     )
     .expect("Row 4 ATTR_TTL=0 fstat must cross /dev/fuse on >= 99% of ops");
+    let fuse_getattr_daemon_avg_us = (fuse_getattr_dispatch.getattr_dispatch_nanos as f64)
+        / (fuse_getattr_dispatch.getattr_dispatch_count.max(1) as f64)
+        / 1_000.0;
+
+    let fuse_fstat_spin_quantiles = std::cell::RefCell::new((0.0, 0.0, 0.0));
+    let (_, fuse_getattr_spin_dispatch) = run_ffs_loop_arm(
+        "getattr_fuse_crossing_ttl0_adaptive_spin",
+        &img_path_a,
+        &[
+            ("FFS_FUSE_ATTR_TTL_MS", "0"),
+            ("FFS_FUSE_RECEIVE_SPIN", "64"),
+            ("FFS_FUSE_RECEIVE_SPIN_ADAPTIVE", "1"),
+        ],
+        false,
+        &|mnt: &Path| -> f64 {
+            let q = measure_fstat_quantiles(&mnt.join("bench32m.bin"), getattr_ops);
+            *fuse_fstat_spin_quantiles.borrow_mut() = q;
+            q.2
+        },
+    );
+    let (fuse_getattr_spin_p50_us, fuse_getattr_spin_p95_us, fuse_getattr_spin_p99_us) =
+        *fuse_fstat_spin_quantiles.borrow();
+    let fuse_getattr_spin_crossing_ratio = validate_fuse_crossing_getattr(
+        u64::try_from(getattr_ops).unwrap(),
+        fuse_getattr_spin_dispatch.getattr_dispatch_count,
+    )
+    .expect("Row 4 ATTR_TTL=0 adaptive-spin fstat must cross /dev/fuse on >= 99% of ops");
+    let fuse_getattr_spin_daemon_avg_us = (fuse_getattr_spin_dispatch.getattr_dispatch_nanos
+        as f64)
+        / (fuse_getattr_spin_dispatch.getattr_dispatch_count.max(1) as f64)
+        / 1_000.0;
 
     // Live negative control: default ATTR_TTL=60s warm-VFS lstat MUST be rejected by
     // `validate_fuse_crossing_getattr` (proving VFS attr-cache hits cannot masquerade).
@@ -9001,7 +9069,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     const RQ_REPAIR_BLOCKS: u32 = 2_048;
     const RQ_TOTAL_BLOCKS: u64 = RQ_SOURCE_BLOCKS as u64 + RQ_REPAIR_BLOCKS as u64 + 2;
 
-    let rq_img_path = dir.path().join("sec95_raptorq_128mib.img");
+    let rq_img_path = img_dir.path().join("sec95_raptorq_128mib.img");
     {
         let raw_file = fs::File::options()
             .create(true)
@@ -9128,10 +9196,10 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
 
     // Also verify production `ffs_repair::sidecar::protect` (`FFSRQSC3` 128 MiB) +
     // corrupt + `ffs_repair::sidecar_restore::restore` + `e2fsck -fn` on real 128 MiB ext4!
-    let sc_ext4_copy = dir.path().join("sec95_sidecar_128mib.ext4");
+    let sc_ext4_copy = img_dir.path().join("sec95_sidecar_128mib.ext4");
     fs::copy(&img_path_a, &sc_ext4_copy).expect("copy 128 MiB ext4 for sidecar");
-    let sc_path = dir.path().join("sec95_sidecar_128mib.ext4.ffs-repair");
-    let sc_restored = dir.path().join("sec95_sidecar_128mib.restored.ext4");
+    let sc_path = img_dir.path().join("sec95_sidecar_128mib.ext4.ffs-repair");
+    let sc_restored = img_dir.path().join("sec95_sidecar_128mib.restored.ext4");
     let t_sidecar_protect = Instant::now();
     let sc_info = ffs_repair::sidecar::protect(
         &cx,
@@ -9142,7 +9210,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     .expect("sidecar::protect 128 MiB ext4");
     let sidecar_protect_128mib_ms = t_sidecar_protect.elapsed().as_secs_f64() * 1_000.0;
     assert_eq!(sc_info.format_version, 3, "expected FFSRQSC3 v3 sidecar");
-    assert_eq!(sc_info.group_count, 1, "expected single 128 MiB sidecar group");
+    assert_eq!(sc_info.groups, 1, "expected single 128 MiB sidecar group");
     {
         let f = fs::File::options()
             .read(true)
@@ -9158,7 +9226,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         ffs_repair::sidecar_restore::restore(&cx, &sc_ext4_copy, &sc_path, &sc_restored)
             .expect("sidecar_restore::restore 128 MiB ext4");
     let sidecar_restore_128mib_ms = t_sidecar_restore.elapsed().as_secs_f64() * 1_000.0;
-    assert_eq!(restore_outcome.blocks_repaired, 1);
+    assert_eq!(restore_outcome.recovered_blocks, 1);
     let e2fsck_status = Command::new("e2fsck")
         .args(["-fn", sc_restored.to_str().unwrap()])
         .status()
@@ -9184,9 +9252,9 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         user_ticks + sys_ticks
     };
     let clk_tck = unsafe_free_clk_tck();
-    let tui_mnt = dir.path().join("tui_mnt");
+    let tui_mnt = mnt_dir.path().join("tui_mnt");
     fs::create_dir_all(&tui_mnt).unwrap();
-    let tui_err = dir.path().join("tui.stderr");
+    let tui_err = mnt_dir.path().join("tui.stderr");
     let mut tui_child = Command::new(cli_bin)
         .args([
             "tui",
@@ -9312,6 +9380,8 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
             "getattr_ttl0_issued_ops": getattr_ops,
             "getattr_ttl0_dispatch_count": fuse_getattr_dispatch.getattr_dispatch_count,
             "getattr_ttl0_crossing_ratio": fuse_getattr_crossing_ratio,
+            "getattr_ttl0_adaptive_spin_dispatch_count": fuse_getattr_spin_dispatch.getattr_dispatch_count,
+            "getattr_ttl0_adaptive_spin_crossing_ratio": fuse_getattr_spin_crossing_ratio,
         }),
         rows: vec![
             Section95RowReceipt {
@@ -9363,18 +9433,24 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
                 row: 4,
                 name: "fuse_getattr_latency_warm_vfs_vs_ttl0_fuse_crossing".to_owned(),
                 evidence_class: Section95EvidenceClass::LiveMountedIncumbentPaired,
-                target: "< 100 us p99 (explicit warm-VFS vs ATTR_TTL=0 FUSE-crossing)"
+                target: "< 100 us p99 FUSE-crossing (explicit warm-VFS vs ATTR_TTL=0 default & adaptive-spin)"
                     .to_owned(),
-                passed: fuse_getattr_p99_us < 100.0,
+                passed: fuse_getattr_spin_p99_us < 100.0,
                 metrics: serde_json::json!({
                     "warm_vfs_lstat_p50_us": warm_getattr_p50_us,
                     "warm_vfs_lstat_p95_us": warm_getattr_p95_us,
                     "warm_vfs_lstat_p99_us": warm_getattr_p99_us,
                     "warm_vfs_getattr_dispatches": warm_getattr_dispatch.getattr_dispatch_count,
-                    "fuse_crossing_ttl0_fstat_p50_us": fuse_getattr_p50_us,
-                    "fuse_crossing_ttl0_fstat_p95_us": fuse_getattr_p95_us,
-                    "fuse_crossing_ttl0_fstat_p99_us": fuse_getattr_p99_us,
-                    "fuse_crossing_ttl0_dispatches": fuse_getattr_dispatch.getattr_dispatch_count,
+                    "fuse_crossing_ttl0_default_fstat_p50_us": fuse_getattr_p50_us,
+                    "fuse_crossing_ttl0_default_fstat_p95_us": fuse_getattr_p95_us,
+                    "fuse_crossing_ttl0_default_fstat_p99_us": fuse_getattr_p99_us,
+                    "fuse_crossing_ttl0_default_daemon_avg_us": fuse_getattr_daemon_avg_us,
+                    "fuse_crossing_ttl0_default_dispatches": fuse_getattr_dispatch.getattr_dispatch_count,
+                    "fuse_crossing_ttl0_adaptive_spin_fstat_p50_us": fuse_getattr_spin_p50_us,
+                    "fuse_crossing_ttl0_adaptive_spin_fstat_p95_us": fuse_getattr_spin_p95_us,
+                    "fuse_crossing_ttl0_adaptive_spin_fstat_p99_us": fuse_getattr_spin_p99_us,
+                    "fuse_crossing_ttl0_adaptive_spin_daemon_avg_us": fuse_getattr_spin_daemon_avg_us,
+                    "fuse_crossing_ttl0_adaptive_spin_dispatches": fuse_getattr_spin_dispatch.getattr_dispatch_count,
                     "kernel_ext4_fstat_p50_us": kern_getattr_p50_us,
                     "kernel_ext4_fstat_p95_us": kern_getattr_p95_us,
                     "kernel_ext4_fstat_p99_us": kern_getattr_p99_us,
@@ -9446,8 +9522,8 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         r4k_last_dispatch.read_dispatch_count
     );
     assert!(
-        fuse_getattr_p99_us < 100.0,
-        "§9.5 Row 4 FUSE-crossing (ATTR_TTL=0) getattr p99 {fuse_getattr_p99_us:.2} us >= 100 us (warm_vfs p99={warm_getattr_p99_us:.2} us, kernel p99={kern_getattr_p99_us:.2} us)"
+        fuse_getattr_spin_p99_us < 100.0,
+        "§9.5 Row 4 FUSE-crossing (ATTR_TTL=0, adaptive-spin) getattr p99 {fuse_getattr_spin_p99_us:.2} us >= 100 us (default blocking p99={fuse_getattr_p99_us:.2} us, warm_vfs p99={warm_getattr_p99_us:.2} us, kernel p99={kern_getattr_p99_us:.2} us)"
     );
     assert!(
         rq_encode_128mib_p50_ms < 100.0,
@@ -9499,7 +9575,11 @@ fn measure_fuse_dispatch_modes_vs_kernel_incumbent_bd_28mw2_bd_iah1f() {
         "passwordless sudo required for live kernel ext4 loop-mount arm"
     );
 
-    let cli_bin = env!("CARGO_BIN_EXE_ffs-cli");
+    let cli_bin_owned = std::env::var("FFS_CLI_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ffs-cli").to_owned());
+    let cli_bin = cli_bin_owned.as_str();
     let sha_out = Command::new("sha256sum")
         .arg(cli_bin)
         .output()

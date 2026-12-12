@@ -15803,6 +15803,8 @@ mod tests {
                 "lookup_dispatch_nanos": 3000,
                 "readdir_dispatch_count": 20,
                 "readdir_dispatch_nanos": 2000,
+                "read_dispatch_count": 12,
+                "read_dispatch_nanos": 1200,
                 "requests_throttled": 4,
                 "requests_shed": 1,
                 "readdirplus_memo_remembers": 12,

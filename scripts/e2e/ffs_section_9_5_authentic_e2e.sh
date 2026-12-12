@@ -39,10 +39,55 @@ if ! sudo -n true 2>/dev/null; then
     exit 1
 fi
 
-FFS_SECTION95_REPORT_PATH="${REPORT_JSON}" \
-    cargo test --release --locked -p ffs-cli --test cli_e2e \
-        measure_and_verify_section_9_5_performance_baselines_vkibu \
-        -- --ignored --exact --nocapture
+ELF_DIR="${REPORT_DIR}/elf"
+mkdir -p "${ELF_DIR}"
+if [[ -n "${FFS_SECTION95_CLI_E2E_BIN:-}" && -n "${FFS_CLI_BIN:-}" ]]; then
+    FFS_SECTION95_REPORT_PATH="${REPORT_JSON}" \
+        "${FFS_SECTION95_CLI_E2E_BIN}" \
+            measure_and_verify_section_9_5_performance_baselines_vkibu \
+            --ignored --exact --nocapture
+elif command -v rch >/dev/null 2>&1 && [[ "${FFS_SECTION95_LOCAL_ONLY:-0}" != "1" ]]; then
+    rch exec --job --result-dir "artifacts/section95/${HEAD_SHORT}/elf" -- \
+        sh -c '
+            set -euo pipefail
+            mkdir -p "artifacts/section95/'"${HEAD_SHORT}"'/elf"
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+            CARGO_PROFILE_RELEASE_PANIC=unwind \
+            CARGO_PROFILE_RELEASE_LTO=thin \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            cargo test --release --locked -p ffs-cli --test cli_e2e --no-run --message-format=json > /tmp/ffs_sec95_build.jsonl
+            python3 - <<PY
+import json, pathlib, shutil
+cli_bin = test_bin = None
+for line in pathlib.Path("/tmp/ffs_sec95_build.jsonl").read_text().splitlines():
+    if not line.startswith("{"): continue
+    msg = json.loads(line)
+    if msg.get("reason") != "compiler-artifact" or not msg.get("executable"): continue
+    t = msg.get("target", {})
+    if t.get("name") == "ffs-cli" and "bin" in t.get("kind", []):
+        cli_bin = msg["executable"]
+    elif t.get("name") == "cli_e2e" and "test" in t.get("kind", []):
+        test_bin = msg["executable"]
+assert cli_bin and test_bin, f"missing binaries: {cli_bin=} {test_bin=}"
+shutil.copy2(cli_bin, "artifacts/section95/'"${HEAD_SHORT}"'/elf/ffs-cli")
+shutil.copy2(test_bin, "artifacts/section95/'"${HEAD_SHORT}"'/elf/cli_e2e")
+PY
+        '
+    FFS_CLI_BIN="${ELF_DIR}/ffs-cli" \
+    FFS_SECTION95_REPORT_PATH="${REPORT_JSON}" \
+        "${ELF_DIR}/cli_e2e" \
+            measure_and_verify_section_9_5_performance_baselines_vkibu \
+            --ignored --exact --nocapture
+else
+    FFS_SECTION95_REPORT_PATH="${REPORT_JSON}" \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+    CARGO_PROFILE_RELEASE_PANIC=unwind \
+    CARGO_PROFILE_RELEASE_LTO=thin \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+        cargo test --release --locked -p ffs-cli --test cli_e2e \
+            measure_and_verify_section_9_5_performance_baselines_vkibu \
+            -- --ignored --exact --nocapture
+fi
 
 echo "=== [3/3] Validating proof-class tags, negative-control counters, and emitting JSONL ==="
 python3 - "${REPORT_JSON}" "${SUMMARY_JSONL}" <<'PY'
@@ -64,6 +109,8 @@ assert (
     dc["rand4k_direct_read_dispatch_count"] >= 0.99 * dc["rand4k_direct_issued_ops"]
 ), f"rand4k dispatch ratio too low: {dc}"
 assert dc["getattr_ttl0_crossing_ratio"] >= 0.99, f"getattr crossing ratio too low: {dc}"
+assert dc["getattr_ttl0_adaptive_spin_crossing_ratio"] >= 0.99, f"getattr adaptive-spin crossing ratio too low: {dc}"
+assert "tmpfs" not in report["storage_device"].lower(), f"images must be on real disk, not tmpfs: {report['storage_device']}"
 
 allowed_classes = {
     "live_mounted_incumbent_paired",

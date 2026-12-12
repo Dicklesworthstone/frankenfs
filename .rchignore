@@ -1,5 +1,6 @@
 artifacts/e2e/
 artifacts/gates/
+artifacts/section95_elf/
 # Local implementation evidence includes host-specific tool symlinks, not source.
 artifacts/implementation/
 beads_compliance_audit/

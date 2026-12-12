@@ -220,8 +220,11 @@ fn arc_cache_zipf_sweep_and_4c_scan_pollution_beats_lru_and_fifo() {
     let mut hit_ratios = Vec::new();
     for alpha in [0.80_f64, 0.99_f64, 1.10_f64] {
         let zipf = ZipfSampler::new(working_set, alpha);
-        let arc = ArcCache::new(CountingDevice::new((working_set + 8 * capacity) as u64), capacity)
-            .expect("ArcCache::new");
+        let arc = ArcCache::new(
+            CountingDevice::new((working_set + 8 * capacity) as u64),
+            capacity,
+        )
+        .expect("ArcCache::new");
         let mut lru = Lru::new(capacity);
         for _ in 0..(8 * capacity) {
             let blk = zipf.sample(&mut rng);
