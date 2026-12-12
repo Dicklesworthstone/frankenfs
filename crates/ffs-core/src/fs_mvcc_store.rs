@@ -8,7 +8,7 @@
 use asupersync::Cx;
 use ffs_block::{BlockBuf, BlockDevice};
 use ffs_error::{FfsError, Result as FfsResult};
-use ffs_mvcc::sharded::{PublicationMode, ShardedMvccStore};
+use ffs_mvcc::sharded::{CommitHookError, PublicationMode, ShardedMvccStore, ShardedSnapshotPin};
 use ffs_mvcc::{
     BlockVersionStats, CommitError, EbrVersionStats, MergeProof, MvccStore, Transaction,
     TransactionOutcomeStats, TxnAbortReason,
@@ -67,7 +67,10 @@ fn commit_error_to_ffs(error: &CommitError) -> FfsError {
 /// hot-path indirection without reducing the outer handle size.
 #[allow(clippy::large_enum_variant)]
 pub enum FsMvccStore {
-    /// Single store behind a `RwLock`: legacy, JBD2, and MVCC-WAL configured path.
+    /// Single store behind a `RwLock`: retained strictly for `#[cfg(test)]`
+    /// `Single`-vs-`Sharded` comparative tests (`INV-MVCC-4`: zero production
+    /// callers construct this variant).
+    #[cfg_attr(not(test), allow(dead_code))]
     Single {
         lock: RwLock<MvccStore>,
         ssi_enabled: AtomicBool,
@@ -82,13 +85,18 @@ pub enum FsMvccStore {
 }
 
 impl FsMvccStore {
+    #[cfg(test)]
     pub(super) fn single() -> Self {
-        Self::from_single(MvccStore::new())
+        Self::Single {
+            lock: RwLock::new(MvccStore::new()),
+            ssi_enabled: AtomicBool::new(false),
+            extent_cache: std::sync::OnceLock::new(),
+        }
     }
 
-    pub(super) const fn from_single(store: MvccStore) -> Self {
-        Self::Single {
-            lock: RwLock::new(store),
+    pub(super) const fn from_sharded(store: ShardedMvccStore) -> Self {
+        Self::Sharded {
+            store,
             ssi_enabled: AtomicBool::new(false),
             extent_cache: std::sync::OnceLock::new(),
         }
@@ -145,6 +153,109 @@ impl FsMvccStore {
 
     pub(super) const fn is_sharded(&self) -> bool {
         matches!(self, Self::Sharded { .. })
+    }
+
+    pub(super) fn shard_count(&self) -> usize {
+        match self {
+            Self::Single { .. } => 1,
+            Self::Sharded { store, .. } => store.shard_count(),
+        }
+    }
+
+    pub(super) const fn snapshot_shard_count(&self) -> usize {
+        match self {
+            Self::Single { .. } => 1,
+            Self::Sharded { .. } => ShardedMvccStore::snapshot_shard_count(),
+        }
+    }
+
+    /// Atomically capture and pin the current contiguous published snapshot
+    /// against MVCC GC until the returned RAII guard drops (`INV-MVCC-5`).
+    #[must_use]
+    pub(super) fn pin_current_snapshot(&self) -> FsSnapshotPin<'_> {
+        match self {
+            Self::Single { lock, .. } => {
+                let mut guard = lock.write();
+                let snapshot = guard.current_snapshot();
+                guard.register_snapshot(snapshot);
+                drop(guard);
+                FsSnapshotPin::Single {
+                    store: self,
+                    snapshot,
+                }
+            }
+            Self::Sharded { store, .. } => FsSnapshotPin::Sharded(store.pin_current_snapshot()),
+        }
+    }
+
+    /// Execute a journaled/durable commit uniformly on BOTH `Sharded` and
+    /// `Single` stores, running `on_durable` on the resolved merged write set
+    /// **before** allocating a `CommitSeq` or publishing versions (`INV-MVCC-2`,
+    /// `INV-MVCC-3`, `bd-rnzr5`).
+    pub(super) fn commit_with_durability_hook<T, E, F>(
+        &self,
+        txn: Transaction,
+        on_durable: F,
+    ) -> std::result::Result<(CommitSeq, T), CommitHookError<E>>
+    where
+        F: FnOnce(&[(BlockNumber, Vec<u8>)]) -> std::result::Result<T, E>,
+    {
+        let extent_cache = self.extent_cache();
+        let write_blocks: Vec<BlockNumber> = txn.write_set().keys().copied().collect();
+        match self {
+            Self::Sharded { store, .. } => {
+                let ssi = self.is_ssi_enabled();
+                let res = store.commit_with_durability_hook(txn, ssi, |resolved| {
+                    let out = on_durable(resolved)?;
+                    if !write_blocks.is_empty()
+                        && let Some(cache) = extent_cache
+                    {
+                        cache.invalidate_blocks(&write_blocks);
+                    }
+                    Ok(out)
+                });
+                match res {
+                    Ok((seq, val)) => {
+                        if !write_blocks.is_empty()
+                            && let Some(cache) = extent_cache
+                        {
+                            cache.invalidate_blocks(&write_blocks);
+                        }
+                        Ok((seq, val))
+                    }
+                    Err((err, _txn)) => Err(err),
+                }
+            }
+            Self::Single { lock, .. } => {
+                let mut guard = lock.write();
+                guard
+                    .preflight_commit_fcw(&txn)
+                    .map_err(CommitHookError::Commit)?;
+                let writes = guard
+                    .resolved_writes_for_commit(&txn)
+                    .map_err(CommitHookError::Commit)?;
+                let val = on_durable(&writes).map_err(CommitHookError::Hook)?;
+                if !write_blocks.is_empty()
+                    && let Some(cache) = extent_cache
+                {
+                    cache.invalidate_blocks(&write_blocks);
+                }
+                let seq = if self.is_ssi_enabled() {
+                    guard.commit_ssi(txn).map_err(CommitHookError::Commit)?
+                } else {
+                    guard
+                        .commit_fcw_prechecked(txn)
+                        .map_err(CommitHookError::Commit)?
+                };
+                if !write_blocks.is_empty()
+                    && let Some(cache) = extent_cache
+                {
+                    cache.invalidate_blocks(&write_blocks);
+                }
+                drop(guard);
+                Ok((seq, val))
+            }
+        }
     }
 
     pub(crate) fn set_ssi_enabled(&self, enabled: bool) {
@@ -620,11 +731,25 @@ impl FsMvccStore {
             Self::Sharded { store, .. } => store.transaction_outcome_stats(),
         }
     }
+}
 
-    pub(super) fn as_single(&self) -> Option<&RwLock<MvccStore>> {
-        match self {
-            Self::Single { lock, .. } => Some(lock),
-            Self::Sharded { .. } => None,
+/// RAII durability snapshot pin across `Single` and `Sharded` MVCC stores
+/// (`INV-MVCC-5`).
+pub enum FsSnapshotPin<'a> {
+    Single {
+        store: &'a FsMvccStore,
+        snapshot: Snapshot,
+    },
+    Sharded(
+        #[expect(dead_code, reason = "RAII guard held for Drop snapshot release")]
+        ShardedSnapshotPin<'a>,
+    ),
+}
+
+impl Drop for FsSnapshotPin<'_> {
+    fn drop(&mut self) {
+        if let Self::Single { store, snapshot } = self {
+            store.release_snapshot(*snapshot);
         }
     }
 }

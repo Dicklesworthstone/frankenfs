@@ -10146,6 +10146,14 @@ fn mount_cmd(image_path: &Path, mountpoint: &Path, options: &MountCmdOptions) ->
             scenario_id,
             outcome = "jbd2_writer_attach",
             jbd2_attached = attached,
+            mvcc_store_mode = if open_fs.mvcc_is_sharded() {
+                "sharded"
+            } else {
+                "single"
+            },
+            mvcc_is_sharded = open_fs.mvcc_is_sharded(),
+            mvcc_shard_count = open_fs.mvcc_shard_count(),
+            mvcc_snapshot_shards = open_fs.mvcc_snapshot_shard_count(),
             "mount_jbd2_writer_attach"
         );
     }

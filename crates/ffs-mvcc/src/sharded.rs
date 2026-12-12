@@ -380,6 +380,13 @@ impl CommitPublicationGate {
         self.completed_commit.load(Ordering::Acquire)
     }
 
+    /// Advance the published watermark during exclusive startup replay or
+    /// checkpoint restoration (before concurrent commits begin).
+    fn advance_to_replayed(&self, commit_seq: CommitSeq) {
+        self.completed_commit
+            .fetch_max(commit_seq.0, Ordering::Release);
+    }
+
     fn advance_ready_prefix(&self, state: &mut PublicationState) -> bool {
         let mut advanced = false;
         loop {
@@ -993,16 +1000,40 @@ pub struct ShardedMvccStore {
 /// covered exactly.
 const FLUSH_RUN_BUF_KEEP_BYTES: usize = 64 * 1024 * 1024;
 
-/// Keep every version needed by an in-flight checkpoint visible to GC.
-struct FlushSnapshotPin<'a> {
+/// Keep every version needed by an in-flight checkpoint or JBD2/WAL durability
+/// epoch visible to GC (`INV-MVCC-5`).
+///
+/// Created via [`ShardedMvccStore::pin_current_snapshot`]; automatically
+/// releases its active-snapshot watermark registration on drop (including error
+/// and cancellation paths).
+pub struct ShardedSnapshotPin<'a> {
     store: &'a ShardedMvccStore,
     snapshot: Snapshot,
 }
 
-impl Drop for FlushSnapshotPin<'_> {
+impl ShardedSnapshotPin<'_> {
+    /// The contiguous published snapshot pinned by this durability guard.
+    #[must_use]
+    pub const fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+}
+
+impl Drop for ShardedSnapshotPin<'_> {
     fn drop(&mut self) {
         let _ = self.store.release_snapshot(self.snapshot);
     }
+}
+
+/// Error returned by [`ShardedMvccStore::commit_with_durability_hook`].
+#[derive(Debug)]
+pub enum CommitHookError<E> {
+    /// MVCC validation, conflict, SSI cycle, or sequence-exhaustion failure.
+    Commit(CommitError),
+    /// Caller-provided durability barrier (e.g., JBD2 journal or MVCC WAL I/O)
+    /// failed before MVCC visibility; no `CommitSeq` was allocated and no
+    /// versions were published.
+    Hook(E),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1441,6 +1472,154 @@ impl ShardedMvccStore {
         self.shard_count
     }
 
+    /// Number of cache-line-aligned active snapshot shards.
+    #[must_use]
+    pub const fn snapshot_shard_count() -> usize {
+        ACTIVE_SNAPSHOT_SHARDS
+    }
+
+    /// Peek the next commit sequence that will be allocated (intended for
+    /// callers holding an external serialization lock such as WAL append).
+    #[must_use]
+    pub fn next_commit_seq_peek(&self) -> u64 {
+        self.next_commit.load(Ordering::Acquire)
+    }
+
+    /// Peek the next transaction ID that will be allocated.
+    #[must_use]
+    pub fn next_txn_id_peek(&self) -> u64 {
+        self.next_txn.load(Ordering::Acquire)
+    }
+
+    /// Apply a replayed WAL commit directly into the partitioned shards during
+    /// startup recovery (`INV-MVCC-1`).
+    ///
+    /// Preserves bit-identical version histories, `current_snapshot()`, and
+    /// `next_commit`/`next_txn` monotonicity relative to single-lock
+    /// [`crate::persist::apply_wal_commit`].
+    pub fn apply_replayed_commit(&self, commit: &crate::wal::WalCommit) {
+        let target_commit = commit.commit_seq.0.saturating_add(1);
+        self.next_commit.fetch_max(target_commit, Ordering::SeqCst);
+        let target_txn = commit.txn_id.0.saturating_add(1);
+        self.next_txn.fetch_max(target_txn, Ordering::SeqCst);
+
+        let dedup_enabled = self.compression_policy.dedup_identical;
+        let mut installed = 0_u64;
+        for write in &commit.writes {
+            let shard_idx = self.shard_index(write.block);
+            let mut shard = self.shards[shard_idx].write();
+            let version_data = Self::build_version_data(
+                shard.versions.get(&write.block),
+                write.data.clone(),
+                dedup_enabled,
+                write.block,
+            );
+            let new_len = {
+                let versions = shard.versions.entry(write.block).or_default();
+                let pos = versions.partition_point(|v| v.commit_seq <= commit.commit_seq);
+                versions.insert(
+                    pos,
+                    BlockVersion {
+                        block: write.block,
+                        commit_seq: commit.commit_seq,
+                        writer: commit.txn_id,
+                        data: version_data,
+                    },
+                );
+                versions.len()
+            };
+            shard.committed_block_writes = shard.committed_block_writes.saturating_add(1);
+            if new_len == 2 {
+                shard.prune_candidates.insert(write.block);
+            }
+            installed = installed.saturating_add(1);
+        }
+        if installed > 0 {
+            let _ = self.total_committed_block_writes.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |current| Some(current.saturating_add(installed)),
+            );
+            if !self.any_version_installed.load(Ordering::Relaxed) {
+                self.any_version_installed.store(true, Ordering::Release);
+            }
+        }
+        self.publication_gate.advance_to_replayed(commit.commit_seq);
+    }
+
+    /// Populate all shards from a validated checkpoint payload during startup
+    /// recovery (`INV-MVCC-1`).
+    pub fn restore_from_checkpoint_parts(
+        &self,
+        next_txn: u64,
+        next_commit: u64,
+        versions: Vec<(BlockNumber, Vec<BlockVersion>)>,
+    ) {
+        self.next_txn.store(next_txn, Ordering::SeqCst);
+        self.next_commit.store(next_commit, Ordering::SeqCst);
+        let mut installed = 0_u64;
+        for (block, chain) in versions {
+            if chain.is_empty() {
+                continue;
+            }
+            let shard_idx = self.shard_index(block);
+            let mut shard = self.shards[shard_idx].write();
+            let len = chain.len();
+            let entry = shard.versions.entry(block).or_default();
+            entry.clear();
+            entry.extend(chain);
+            if len > 1 {
+                shard.prune_candidates.insert(block);
+            }
+            let count_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+            shard.committed_block_writes = shard.committed_block_writes.saturating_add(count_u64);
+            installed = installed.saturating_add(count_u64);
+        }
+        if installed > 0 {
+            self.total_committed_block_writes
+                .store(installed, Ordering::Release);
+            self.any_version_installed.store(true, Ordering::Release);
+        }
+        self.publication_gate
+            .advance_to_replayed(CommitSeq(next_commit.saturating_sub(1)));
+    }
+
+    /// Capture a consistent, block-sorted snapshot of all version chains and
+    /// monotonic counters across all shards (acquiring all shard read locks in
+    /// strictly ascending order to prevent deadlock).
+    #[must_use]
+    pub fn snapshot_all_versions_sorted(
+        &self,
+    ) -> (u64, u64, Vec<(BlockNumber, Vec<BlockVersion>)>) {
+        let (next_txn, next_commit, out, ()) =
+            self.snapshot_all_versions_sorted_while_locked(|| ());
+        (next_txn, next_commit, out)
+    }
+
+    /// Like [`Self::snapshot_all_versions_sorted`], but invokes `on_locked`
+    /// while all shard read guards are held (strictly rank 0) so callers such
+    /// as [`crate::persist::PersistentShardedMvccStore::checkpoint`] can
+    /// acquire rank-1 locks (e.g., `wal.read()`) without violating canonical
+    /// `shards -> wal -> stats` lock ordering.
+    pub fn snapshot_all_versions_sorted_while_locked<T>(
+        &self,
+        on_locked: impl FnOnce() -> T,
+    ) -> (u64, u64, Vec<(BlockNumber, Vec<BlockVersion>)>, T) {
+        let guards: Vec<_> = self.shards.iter().map(RwLock::read).collect();
+        let locked_val = on_locked();
+        let next_txn = self.next_txn.load(Ordering::Acquire);
+        let next_commit = self.next_commit.load(Ordering::Acquire);
+        let mut out: Vec<(BlockNumber, Vec<BlockVersion>)> = Vec::new();
+        for guard in &guards {
+            for (&block, chain) in &guard.versions {
+                out.push((block, chain.to_vec()));
+            }
+        }
+        drop(guards);
+        out.sort_unstable_by_key(|(block, _)| *block);
+        (next_txn, next_commit, out, locked_val)
+    }
+
     /// Set the conflict resolution policy.
     pub fn set_conflict_policy(&self, policy: ConflictPolicy) {
         *self.conflict_policy.write() = policy;
@@ -1828,22 +2007,12 @@ impl ShardedMvccStore {
             })
     }
 
-    fn install_committed_version_locked(
+    fn install_resolved_version_locked(
         shard: &mut MvccShard,
         block: BlockNumber,
-        bytes: Vec<u8>,
-        merge_proof: Option<&MergeProof>,
-        staged_base: Option<&[u8]>,
+        version_bytes: Vec<u8>,
         ctx: CommitInstallContext,
     ) {
-        let version_bytes = Self::merged_write_bytes_locked(
-            shard,
-            block,
-            ctx.snapshot,
-            bytes,
-            merge_proof,
-            staged_base,
-        );
         let version_data = Self::build_version_data(
             shard.versions.get(&block),
             version_bytes,
@@ -1871,6 +2040,25 @@ impl ShardedMvccStore {
         if versions.len() == 2 {
             shard.prune_candidates.insert(block);
         }
+    }
+
+    fn install_committed_version_locked(
+        shard: &mut MvccShard,
+        block: BlockNumber,
+        bytes: Vec<u8>,
+        merge_proof: Option<&MergeProof>,
+        staged_base: Option<&[u8]>,
+        ctx: CommitInstallContext,
+    ) {
+        let version_bytes = Self::merged_write_bytes_locked(
+            shard,
+            block,
+            ctx.snapshot,
+            bytes,
+            merge_proof,
+            staged_base,
+        );
+        Self::install_resolved_version_locked(shard, block, version_bytes, ctx);
     }
 
     fn ssi_shards_for_txn(&self, txn: &Transaction) -> ShardIndexVec {
@@ -2154,11 +2342,8 @@ impl ShardedMvccStore {
         // Capture and registration must be atomic with respect to GC. A plain
         // current_snapshot() followed by registration leaves a window in which
         // pruning can remove versions that this checkpoint still needs.
-        let snapshot = self.register_current_snapshot();
-        let _snapshot_pin = FlushSnapshotPin {
-            store: self,
-            snapshot,
-        };
+        let snapshot_pin = self.pin_current_snapshot();
+        let snapshot = snapshot_pin.snapshot();
         if snapshot.high <= flushed_through {
             return Ok((0, snapshot.high));
         }
@@ -2692,7 +2877,225 @@ impl ShardedMvccStore {
         Ok(commit_seq)
     }
 
+    /// Commit a transaction under canonical ascending shard locking, running an
+    /// external durability barrier (`on_durable`) on the exact merged write set
+    /// **before** allocating a `CommitSeq` or publishing versions (`INV-MVCC-2`,
+    /// `INV-MVCC-3`, `bd-rnzr5`).
+    ///
+    /// While `on_durable` runs, only the shards touched by `txn` (write set,
+    /// plus read set when `ssi` is `true`) are write-locked; all disjoint
+    /// shards remain open for concurrent reads and disjoint-shard validations.
+    /// If `on_durable` returns `Err(e)`, no `CommitSeq` is consumed, no
+    /// versions are installed, and `CommitPublicationGate` is never stalled.
+    #[allow(clippy::result_large_err, clippy::too_many_lines)]
+    pub fn commit_with_durability_hook<T, E, F>(
+        &self,
+        txn: Transaction,
+        ssi: bool,
+        on_durable: F,
+    ) -> Result<(CommitSeq, T), (CommitHookError<E>, Transaction)>
+    where
+        F: FnOnce(&[(BlockNumber, Vec<u8>)]) -> Result<T, E>,
+    {
+        let txn_id = txn.id().0;
+        let read_set_size = txn.read_set().len();
+        let write_set_size = txn.pending_writes();
+        let started = self
+            .has_evidence_sink
+            .load(Ordering::Relaxed)
+            .then(Instant::now);
+
+        if let Err(error) = validate_transaction_id(txn.id()) {
+            self.record_commit_abort(txn_id, read_set_size, write_set_size, &error);
+            return Err((CommitHookError::Commit(error), txn));
+        }
+
+        let is_empty_commit = if ssi {
+            txn.write_set().is_empty() && txn.read_set().is_empty()
+        } else {
+            txn.write_set().is_empty()
+        };
+        if is_empty_commit {
+            let hook_val = match on_durable(&[]) {
+                Ok(val) => val,
+                Err(err) => return Err((CommitHookError::Hook(err), txn)),
+            };
+            let commit_seq = self.current_snapshot().high;
+            self.emit_transaction_commit(txn_id, commit_seq, 0, started);
+            return Ok((commit_seq, hook_val));
+        }
+
+        let shard_indices = if ssi {
+            self.ssi_shards_for_txn(&txn)
+        } else {
+            self.involved_shards(&txn)
+        };
+        let (effective, record_metrics) = self.commit_policy();
+        let mut shard_guards = self.lock_shards(&shard_indices);
+
+        if let Err(error) = self.preflight_fcw_locked(
+            &txn,
+            &shard_guards,
+            effective,
+            record_metrics,
+            if ssi {
+                "sharded_ssi_durability_fcw_conflict_merged"
+            } else {
+                "sharded_durability_fcw_conflict_merged"
+            },
+        ) {
+            drop(shard_guards);
+            self.record_commit_abort(txn_id, read_set_size, write_set_size, &error);
+            return Err((CommitHookError::Commit(error), txn));
+        }
+
+        let outgoing_rw = if ssi {
+            match self.validate_ssi_read_set_locked(&txn, &shard_guards) {
+                Ok(outgoing) => outgoing,
+                Err(error) => {
+                    drop(shard_guards);
+                    self.record_commit_abort(txn_id, read_set_size, write_set_size, &error);
+                    return Err((CommitHookError::Commit(error), txn));
+                }
+            }
+        } else {
+            None
+        };
+
+        // Resolve final merged block payloads under the locked shards so the
+        // durability barrier persists the EXACT bytes that MVCC will publish.
+        let resolved_res: Result<Vec<(BlockNumber, Vec<u8>)>, CommitError> = (|| {
+            let mut resolved = Vec::with_capacity(txn.write_set().len());
+            for &block in txn.write_set().keys() {
+                let Some(staged_bytes) = txn.staged_write(block) else {
+                    return Err(CommitError::DurabilityFailure {
+                        detail: format!("write_set key missing staged bytes for block {block:?}"),
+                    });
+                };
+                let shard_idx = self.shard_index(block);
+                let Some(shard) = shard_guards
+                    .binary_search_by_key(&shard_idx, |(idx, _)| *idx)
+                    .ok()
+                    .map(|pos| &shard_guards[pos].1)
+                else {
+                    return Err(CommitError::DurabilityFailure {
+                        detail: format!("shard guard missing for block {block:?}"),
+                    });
+                };
+                let merged = Self::merged_write_bytes_locked(
+                    shard,
+                    block,
+                    txn.snapshot(),
+                    staged_bytes.to_vec(),
+                    txn.merge_proof(block),
+                    txn.staged_base(block),
+                );
+                resolved.push((block, merged));
+            }
+            Ok(resolved)
+        })();
+        let resolved_writes = match resolved_res {
+            Ok(writes) => writes,
+            Err(error) => {
+                drop(shard_guards);
+                self.record_commit_abort(txn_id, read_set_size, write_set_size, &error);
+                return Err((CommitHookError::Commit(error), txn));
+            }
+        };
+
+        // Run the durability barrier BEFORE allocating CommitSeq so a barrier
+        // failure never burns a sequence or stalls CommitPublicationGate.
+        let hook_val = match on_durable(&resolved_writes) {
+            Ok(val) => val,
+            Err(err) => {
+                drop(shard_guards);
+                return Err((CommitHookError::Hook(err), txn));
+            }
+        };
+
+        let commit_seq = match self.next_commit_seq() {
+            Ok(seq) => seq,
+            Err(err) => {
+                drop(shard_guards);
+                self.record_commit_abort(txn_id, read_set_size, write_set_size, &err);
+                return Err((CommitHookError::Commit(err), txn));
+            }
+        };
+
+        let install_ctx = CommitInstallContext {
+            snapshot: txn.snapshot(),
+            commit_seq,
+            txn_id: txn.id(),
+            dedup_enabled: self.compression_policy.dedup_identical,
+        };
+        let read_set = if ssi {
+            txn.read_set().clone()
+        } else {
+            BTreeMap::new()
+        };
+        let write_keys: BTreeSet<BlockNumber> = if ssi {
+            resolved_writes.iter().map(|(block, _)| *block).collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut installed_writes = 0_u64;
+        for (block, bytes) in resolved_writes {
+            let shard_idx = self.shard_index(block);
+            let Some(shard) = shard_guards
+                .binary_search_by_key(&shard_idx, |(idx, _)| *idx)
+                .ok()
+                .map(|pos| &mut shard_guards[pos].1)
+            else {
+                tracing::error!("missing shard guard for block {block:?}");
+                continue;
+            };
+            Self::install_resolved_version_locked(shard, block, bytes, install_ctx);
+            installed_writes = installed_writes.saturating_add(1);
+        }
+        if installed_writes > 0 {
+            let _ = self.total_committed_block_writes.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |current| Some(current.saturating_add(installed_writes)),
+            );
+            if !self.any_version_installed.load(Ordering::Relaxed) {
+                self.any_version_installed.store(true, Ordering::Release);
+            }
+        }
+
+        if ssi {
+            let ssi_record = CommittedTxnRecord {
+                txn_id: install_ctx.txn_id,
+                commit_seq,
+                snapshot: install_ctx.snapshot,
+                write_set: write_keys,
+                read_set,
+                outgoing_rw,
+            };
+            Self::append_ssi_record_locked(&mut shard_guards, &ssi_record);
+        }
+
+        drop(shard_guards);
+        self.publication_gate.publish(commit_seq);
+        self.emit_transaction_commit(txn_id, commit_seq, write_set_size, started);
+
+        Ok((commit_seq, hook_val))
+    }
+
     // ── Snapshot tracking (inline, for compatibility) ────────────────────
+
+    /// Atomically capture the current contiguous published snapshot and pin it
+    /// in `SnapshotShardState` until the returned RAII guard is dropped
+    /// (`INV-MVCC-5`).
+    #[must_use]
+    pub fn pin_current_snapshot(&self) -> ShardedSnapshotPin<'_> {
+        let snapshot = self.register_current_snapshot();
+        ShardedSnapshotPin {
+            store: self,
+            snapshot,
+        }
+    }
 
     /// Capture and pin the published head under the same lock used by GC.
     /// Capturing before acquiring this lock could let pruning discard the

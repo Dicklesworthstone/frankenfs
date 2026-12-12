@@ -21,6 +21,7 @@
 //! - WAL replay is idempotent and deterministic.
 //! - Partial/corrupted WAL tail records are safely ignored.
 
+use crate::sharded::{CommitHookError, ShardedMvccStore, ShardedSnapshotPin};
 use crate::wal::{self, HEADER_SIZE, WalCommit, WalHeader};
 use crate::wal_replay::{ReplayOutcome, TailPolicy, WalReplayEngine};
 use crate::wal_writer::{SyncPolicy, WalWriter, WalWriterConfig, open_owned_wal};
@@ -1012,18 +1013,14 @@ fn replay_wal(
     replay_wal_from_seq(cx, file, store, 0, total_bytes)
 }
 
-/// Replay WAL file into an MvccStore, skipping commits at or before `skip_up_to_seq`.
-///
-/// Uses [`WalReplayEngine`] with [`TailPolicy::TruncateToLastGood`] for
-/// production recovery.  Returns `(write_position, replay_stats)`.
-/// Only one record is buffered at a time. The caller owns the WAL exclusively
-/// during startup; read/cancellation errors must never trigger tail trimming.
-fn replay_wal_from_seq(
+/// Replay WAL file into a caller-supplied commit sink, skipping commits at or
+/// before `skip_up_to_seq`.
+fn replay_wal_from_seq_with(
     cx: &Cx,
     file: &mut File,
-    store: &mut MvccStore,
     skip_up_to_seq: u64,
     total_bytes: u64,
+    mut apply: impl FnMut(&WalCommit),
 ) -> Result<(u64, ReplayStats)> {
     cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
     file.seek(SeekFrom::Start(0))?;
@@ -1044,7 +1041,7 @@ fn replay_wal_from_seq(
 
     let engine = WalReplayEngine::new(TailPolicy::TruncateToLastGood);
     let report = engine.replay_reader(cx, &mut reader, data_bytes, skip_up_to_seq, |commit| {
-        apply_wal_commit(store, commit);
+        apply(commit);
         Ok(())
     })?;
 
@@ -1061,6 +1058,24 @@ fn replay_wal_from_seq(
             records_discarded: report.records_discarded,
         },
     ))
+}
+
+/// Replay WAL file into an MvccStore, skipping commits at or before `skip_up_to_seq`.
+///
+/// Uses [`WalReplayEngine`] with [`TailPolicy::TruncateToLastGood`] for
+/// production recovery.  Returns `(write_position, replay_stats)`.
+/// Only one record is buffered at a time. The caller owns the WAL exclusively
+/// during startup; read/cancellation errors must never trigger tail trimming.
+fn replay_wal_from_seq(
+    cx: &Cx,
+    file: &mut File,
+    store: &mut MvccStore,
+    skip_up_to_seq: u64,
+    total_bytes: u64,
+) -> Result<(u64, ReplayStats)> {
+    replay_wal_from_seq_with(cx, file, skip_up_to_seq, total_bytes, |commit| {
+        apply_wal_commit(store, commit);
+    })
 }
 
 fn truncate_wal_tail_if_needed(
@@ -1121,6 +1136,333 @@ pub fn apply_wal_commit(store: &mut MvccStore, commit: &WalCommit) {
             data: version_data,
         };
         store.versions.entry(write.block).or_default().push(version);
+    }
+}
+
+/// Apply a WAL commit record directly into a [`ShardedMvccStore`].
+///
+/// Populates the target block shards directly without downgrading to a
+/// single-lock [`MvccStore`], yielding bit-identical recovery state
+/// (`INV-MVCC-1`, `INV-MVCC-4`).
+pub fn apply_wal_commit_sharded(store: &ShardedMvccStore, commit: &WalCommit) {
+    store.apply_replayed_commit(commit);
+}
+
+/// Persistent sharded MVCC store backed by [`ShardedMvccStore`] and a WAL.
+///
+/// Unlike [`PersistentMvccStore`], reads, snapshot pins, and disjoint-shard
+/// validation execute concurrently across all shards without a global store
+/// `RwLock`. Canonical lock ordering (`shards[ascending] -> wal -> stats`)
+/// prevents deadlock, and WAL appends run inside `commit_with_durability_hook`
+/// **before** `CommitSeq` allocation so a durability failure never burns a
+/// sequence or stalls the publication gate.
+#[derive(Debug)]
+pub struct PersistentShardedMvccStore {
+    store: ShardedMvccStore,
+    wal: RwLock<WalWriter>,
+    stats: RwLock<WalStats>,
+    recovery_report: WalRecoveryReport,
+}
+
+impl PersistentShardedMvccStore {
+    /// Open a persistent sharded MVCC store, replaying any existing WAL directly
+    /// into its partitioned shards.
+    pub fn open(cx: &Cx, wal_path: impl AsRef<Path>) -> Result<Self> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        let wal_path = wal_path.as_ref();
+        let checkpoint_path = wal_path.with_extension("ckpt");
+        Self::open_with_checkpoint_and_options(
+            cx,
+            wal_path,
+            checkpoint_path,
+            &PersistOptions::default(),
+        )
+    }
+
+    /// Open a persistent sharded MVCC store with explicit checkpoint and options.
+    pub fn open_with_checkpoint_and_options(
+        cx: &Cx,
+        wal_path: impl AsRef<Path>,
+        checkpoint_path: impl AsRef<Path>,
+        options: &PersistOptions,
+    ) -> Result<Self> {
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        let wal_path = wal_path.as_ref();
+        let checkpoint_path = checkpoint_path.as_ref();
+        let writer_config = options.to_writer_config();
+
+        let mut file = open_owned_wal(wal_path)?;
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+
+        let store = ShardedMvccStore::for_host_parallelism();
+        let mut stats = WalStats::default();
+        let mut recovery = WalRecoveryReport::default();
+
+        if checkpoint_path.try_exists()? {
+            let mut staging = MvccStore::new();
+            load_checkpoint(cx, checkpoint_path, &mut staging)?;
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            let next_txn = staging.next_txn;
+            let next_commit = staging.next_commit;
+            let versions: Vec<(BlockNumber, Vec<BlockVersion>)> =
+                staging.versions.into_iter().collect();
+            store.restore_from_checkpoint_parts(next_txn, next_commit, versions);
+            let ckpt_seq = next_commit.saturating_sub(1);
+            stats.checkpoint_commit_seq = ckpt_seq;
+            recovery.used_checkpoint = true;
+            recovery.checkpoint_commit_seq = Some(ckpt_seq);
+        }
+
+        cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+        let wal_total_bytes = file.metadata()?.len();
+        let write_pos: u64;
+
+        if wal_total_bytes > 0 {
+            let checkpoint_seq = store.next_commit_seq_peek().saturating_sub(1);
+            let (pos, replay_stats) =
+                replay_wal_from_seq_with(cx, &mut file, checkpoint_seq, wal_total_bytes, |c| {
+                    apply_wal_commit_sharded(&store, c);
+                })?;
+            truncate_wal_tail_if_needed(cx, &file, pos, wal_total_bytes)?;
+            write_pos = pos;
+            stats.replayed_commits = replay_stats.commits_replayed;
+            stats.replayed_versions = replay_stats.versions_replayed;
+
+            recovery.outcome = replay_stats.outcome;
+            recovery.commits_replayed = replay_stats.commits_replayed;
+            recovery.versions_replayed = replay_stats.versions_replayed;
+            recovery.records_discarded = replay_stats.records_discarded;
+            recovery.wal_valid_bytes = pos;
+            recovery.wal_total_bytes = wal_total_bytes;
+        } else {
+            cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+            let header = WalHeader::default();
+            let header_bytes = wal::encode_header(&header);
+            file.write_all(&header_bytes)?;
+            file.sync_all()?;
+            write_pos = u64::try_from(HEADER_SIZE)
+                .map_err(|_| FfsError::Format("header size overflow".to_owned()))?;
+        }
+
+        stats.wal_size_bytes = write_pos;
+        let wal = WalWriter::new(file, write_pos, writer_config);
+
+        Ok(Self {
+            store,
+            wal: RwLock::new(wal),
+            stats: RwLock::new(stats),
+            recovery_report: recovery,
+        })
+    }
+
+    /// Underlying sharded MVCC store.
+    #[must_use]
+    pub fn store(&self) -> &ShardedMvccStore {
+        &self.store
+    }
+
+    /// Number of version-store shards.
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        self.store.shard_count()
+    }
+
+    /// Begin a new transaction at the current contiguous published snapshot.
+    #[must_use]
+    pub fn begin(&self) -> Transaction {
+        self.store.begin()
+    }
+
+    /// Begin a transaction and pin its snapshot in `SnapshotShardState`.
+    #[must_use]
+    pub fn begin_registered(&self) -> Transaction {
+        self.store.begin_registered()
+    }
+
+    /// Commit a transaction with FCW conflict detection and WAL durability.
+    pub fn commit(&self, txn: Transaction) -> std::result::Result<CommitSeq, CommitError> {
+        self.commit_internal(txn, false)
+    }
+
+    /// Commit a transaction with Cahill SSI conflict detection and WAL durability.
+    pub fn commit_ssi(&self, txn: Transaction) -> std::result::Result<CommitSeq, CommitError> {
+        self.commit_internal(txn, true)
+    }
+
+    fn commit_internal(
+        &self,
+        txn: Transaction,
+        use_ssi: bool,
+    ) -> std::result::Result<CommitSeq, CommitError> {
+        let txn_id = txn.id();
+        let has_writes = !txn.write_set().is_empty();
+        let result = self
+            .store
+            .commit_with_durability_hook(txn, use_ssi, |resolved_writes| {
+                let mut wal_guard = self.wal.write();
+                wal_guard
+                    .ensure_ready()
+                    .map_err(|error| CommitError::DurabilityFailure {
+                        detail: format!("WAL writer unavailable: {error}"),
+                    })?;
+                if resolved_writes.is_empty() && !has_writes {
+                    return Ok((wal_guard, false));
+                }
+                let prospective_seq = CommitSeq(self.store.next_commit_seq_peek());
+                let writes = resolved_writes
+                    .iter()
+                    .map(|(block, data)| wal::WalWrite {
+                        block: *block,
+                        data: data.clone(),
+                    })
+                    .collect();
+                let wal_commit = wal::WalCommit {
+                    commit_seq: prospective_seq,
+                    txn_id,
+                    writes,
+                };
+                wal_guard.append_commit(&wal_commit).map_err(|error| {
+                    CommitError::DurabilityFailure {
+                        detail: format!("WAL write failed: {error}"),
+                    }
+                })?;
+                Ok((wal_guard, true))
+            });
+
+        match result {
+            Ok((commit_seq, (wal_guard, appended))) => {
+                if appended {
+                    let mut stats = self.stats.write();
+                    stats.commits_written += 1;
+                    stats.wal_size_bytes = wal_guard.size();
+                }
+                drop(wal_guard);
+                Ok(commit_seq)
+            }
+            Err((CommitHookError::Commit(err) | CommitHookError::Hook(err), _txn)) => Err(err),
+        }
+    }
+
+    /// Read data visible at `snapshot` without acquiring any global lock.
+    #[must_use]
+    pub fn read_visible(&self, block: BlockNumber, snapshot: crate::Snapshot) -> Option<Vec<u8>> {
+        self.store.read_visible(block, snapshot)
+    }
+
+    /// Current contiguous published snapshot.
+    #[must_use]
+    pub fn current_snapshot(&self) -> crate::Snapshot {
+        self.store.current_snapshot()
+    }
+
+    /// Latest published commit sequence for `block`.
+    #[must_use]
+    pub fn latest_commit_seq(&self, block: BlockNumber) -> CommitSeq {
+        self.store.latest_commit_seq(block)
+    }
+
+    /// Pin the current published snapshot against GC (`INV-MVCC-5`).
+    #[must_use]
+    pub fn pin_current_snapshot(&self) -> ShardedSnapshotPin<'_> {
+        self.store.pin_current_snapshot()
+    }
+
+    /// Recovery report captured when this store was opened.
+    #[must_use]
+    pub fn recovery_report(&self) -> &WalRecoveryReport {
+        &self.recovery_report
+    }
+
+    /// Snapshot of WAL statistics.
+    #[must_use]
+    pub fn wal_stats(&self) -> WalStats {
+        *self.stats.read()
+    }
+
+    /// Total number of stored versions across all shards.
+    #[must_use]
+    pub fn version_count(&self) -> usize {
+        self.store.version_count()
+    }
+
+    /// Flush buffered WAL writes to disk.
+    pub fn sync(&self) -> Result<()> {
+        self.wal.write().flush().map(|_| ()).map_err(FfsError::from)
+    }
+
+    /// Atomically write a v1 checkpoint of the sharded store while pinning the
+    /// active snapshot watermark (`INV-MVCC-5`) and preserving strict
+    /// `shards (rank 0) -> wal (rank 1) -> stats (rank 2)` lock ordering.
+    pub fn checkpoint(&self, checkpoint_path: impl AsRef<Path>) -> Result<()> {
+        let path = checkpoint_path.as_ref();
+        let _pin = self.store.pin_current_snapshot();
+        // Acquire all shard read guards (rank 0, ascending) BEFORE `wal.read()`
+        // (rank 1) so checkpointing can never AB-BA deadlock with concurrent
+        // `commit_internal` (`shards (W) -> wal (W)`).
+        let (next_txn, next_commit, owned_versions, wal_guard) = self
+            .store
+            .snapshot_all_versions_sorted_while_locked(|| self.wal.read());
+        wal_guard.ensure_ready().map_err(FfsError::from)?;
+        validate_checkpoint_destination(path, wal_guard.file())?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = File::open(parent)?;
+        if !directory.metadata()?.is_dir() {
+            return Err(FfsError::Format(
+                "checkpoint parent is not a directory".to_owned(),
+            ));
+        }
+        let borrowed: Vec<(BlockNumber, &[BlockVersion])> = owned_versions
+            .iter()
+            .map(|(block, chain)| (*block, chain.as_slice()))
+            .collect();
+
+        let temporary = tempfile::Builder::new()
+            .prefix(".ffs-checkpoint-")
+            .tempfile_in(parent)?;
+        {
+            let file = temporary.as_file().try_clone()?;
+            let mut writer = BufWriter::new(file);
+            write_checkpoint(&mut writer, next_txn, next_commit, &borrowed)?;
+            writer.flush()?;
+            writer
+                .into_inner()
+                .map_err(|e| FfsError::Format(format!("checkpoint write error: {e}")))?
+                .sync_all()?;
+        }
+        temporary
+            .persist(path)
+            .map_err(|error| FfsError::Io(error.error))?;
+        directory.sync_all()?;
+
+        {
+            let mut stats = self.stats.write();
+            stats.checkpoints_created += 1;
+            stats.checkpoint_commit_seq = next_commit.saturating_sub(1);
+        }
+        drop(wal_guard);
+        Ok(())
+    }
+
+    /// Truncate the WAL after a checkpoint that covers every committed version.
+    pub fn truncate_wal(&self) -> Result<()> {
+        let mut wal_guard = self.wal.write();
+        wal_guard.ensure_ready().map_err(FfsError::from)?;
+        let current_commit_seq = self.store.next_commit_seq_peek().saturating_sub(1);
+        let checkpoint_commit_seq = self.stats.read().checkpoint_commit_seq;
+        if current_commit_seq > checkpoint_commit_seq {
+            return Err(FfsError::Format(format!(
+                "refusing to truncate WAL: checkpoint is stale (checkpoint_commit_seq={checkpoint_commit_seq}, latest_commit_seq={current_commit_seq})"
+            )));
+        }
+        let header_size = wal_guard
+            .truncate_after_checkpoint(current_commit_seq)
+            .map_err(FfsError::from)?;
+        self.stats.write().wal_size_bytes = header_size;
+        drop(wal_guard);
+        Ok(())
     }
 }
 

@@ -79,6 +79,7 @@ use ffs_journal::{
     ReplayOutcome, replay_fast_commit, replay_jbd2_segments_with_options, replay_jbd2_with_options,
 };
 use ffs_mvcc::persist::WalRecoveryReport;
+use ffs_mvcc::sharded::{CommitHookError, ShardedMvccStore};
 use ffs_mvcc::wal::{WalCommit, WalWrite};
 use ffs_mvcc::wal_replay::{ReplayOutcome as MvccReplayOutcome, TailPolicy, WalReplayEngine};
 use ffs_mvcc::wal_writer::{SyncPolicy, WalWriter, WalWriterConfig, open_owned_wal};
@@ -10299,12 +10300,7 @@ impl OpenFs {
                 wal_path = %wal_path.display(),
                 "mvcc_wal_not_found"
             );
-            let store = if options.metadata_log_enabled {
-                FsMvccStore::sharded()
-            } else {
-                FsMvccStore::single()
-            };
-            return Ok((Arc::new(store), None));
+            return Ok((Arc::new(FsMvccStore::sharded()), None));
         }
 
         let owned = wal_file.is_some();
@@ -10318,12 +10314,7 @@ impl OpenFs {
                 wal_path = %wal_path.display(),
                 "mvcc_wal_empty"
             );
-            let store = if options.metadata_log_enabled {
-                FsMvccStore::sharded()
-            } else {
-                FsMvccStore::single()
-            };
-            return Ok((Arc::new(store), None));
+            return Ok((Arc::new(FsMvccStore::sharded()), None));
         }
 
         info!(
@@ -10359,7 +10350,7 @@ impl OpenFs {
                 size = wal_bytes.len(),
                 "mvcc_wal_too_small"
             );
-            return Ok((Arc::new(FsMvccStore::single()), None));
+            return Ok((Arc::new(FsMvccStore::sharded()), None));
         }
 
         // Validate header.
@@ -10372,15 +10363,15 @@ impl OpenFs {
                 error = %e,
                 "mvcc_wal_bad_header"
             );
-            return Ok((Arc::new(FsMvccStore::single()), None));
+            return Ok((Arc::new(FsMvccStore::sharded()), None));
         }
 
         let data = &wal_bytes[header_size..];
-        let mut store = MvccStore::new();
+        let store = ShardedMvccStore::for_host_parallelism();
 
         let engine = WalReplayEngine::new(options.mvcc_replay_policy);
         match engine.replay(data, 0, |commit| {
-            ffs_mvcc::persist::apply_wal_commit(&mut store, commit);
+            ffs_mvcc::persist::apply_wal_commit_sharded(&store, commit);
         }) {
             Ok(report) => {
                 let recovery = WalRecoveryReport {
@@ -10401,13 +10392,14 @@ impl OpenFs {
                     versions_replayed = report.versions_replayed,
                     records_discarded = report.records_discarded,
                     outcome = ?report.outcome,
+                    shard_count = store.shard_count(),
                     "mvcc_wal_replay_done"
                 );
 
-                Ok((Arc::new(FsMvccStore::from_single(store)), Some(recovery)))
+                Ok((Arc::new(FsMvccStore::from_sharded(store)), Some(recovery)))
             }
             Err(e) => {
-                // FailFast policy triggered — fall back to empty store.
+                // FailFast policy triggered — fall back to empty sharded store.
                 warn!(
                     wal_path = %wal_path.display(),
                     error = %e,
@@ -10421,7 +10413,7 @@ impl OpenFs {
                     wal_total_bytes: wal_size,
                     ..WalRecoveryReport::default()
                 };
-                Ok((Arc::new(FsMvccStore::single()), Some(recovery)))
+                Ok((Arc::new(FsMvccStore::sharded()), Some(recovery)))
             }
         }
     }
@@ -14555,6 +14547,25 @@ impl OpenFs {
         self.mvcc_store.version_count()
     }
 
+    /// Returns `true` when this mount uses the partitioned `ShardedMvccStore`
+    /// (`INV-MVCC-4`: always `true` across JBD2 RW mounts and WAL reopens).
+    #[must_use]
+    pub fn mvcc_is_sharded(&self) -> bool {
+        self.mvcc_store.is_sharded()
+    }
+
+    /// Number of MVCC version-store shards backing this mount (`1` for single-lock).
+    #[must_use]
+    pub fn mvcc_shard_count(&self) -> usize {
+        self.mvcc_store.shard_count()
+    }
+
+    /// Number of cache-line-aligned active-snapshot shards (`32` for sharded).
+    #[must_use]
+    pub fn mvcc_snapshot_shard_count(&self) -> usize {
+        self.mvcc_store.snapshot_shard_count()
+    }
+
     #[must_use]
     pub fn mvcc_read_visible(&self, block: BlockNumber, snapshot: Snapshot) -> Option<Vec<u8>> {
         self.mvcc_store.read_visible(block, snapshot)
@@ -14899,25 +14910,10 @@ impl OpenFs {
     /// Attach a JBD2 writer for ext4 compatibility-mode journaled commits.
     ///
     /// Once attached, [`commit_transaction_journaled`](Self::commit_transaction_journaled)
-    /// can be used to atomically journal block writes before committing
-    /// to the MVCC store.
+    /// atomically journals resolved block writes before MVCC visibility while
+    /// preserving the partitioned [`ShardedMvccStore`] (`INV-MVCC-4`, zero
+    /// single-lock downgrade).
     pub fn attach_jbd2_writer(&mut self, writer: Jbd2Writer) {
-        if self.mvcc_store.is_sharded()
-            && self.mvcc_store.version_count() == 0
-            && self.mvcc_store.active_snapshot_count() == 0
-        {
-            self.mvcc_store = Arc::new(FsMvccStore::single());
-            self.mvcc_store
-                .attach_extent_read_cache(Arc::clone(&self.file_data_extent_cache));
-            self.mvcc_store
-                .set_conflict_policy(*self.mvcc_conflict_policy.lock());
-            self.mvcc_store.set_ssi_enabled(
-                *self.mvcc_isolation_mode.lock() == MvccIsolationMode::Serializable,
-            );
-            if let Some(ref path) = *self.mvcc_evidence_ledger_path.lock() {
-                let _ = self.mvcc_store.enable_evidence_ledger(path);
-            }
-        }
         // bd-1o6tq: a boundary journals every block dirtied since the last one
         // as ONE transaction, and one that outgrows the log is refused
         // (NoSpace) forever after. Kernel ext4 force-commits the running
@@ -16008,6 +16004,10 @@ impl OpenFs {
         let capture =
             MetadataLogCaptureDevice::new(self.dev.as_ref(), self.block_size(), prior_index);
         let writes_before = self.mvcc_store.committed_block_writes_fast();
+        // INV-MVCC-5: pin the contiguous published snapshot across the entire
+        // checkpoint capture + JBD2/WAL durability barrier so concurrent MVCC GC
+        // cannot reclaim any version before its enclosing epoch is durable.
+        let durability_pin = self.mvcc_store.pin_current_snapshot();
         let (flushed, durable_through) = self
             .mvcc_store
             .flush_to_device_after(cx, &capture, *cursor)?;
@@ -16046,6 +16046,7 @@ impl OpenFs {
         if let Some(log) = log.as_mut() {
             log.checkpoint(durable_through)?;
         }
+        drop(durability_pin);
         *cursor = (*cursor).max(durable_through);
         self.mvcc_flushed_through_seq
             .fetch_max(cursor.0, Ordering::AcqRel);
@@ -17878,110 +17879,88 @@ impl OpenFs {
         // Build a BlockDevice adapter for journal I/O.
         let block_dev = self.direct_block_device_adapter();
 
-        // Hold the MVCC write lock across preflight, journal I/O, and final
-        // visibility so no other writer can invalidate this transaction in between.
-        let single_store = self.mvcc_store.as_single().ok_or_else(|| {
-            FfsError::Format("JBD2 journaled commit requires the single-lock MVCC store".to_owned())
-        })?;
-        let mut mvcc_guard = single_store.write();
-
-        // Phase 1: preflight conflict checks. This does not make versions visible.
-        mvcc_guard.preflight_commit_fcw(&txn).map_err(|e| {
-            Self::map_journal_commit_error(
-                txn_id.0,
-                e,
-                "journaled_commit_mvcc_conflict",
-                "during preflight",
-            )
-        })?;
-
-        let writes = mvcc_guard.resolved_writes_for_commit(&txn).map_err(|e| {
-            Self::map_journal_commit_error(
-                txn_id.0,
-                e,
-                "journaled_commit_merge_resolution_failed",
-                "during merge resolution",
-            )
-        })?;
-
-        // Even an empty JBD2 transaction may write journal metadata. Once I/O
-        // starts, a failure can leave the backing changed without publication.
-        if let Some(stale) = view.as_mut() {
-            **stale = true;
-            self.file_data_extent_cache.clear();
-            self.btrfs_decompressed_extent_cache.clear();
-        }
-
-        // Phase 2: write all pending blocks to the JBD2 journal.
-        // Capture block numbers for repair lifecycle notification.
-        let mut write_blocks: Vec<BlockNumber> = Vec::with_capacity(writes.len());
-        let jbd2_stats = {
-            let mut jbd2_writer = jbd2_mutex.lock();
-            let mut jbd2_txn = jbd2_writer.begin_transaction();
-
-            for (block, payload) in writes {
-                write_blocks.push(block);
-                jbd2_txn.add_write(block, payload);
+        // Hold only the touched MVCC shards (canonical ascending order on
+        // `ShardedMvccStore`) across preflight, merge resolution, JBD2 I/O +
+        // sync, and version installation so no overlapping writer can
+        // invalidate this transaction while disjoint shards stay unlocked
+        // (`INV-MVCC-2`, `INV-MVCC-3`, `INV-MVCC-4`, `bd-rnzr5`).
+        let mut write_blocks: Vec<BlockNumber> = Vec::with_capacity(write_count);
+        let commit_result = self.mvcc_store.commit_with_durability_hook(txn, |writes| {
+            // Even an empty JBD2 transaction may write journal metadata. Once I/O
+            // starts, a failure can leave the backing changed without publication.
+            if let Some(stale) = view.as_mut() {
+                **stale = true;
+                self.file_data_extent_cache.clear();
+                self.btrfs_decompressed_extent_cache.clear();
             }
 
-            match jbd2_writer.commit_transaction(cx, &block_dev, &jbd2_txn) {
-                Ok((_seq, stats)) => stats,
-                Err(e) => {
-                    warn!(
-                        target: "ffs::journal",
-                        txn_id = txn_id.0,
-                        error = %e,
-                        "journaled_commit_jbd2_failed_before_visibility"
-                    );
-                    return Err(FfsError::Format(format!(
-                        "JBD2 journal write failed before MVCC visibility: {e}"
-                    )));
+            // Phase 2: write all resolved blocks to the JBD2 journal.
+            write_blocks.clear();
+            write_blocks.reserve(writes.len());
+            let jbd2_stats = {
+                let mut jbd2_writer = jbd2_mutex.lock();
+                let mut jbd2_txn = jbd2_writer.begin_transaction();
+
+                for (block, payload) in writes {
+                    write_blocks.push(*block);
+                    jbd2_txn.add_write(*block, payload.clone());
                 }
+
+                match jbd2_writer.commit_transaction(cx, &block_dev, &jbd2_txn) {
+                    Ok((_seq, stats)) => stats,
+                    Err(e) => {
+                        warn!(
+                            target: "ffs::journal",
+                            txn_id = txn_id.0,
+                            error = %e,
+                            "journaled_commit_jbd2_failed_before_visibility"
+                        );
+                        return Err(FfsError::Format(format!(
+                            "JBD2 journal write failed before MVCC visibility: {e}"
+                        )));
+                    }
+                }
+            };
+
+            // Phase 2.5 (bd-rnzr5): make the journal commit record durable BEFORE
+            // MVCC visibility. `commit_transaction` orders the body before the
+            // commit block, but returning Ok does not mean the device flushed;
+            // without this barrier a crash after the caller is told "committed"
+            // leaves a journal holding descriptor and data but no commit record,
+            // and replay drops data the caller saw acknowledged.
+            if let Err(e) = self.dev.sync(cx) {
+                warn!(
+                    target: "ffs::journal",
+                    txn_id = txn_id.0,
+                    error = %e,
+                    "journaled_commit_sync_failed_before_visibility"
+                );
+                // The journal may or may not hold the commit record — ambiguous.
+                // MVCC must NOT publish: the transaction stays invisible and the
+                // caller owns the retry, which re-journals under a fresh
+                // sequence (idempotent on replay).
+                return Err(FfsError::Io(std::io::Error::other(format!(
+                    "JBD2 journal commit sync failed before MVCC visibility: {e}"
+                ))));
             }
+
+            Ok(jbd2_stats)
+        });
+
+        let (commit_seq, jbd2_stats) = match commit_result {
+            Ok(ok) => ok,
+            Err(CommitHookError::Commit(e)) => {
+                return Err(Self::map_journal_commit_error(
+                    txn_id.0,
+                    e,
+                    "journaled_commit_mvcc_conflict",
+                    "during preflight",
+                ));
+            }
+            Err(CommitHookError::Hook(err)) => return Err(err),
         };
-
-        // Phase 2.5 (bd-rnzr5): make the journal commit record durable BEFORE
-        // MVCC visibility. `commit_transaction` orders the body before the
-        // commit block, but returning Ok does not mean the device flushed;
-        // without this barrier a crash after the caller is told "committed"
-        // leaves a journal holding descriptor and data but no commit record,
-        // and replay drops data the caller saw acknowledged.
-        if let Err(e) = self.dev.sync(cx) {
-            warn!(
-                target: "ffs::journal",
-                txn_id = txn_id.0,
-                error = %e,
-                "journaled_commit_sync_failed_before_visibility"
-            );
-            // The journal may or may not hold the commit record — ambiguous.
-            // MVCC must NOT publish: the transaction stays invisible and the
-            // caller owns the retry, which re-journals under a fresh
-            // sequence (idempotent on replay).
-            return Err(FfsError::Io(std::io::Error::other(format!(
-                "JBD2 journal commit sync failed before MVCC visibility: {e}"
-            ))));
-        }
-
-        // Phase 3: make preflighted writes visible in MVCC, invalidating the
-        // file-data extent cache before and after publication so concurrent
-        // readers never observe or admit pre-commit bytes.
-        if !write_blocks.is_empty() {
-            self.file_data_extent_cache.invalidate_blocks(&write_blocks);
-        }
-        let commit_seq = mvcc_guard.commit_fcw_prechecked(txn).map_err(|e| {
-            Self::map_journal_commit_error(
-                txn_id.0,
-                e,
-                "journaled_commit_mvcc_failed_after_jbd2",
-                "after JBD2 visibility phase",
-            )
-        })?;
         self.raw_mvcc_commit_seq
             .fetch_max(commit_seq.0, std::sync::atomic::Ordering::Release);
-        if !write_blocks.is_empty() {
-            self.file_data_extent_cache.invalidate_blocks(&write_blocks);
-        }
-        drop(mvcc_guard);
         drop(view);
         drop(mutation);
 
@@ -33699,6 +33678,11 @@ impl OpenFs {
         // bd-1o6tq: exact under the gate — every commit counted here is in the
         // capture below.
         let writes_before = self.mvcc_store.committed_block_writes_fast();
+        // INV-MVCC-5: pin the contiguous published snapshot watermark across
+        // capture, mutation-gate release, and in-flight JBD2 journal/checkpoint
+        // I/O so concurrent `prune_safe()` cannot reclaim any block version
+        // until its enclosing JBD2 epoch is durable on disk.
+        let durability_pin = self.mvcc_store.pin_current_snapshot();
         let (flushed, durable_through) =
             self.mvcc_store
                 .flush_to_device_after(cx, &capture, flushed_through)?;
@@ -33750,6 +33734,7 @@ impl OpenFs {
                 }
                 drop(deferred);
                 drop(journal);
+                drop(durability_pin);
                 self.jbd2_checkpointed_through_seq
                     .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
                 if self.ext4_data_mode == Ext4DataMode::Ordered {
@@ -33760,6 +33745,8 @@ impl OpenFs {
                 if quiesced {
                     self.evict_durable_mvcc_chains(durable_through);
                 }
+            } else {
+                drop(durability_pin);
             }
             self.mvcc_flushed_through_seq
                 .fetch_max(durable_through.0, std::sync::atomic::Ordering::AcqRel);
@@ -33879,6 +33866,9 @@ impl OpenFs {
                 defer_checkpoint,
             )?
         };
+        // JBD2 epoch is now durable on disk; release the INV-MVCC-5 GC pin
+        // before optional durable chain eviction below.
+        drop(durability_pin);
 
         // Home writes bypassed the MVCC overlay and read caches, so clear them
         // when home blocks changed; under deferred checkpoint, ordered data
