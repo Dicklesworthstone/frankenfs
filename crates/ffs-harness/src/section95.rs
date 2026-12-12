@@ -232,7 +232,7 @@ pub fn validate_section95_raptorq_source_wiring(source: &str) -> Result<(), Stri
     }
     for required in [
         "FileByteDevice",
-        "protect_image_sidecar",
+        "sidecar::protect",
         "GroupRecoveryOrchestrator",
         "RepairGroupStorage",
     ] {
@@ -1076,7 +1076,7 @@ mod tests {
 
     #[test]
     fn negative_control_rejects_mem_group_device_in_section95_source() {
-        let bad_source = "struct MemGroupDevice { bytes: Vec<u8> } FileByteDevice protect_image_sidecar GroupRecoveryOrchestrator RepairGroupStorage";
+        let bad_source = "struct MemGroupDevice { bytes: Vec<u8> } FileByteDevice sidecar::protect GroupRecoveryOrchestrator RepairGroupStorage";
         let err = validate_section95_raptorq_source_wiring(bad_source)
             .expect_err("source referencing MemGroupDevice must be rejected");
         assert!(err.contains("MemGroupDevice"), "{err}");
@@ -1084,11 +1084,22 @@ mod tests {
         let missing_prod = "let dev = FileByteDevice::open(path);";
         let err_missing = validate_section95_raptorq_source_wiring(missing_prod)
             .expect_err("source omitting production repair APIs must be rejected");
-        assert!(err_missing.contains("protect_image_sidecar"), "{err_missing}");
+        assert!(err_missing.contains("sidecar::protect"), "{err_missing}");
 
-        let good_source = "FileByteDevice::open(&img); protect_image_sidecar(...); RepairGroupStorage::new(...); GroupRecoveryOrchestrator::new(...);";
+        let good_source = "FileByteDevice::open_read_write(&img); ffs_repair::sidecar::protect(...); RepairGroupStorage::new(...); GroupRecoveryOrchestrator::new_with_writeback(...);";
         validate_section95_raptorq_source_wiring(good_source)
             .expect("disk-backed production repair source must pass");
+
+        // Verify the actual workspace §9.5 gate in `crates/ffs-cli/tests/cli_e2e.rs`
+        // contains zero `MemGroupDevice` stubs and wires production repair paths.
+        let cli_e2e_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ffs-cli/tests/cli_e2e.rs");
+        let cli_e2e_src = std::fs::read_to_string(&cli_e2e_path).unwrap_or_else(|err| {
+            panic!("failed to read {}: {err}", cli_e2e_path.display())
+        });
+        validate_section95_raptorq_source_wiring(&cli_e2e_src).expect(
+            "crates/ffs-cli/tests/cli_e2e.rs must use real disk-backed production repair APIs (never MemGroupDevice)",
+        );
     }
 
     #[test]

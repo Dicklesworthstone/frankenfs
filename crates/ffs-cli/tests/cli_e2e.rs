@@ -8173,53 +8173,122 @@ fn cli_mount_native_ext4_and_btrfs_rw_self_healing_sigkill_and_restart_bd_j7a4e(
 }
 
 #[test]
-#[ignore = "live mounted /dev/fuse + 128 MiB RaptorQ + TUI PLAN_TO_PORT §9.5 performance baselines (vkibu)"]
+#[ignore = "live mounted /dev/fuse + O_DIRECT kernel-incumbent paired + real Zipf ARC + disk-backed 128 MiB RaptorQ + TUI §9.5 baselines (vkibu / bd-rc-2026-12-10-bridge-w3vk5.5)"]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::similar_names
+)]
 fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     use asupersync::Cx;
-    use ffs_block::{ByteBlockDevice, ByteDevice};
-    use ffs_core::{FsOps, OpenFs, OpenOptions, RequestScope};
-    use ffs_repair::codec::{StripedGroupConfig, decode_group_striped, encode_group_striped};
-    use ffs_types::{BlockNumber, ByteOffset, GroupNumber, InodeNumber};
-    use std::os::unix::fs::FileExt;
+    use ffs_block::{BlockDevice, ByteBlockDevice, FileByteDevice};
+    use ffs_core::{FsOps, OpenFs, OpenOptions as FfsOpenOptions, RequestScope};
+    use ffs_harness::section95::{
+        DEFAULT_ARC_ZIPF_CAPACITY, DEFAULT_ARC_ZIPF_SEED, DEFAULT_ARC_ZIPF_WORKING_SET_MULTIPLIER,
+        MountDispatchMetrics, Section95EvidenceClass, Section95Report, Section95RowReceipt,
+        parse_mount_dispatch_metrics, run_arc_zipf_and_scan_pollution_gate,
+        validate_arc_zipf_report, validate_fuse_crossing_getattr, validate_fuse_crossing_reads,
+    };
+    use ffs_repair::codec::{StripedSlotPlan, encode_group_striped_plan};
+    use ffs_repair::recovery::{DirectDeviceRecoveryWriteback, GroupRecoveryOrchestrator};
+    use ffs_repair::sidecar::SidecarOptions;
+    use ffs_repair::storage::{RepairGroupLayout, RepairGroupStorage};
+    use ffs_repair::symbol::RepairGroupDescExt;
+    use ffs_types::{BlockNumber, GroupNumber, InodeNumber};
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-
-    struct MemGroupDevice {
-        bytes: Vec<u8>,
-    }
-    impl ByteDevice for MemGroupDevice {
-        fn len_bytes(&self) -> u64 {
-            self.bytes.len() as u64
-        }
-        fn read_exact_at(
-            &self,
-            _cx: &Cx,
-            offset: ByteOffset,
-            buf: &mut [u8],
-        ) -> ffs_error::Result<()> {
-            let start = usize::try_from(offset.0).unwrap();
-            buf.copy_from_slice(&self.bytes[start..start + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(
-            &self,
-            _cx: &Cx,
-            _offset: ByteOffset,
-            _buf: &[u8],
-        ) -> ffs_error::Result<()> {
-            Err(ffs_error::FfsError::ReadOnly)
-        }
-        fn sync(&self, _cx: &Cx) -> ffs_error::Result<()> {
-            Ok(())
-        }
-    }
 
     assert!(
         Path::new("/dev/fuse").exists(),
         "/dev/fuse required for §9.5 mounted performance baselines"
     );
+    let sudo_ok = Command::new("sudo")
+        .args(["-n", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        sudo_ok,
+        "passwordless sudo required for symmetric --fuse-transport loop and same-invocation kernel ext4 incumbent"
+    );
+
+    let cli_bin = env!("CARGO_BIN_EXE_ffs-cli");
+    let sha_out = Command::new("sha256sum")
+        .arg(cli_bin)
+        .output()
+        .expect("sha256sum ffs-cli");
+    assert!(sha_out.status.success(), "sha256sum failed");
+    let elf_sha256 = String::from_utf8_lossy(&sha_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    assert_eq!(elf_sha256.len(), 64, "expected 64-hex-char ELF SHA-256");
+
+    let head_sha = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        );
+    let host_name = Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        );
+    let kernel_release = Command::new("uname")
+        .arg("-r")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        );
+    let uid_str = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || "1000".to_owned(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        );
+
+    let read_cpu_totals = || -> (u64, u64) {
+        let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
+        let Some(cpu_line) = stat.lines().next() else {
+            return (0, 0);
+        };
+        let vals: Vec<u64> = cpu_line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        let total: u64 = vals.iter().copied().sum();
+        let idle = vals.get(3).copied().unwrap_or(0) + vals.get(4).copied().unwrap_or(0);
+        (total.saturating_sub(idle), total)
+    };
+    let (cpu_busy_before, cpu_total_before) = read_cpu_totals();
 
     let dir = tempfile::tempdir().expect("tempdir");
+    let storage_device = Command::new("findmnt")
+        .args(["-n", "-o", "SOURCE,FSTYPE", "-T"])
+        .arg(dir.path())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        );
+
     let seed_dir = dir.path().join("seed");
     fs::create_dir_all(&seed_dir).unwrap();
     let file_len = 32 * 1024 * 1024_usize; // 32 MiB payload file
@@ -8229,9 +8298,9 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     }
     fs::write(seed_dir.join("bench32m.bin"), &payload).unwrap();
 
-    let img_path = dir.path().join("sec95.ext4");
+    let img_path_a = dir.path().join("sec95_a.ext4");
     {
-        let f = fs::File::create(&img_path).unwrap();
+        let f = fs::File::create(&img_path_a).unwrap();
         f.set_len(128 * 1024 * 1024).unwrap();
     }
     let mkfs = Command::new("mkfs.ext4")
@@ -8242,16 +8311,539 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
             "4096",
             "-d",
             seed_dir.to_str().unwrap(),
-            img_path.to_str().unwrap(),
+            img_path_a.to_str().unwrap(),
         ])
         .output()
         .expect("mkfs.ext4");
     assert!(mkfs.status.success(), "mkfs.ext4 failed");
+    let img_path_b = dir.path().join("sec95_b.ext4");
+    fs::copy(&img_path_a, &img_path_b).expect("copy independent arm image");
 
-    // ── Row 3 & Direct Engine Cached 4K IOPS (`OpenFs` + `ShardedExtentReadCache`) ──
+    // Safe 4096-byte aligned buffer allocator for Linux `O_DIRECT` (zero unsafe).
+    let aligned_buf = |len: usize| -> (Vec<u8>, usize) {
+        const ALIGN: usize = 4096;
+        let backing = vec![0_u8; len + ALIGN];
+        let off = backing.as_ptr().align_offset(ALIGN);
+        assert_ne!(off, usize::MAX, "failed to align O_DIRECT buffer");
+        assert!(off + len <= backing.len());
+        (backing, off)
+    };
+
+    let open_o_direct = |path: &Path| -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+            .unwrap_or_else(|err| panic!("open O_DIRECT {}: {err}", path.display()))
+    };
+
+    // Helper: mount FrankenFS on symmetric `--fuse-transport loop`, run closure,
+    // cleanly unmount + detach loop device, and return parsed FUSE dispatch metrics.
+    let run_ffs_loop_arm = |tag: &str,
+                            image: &Path,
+                            extra_env: &[(&str, &str)],
+                            flush_loop_bufs: bool,
+                            body: &dyn Fn(&Path) -> f64|
+     -> (f64, MountDispatchMetrics) {
+        let mnt = dir.path().join(format!("mnt_ffs_{tag}"));
+        let _ = fs::create_dir_all(&mnt);
+        let log_path = dir.path().join(format!("stderr_ffs_{tag}.log"));
+
+        let attach = Command::new("sudo")
+            .args(["-n", "losetup", "--find", "--show", "--read-only"])
+            .arg(image)
+            .output()
+            .expect("losetup attach");
+        assert!(
+            attach.status.success(),
+            "losetup attach failed: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        let loop_dev = String::from_utf8_lossy(&attach.stdout).trim().to_owned();
+        assert!(!loop_dev.is_empty(), "empty loop device");
+        let chown = Command::new("sudo")
+            .args(["-n", "chown", &uid_str, &loop_dev])
+            .status()
+            .expect("chown loop device");
+        assert!(chown.success(), "chown {loop_dev} failed");
+        if flush_loop_bufs {
+            let _ = Command::new("sudo")
+                .args(["-n", "blockdev", "--flushbufs", &loop_dev])
+                .status();
+        }
+
+        let mut cmd = Command::new(cli_bin);
+        cmd.args([
+            "mount",
+            &loop_dev,
+            mnt.to_str().unwrap(),
+            "--no-background-scrub",
+        ])
+        .env("FFS_AUTO_UNMOUNT", "0")
+        .env("FFS_MOUNT_BENCH_EVIDENCE", "1")
+        .env("FFS_OP_COUNTS", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log_path).unwrap());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn ffs-cli mount");
+        let mnt_canon = mnt.canonicalize().unwrap().to_string_lossy().into_owned();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut mounted = false;
+        while Instant::now() < deadline {
+            if fs::read_to_string("/proc/self/mountinfo")
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l.split(' ').nth(4) == Some(mnt_canon.as_str()))
+            {
+                mounted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            mounted,
+            "ffs-cli mount {tag} timed out: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+
+        let value = body(&mnt);
+
+        let umount = Command::new("fusermount3")
+            .args(["-u", mnt.to_str().unwrap()])
+            .status()
+            .expect("fusermount3 -u");
+        assert!(umount.success(), "fusermount3 -u {tag} failed");
+        let _ = child.wait();
+        let detach = Command::new("sudo")
+            .args(["-n", "losetup", "-d", &loop_dev])
+            .status()
+            .expect("losetup -d");
+        assert!(detach.success(), "losetup -d {loop_dev} failed");
+
+        let stderr_text = fs::read_to_string(&log_path).unwrap_or_default();
+        let dispatch = parse_mount_dispatch_metrics(&stderr_text).unwrap_or_else(|err| {
+            panic!("failed to parse mount_dispatch_metrics for {tag}: {err}\nstderr:\n{stderr_text}")
+        });
+        (value, dispatch)
+    };
+
+    // Helper: mount Linux kernel ext4 on loop device, run closure, unmount cleanly.
+    let run_kernel_loop_arm = |tag: &str,
+                               image: &Path,
+                               flush_loop_bufs: bool,
+                               body: &dyn Fn(&Path) -> f64|
+     -> f64 {
+        let mnt = dir.path().join(format!("mnt_kern_{tag}"));
+        let _ = fs::create_dir_all(&mnt);
+        let attach = Command::new("sudo")
+            .args(["-n", "losetup", "--find", "--show", "--read-only"])
+            .arg(image)
+            .output()
+            .expect("kernel losetup attach");
+        assert!(attach.status.success(), "kernel losetup attach failed");
+        let loop_dev = String::from_utf8_lossy(&attach.stdout).trim().to_owned();
+        if flush_loop_bufs {
+            let _ = Command::new("sudo")
+                .args(["-n", "blockdev", "--flushbufs", &loop_dev])
+                .status();
+        }
+        let mount_status = Command::new("sudo")
+            .args([
+                "-n",
+                "mount",
+                "-t",
+                "ext4",
+                "-o",
+                "ro,noatime",
+                &loop_dev,
+                mnt.to_str().unwrap(),
+            ])
+            .status()
+            .expect("sudo mount ext4");
+        assert!(mount_status.success(), "kernel ext4 mount {tag} failed");
+
+        let value = body(&mnt);
+
+        let umount_status = Command::new("sudo")
+            .args(["-n", "umount", mnt.to_str().unwrap()])
+            .status()
+            .expect("sudo umount ext4");
+        assert!(umount_status.success(), "kernel ext4 umount {tag} failed");
+        let detach = Command::new("sudo")
+            .args(["-n", "losetup", "-d", &loop_dev])
+            .status()
+            .expect("kernel losetup -d");
+        assert!(detach.success(), "kernel losetup -d {loop_dev} failed");
+        value
+    };
+
+    let median_f64 = |vals: &[f64]| -> f64 {
+        let mut s = vals.to_vec();
+        s.sort_by(f64::total_cmp);
+        s[s.len() / 2]
+    };
+
+    // ── Row 1: Authentic Cold/O_DIRECT Sequential Read vs Kernel ext4 (Balanced Crossover) ──
+    // 4 passes x 32 MiB = 128 MiB per arm using O_DIRECT 1 MiB aligned chunks (every byte
+    // traverses /dev/fuse, bypassing the Linux page cache!).
+    let seq_passes = 4_u64;
+    let seq_chunk_bytes = 1024 * 1024_usize;
+    let seq_chunks_per_pass = (file_len / seq_chunk_bytes) as u64;
+    let seq_issued_ops = seq_passes * seq_chunks_per_pass;
+    let seq_issued_bytes = seq_passes * (file_len as u64);
+    let seq_workload = |mnt: &Path| -> f64 {
+        let f = open_o_direct(&mnt.join("bench32m.bin"));
+        let (mut backing, off) = aligned_buf(seq_chunk_bytes);
+        let buf = &mut backing[off..off + seq_chunk_bytes];
+        let mut checksum = 0_u64;
+        let t0 = Instant::now();
+        for _ in 0..seq_passes {
+            for chunk_idx in 0..seq_chunks_per_pass {
+                f.read_exact_at(buf, chunk_idx * (seq_chunk_bytes as u64))
+                    .expect("O_DIRECT seq pread");
+                checksum = checksum.wrapping_add(u64::from(buf[0]) ^ u64::from(buf[4096]));
+            }
+        }
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        std::hint::black_box(checksum);
+        let total_mb = (seq_issued_bytes as f64) / 1_000_000.0;
+        total_mb / elapsed_s
+    };
+
+    let mut seq_ffs_a1 = Vec::new();
+    let mut seq_ffs_a2 = Vec::new();
+    let mut seq_kern_a1 = Vec::new();
+    let mut seq_kern_a2 = Vec::new();
+    let mut seq_dispatch_samples = Vec::new();
+
+    for r in 0..3_usize {
+        if r.is_multiple_of(2) {
+            seq_kern_a1.push(run_kernel_loop_arm(
+                &format!("seq_k1_{r}"),
+                &img_path_a,
+                true,
+                &seq_workload,
+            ));
+            let (f1, m1) = run_ffs_loop_arm(
+                &format!("seq_f1_{r}"),
+                &img_path_a,
+                &[],
+                true,
+                &seq_workload,
+            );
+            validate_fuse_crossing_reads(
+                "row1_seq_direct_f1",
+                seq_issued_ops,
+                seq_issued_bytes,
+                m1.read_dispatch_count,
+                m1.bytes_read,
+                0.95,
+                false,
+            )
+            .expect("Row 1 F1 must traverse FUSE");
+            seq_ffs_a1.push(f1);
+            seq_dispatch_samples.push(m1);
+
+            let (f2, m2) = run_ffs_loop_arm(
+                &format!("seq_f2_{r}"),
+                &img_path_b,
+                &[],
+                true,
+                &seq_workload,
+            );
+            validate_fuse_crossing_reads(
+                "row1_seq_direct_f2",
+                seq_issued_ops,
+                seq_issued_bytes,
+                m2.read_dispatch_count,
+                m2.bytes_read,
+                0.95,
+                false,
+            )
+            .expect("Row 1 F2 must traverse FUSE");
+            seq_ffs_a2.push(f2);
+            seq_dispatch_samples.push(m2);
+
+            seq_kern_a2.push(run_kernel_loop_arm(
+                &format!("seq_k2_{r}"),
+                &img_path_b,
+                true,
+                &seq_workload,
+            ));
+        } else {
+            seq_kern_a2.push(run_kernel_loop_arm(
+                &format!("seq_k2_{r}"),
+                &img_path_b,
+                true,
+                &seq_workload,
+            ));
+            let (f2, m2) = run_ffs_loop_arm(
+                &format!("seq_f2_{r}"),
+                &img_path_b,
+                &[],
+                true,
+                &seq_workload,
+            );
+            validate_fuse_crossing_reads(
+                "row1_seq_direct_f2",
+                seq_issued_ops,
+                seq_issued_bytes,
+                m2.read_dispatch_count,
+                m2.bytes_read,
+                0.95,
+                false,
+            )
+            .expect("Row 1 F2 must traverse FUSE");
+            seq_ffs_a2.push(f2);
+            seq_dispatch_samples.push(m2);
+
+            let (f1, m1) = run_ffs_loop_arm(
+                &format!("seq_f1_{r}"),
+                &img_path_a,
+                &[],
+                true,
+                &seq_workload,
+            );
+            validate_fuse_crossing_reads(
+                "row1_seq_direct_f1",
+                seq_issued_ops,
+                seq_issued_bytes,
+                m1.read_dispatch_count,
+                m1.bytes_read,
+                0.95,
+                false,
+            )
+            .expect("Row 1 F1 must traverse FUSE");
+            seq_ffs_a1.push(f1);
+            seq_dispatch_samples.push(m1);
+
+            seq_kern_a1.push(run_kernel_loop_arm(
+                &format!("seq_k1_{r}"),
+                &img_path_a,
+                true,
+                &seq_workload,
+            ));
+        }
+    }
+    let seq_ffs_med_a1 = median_f64(&seq_ffs_a1);
+    let seq_ffs_med_a2 = median_f64(&seq_ffs_a2);
+    let seq_kern_med_a1 = median_f64(&seq_kern_a1);
+    let seq_kern_med_a2 = median_f64(&seq_kern_a2);
+    let seq_read_mb_s = median_f64(&[seq_ffs_a1.clone(), seq_ffs_a2.clone()].concat());
+    let kernel_seq_read_mb_s = median_f64(&[seq_kern_a1.clone(), seq_kern_a2.clone()].concat());
+    let seq_ffs_over_kernel_ratio = kernel_seq_read_mb_s / seq_read_mb_s;
+    let seq_ffs_aa_null = seq_ffs_med_a1 / seq_ffs_med_a2;
+    let seq_kernel_aa_null = seq_kern_med_a1 / seq_kern_med_a2;
+    let seq_last_dispatch = *seq_dispatch_samples.last().unwrap();
+
+    // Live planted-red negative control: buffered (non-O_DIRECT) 4-pass seq read
+    // short-circuits in the Linux page cache after pass 1, and MUST be rejected by
+    // `validate_fuse_crossing_reads`.
+    let (_, buffered_neg_dispatch) = run_ffs_loop_arm(
+        "seq_buffered_neg_ctrl",
+        &img_path_a,
+        &[],
+        false,
+        &|mnt: &Path| -> f64 {
+            let f = fs::File::open(mnt.join("bench32m.bin")).expect("open buffered");
+            let mut buf = vec![0_u8; seq_chunk_bytes];
+            for _ in 0..seq_passes {
+                for chunk_idx in 0..seq_chunks_per_pass {
+                    f.read_exact_at(&mut buf, chunk_idx * (seq_chunk_bytes as u64))
+                        .unwrap();
+                    std::hint::black_box(buf[0]);
+                }
+            }
+            0.0
+        },
+    );
+    let buffered_neg_rejected = validate_fuse_crossing_reads(
+        "live_buffered_negative_control",
+        seq_issued_ops,
+        seq_issued_bytes,
+        buffered_neg_dispatch.read_dispatch_count,
+        buffered_neg_dispatch.bytes_read,
+        0.95,
+        false,
+    )
+    .is_err();
+    assert!(
+        buffered_neg_rejected,
+        "live negative control failed: buffered 4-pass read was not detected as page-cache short-circuited (bytes_read={} vs issued={})",
+        buffered_neg_dispatch.bytes_read, seq_issued_bytes
+    );
+
+    // ── Row 2: Authentic FUSE-Crossing 4K Random Read IOPS (`O_DIRECT` + `read_dispatch_count >= 0.99 * issued_ops`) ──
+    let rand4k_threads = 8_u64;
+    let rand4k_ops_per_thread = 4_000_u64;
+    let rand4k_issued_ops = rand4k_threads * rand4k_ops_per_thread; // 32,000 4K O_DIRECT preads
+    let rand4k_issued_bytes = rand4k_issued_ops * 4096;
+    let rand4k_workload = |mnt: &Path| -> f64 {
+        let target = mnt.join("bench32m.bin");
+        // Warm daemon-side cache (16 MiB = 4,096 blocks) via O_DIRECT so Linux page
+        // cache stays completely bypassed while FrankenFS's in-process cache warms.
+        {
+            let warm_f = open_o_direct(&target);
+            let (mut wb, woff) = aligned_buf(1024 * 1024);
+            let wslice = &mut wb[woff..woff + 1024 * 1024];
+            for mb in 0..16_u64 {
+                warm_f.read_exact_at(wslice, mb * 1024 * 1024).unwrap();
+            }
+        }
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for tid in 0..rand4k_threads {
+                let path = target.clone();
+                s.spawn(move || {
+                    let f = open_o_direct(&path);
+                    let (mut backing, off) = aligned_buf(4096);
+                    let buf = &mut backing[off..off + 4096];
+                    let mut rng = 0x5241_4E44_344B_0001_u64 ^ tid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let mut acc = 0_u64;
+                    for _ in 0..rand4k_ops_per_thread {
+                        rng = rng
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        let blk = (rng >> 32) % 4096;
+                        f.read_exact_at(buf, blk * 4096)
+                            .expect("O_DIRECT 4K randread");
+                        acc = acc.wrapping_add(u64::from(buf[0]));
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        (rand4k_issued_ops as f64) / t0.elapsed().as_secs_f64()
+    };
+
+    let mut r4k_ffs_a1 = Vec::new();
+    let mut r4k_ffs_a2 = Vec::new();
+    let mut r4k_kern_a1 = Vec::new();
+    let mut r4k_kern_a2 = Vec::new();
+    let mut r4k_dispatch_samples = Vec::new();
+
+    for r in 0..3_usize {
+        if r.is_multiple_of(2) {
+            r4k_kern_a1.push(run_kernel_loop_arm(
+                &format!("r4k_k1_{r}"),
+                &img_path_a,
+                false,
+                &rand4k_workload,
+            ));
+            let (f1, m1) = run_ffs_loop_arm(
+                &format!("r4k_f1_{r}"),
+                &img_path_a,
+                &[],
+                false,
+                &rand4k_workload,
+            );
+            validate_fuse_crossing_reads(
+                "row2_rand4k_direct_f1",
+                rand4k_issued_ops,
+                rand4k_issued_bytes,
+                m1.read_dispatch_count,
+                m1.bytes_read,
+                0.99,
+                true,
+            )
+            .expect("Row 2 F1 must dispatch >= 99% FUSE_READ ops");
+            r4k_ffs_a1.push(f1);
+            r4k_dispatch_samples.push(m1);
+
+            let (f2, m2) = run_ffs_loop_arm(
+                &format!("r4k_f2_{r}"),
+                &img_path_b,
+                &[],
+                false,
+                &rand4k_workload,
+            );
+            validate_fuse_crossing_reads(
+                "row2_rand4k_direct_f2",
+                rand4k_issued_ops,
+                rand4k_issued_bytes,
+                m2.read_dispatch_count,
+                m2.bytes_read,
+                0.99,
+                true,
+            )
+            .expect("Row 2 F2 must dispatch >= 99% FUSE_READ ops");
+            r4k_ffs_a2.push(f2);
+            r4k_dispatch_samples.push(m2);
+
+            r4k_kern_a2.push(run_kernel_loop_arm(
+                &format!("r4k_k2_{r}"),
+                &img_path_b,
+                false,
+                &rand4k_workload,
+            ));
+        } else {
+            r4k_kern_a2.push(run_kernel_loop_arm(
+                &format!("r4k_k2_{r}"),
+                &img_path_b,
+                false,
+                &rand4k_workload,
+            ));
+            let (f2, m2) = run_ffs_loop_arm(
+                &format!("r4k_f2_{r}"),
+                &img_path_b,
+                &[],
+                false,
+                &rand4k_workload,
+            );
+            validate_fuse_crossing_reads(
+                "row2_rand4k_direct_f2",
+                rand4k_issued_ops,
+                rand4k_issued_bytes,
+                m2.read_dispatch_count,
+                m2.bytes_read,
+                0.99,
+                true,
+            )
+            .expect("Row 2 F2 must dispatch >= 99% FUSE_READ ops");
+            r4k_ffs_a2.push(f2);
+            r4k_dispatch_samples.push(m2);
+
+            let (f1, m1) = run_ffs_loop_arm(
+                &format!("r4k_f1_{r}"),
+                &img_path_a,
+                &[],
+                false,
+                &rand4k_workload,
+            );
+            validate_fuse_crossing_reads(
+                "row2_rand4k_direct_f1",
+                rand4k_issued_ops,
+                rand4k_issued_bytes,
+                m1.read_dispatch_count,
+                m1.bytes_read,
+                0.99,
+                true,
+            )
+            .expect("Row 2 F1 must dispatch >= 99% FUSE_READ ops");
+            r4k_ffs_a1.push(f1);
+            r4k_dispatch_samples.push(m1);
+
+            r4k_kern_a1.push(run_kernel_loop_arm(
+                &format!("r4k_k1_{r}"),
+                &img_path_a,
+                false,
+                &rand4k_workload,
+            ));
+        }
+    }
+    let mounted_rand4k_iops = median_f64(&[r4k_ffs_a1.clone(), r4k_ffs_a2.clone()].concat());
+    let kernel_rand4k_iops = median_f64(&[r4k_kern_a1.clone(), r4k_kern_a2.clone()].concat());
+    let rand4k_ffs_over_kernel_ratio = kernel_rand4k_iops / mounted_rand4k_iops;
+    let rand4k_ffs_aa_null = median_f64(&r4k_ffs_a1) / median_f64(&r4k_ffs_a2);
+    let rand4k_kernel_aa_null = median_f64(&r4k_kern_a1) / median_f64(&r4k_kern_a2);
+    let r4k_last_dispatch = *r4k_dispatch_samples.last().unwrap();
+
+    // Auxiliary direct in-process OpenFs cached 4K IOPS (explicitly separated from FUSE-crossing).
     let cx = Cx::for_testing();
     let open_fs = Arc::new(
-        OpenFs::open_with_options(&cx, &img_path, &OpenOptions::default())
+        OpenFs::open_with_options(&cx, &img_path_a, &FfsOpenOptions::default())
             .expect("OpenFs::open_with_options"),
     );
     let bench_attr = FsOps::lookup(
@@ -8262,40 +8854,15 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         std::ffi::OsStr::new("bench32m.bin"),
     )
     .expect("lookup bench32m.bin");
-
-    // Warm 16 MiB working set (4,096 blocks) into ShardedExtentReadCache, then issue
-    // 20,000 4 KiB reads (96% hot working set, 4% cold blocks 4096..8192):
-    let mut read_scope = RequestScope::empty();
     let _ = FsOps::read(
         open_fs.as_ref(),
         &cx,
-        &mut read_scope,
+        &mut RequestScope::empty(),
         bench_attr.ino,
         0,
         16 * 1024 * 1024,
     )
-    .expect("warm 16 MiB");
-    for step in 0..20_000_u64 {
-        let blk = if step.is_multiple_of(25) {
-            4096 + ((step * 13) % 4096)
-        } else {
-            (step * 37) % 4096
-        };
-        let got = FsOps::read(
-            open_fs.as_ref(),
-            &cx,
-            &mut read_scope,
-            bench_attr.ino,
-            blk * 4096,
-            4096,
-        )
-        .unwrap();
-        std::hint::black_box(got[0]);
-    }
-    let extent_cache_hit_ratio = open_fs.file_data_extent_cache_metrics().hit_ratio();
-    let total_cache_hit_ratio = open_fs.cache_telemetry().hit_ratio();
-
-    // Multi-threaded 8-worker OpenFs cached 4K random-read IOPS:
+    .expect("warm 16 MiB in OpenFs");
     let engine_iops_ops = 80_000_u64;
     let engine_start = Instant::now();
     std::thread::scope(|s| {
@@ -8315,110 +8882,293 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
         }
     });
     let engine_rand4k_iops = (engine_iops_ops as f64) / engine_start.elapsed().as_secs_f64();
+    let auxiliary_extent_cache_hit_ratio = open_fs.file_data_extent_cache_metrics().hit_ratio();
     drop(open_fs);
 
-    // ── Rows 1, 2, 4, 7 over Live `/dev/fuse` Mount (`ffs-cli mount` + `ffs-cli tui`) ──
-    let mnt = dir.path().join("mnt");
-    fs::create_dir_all(&mnt).unwrap();
-    let mnt_log = dir.path().join("mount.log");
-    let cli_bin = env!("CARGO_BIN_EXE_ffs-cli");
-    let mut daemon = Command::new(cli_bin)
-        .args([
-            "mount",
-            img_path.to_str().unwrap(),
-            mnt.to_str().unwrap(),
-            "--no-background-scrub",
-        ])
-        .env("FFS_AUTO_UNMOUNT", "0")
-        .stdout(std::process::Stdio::null())
-        .stderr(fs::File::create(&mnt_log).unwrap())
-        .spawn()
-        .expect("spawn ffs-cli mount");
+    // ── Row 3: Authentic Discrete Zipf(alpha in {0.80, 0.99, 1.10}) + 4C Scan-Pollution on real ffs_block::ArcCache ──
+    let arc_report = run_arc_zipf_and_scan_pollution_gate(
+        DEFAULT_ARC_ZIPF_CAPACITY,
+        DEFAULT_ARC_ZIPF_WORKING_SET_MULTIPLIER,
+        DEFAULT_ARC_ZIPF_SEED,
+    )
+    .expect("run authentic ArcCache Zipf + scan-pollution gate");
+    validate_arc_zipf_report(&arc_report).expect("real ArcCache must pass §9.5 Row 3 gate");
 
-    let mnt_canon = mnt.canonicalize().unwrap().to_string_lossy().into_owned();
-    let wait_deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < wait_deadline {
-        if fs::read_to_string("/proc/self/mountinfo")
-            .unwrap_or_default()
-            .lines()
-            .any(|l| l.split(' ').nth(4) == Some(mnt_canon.as_str()))
-        {
-            break;
+    // ── Row 4: `getattr` Latency — Warm-VFS (ATTR_TTL=60s) vs FUSE-Crossing (ATTR_TTL=0) ──
+    let getattr_ops = 10_000_usize;
+    let measure_lstat_quantiles = |path: &Path, count: usize| -> (f64, f64, f64) {
+        for _ in 0..200 {
+            let _ = fs::symlink_metadata(path).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let mounted_file_path = mnt.join("bench32m.bin");
-    let mounted_file = Arc::new(fs::File::open(&mounted_file_path).expect("open mounted file"));
-
-    // Warm 1 pass over FUSE:
-    {
-        let mut warm_buf = vec![0_u8; 1024 * 1024];
-        for chunk_idx in 0..32_u64 {
-            mounted_file
-                .read_exact_at(&mut warm_buf, chunk_idx * 1024 * 1024)
-                .unwrap();
+        let mut ns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let t0 = Instant::now();
+            let meta = fs::symlink_metadata(path).unwrap();
+            std::hint::black_box(meta.len());
+            ns.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
-    }
+        ns.sort_unstable();
+        (
+            ns[count / 2] as f64 / 1_000.0,
+            ns[(count * 95) / 100] as f64 / 1_000.0,
+            ns[(count * 99) / 100] as f64 / 1_000.0,
+        )
+    };
+    let measure_fstat_quantiles = |path: &Path, count: usize| -> (f64, f64, f64) {
+        let f = fs::File::open(path).expect("open for fstat");
+        for _ in 0..200 {
+            let _ = f.metadata().unwrap();
+        }
+        let mut ns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let t0 = Instant::now();
+            let meta = f.metadata().unwrap();
+            std::hint::black_box(meta.len());
+            ns.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        ns.sort_unstable();
+        (
+            ns[count / 2] as f64 / 1_000.0,
+            ns[(count * 95) / 100] as f64 / 1_000.0,
+            ns[(count * 99) / 100] as f64 / 1_000.0,
+        )
+    };
 
-    // Row 1: Sequential read throughput (8 passes x 32 MiB = 256 MiB):
-    let seq_passes = 8_u64;
-    let seq_start = Instant::now();
+    let warm_vfs_quantiles = std::cell::RefCell::new((0.0, 0.0, 0.0));
+    let (_, warm_getattr_dispatch) = run_ffs_loop_arm(
+        "getattr_warm_vfs",
+        &img_path_a,
+        &[],
+        false,
+        &|mnt: &Path| -> f64 {
+            let q = measure_lstat_quantiles(&mnt.join("bench32m.bin"), getattr_ops);
+            *warm_vfs_quantiles.borrow_mut() = q;
+            q.2
+        },
+    );
+    let (warm_getattr_p50_us, warm_getattr_p95_us, warm_getattr_p99_us) =
+        *warm_vfs_quantiles.borrow();
+
+    let fuse_fstat_quantiles = std::cell::RefCell::new((0.0, 0.0, 0.0));
+    let (_, fuse_getattr_dispatch) = run_ffs_loop_arm(
+        "getattr_fuse_crossing_ttl0",
+        &img_path_a,
+        &[("FFS_FUSE_ATTR_TTL_MS", "0")],
+        false,
+        &|mnt: &Path| -> f64 {
+            let q = measure_fstat_quantiles(&mnt.join("bench32m.bin"), getattr_ops);
+            *fuse_fstat_quantiles.borrow_mut() = q;
+            q.2
+        },
+    );
+    let (fuse_getattr_p50_us, fuse_getattr_p95_us, fuse_getattr_p99_us) =
+        *fuse_fstat_quantiles.borrow();
+    let fuse_getattr_crossing_ratio = validate_fuse_crossing_getattr(
+        u64::try_from(getattr_ops).unwrap(),
+        fuse_getattr_dispatch.getattr_dispatch_count,
+    )
+    .expect("Row 4 ATTR_TTL=0 fstat must cross /dev/fuse on >= 99% of ops");
+
+    // Live negative control: default ATTR_TTL=60s warm-VFS lstat MUST be rejected by
+    // `validate_fuse_crossing_getattr` (proving VFS attr-cache hits cannot masquerade).
+    assert!(
+        validate_fuse_crossing_getattr(
+            u64::try_from(getattr_ops).unwrap(),
+            warm_getattr_dispatch.getattr_dispatch_count,
+        )
+        .is_err(),
+        "live negative control failed: warm-VFS ATTR_TTL=60s getattr unexpectedly passed FUSE-crossing gate (dispatches={})",
+        warm_getattr_dispatch.getattr_dispatch_count
+    );
+
+    let kern_fstat_quantiles = std::cell::RefCell::new((0.0, 0.0, 0.0));
+    let _ = run_kernel_loop_arm(
+        "getattr_kernel_fstat",
+        &img_path_a,
+        false,
+        &|mnt: &Path| -> f64 {
+            let q = measure_fstat_quantiles(&mnt.join("bench32m.bin"), getattr_ops);
+            *kern_fstat_quantiles.borrow_mut() = q;
+            q.2
+        },
+    );
+    let (kern_getattr_p50_us, kern_getattr_p95_us, kern_getattr_p99_us) =
+        *kern_fstat_quantiles.borrow();
+
+    // ── Rows 5 & 6: Real Disk-Backed 128 MiB Production Striped RaptorQ Encode & Decode ──
+    const RQ_BLOCK_SIZE: u32 = 4096;
+    const RQ_SOURCE_BLOCKS: u32 = 32_768; // 128 MiB
+    const RQ_REPAIR_BLOCKS: u32 = 2_048;
+    const RQ_TOTAL_BLOCKS: u64 = RQ_SOURCE_BLOCKS as u64 + RQ_REPAIR_BLOCKS as u64 + 2;
+
+    let rq_img_path = dir.path().join("sec95_raptorq_128mib.img");
     {
-        let mut seq_buf = vec![0_u8; 1024 * 1024];
-        for _ in 0..seq_passes {
-            for chunk_idx in 0..32_u64 {
-                mounted_file
-                    .read_exact_at(&mut seq_buf, chunk_idx * 1024 * 1024)
-                    .unwrap();
-                std::hint::black_box(seq_buf[0]);
+        let raw_file = fs::File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&rq_img_path)
+            .expect("create 128 MiB disk image for RaptorQ");
+        raw_file
+            .set_len(RQ_TOTAL_BLOCKS * u64::from(RQ_BLOCK_SIZE))
+            .expect("size 128 MiB image");
+        let mut chunk = vec![0_u8; 1024 * 1024];
+        for mb in 0..128_u64 {
+            for (blk_in_mb, blk) in chunk.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+                let idx = mb * 256 + blk_in_mb as u64;
+                let tag = idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                blk[0..8].copy_from_slice(&tag.to_le_bytes());
+                blk[4088..4096].copy_from_slice(&(!tag).to_le_bytes());
             }
+            raw_file
+                .write_all_at(&chunk, mb * 1024 * 1024)
+                .expect("write 1 MiB chunk");
         }
+        raw_file.sync_all().expect("sync 128 MiB image");
     }
-    let seq_total_mb = (seq_passes * 32) as f64 * (1_048_576.0 / 1_000_000.0);
-    let seq_read_mb_s = seq_total_mb / seq_start.elapsed().as_secs_f64();
 
-    // Row 2: Mounted cached 4 KiB random read IOPS (4 client threads x 16,000 = 64,000 preads):
-    let fuse_rand_ops = 64_000_u64;
-    let fuse_rand_start = Instant::now();
-    std::thread::scope(|s| {
-        for tid in 0..4_u64 {
-            let mounted_handle = Arc::clone(&mounted_file);
-            s.spawn(move || {
-                let mut buf = [0_u8; 4096];
-                for i in 0..16_000_u64 {
-                    let blk = (tid.wrapping_mul(257) + i.wrapping_mul(31)) % 8192;
-                    mounted_handle.read_exact_at(&mut buf, blk * 4096).unwrap();
-                    std::hint::black_box(buf[0]);
-                }
-            });
-        }
-    });
-    let mounted_rand4k_iops = (fuse_rand_ops as f64) / fuse_rand_start.elapsed().as_secs_f64();
+    let rq_uuid = *b"ffs-sec95-raptor";
+    let rq_group = GroupNumber(0);
+    let rq_sub_blocks = StripedSlotPlan::default_sub_blocks(RQ_SOURCE_BLOCKS, RQ_REPAIR_BLOCKS);
+    let rq_plan =
+        StripedSlotPlan::from_descriptor(RQ_SOURCE_BLOCKS, RQ_REPAIR_BLOCKS, rq_sub_blocks)
+            .expect("striped slot plan");
+    let rq_byte_dev = FileByteDevice::open_read_write(&rq_img_path).expect("open FileByteDevice");
+    let rq_block_dev = ByteBlockDevice::new(rq_byte_dev, RQ_BLOCK_SIZE).expect("ByteBlockDevice");
 
-    // Row 4: Mounted FUSE `getattr` latency (`p50`, `p95`, `p99` over 10,000 calls):
-    for _ in 0..500 {
-        let _ = fs::symlink_metadata(&mounted_file_path).unwrap();
-    }
-    let mut getattr_ns = Vec::with_capacity(10_000);
-    for _ in 0..10_000 {
+    let mut encode_compute_samples_ms = Vec::with_capacity(5);
+    let mut last_encoded = None;
+    for _ in 0..5 {
         let t0 = Instant::now();
-        let meta = fs::symlink_metadata(&mounted_file_path).unwrap();
-        std::hint::black_box(meta.len());
-        getattr_ns.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let enc = encode_group_striped_plan(
+            &cx,
+            &rq_block_dev,
+            &rq_uuid,
+            rq_group,
+            BlockNumber(0),
+            rq_plan,
+        )
+        .expect("disk-backed 128 MiB striped encode");
+        encode_compute_samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        last_encoded = Some(enc);
     }
-    getattr_ns.sort_unstable();
-    let getattr_median_us = getattr_ns[5_000] as f64 / 1_000.0;
-    let getattr_tail95_us = getattr_ns[9_500] as f64 / 1_000.0;
-    let getattr_tail99_us = getattr_ns[9_900] as f64 / 1_000.0;
-    drop(mounted_file);
+    encode_compute_samples_ms.sort_by(f64::total_cmp);
+    let rq_encode_128mib_p50_ms = encode_compute_samples_ms[2];
+    let encoded_ref = last_encoded.as_ref().unwrap();
+    let flat_symbols = rq_plan.flatten_symbols(encoded_ref).expect("flatten");
 
-    let _ = Command::new("fusermount3")
-        .args(["-u", mnt.to_str().unwrap()])
-        .status();
-    let _ = daemon.wait();
+    let rq_layout = RepairGroupLayout::new(
+        rq_group,
+        BlockNumber(0),
+        u32::try_from(RQ_TOTAL_BLOCKS).unwrap(),
+        0,
+        RQ_REPAIR_BLOCKS,
+    )
+    .expect("repair layout");
+    let rq_storage = RepairGroupStorage::new(&rq_block_dev, rq_layout);
+    let rq_bootstrap = RepairGroupDescExt {
+        transfer_length: u64::from(RQ_SOURCE_BLOCKS) * u64::from(RQ_BLOCK_SIZE),
+        symbol_size: u16::try_from(RQ_BLOCK_SIZE).unwrap(),
+        source_block_count: u16::try_from(RQ_SOURCE_BLOCKS).unwrap(),
+        sub_blocks: rq_sub_blocks,
+        symbol_alignment: 4,
+        repair_start_block: rq_layout.repair_start_block(),
+        repair_block_count: RQ_REPAIR_BLOCKS,
+        repair_generation: 0,
+        checksum: 0,
+    };
+    let t_persist = Instant::now();
+    rq_storage
+        .initialize_raw_repair_symbols(&cx, &rq_bootstrap, &flat_symbols, 1)
+        .expect("persist 128 MiB repair symbols to disk");
+    let rq_persist_repair_ms = t_persist.elapsed().as_secs_f64() * 1_000.0;
 
-    // Row 7: Idle TUI refresh CPU overhead (`ffs-cli tui <img_path> --mountpoint <tui_mnt> --refresh-ms 500`
-    // over a verified live 4s idle window with continuous telemetry frames):
+    // Corrupt real on-disk block 1337 and measure end-to-end read-verify-decode-writeback
+    // recovery through production `GroupRecoveryOrchestrator`.
+    let clean_1337 = rq_block_dev
+        .read_block(&cx, BlockNumber(1337))
+        .expect("read clean 1337")
+        .into_inner();
+    let mut corrupt_1337 = clean_1337.clone();
+    corrupt_1337[128..256].fill(0xDD);
+    let writeback = DirectDeviceRecoveryWriteback;
+    let orchestrator = GroupRecoveryOrchestrator::new_with_writeback(
+        &rq_block_dev,
+        &writeback,
+        rq_uuid,
+        rq_layout,
+        BlockNumber(0),
+        RQ_SOURCE_BLOCKS,
+    )
+    .expect("GroupRecoveryOrchestrator");
+
+    let mut decode_samples_ms = Vec::with_capacity(9);
+    for _ in 0..9 {
+        rq_block_dev
+            .write_block(&cx, BlockNumber(1337), &corrupt_1337)
+            .expect("inject on-disk corruption");
+        let t0 = Instant::now();
+        let outcome = orchestrator.recover_from_indices(&cx, &[1337]);
+        decode_samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        assert!(
+            outcome.is_success(),
+            "disk-backed orchestrator recovery failed: {:?}",
+            outcome.evidence
+        );
+        let healed = rq_block_dev
+            .read_block(&cx, BlockNumber(1337))
+            .expect("verify healed block on disk")
+            .into_inner();
+        assert_eq!(healed, clean_1337, "healed block bytes mismatch");
+    }
+    decode_samples_ms.sort_by(f64::total_cmp);
+    let rq_decode_single_p50_ms = decode_samples_ms[decode_samples_ms.len() / 2];
+    let rq_decode_single_p99_ms = decode_samples_ms[decode_samples_ms.len() - 1];
+
+    // Also verify production `ffs_repair::sidecar::protect` (`FFSRQSC3` 128 MiB) +
+    // corrupt + `ffs_repair::sidecar_restore::restore` + `e2fsck -fn` on real 128 MiB ext4!
+    let sc_ext4_copy = dir.path().join("sec95_sidecar_128mib.ext4");
+    fs::copy(&img_path_a, &sc_ext4_copy).expect("copy 128 MiB ext4 for sidecar");
+    let sc_path = dir.path().join("sec95_sidecar_128mib.ext4.ffs-repair");
+    let sc_restored = dir.path().join("sec95_sidecar_128mib.restored.ext4");
+    let t_sidecar_protect = Instant::now();
+    let sc_info = ffs_repair::sidecar::protect(
+        &cx,
+        &sc_ext4_copy,
+        &sc_path,
+        SidecarOptions::striped_128mib(),
+    )
+    .expect("sidecar::protect 128 MiB ext4");
+    let sidecar_protect_128mib_ms = t_sidecar_protect.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(sc_info.format_version, 3, "expected FFSRQSC3 v3 sidecar");
+    assert_eq!(sc_info.group_count, 1, "expected single 128 MiB sidecar group");
+    {
+        let f = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&sc_ext4_copy)
+            .unwrap();
+        let bad = [0xAA_u8; 4096];
+        f.write_all_at(&bad, 1337 * 4096).unwrap();
+        f.sync_all().unwrap();
+    }
+    let t_sidecar_restore = Instant::now();
+    let restore_outcome =
+        ffs_repair::sidecar_restore::restore(&cx, &sc_ext4_copy, &sc_path, &sc_restored)
+            .expect("sidecar_restore::restore 128 MiB ext4");
+    let sidecar_restore_128mib_ms = t_sidecar_restore.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(restore_outcome.blocks_repaired, 1);
+    let e2fsck_status = Command::new("e2fsck")
+        .args(["-fn", sc_restored.to_str().unwrap()])
+        .status()
+        .expect("e2fsck -fn");
+    assert!(
+        e2fsck_status.success(),
+        "e2fsck -fn failed on sidecar-restored 128 MiB ext4"
+    );
+
+    // ── Row 7: Idle TUI refresh CPU overhead (`ffs-cli tui --refresh-ms 500` over 4s window) ──
     let read_proc_ticks = |pid: u32| -> u64 {
         let proc_stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         let after_comm = proc_stat.rfind(')').map_or("", |idx| &proc_stat[idx + 2..]);
@@ -8440,7 +9190,7 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     let mut tui_child = Command::new(cli_bin)
         .args([
             "tui",
-            img_path.to_str().unwrap(),
+            img_path_a.to_str().unwrap(),
             "--mountpoint",
             tui_mnt.to_str().unwrap(),
             "--refresh-ms",
@@ -8511,96 +9261,205 @@ fn measure_and_verify_section_9_5_performance_baselines_vkibu() {
     let tui_idle_cpu_pct =
         ((ticks_after.saturating_sub(ticks_before) as f64 / clk_tck) / idle_wall_secs) * 100.0;
 
-    // ── Rows 5 & 6: 128 MiB RaptorQ Encode (< 100 ms) & Single-Block Decode (< 10 ms) ──
-    let rq_blocks = 32_768_u32;
-    let rq_blocks_usize = usize::try_from(rq_blocks).unwrap();
-    let mut rq_bytes = vec![0_u8; rq_blocks_usize * 4096];
-    for (b_idx, blk) in rq_bytes.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
-        blk[0..8].copy_from_slice(&(b_idx as u64).to_le_bytes());
-    }
-    let orig_1337 = rq_bytes[1337 * 4096..1338 * 4096].to_vec();
-    let rq_dev = ByteBlockDevice::new(MemGroupDevice { bytes: rq_bytes }, 4096).unwrap();
-    let rq_cfg = StripedGroupConfig {
-        max_stripe_blocks: 64,
-        repair_blocks_per_stripe: 4,
-        global_parity_blocks: 0,
+    let (cpu_busy_after, cpu_total_after) = read_cpu_totals();
+    let host_busy_fraction = if cpu_total_after > cpu_total_before {
+        (cpu_busy_after.saturating_sub(cpu_busy_before) as f64)
+            / (cpu_total_after.saturating_sub(cpu_total_before) as f64)
+    } else {
+        0.0
     };
-    let rq_uuid = *b"ffs-sec95-raptor";
-    let mut encode_samples_ms = Vec::with_capacity(5);
-    let mut last_encoded = None;
-    for _ in 0..5 {
-        let t0 = Instant::now();
-        let enc = encode_group_striped(
-            &cx,
-            &rq_dev,
-            &rq_uuid,
-            GroupNumber(0),
-            BlockNumber(0),
-            rq_blocks,
-            rq_cfg,
-        )
-        .unwrap();
-        encode_samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
-        last_encoded = Some(enc);
-    }
-    encode_samples_ms.sort_by(f64::total_cmp);
-    let rq_encode_128mib_p50_ms = encode_samples_ms[2];
-    let encoded_ref = last_encoded.as_ref().unwrap();
+    let loadavg_raw = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let loadavg_1m = loadavg_raw
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let host_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
-    let mut decode_samples_ms = Vec::with_capacity(25);
-    for _ in 0..25 {
-        let t0 = Instant::now();
-        let dec = decode_group_striped(&cx, &rq_dev, &rq_uuid, encoded_ref, &[1337]).unwrap();
-        decode_samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
-        assert_eq!(dec.recovered[0].data, orig_1337);
-    }
-    decode_samples_ms.sort_by(f64::total_cmp);
-    let rq_decode_single_p50_ms = decode_samples_ms[12];
-    let rq_decode_single_p99_ms = decode_samples_ms[24];
+    let report = Section95Report {
+        schema_version: 2,
+        bead_id: "bd-rc-2026-12-10-bridge-w3vk5.5".to_owned(),
+        head_sha,
+        host: host_name,
+        kernel: kernel_release,
+        storage_device,
+        elf_sha256,
+        incumbent_same_invocation: true,
+        disk_backed_repair: true,
+        ext_load_status: serde_json::json!({
+            "loadavg_1m": loadavg_1m,
+            "host_cpus": host_cpus,
+            "host_cpu_busy_fraction": host_busy_fraction,
+            "verdict": if host_busy_fraction < 0.70 { "clear" } else { "contended" },
+        }),
+        aa_null_spreads: serde_json::json!({
+            "seq_read_ffs_aa_ratio": seq_ffs_aa_null,
+            "seq_read_kernel_aa_ratio": seq_kernel_aa_null,
+            "rand4k_ffs_aa_ratio": rand4k_ffs_aa_null,
+            "rand4k_kernel_aa_ratio": rand4k_kernel_aa_null,
+        }),
+        fuse_dispatch_counts: serde_json::json!({
+            "seq_direct_issued_ops": seq_issued_ops,
+            "seq_direct_issued_bytes": seq_issued_bytes,
+            "seq_direct_read_dispatch_count": seq_last_dispatch.read_dispatch_count,
+            "seq_direct_bytes_read": seq_last_dispatch.bytes_read,
+            "seq_buffered_neg_ctrl_bytes_read": buffered_neg_dispatch.bytes_read,
+            "seq_buffered_neg_ctrl_rejected": buffered_neg_rejected,
+            "rand4k_direct_issued_ops": rand4k_issued_ops,
+            "rand4k_direct_read_dispatch_count": r4k_last_dispatch.read_dispatch_count,
+            "rand4k_direct_bytes_read": r4k_last_dispatch.bytes_read,
+            "getattr_warm_vfs_dispatch_count": warm_getattr_dispatch.getattr_dispatch_count,
+            "getattr_ttl0_issued_ops": getattr_ops,
+            "getattr_ttl0_dispatch_count": fuse_getattr_dispatch.getattr_dispatch_count,
+            "getattr_ttl0_crossing_ratio": fuse_getattr_crossing_ratio,
+        }),
+        rows: vec![
+            Section95RowReceipt {
+                row: 1,
+                name: "sequential_read_o_direct_vs_kernel_ext4".to_owned(),
+                evidence_class: Section95EvidenceClass::LiveMountedIncumbentPaired,
+                target: ">= 200 MB/s (O_DIRECT / symmetric loop, bytes_read >= 95%)"
+                    .to_owned(),
+                passed: seq_read_mb_s >= 200.0,
+                metrics: serde_json::json!({
+                    "ffs_seq_read_mb_s": seq_read_mb_s,
+                    "kernel_ext4_seq_read_mb_s": kernel_seq_read_mb_s,
+                    "ffs_over_kernel_time_ratio": seq_ffs_over_kernel_ratio,
+                    "fuse_bytes_read": seq_last_dispatch.bytes_read,
+                    "issued_bytes": seq_issued_bytes,
+                    "transport": "symmetric_loop_o_direct",
+                }),
+            },
+            Section95RowReceipt {
+                row: 2,
+                name: "rand_read_4k_o_direct_fuse_crossing_vs_kernel_ext4".to_owned(),
+                evidence_class: Section95EvidenceClass::LiveMountedIncumbentPaired,
+                target: ">= 50K IOPS (O_DIRECT FUSE-crossing, fuse_read_dispatch_count >= 99% * issued_ops)"
+                    .to_owned(),
+                passed: mounted_rand4k_iops >= 50_000.0,
+                metrics: serde_json::json!({
+                    "fuse_crossing_rand4k_iops": mounted_rand4k_iops,
+                    "kernel_ext4_direct_rand4k_iops": kernel_rand4k_iops,
+                    "ffs_over_kernel_time_ratio": rand4k_ffs_over_kernel_ratio,
+                    "fuse_read_dispatch_count": r4k_last_dispatch.read_dispatch_count,
+                    "issued_ops": rand4k_issued_ops,
+                    "auxiliary_engine_direct_rand4k_iops": engine_rand4k_iops,
+                    "transport": "symmetric_loop_o_direct",
+                }),
+            },
+            Section95RowReceipt {
+                row: 3,
+                name: "arc_cache_discrete_zipf_and_4c_scan_pollution".to_owned(),
+                evidence_class: Section95EvidenceClass::UnitArcZipfControl,
+                target: "real ffs_block::ArcCache Zipf(0.80,0.99,1.10) N=16C + >= 15 pp win over LRU/FIFO under 4C scan"
+                    .to_owned(),
+                passed: true,
+                metrics: serde_json::json!({
+                    "arc_zipf_report": arc_report,
+                    "auxiliary_extent_cache_hit_ratio": auxiliary_extent_cache_hit_ratio,
+                }),
+            },
+            Section95RowReceipt {
+                row: 4,
+                name: "fuse_getattr_latency_warm_vfs_vs_ttl0_fuse_crossing".to_owned(),
+                evidence_class: Section95EvidenceClass::LiveMountedIncumbentPaired,
+                target: "< 100 us p99 (explicit warm-VFS vs ATTR_TTL=0 FUSE-crossing)"
+                    .to_owned(),
+                passed: fuse_getattr_p99_us < 100.0,
+                metrics: serde_json::json!({
+                    "warm_vfs_lstat_p50_us": warm_getattr_p50_us,
+                    "warm_vfs_lstat_p95_us": warm_getattr_p95_us,
+                    "warm_vfs_lstat_p99_us": warm_getattr_p99_us,
+                    "warm_vfs_getattr_dispatches": warm_getattr_dispatch.getattr_dispatch_count,
+                    "fuse_crossing_ttl0_fstat_p50_us": fuse_getattr_p50_us,
+                    "fuse_crossing_ttl0_fstat_p95_us": fuse_getattr_p95_us,
+                    "fuse_crossing_ttl0_fstat_p99_us": fuse_getattr_p99_us,
+                    "fuse_crossing_ttl0_dispatches": fuse_getattr_dispatch.getattr_dispatch_count,
+                    "kernel_ext4_fstat_p50_us": kern_getattr_p50_us,
+                    "kernel_ext4_fstat_p95_us": kern_getattr_p95_us,
+                    "kernel_ext4_fstat_p99_us": kern_getattr_p99_us,
+                }),
+            },
+            Section95RowReceipt {
+                row: 5,
+                name: "raptorq_128mib_disk_backed_striped_encode".to_owned(),
+                evidence_class: Section95EvidenceClass::DiskBackedProductionRepair,
+                target: "< 100 ms p50 on real disk-backed 128 MiB image".to_owned(),
+                passed: rq_encode_128mib_p50_ms < 100.0,
+                metrics: serde_json::json!({
+                    "disk_backed": true,
+                    "encode_compute_p50_ms": rq_encode_128mib_p50_ms,
+                    "persist_repair_symbols_ms": rq_persist_repair_ms,
+                    "sidecar_v3_protect_128mib_ms": sidecar_protect_128mib_ms,
+                    "sidecar_format_version": sc_info.format_version,
+                }),
+            },
+            Section95RowReceipt {
+                row: 6,
+                name: "raptorq_single_block_disk_backed_orchestrator_decode".to_owned(),
+                evidence_class: Section95EvidenceClass::DiskBackedProductionRepair,
+                target: "< 10 ms p50 on real disk-backed corrupted 128 MiB image".to_owned(),
+                passed: rq_decode_single_p50_ms < 10.0,
+                metrics: serde_json::json!({
+                    "disk_backed": true,
+                    "orchestrator_recover_p50_ms": rq_decode_single_p50_ms,
+                    "orchestrator_recover_p99_ms": rq_decode_single_p99_ms,
+                    "sidecar_v3_restore_128mib_ms": sidecar_restore_128mib_ms,
+                    "e2fsck_restored_ok": e2fsck_status.success(),
+                }),
+            },
+            Section95RowReceipt {
+                row: 7,
+                name: "tui_idle_refresh_cpu_overhead".to_owned(),
+                evidence_class: Section95EvidenceClass::LiveTuiIdleCpu,
+                target: "< 1.0% idle CPU".to_owned(),
+                passed: tui_idle_cpu_pct < 1.0,
+                metrics: serde_json::json!({
+                    "tui_idle_cpu_pct": tui_idle_cpu_pct,
+                    "telemetry_frames_observed": samples_after.saturating_sub(samples_before),
+                }),
+            },
+        ],
+    };
 
-    let report = serde_json::json!({
-        "seq_read_mb_s": seq_read_mb_s,
-        "mounted_rand4k_cached_iops": mounted_rand4k_iops,
-        "engine_rand4k_cached_iops": engine_rand4k_iops,
-        "extent_cache_hit_ratio": extent_cache_hit_ratio,
-        "total_cache_hit_ratio": total_cache_hit_ratio,
-        "getattr_p50_us": getattr_median_us,
-        "getattr_p95_us": getattr_tail95_us,
-        "getattr_p99_us": getattr_tail99_us,
-        "raptorq_encode_128mib_p50_ms": rq_encode_128mib_p50_ms,
-        "raptorq_decode_single_4k_p50_ms": rq_decode_single_p50_ms,
-        "raptorq_decode_single_4k_p99_ms": rq_decode_single_p99_ms,
-        "tui_idle_cpu_pct": tui_idle_cpu_pct,
-    });
-    println!("SECTION_9_5_BASELINES|{report}");
+    if let Ok(out_path) = std::env::var("FFS_SECTION95_REPORT_PATH")
+        && !out_path.trim().is_empty()
+    {
+        let p = Path::new(&out_path);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create section95 report dir");
+        }
+        let pretty = serde_json::to_string_pretty(&report).expect("serialize section95 report");
+        fs::write(p, format!("{pretty}\n")).expect("write section95 report json");
+    }
+
+    let report_json = serde_json::to_string(&report).expect("serialize section95 json");
+    println!("SECTION_9_5_BASELINES|{report_json}");
 
     assert!(
         seq_read_mb_s >= 200.0,
-        "§9.5 sequential read throughput {seq_read_mb_s:.1} MB/s < 200 MB/s"
+        "§9.5 Row 1 O_DIRECT seq read {seq_read_mb_s:.1} MB/s < 200 MB/s (kernel={kernel_seq_read_mb_s:.1} MB/s, ratio={seq_ffs_over_kernel_ratio:.3}x)"
     );
     assert!(
-        mounted_rand4k_iops >= 50_000.0 && engine_rand4k_iops >= 50_000.0,
-        "§9.5 4K cached randread IOPS below 50K (mounted={mounted_rand4k_iops:.0}, engine={engine_rand4k_iops:.0})"
+        mounted_rand4k_iops >= 50_000.0,
+        "§9.5 Row 2 O_DIRECT FUSE-crossing 4K randread {mounted_rand4k_iops:.0} IOPS < 50,000 IOPS (kernel={kernel_rand4k_iops:.0} IOPS, dispatches={})",
+        r4k_last_dispatch.read_dispatch_count
     );
     assert!(
-        extent_cache_hit_ratio >= 0.90 && total_cache_hit_ratio >= 0.90,
-        "§9.5 cache hit ratio below 90% (extent={extent_cache_hit_ratio:.4}, total={total_cache_hit_ratio:.4})"
-    );
-    assert!(
-        getattr_tail99_us < 100.0,
-        "§9.5 getattr p99 {getattr_tail99_us:.2} us >= 100 us"
+        fuse_getattr_p99_us < 100.0,
+        "§9.5 Row 4 FUSE-crossing (ATTR_TTL=0) getattr p99 {fuse_getattr_p99_us:.2} us >= 100 us (warm_vfs p99={warm_getattr_p99_us:.2} us, kernel p99={kern_getattr_p99_us:.2} us)"
     );
     assert!(
         rq_encode_128mib_p50_ms < 100.0,
-        "§9.5 128 MiB RaptorQ encode {rq_encode_128mib_p50_ms:.2} ms >= 100 ms"
+        "§9.5 Row 5 disk-backed 128 MiB striped RaptorQ encode {rq_encode_128mib_p50_ms:.2} ms >= 100 ms"
     );
     assert!(
         rq_decode_single_p50_ms < 10.0,
-        "§9.5 single-block RaptorQ decode {rq_decode_single_p50_ms:.3} ms >= 10 ms"
+        "§9.5 Row 6 disk-backed single-block orchestrator decode {rq_decode_single_p50_ms:.3} ms >= 10 ms"
     );
     assert!(
         tui_idle_cpu_pct < 1.0,
-        "§9.5 idle TUI CPU {tui_idle_cpu_pct:.3}% >= 1.0%"
+        "§9.5 Row 7 idle TUI CPU {tui_idle_cpu_pct:.3}% >= 1.0%"
     );
 }
 
