@@ -4,6 +4,9 @@
 //! test harness) consume. Format-specific implementations (ext4, btrfs) live
 //! behind the [`FsOps`] trait so that callers are filesystem-agnostic.
 
+/// Permission-aware ext4 page I/O for non-FUSE transports.
+pub mod page_io;
+
 use crate::fs_mvcc_store::FsMvccStore;
 use asupersync::Cx;
 use ffs_error::FfsError;

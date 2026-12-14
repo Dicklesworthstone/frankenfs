@@ -1272,8 +1272,41 @@ whole image: partition selectors, NTFS-specific selectors, ZFS pool/member or
 dataset selectors, and legacy repair options are refused instead of being
 silently ignored.
 
-## Build and explore
+## Permission aware ext4 page I/O
 
+`ffs_core::vfs::page_io::Ext4PageFile` provides 4096-byte pages with explicit
+filesystem credentials, POSIX ACL checks, and inode generation validation.
+Reads zero-fill the EOF tail; writes stay within the existing file size.
+Permission checks and data access share one request snapshot. UID zero has no
+implicit permission override.
+
+```rust
+use asupersync::Cx;
+use ffs_core::{
+    OpenFs,
+    vfs::page_io::{Ext4PageFile, PageCredentials, PageWriteOutcome, PAGE_BYTES},
+};
+use ffs_types::InodeNumber;
+
+fn overwrite_first_page(
+    fs: &OpenFs,
+    cx: &Cx,
+    ino: InodeNumber,
+    credentials: &PageCredentials<'_>,
+    data: &[u8; PAGE_BYTES],
+) -> ffs_error::Result<PageWriteOutcome> {
+    let attr = fs.getattr(cx, ino)?;
+    let file = Ext4PageFile::new(fs, ino, attr.generation)?;
+    file.write_page(cx, credentials, 0, data)
+}
+```
+
+Enable writes on the ext4 mount before calling this example, and retain the
+inode's lookup or open reference. A receipt with `commit_seq: Some(_)` records
+MVCC publication; inspect `post_commit_errors` without retrying the operation
+as an unpublished write. Use the existing fsync boundary for storage durability.
+
+## Build and explore
 
 Use the checked-in Rust toolchain and the platform/dependency instructions in the
 [detailed guide](README_EXT4_BTRFS.md) and [AGENTS.md](AGENTS.md).
