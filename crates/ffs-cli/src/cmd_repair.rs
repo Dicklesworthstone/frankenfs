@@ -495,7 +495,215 @@ fn repair_tail_refusal(
     refusal.into()
 }
 
-pub fn repair_cmd(path: &PathBuf, options: RepairCommandOptions) -> Result<()> {
+/// External snapshot protection for one complete image file.
+///
+/// These actions use the existing format-agnostic sidecar codec. They do not
+/// infer corruption from a mismatch or restore an older saved generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarRepairAction {
+    /// Encode the current offline image into a new external repair archive.
+    Encode,
+    /// Verify the image and archive against the saved generation without writes.
+    Verify,
+    /// Scrub the complete image against the saved generation without writes.
+    Scrub,
+}
+
+impl SidecarRepairAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Encode => "encode",
+            Self::Verify => "verify",
+            Self::Scrub => "scrub",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SidecarRepairOutput {
+    image: PathBuf,
+    sidecar: PathBuf,
+    action: SidecarRepairAction,
+    coverage: &'static str,
+    saved_generation_verified: bool,
+}
+
+fn validate_repair_target(six: &crate::cmd_six_format::SixFormatCliArgs) -> Result<()> {
+    if six.partition.is_some() || six.allow_backup_gpt {
+        bail!(
+            "complete-image repair does not support --partition or --allow-backup-gpt; \
+             a selected volume requires a bounded storage-set archive"
+        );
+    }
+    if six.has_zfs_flags() {
+        bail!(
+            "complete-image repair does not support ZFS pool, member, dataset, snapshot, \
+             recovery or key selectors; one image archive does not describe a complete pool"
+        );
+    }
+    if six.has_ntfs_flags() {
+        bail!(
+            "complete-image repair does not support NTFS recovery, indexed-lookup or SID/ACL flags"
+        );
+    }
+    Ok(())
+}
+
+fn validate_sidecar_repair_options(
+    action: SidecarRepairAction,
+    options: RepairCommandOptions,
+    offline_image: bool,
+) -> Result<()> {
+    if options.flags.full_scrub()
+        || options.flags.rebuild_symbols()
+        || options.flags.verify_only()
+        || options.block_group.is_some()
+        || options.max_threads.is_some()
+    {
+        bail!(
+            "external sidecar actions cannot be combined with legacy repair flags \
+             (--full-scrub, --block-group, --rebuild-symbols, --verify-only or --max-threads)"
+        );
+    }
+    if action == SidecarRepairAction::Encode && !offline_image {
+        bail!(
+            "sidecar encoding requires --offline-image to acknowledge that the complete \
+             source image is not mounted or modified by another writer"
+        );
+    }
+    Ok(())
+}
+
+fn build_sidecar_repair_output(
+    cx: &Cx,
+    path: &Path,
+    sidecar: &Path,
+    action: SidecarRepairAction,
+    options: RepairCommandOptions,
+    offline_image: bool,
+) -> Result<SidecarRepairOutput> {
+    validate_sidecar_repair_options(action, options, offline_image)?;
+    cx.checkpoint()
+        .map_err(|_| ffs_error::FfsError::Cancelled)?;
+    let image_meta = std::fs::metadata(path)
+        .with_context(|| format!("stat complete repair image {}", path.display()))?;
+    if !image_meta.is_file() {
+        bail!("external sidecar repair requires a regular image file");
+    }
+
+    if action == SidecarRepairAction::Encode {
+        // Preserve an already-existing archive as saved-generation evidence,
+        // including when its path is a symlink to the source. The library owns
+        // archive publication and coordination after this preflight check.
+        match std::fs::symlink_metadata(sidecar) {
+            Ok(_) => bail!(
+                "sidecar encoding requires a new archive path; {} already exists",
+                sidecar.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("stat repair archive {}", sidecar.display()));
+            }
+        }
+        ffs_repair::sidecar::protect(
+            cx,
+            path,
+            sidecar,
+            crate::compat_rw_sidecar_options(image_meta.len()),
+        )
+        .with_context(|| format!("encode external repair archive {}", sidecar.display()))?;
+    }
+
+    // Verification deliberately does not open a native filesystem first:
+    // damaged boot/superblock metadata must remain inspectable against its
+    // saved bytes. The library owns archive parsing, locking and checksum rules.
+    let report = ffs_repair::sidecar::verify(cx, path, sidecar)
+        .with_context(|| format!("verify external repair archive {}", sidecar.display()))?;
+    Ok(SidecarRepairOutput {
+        image: path.to_path_buf(),
+        sidecar: sidecar.to_path_buf(),
+        action,
+        coverage: "complete_image",
+        saved_generation_verified: report.is_healthy(),
+    })
+}
+
+fn sidecar_repair_cmd(
+    path: &Path,
+    sidecar: &Path,
+    action: SidecarRepairAction,
+    options: RepairCommandOptions,
+    offline_image: bool,
+) -> Result<()> {
+    let cx = cli_cx();
+    let started = Instant::now();
+    let output =
+        match build_sidecar_repair_output(&cx, path, sidecar, action, options, offline_image) {
+            Ok(output) => output,
+            Err(error) => {
+                if options.flags.json() {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "operational_error",
+                            "image": path,
+                            "sidecar": sidecar,
+                            "action": action,
+                            "coverage": "complete_image",
+                            "error": format!("{error:#}"),
+                        })
+                    );
+                }
+                return Err(error);
+            }
+        };
+    if options.flags.json() {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!(
+            "External sidecar {}: image={} archive={} saved_generation_verified={}",
+            action.as_str(),
+            path.display(),
+            sidecar.display(),
+            output.saved_generation_verified
+        );
+        println!("Coverage: complete image compared with its saved generation");
+    }
+    info!(
+        target: "ffs::cli::repair",
+        image = %path.display(),
+        sidecar = %sidecar.display(),
+        action = action.as_str(),
+        saved_generation_verified = output.saved_generation_verified,
+        duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        "sidecar_repair_complete"
+    );
+    if !output.saved_generation_verified {
+        bail!(
+            "image or archive differs from the saved generation; a mismatch can reflect \
+             legitimate source changes and does not authorize restoring older bytes"
+        );
+    }
+    Ok(())
+}
+
+pub fn repair_cmd(
+    path: &PathBuf,
+    options: RepairCommandOptions,
+    sidecar: Option<&Path>,
+    sidecar_action: Option<SidecarRepairAction>,
+    six: &crate::cmd_six_format::SixFormatCliArgs,
+) -> Result<()> {
+    validate_repair_target(six)?;
+    match (sidecar, sidecar_action) {
+        (Some(archive), Some(action)) => {
+            return sidecar_repair_cmd(path, archive, action, options, six.offline_image);
+        }
+        (None, None) => {}
+        _ => bail!("--sidecar and --sidecar-action must be supplied together"),
+    }
     let flags = options.flags;
     let command_span = info_span!(
         target: "ffs::cli::repair",
@@ -3759,6 +3967,294 @@ pub fn print_repair_output(json: bool, output: &RepairOutput) -> Result<()> {
 mod coordination_tests {
     use super::*;
     use ffs_repair::ownership::CoordinationRecord;
+
+    fn sidecar_test_options() -> RepairCommandOptions {
+        RepairCommandOptions {
+            flags: RepairFlags::empty(),
+            block_group: None,
+            max_threads: None,
+        }
+    }
+
+    fn sidecar_test_image() -> (tempfile::TempDir, PathBuf, PathBuf, Vec<u8>) {
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("image.bin");
+        let sidecar = directory.path().join("image.ffs-repair");
+        // Deliberately not a native filesystem fixture: the archive protects
+        // exact image bytes, including metadata too damaged for native opening.
+        let bytes: Vec<u8> = (0..16 * 4096)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        std::fs::write(&image, &bytes).unwrap();
+        (directory, image, sidecar, bytes)
+    }
+
+    #[test]
+    fn external_sidecar_encode_verify_and_scrub_preserve_image_and_archive() {
+        use sha2::{Digest, Sha256};
+
+        let cx = Cx::for_testing();
+        let (_directory, image, sidecar, bytes) = sidecar_test_image();
+        let before = Sha256::digest(&bytes);
+        let encoded = build_sidecar_repair_output(
+            &cx,
+            &image,
+            &sidecar,
+            SidecarRepairAction::Encode,
+            sidecar_test_options(),
+            true,
+        )
+        .unwrap();
+        assert!(encoded.saved_generation_verified);
+        assert_eq!(std::fs::read(&image).unwrap(), bytes);
+        let archive_before = Sha256::digest(std::fs::read(&sidecar).unwrap());
+
+        for action in [SidecarRepairAction::Verify, SidecarRepairAction::Scrub] {
+            let checked = build_sidecar_repair_output(
+                &cx,
+                &image,
+                &sidecar,
+                action,
+                sidecar_test_options(),
+                false,
+            )
+            .unwrap();
+            assert!(checked.saved_generation_verified);
+            assert_eq!(Sha256::digest(std::fs::read(&image).unwrap()), before);
+            assert_eq!(
+                Sha256::digest(std::fs::read(&sidecar).unwrap()),
+                archive_before
+            );
+        }
+    }
+
+    #[test]
+    fn external_sidecar_mismatch_fails_without_restoring_or_reencoding() {
+        let cx = Cx::for_testing();
+        let (directory, image, sidecar, mut bytes) = sidecar_test_image();
+        build_sidecar_repair_output(
+            &cx,
+            &image,
+            &sidecar,
+            SidecarRepairAction::Encode,
+            sidecar_test_options(),
+            true,
+        )
+        .unwrap();
+        let archive_before = std::fs::read(&sidecar).unwrap();
+
+        // A changed first byte must be diagnosed without requiring the native
+        // boot record or superblock to be readable.
+        bytes[0] ^= 0x80;
+        std::fs::write(&image, &bytes).unwrap();
+        for action in [SidecarRepairAction::Verify, SidecarRepairAction::Scrub] {
+            sidecar_repair_cmd(&image, &sidecar, action, sidecar_test_options(), false)
+                .expect_err("mismatch must not be reported as successful verification");
+            assert_eq!(std::fs::read(&image).unwrap(), bytes);
+            assert_eq!(std::fs::read(&sidecar).unwrap(), archive_before);
+        }
+
+        let different = directory.path().join("different.bin");
+        let different_bytes = vec![0x5A; bytes.len()];
+        std::fs::write(&different, &different_bytes).unwrap();
+        sidecar_repair_cmd(
+            &different,
+            &sidecar,
+            SidecarRepairAction::Verify,
+            sidecar_test_options(),
+            false,
+        )
+        .expect_err("a different same-sized image must not match the archive");
+        assert_eq!(std::fs::read(&different).unwrap(), different_bytes);
+
+        bytes.extend_from_slice(&[0; 512]);
+        std::fs::write(&image, &bytes).unwrap();
+        sidecar_repair_cmd(
+            &image,
+            &sidecar,
+            SidecarRepairAction::Scrub,
+            sidecar_test_options(),
+            false,
+        )
+        .expect_err("a changed image length must not match the archive");
+        assert_eq!(std::fs::read(&image).unwrap(), bytes);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), archive_before);
+    }
+
+    #[test]
+    fn external_sidecar_encode_requires_authority_and_preserves_existing_paths() {
+        let cx = Cx::for_testing();
+        let (directory, image, sidecar, bytes) = sidecar_test_image();
+        let missing = directory.path().join("missing.bin");
+        let error = build_sidecar_repair_output(
+            &cx,
+            &missing,
+            &sidecar,
+            SidecarRepairAction::Encode,
+            sidecar_test_options(),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--offline-image"));
+        assert!(!sidecar.exists());
+
+        std::fs::write(&sidecar, b"preserve existing archive").unwrap();
+        for archive in [&sidecar, &image] {
+            let error = build_sidecar_repair_output(
+                &cx,
+                &image,
+                archive,
+                SidecarRepairAction::Encode,
+                sidecar_test_options(),
+                true,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("new archive path"));
+        }
+        let alias = directory.path().join("image-alias");
+        std::os::unix::fs::symlink(&image, &alias).unwrap();
+        assert!(
+            build_sidecar_repair_output(
+                &cx,
+                &image,
+                &alias,
+                SidecarRepairAction::Encode,
+                sidecar_test_options(),
+                true,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&image).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"preserve existing archive"
+        );
+    }
+
+    #[test]
+    fn external_sidecar_cancellation_and_legacy_flags_refuse_before_io() {
+        let cx = Cx::for_testing();
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.bin");
+        let sidecar = directory.path().join("archive.ffs-repair");
+        let options = sidecar_test_options();
+        for incompatible in [
+            RepairCommandOptions {
+                flags: options.flags.with_full_scrub(true),
+                ..options
+            },
+            RepairCommandOptions {
+                flags: options.flags.with_rebuild_symbols(true),
+                ..options
+            },
+            RepairCommandOptions {
+                flags: options.flags.with_verify_only(true),
+                ..options
+            },
+            RepairCommandOptions {
+                block_group: Some(0),
+                ..options
+            },
+            RepairCommandOptions {
+                max_threads: Some(1),
+                ..options
+            },
+        ] {
+            let error = build_sidecar_repair_output(
+                &cx,
+                &missing,
+                &sidecar,
+                SidecarRepairAction::Encode,
+                incompatible,
+                true,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("legacy repair flags"));
+        }
+        cx.set_cancel_requested(true);
+        let error = build_sidecar_repair_output(
+            &cx,
+            &missing,
+            &sidecar,
+            SidecarRepairAction::Encode,
+            options,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ffs_error::FfsError>(),
+            Some(ffs_error::FfsError::Cancelled)
+        ));
+        assert!(!missing.exists());
+        assert!(!sidecar.exists());
+    }
+
+    #[test]
+    fn repair_refuses_partition_native_selectors_and_unpaired_sidecar_flags_before_io() {
+        use crate::cmd_six_format::SixFormatCliArgs;
+
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.bin");
+        let sidecar = directory.path().join("archive.ffs-repair");
+        let defaults = SixFormatCliArgs {
+            offline_image: true,
+            ..SixFormatCliArgs::default()
+        };
+        for selected in [
+            SixFormatCliArgs {
+                partition: Some("1".to_owned()),
+                ..defaults.clone()
+            },
+            SixFormatCliArgs {
+                allow_backup_gpt: true,
+                ..defaults.clone()
+            },
+            SixFormatCliArgs {
+                recover_logfile: true,
+                ..defaults.clone()
+            },
+            SixFormatCliArgs {
+                ntfs_indexed_lookup: true,
+                ..defaults.clone()
+            },
+            SixFormatCliArgs {
+                zfs_members: vec![directory.path().join("missing-member")],
+                ..defaults.clone()
+            },
+            SixFormatCliArgs {
+                zfs_dataset: Some("selected".to_owned()),
+                ..defaults.clone()
+            },
+            SixFormatCliArgs {
+                zfs_snapshot: Some("snapshot".to_owned()),
+                ..defaults.clone()
+            },
+            SixFormatCliArgs {
+                zfs_key_file: Some(directory.path().join("missing-key")),
+                ..defaults.clone()
+            },
+        ] {
+            let error = repair_cmd(
+                &missing,
+                sidecar_test_options(),
+                Some(&sidecar),
+                Some(SidecarRepairAction::Encode),
+                &selected,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("complete-image repair"));
+        }
+        for (archive, action) in [
+            (Some(sidecar.as_path()), None),
+            (None, Some(SidecarRepairAction::Verify)),
+        ] {
+            let error = repair_cmd(&missing, sidecar_test_options(), archive, action, &defaults)
+                .unwrap_err();
+            assert!(error.to_string().contains("must be supplied together"));
+        }
+        assert!(!sidecar.exists());
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn native_codec_memory_conversion_is_checked_before_image_access() {

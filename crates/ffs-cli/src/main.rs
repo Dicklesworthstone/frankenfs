@@ -181,18 +181,23 @@ use tracing_subscriber::EnvFilter;
 
 // ── Production Cx acquisition ───────────────────────────────────────────────
 
+fn cli_runtime() -> &'static Arc<asupersync::runtime::Runtime> {
+    static CLI_RUNTIME: std::sync::OnceLock<Arc<asupersync::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    CLI_RUNTIME.get_or_init(|| {
+        Arc::new(
+            asupersync::runtime::RuntimeBuilder::multi_thread()
+                .worker_threads(2)
+                .blocking_threads(0, 8)
+                .build()
+                .expect("ffs-cli runtime must initialize"),
+        )
+    })
+}
+
 #[must_use]
 pub fn cli_cx() -> Cx {
-    static CLI_RUNTIME: std::sync::OnceLock<asupersync::runtime::Runtime> =
-        std::sync::OnceLock::new();
-    let runtime = CLI_RUNTIME.get_or_init(|| {
-        asupersync::runtime::RuntimeBuilder::multi_thread()
-            .worker_threads(2)
-            .blocking_threads(0, 8)
-            .build()
-            .expect("ffs-cli runtime must initialize")
-    });
-    runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
+    cli_runtime().request_cx_with_budget(asupersync::Budget::INFINITE)
 }
 
 // ── CLI definition ──────────────────────────────────────────────────────────
@@ -1252,20 +1257,10 @@ enum Command {
     Walk {
         /// Path to the filesystem image.
         image: PathBuf,
-        /// Skip the per-entry getattr (readdir-only walk).
-        #[arg(long)]
-        no_stat: bool,
-        /// Walk directories concurrently (level-parallel BFS), modeling the
-        /// concurrent readdir+getattr a FUSE-mounted fs sees from its worker
-        /// threads. Overlaps cold per-directory metadata reads across threads.
-        #[arg(long)]
-        parallel: bool,
-        /// Also read each regular file's full data (the `grep -r` / `tar` /
-        /// build-source-read workload), reporting total bytes. Combine with
-        /// `--parallel` to overlap the cold data reads across threads.
-        #[arg(long)]
-        read_data: bool,
+        #[command(flatten)]
+        options: cmd_six_format::WalkCliOptions,
     },
+
     /// Show MVCC and EBR version statistics for a filesystem image.
     MvccStats {
         /// Path to the filesystem image.
@@ -1337,11 +1332,35 @@ enum Command {
         /// Maximum worker threads for repair workflow.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_threads: Option<u32>,
+        /// External saved-generation archive for the complete image file.
+        ///
+        /// This protects image bytes for any filesystem format. Selected
+        /// partitions, datasets and multi-device storage sets are not accepted.
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "sidecar_action",
+            conflicts_with_all = [
+                "full_scrub",
+                "block_group",
+                "rebuild_symbols",
+                "verify_only",
+                "max_threads"
+            ]
+        )]
+        sidecar: Option<PathBuf>,
+        /// Encode a new archive or verify/scrub it without modifying image bytes.
+        ///
+        /// Encoding requires --offline-image. Verify and scrub compare saved
+        /// generation bytes; a mismatch does not authorize restoring old data.
+        #[arg(long, value_enum, requires = "sidecar")]
+        sidecar_action: Option<cmd_repair::SidecarRepairAction>,
         /// Output in JSON format.
         #[arg(long)]
         json: bool,
     },
     /// Reserve allocator-owned native repair storage in a clean ext4 image.
+
     ///
     /// This explicit offline conversion does not activate repair protection.
     NativePrepare {
@@ -3019,21 +3038,17 @@ fn execute_command(
         Command::RmdirBench { image, dir, count } => rmdirbench_cmd(&image, &dir, count),
         Command::UnlinkBench { image, dir, count } => unlinkbench_cmd(&image, &dir, count),
         Command::RenameBench { image, dir, count } => renamebench_cmd(&image, &dir, count),
-        Command::Walk {
-            image,
-            no_stat,
-            parallel,
-            read_data,
-        } => {
-            if cmd_six_format::maybe_route_walk_cmd(&image, no_stat, read_data, six_format)? {
+        Command::Walk { image, options } => {
+            if cmd_six_format::maybe_route_walk_cmd(&image, &options, six_format)? {
                 Ok(())
             } else {
                 let before = cmd_six_format::sha256_regular_file_for_telemetry(&image);
-                walk_cmd(&image, no_stat, parallel, read_data)?;
+                walk_cmd(&image, options.no_stat, options.parallel, options.read_data)?;
                 emit_unpartitioned_ro_telemetry("walk", &image, before);
                 Ok(())
             }
         }
+
         Command::MvccStats { image, json } => {
             let resolved = resolve_mountpoint_backing_image(&image)?;
             mvcc_stats_cmd(&resolved, json)
@@ -3101,6 +3116,8 @@ fn execute_command(
             rebuild_symbols,
             verify_only,
             max_threads,
+            sidecar,
+            sidecar_action,
             json,
         } => cmd_repair::repair_cmd(
             &image,
@@ -3113,7 +3130,11 @@ fn execute_command(
                 block_group,
                 max_threads,
             },
+            sidecar.as_deref(),
+            sidecar_action,
+            six_format,
         ),
+
         Command::NativePrepare {
             image,
             repair_basis_points,
@@ -20644,6 +20665,8 @@ mod tests {
                 rebuild_symbols,
                 verify_only,
                 max_threads,
+                sidecar,
+                sidecar_action,
                 json,
             } => {
                 assert_eq!(image, std::path::PathBuf::from("/tmp/fs.img"));
@@ -20652,6 +20675,8 @@ mod tests {
                 assert!(rebuild_symbols);
                 assert!(verify_only);
                 assert_eq!(max_threads, Some(4));
+                assert!(sidecar.is_none());
+                assert!(sidecar_action.is_none());
                 assert!(json);
             }
             other => assert!(
@@ -20674,6 +20699,8 @@ mod tests {
                 rebuild_symbols,
                 verify_only,
                 max_threads,
+                sidecar,
+                sidecar_action,
                 json,
             } => {
                 assert_eq!(image, std::path::PathBuf::from("/tmp/fs.img"));
@@ -20682,12 +20709,88 @@ mod tests {
                 assert!(!rebuild_symbols);
                 assert!(!verify_only);
                 assert_eq!(max_threads, None);
+                assert!(sidecar.is_none());
+                assert!(sidecar_action.is_none());
                 assert!(!json);
             }
             other => assert!(
                 matches!(other, Command::Repair { .. }),
                 "expected repair command"
             ),
+        }
+    }
+
+    #[test]
+    fn cli_parses_complete_image_sidecar_actions() {
+        use crate::cmd_repair::SidecarRepairAction;
+
+        for (raw, expected) in [
+            ("encode", SidecarRepairAction::Encode),
+            ("verify", SidecarRepairAction::Verify),
+            ("scrub", SidecarRepairAction::Scrub),
+        ] {
+            let cli = Cli::try_parse_from([
+                "ffs",
+                "repair",
+                "/tmp/image.bin",
+                "--sidecar",
+                "/tmp/image.ffs-repair",
+                "--sidecar-action",
+                raw,
+                "--offline-image",
+                "--json",
+            ])
+            .expect("external sidecar action should parse");
+            assert!(cli.six_format.offline_image);
+            let Command::Repair {
+                sidecar,
+                sidecar_action,
+                json,
+                ..
+            } = cli.command
+            else {
+                panic!("expected repair command");
+            };
+            assert_eq!(sidecar, Some(PathBuf::from("/tmp/image.ffs-repair")));
+            assert_eq!(sidecar_action, Some(expected));
+            assert!(json);
+        }
+    }
+
+    #[test]
+    fn cli_refuses_unpaired_sidecar_flags_legacy_conflicts_and_unimplemented_restore() {
+        for args in [
+            &["--sidecar", "/tmp/image.ffs-repair"][..],
+            &["--sidecar-action", "verify"][..],
+            &[
+                "--sidecar",
+                "/tmp/image.ffs-repair",
+                "--sidecar-action",
+                "restore",
+            ][..],
+        ] {
+            let mut command = vec!["ffs", "repair", "/tmp/image.bin"];
+            command.extend_from_slice(args);
+            assert!(Cli::try_parse_from(command).is_err());
+        }
+        for legacy in [
+            &["--full-scrub"][..],
+            &["--block-group", "0"][..],
+            &["--rebuild-symbols"][..],
+            &["--verify-only"][..],
+            &["--max-threads", "1"][..],
+        ] {
+            let mut command = vec![
+                "ffs",
+                "repair",
+                "/tmp/image.bin",
+                "--sidecar",
+                "/tmp/image.ffs-repair",
+                "--sidecar-action",
+                "verify",
+            ];
+            command.extend_from_slice(legacy);
+            assert!(Cli::try_parse_from(command).is_err());
         }
     }
 

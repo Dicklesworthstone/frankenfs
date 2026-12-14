@@ -1216,7 +1216,64 @@ same `ffs-cli` ELF (`2026-12-04`, bare-metal `hz4`, Linux `7.0.0-44-generic`, EL
   `Null-FUSE` finishes in `0.205–0.241 ms` (`<1%` of wall time vs `30.7–45.5 ms` kernel),
   proving ~99% of `fsync` latency is storage/durability rather than FUSE transport.
 
+## Bounded offline directory walks
+
+The unified walker can inspect native FAT16, FAT32, NTFS and ZFS images, as
+well as selected partitions, with bounded directory-page concurrency:
+
+```bash
+ffs --offline-image walk image.img --parallel --read-data --json
+ffs --offline-image --partition 1 walk disk.img \
+  --parallel --max-entries 250000 --max-depth 64 --max-pending 8192
+```
+
+The same implementation is selectable for raw ext4 and btrfs images with
+`--json` or any explicit limit. Existing raw ext4/btrfs invocations without
+these options retain the optimized walker and its performance-reporting output.
+
+The bounded defaults are 1,000,000 examined directory entries, depth 256 below
+the root, and 65,536 queued tasks or entries in an individual returned page.
+Filtered dot and control entries still consume the entry budget. The queue
+limit is not a byte-level memory ceiling: concurrent page results and the
+visited-directory set also occupy memory. Parallel mode uses at most sixteen
+workers and retains cancellation and request-scope cleanup.
+
+`--read-data` requires complete reads through each file's scoped size.
+Premature EOF, cyclic continuation cookies, repeated directory identities and
+exhausted limits fail the command instead of producing a successful partial
+summary. JSON contains stable directory, file, stat and byte counts; timing is
+written separately to stderr. An ordinary directory named `.zfs` is included;
+only the synthetic ZFS root control directory is excluded.
+
+## Whole-image external repair archives
+
+The unified repair command can save and check an external repair archive for
+one complete regular image file, including images with unreadable native
+filesystem metadata:
+
+```bash
+ffs --offline-image repair image.img --sidecar image.ffs-repair \
+  --sidecar-action encode --json
+ffs repair image.img --sidecar image.ffs-repair --sidecar-action verify --json
+ffs repair image.img --sidecar image.ffs-repair --sidecar-action scrub --json
+```
+
+Encoding requires `--offline-image` to acknowledge that the image is not
+mounted or being modified by another writer. It creates a new archive without
+overwriting an existing path and leaves the image unchanged. Verification and
+scrubbing both check the complete saved image generation and repair-symbol
+digests without modifying either file. A completed check reports
+`saved_generation_verified`; a false result produces a nonzero exit status.
+Archive parsing and I/O failures also produce a nonzero exit status.
+
+A mismatch can reflect legitimate image changes since encoding. These actions
+never restore saved bytes, and no `restore` action is accepted. Coverage is one
+whole image: partition selectors, NTFS-specific selectors, ZFS pool/member or
+dataset selectors, and legacy repair options are refused instead of being
+silently ignored.
+
 ## Build and explore
+
 
 Use the checked-in Rust toolchain and the platform/dependency instructions in the
 [detailed guide](README_EXT4_BTRFS.md) and [AGENTS.md](AGENTS.md).

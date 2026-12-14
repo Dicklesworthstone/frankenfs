@@ -1229,16 +1229,538 @@ pub fn ls_cmd(path: &Path, dir_path: &str, json: bool, six: &SixFormatCliArgs) -
     Ok(())
 }
 
+/// CLI selection for a bounded native walk.
+///
+/// Existing raw ext4/btrfs invocations retain their optimized walker. JSON or
+/// any explicit limit selects the bounded implementation on those images too.
+#[derive(Debug, Clone, Default, Args)]
+pub struct WalkCliOptions {
+    /// Skip per-entry attributes, unless --read-data needs a file size.
+    #[arg(long)]
+    pub no_stat: bool,
+    /// Process independent directory pages concurrently, with at most 16 workers.
+    #[arg(long)]
+    pub parallel: bool,
+    /// Read every regular file through its declared EOF.
+    #[arg(long)]
+    pub read_data: bool,
+    /// Select the bounded walker and print deterministic JSON counts.
+    #[arg(long)]
+    pub json: bool,
+    /// Maximum entries examined, including filtered entries (bounded default: 1000000).
+    #[arg(long, value_name = "COUNT")]
+    pub max_entries: Option<u64>,
+    /// Maximum depth below the root (bounded default: 256).
+    #[arg(long, value_name = "DEPTH")]
+    pub max_depth: Option<u32>,
+    /// Maximum coordinator queue and individual page entries (bounded default: 65536).
+    #[arg(long, value_name = "COUNT")]
+    pub max_pending: Option<usize>,
+}
+
+impl WalkCliOptions {
+    fn bounded_requested(&self) -> bool {
+        self.json
+            || self.max_entries.is_some()
+            || self.max_depth.is_some()
+            || self.max_pending.is_some()
+    }
+
+    fn resolve(&self) -> Result<WalkOptions> {
+        let defaults = WalkOptions::default();
+        let options = WalkOptions {
+            no_stat: self.no_stat,
+            parallel: self.parallel,
+            read_data: self.read_data,
+            json: self.json,
+            max_entries: self.max_entries.unwrap_or(defaults.max_entries),
+            max_depth: self.max_depth.unwrap_or(defaults.max_depth),
+            max_pending: self.max_pending.unwrap_or(defaults.max_pending),
+        };
+        options.validate()?;
+        Ok(options)
+    }
+}
+
+/// Resolved limits for a bounded read-only walk on every native filesystem.
+#[derive(Debug, Clone)]
+pub struct WalkOptions {
+    pub no_stat: bool,
+    pub parallel: bool,
+    pub read_data: bool,
+    pub json: bool,
+    pub max_entries: u64,
+    pub max_depth: u32,
+    pub max_pending: usize,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self {
+            no_stat: false,
+            parallel: false,
+            read_data: false,
+            json: false,
+            max_entries: 1_000_000,
+            max_depth: 256,
+            max_pending: 65_536,
+        }
+    }
+}
+
+impl WalkOptions {
+    fn validate(&self) -> Result<()> {
+        if self.max_entries == 0 || self.max_pending == 0 {
+            bail!("walk --max-entries and --max-pending must be nonzero");
+        }
+        Ok(())
+    }
+
+    fn worker_count(&self) -> usize {
+        if !self.parallel {
+            return 1;
+        }
+        let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        std::env::var("FFS_WALK_PARALLEL_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|count| *count != 0)
+            .unwrap_or(available)
+            .clamp(1, available.clamp(1, 16))
+    }
+}
+
+/// Stable counts only: elapsed time and scheduling do not change JSON output.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WalkSummary {
+    pub directories: u64,
+    pub files: u64,
+    pub stats: u64,
+    pub bytes: u64,
+}
+
+impl WalkSummary {
+    fn add(&mut self, other: Self) -> Result<()> {
+        self.directories = self
+            .directories
+            .checked_add(other.directories)
+            .context("walk directory count overflow")?;
+        self.files = self
+            .files
+            .checked_add(other.files)
+            .context("walk file count overflow")?;
+        self.stats = self
+            .stats
+            .checked_add(other.stats)
+            .context("walk stat count overflow")?;
+        self.bytes = self
+            .bytes
+            .checked_add(other.bytes)
+            .context("walk byte count overflow")?;
+        Ok(())
+    }
+}
+
+/// Constant-space cycle detection for opaque, possibly nonmonotonic cookies.
+#[derive(Debug, Default)]
+struct WalkCursor {
+    offset: u64,
+    checkpoint: u64,
+    distance: u64,
+    period: u64,
+}
+
+impl WalkCursor {
+    fn advance(&mut self, ino: InodeNumber, next: u64) -> Result<()> {
+        if next == 0 || next == self.offset || next == self.checkpoint {
+            bail!(
+                "cyclic directory continuation cookie {next} at inode {}",
+                ino.0
+            );
+        }
+        self.offset = next;
+        self.distance += 1;
+        if self.distance >= self.period.max(1) {
+            self.checkpoint = next;
+            self.distance = 0;
+            self.period = self.period.max(1).saturating_mul(2);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct WalkTask {
+    ino: InodeNumber,
+    depth: u32,
+    cursor: WalkCursor,
+}
+
+impl WalkTask {
+    fn new(ino: InodeNumber, depth: u32) -> Self {
+        Self {
+            ino,
+            depth,
+            cursor: WalkCursor::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct WalkPage {
+    summary: WalkSummary,
+    children: Vec<WalkTask>,
+    continuation: Option<WalkTask>,
+}
+
+/// The signal is released even when a worker returns an error or unwinds.
+struct WalkCompletion(Option<asupersync::channel::oneshot::Sender<()>>);
+
+impl Drop for WalkCompletion {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send_blocking(());
+        }
+    }
+}
+
+fn walk_checkpoint(cx: &Cx) -> Result<()> {
+    cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
+    Ok(())
+}
+
+fn walk_read_file(
+    cx: &Cx,
+    filesystem: &dyn FsOps,
+    scope: &mut RequestScope,
+    ino: InodeNumber,
+    size: u64,
+) -> Result<u64> {
+    const CHUNK_BYTES: u32 = 262_144;
+    let mut offset = 0_u64;
+    while offset < size {
+        walk_checkpoint(cx)?;
+        let want = u32::try_from((size - offset).min(u64::from(CHUNK_BYTES)))?;
+        let data = filesystem.read(cx, scope, ino, offset, want)?;
+        let received = u64::try_from(data.len())?;
+        if received == 0 || received > u64::from(want) {
+            bail!(
+                "incomplete walk read at inode {} offset {offset}: expected 1..={want} bytes, got {received}",
+                ino.0
+            );
+        }
+        // received <= want <= size - offset; short nonempty reads continue.
+        offset += received;
+    }
+    Ok(offset)
+}
+
+/// Always releases a managed read scope, including during a worker unwind.
+struct WalkRequestScope<'a> {
+    filesystem: &'a dyn FsOps,
+    cx: &'a Cx,
+    scope: Option<RequestScope>,
+}
+
+impl WalkRequestScope<'_> {
+    fn finish(mut self) -> Result<()> {
+        if let Some(scope) = self.scope.take() {
+            self.filesystem
+                .end_request_scope(self.cx, RequestOp::Readdir, scope)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WalkRequestScope<'_> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.take() {
+            let _ = self
+                .filesystem
+                .end_request_scope(self.cx, RequestOp::Readdir, scope);
+        }
+    }
+}
+
+fn walk_directory_page(
+    cx: &Cx,
+    filesystem: &dyn FsOps,
+    mut task: WalkTask,
+    options: &WalkOptions,
+    kind: FsFormatKind,
+    examined: &std::sync::atomic::AtomicU64,
+) -> Result<WalkPage> {
+    walk_checkpoint(cx)?;
+    let mut request = WalkRequestScope {
+        filesystem,
+        cx,
+        scope: Some(filesystem.begin_request_scope(cx, RequestOp::Readdir)?),
+    };
+    let scope = request
+        .scope
+        .as_mut()
+        .context("walk request scope missing")?;
+    let result = (|| -> Result<WalkPage> {
+        let entries = filesystem.readdir(cx, scope, task.ino, task.cursor.offset)?;
+        if entries.is_empty() {
+            return Ok(WalkPage::default());
+        }
+        if entries.len() > options.max_pending {
+            bail!(
+                "walk directory page exceeds --max-pending at inode {}",
+                task.ino.0
+            );
+        }
+        let count = u64::try_from(entries.len())?;
+        examined
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current
+                    .checked_add(count)
+                    .filter(|next| *next <= options.max_entries)
+            })
+            .map_err(|_| anyhow::anyhow!("walk exceeded --max-entries"))?;
+        let next = entries
+            .last()
+            .context("nonempty walk directory page lost its last entry")?
+            .offset;
+        task.cursor.advance(task.ino, next)?;
+
+        let mut page = WalkPage::default();
+        for entry in &entries {
+            walk_checkpoint(cx)?;
+            if entry.name == b"." || entry.name == b".." {
+                continue;
+            }
+            // ZFS's root snapshot control directory is not part of the
+            // selected dataset view. Ordinary .zfs names are still walked.
+            if kind == FsFormatKind::Zfs
+                && task.depth == 0
+                && entry.kind == FileType::Directory
+                && entry.name == b".zfs"
+            {
+                continue;
+            }
+            let attr = if !options.no_stat || options.read_data {
+                let attr = filesystem.getattr(cx, scope, entry.ino)?;
+                if attr.ino != entry.ino || attr.kind != entry.kind {
+                    bail!(
+                        "directory entry and inode {} disagree during walk",
+                        entry.ino.0
+                    );
+                }
+                page.summary.stats += 1;
+                Some(attr)
+            } else {
+                None
+            };
+            if entry.kind == FileType::Directory {
+                let depth = task.depth.checked_add(1).context("walk depth overflow")?;
+                if depth > options.max_depth {
+                    bail!("walk exceeded --max-depth at inode {}", entry.ino.0);
+                }
+                page.children.try_reserve(1)?;
+                page.children.push(WalkTask::new(entry.ino, depth));
+            } else {
+                page.summary.files += 1;
+                if options.read_data && entry.kind == FileType::RegularFile {
+                    let size = attr.as_ref().context("walk file attributes missing")?.size;
+                    let bytes = walk_read_file(cx, filesystem, scope, entry.ino, size)?;
+                    page.summary.bytes = page
+                        .summary
+                        .bytes
+                        .checked_add(bytes)
+                        .context("walk byte count overflow")?;
+                }
+            }
+        }
+        page.continuation = Some(task);
+        Ok(page)
+    })()
+    .and_then(|page| {
+        filesystem.commit_request_scope(cx, scope)?;
+        Ok(page)
+    });
+    // Dropping RequestScope alone does not release a backend snapshot or gate.
+    // Cleanup is required even after read, validation, or cancellation failure.
+    let cleanup = request.finish();
+    match result {
+        Err(error) => Err(error),
+        Ok(page) => {
+            cleanup?;
+            Ok(page)
+        }
+    }
+}
+
+fn merge_walk_page(
+    page: WalkPage,
+    options: &WalkOptions,
+    summary: &mut WalkSummary,
+    queue: &mut std::collections::VecDeque<WalkTask>,
+    visited: &mut std::collections::HashSet<InodeNumber>,
+    in_flight: usize,
+) -> Result<()> {
+    let added = page.children.len() + usize::from(page.continuation.is_some());
+    if queue
+        .len()
+        .checked_add(in_flight)
+        .and_then(|len| len.checked_add(added))
+        .is_none_or(|len| len > options.max_pending)
+    {
+        bail!("walk exceeded --max-pending; increase the bounded frontier limit");
+    }
+    queue.try_reserve(added)?;
+    visited.try_reserve(page.children.len())?;
+    for child in page.children {
+        if !visited.insert(child.ino) {
+            bail!(
+                "cyclic or multiply linked directory at inode {}",
+                child.ino.0
+            );
+        }
+        summary.directories = summary
+            .directories
+            .checked_add(1)
+            .context("walk directory count overflow")?;
+        queue.push_back(child);
+    }
+    if let Some(continuation) = page.continuation {
+        queue.push_back(continuation);
+    }
+    summary.add(page.summary)
+}
+
+pub fn walk_filesystem(
+    cx: &Cx,
+    filesystem: &Arc<dyn FsOps>,
+    kind: FsFormatKind,
+    options: &WalkOptions,
+) -> Result<WalkSummary> {
+    walk_filesystem_with_workers(cx, filesystem, kind, options, options.worker_count())
+}
+
+fn walk_filesystem_with_workers(
+    cx: &Cx,
+    filesystem: &Arc<dyn FsOps>,
+    kind: FsFormatKind,
+    options: &WalkOptions,
+    workers: usize,
+) -> Result<WalkSummary> {
+    options.validate()?;
+    walk_checkpoint(cx)?;
+    let workers = workers.clamp(1, 16);
+    let examined = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut queue = std::collections::VecDeque::from([WalkTask::new(InodeNumber(1), 0)]);
+    let mut visited = std::collections::HashSet::from([InodeNumber(1)]);
+    let mut summary = WalkSummary {
+        directories: 1,
+        ..WalkSummary::default()
+    };
+    // MountIoWorker attaches to the caller Cx's runtime. Reuse the CLI runtime
+    // handle required by its API; creating another pool would not own these
+    // workers. The batch size bounds submissions, and every child region is
+    // drained before the filesystem is released.
+    let runtime = (workers > 1).then(crate::cli_runtime);
+    while !queue.is_empty() {
+        walk_checkpoint(cx)?;
+        if let Some(runtime) = runtime {
+            let count = workers.min(queue.len());
+            let mut pending = Vec::with_capacity(count);
+            for _ in 0..count {
+                let task = queue
+                    .pop_front()
+                    .context("walk work queue unexpectedly empty")?;
+                let fs = Arc::clone(filesystem);
+                let limits = options.clone();
+                let charged = Arc::clone(&examined);
+                let (sender, receiver) = asupersync::channel::oneshot::channel();
+                let completion = WalkCompletion(Some(sender));
+                let worker = crate::MountIoWorker::start(cx, runtime, move |worker_cx| {
+                    let _completion = completion;
+                    walk_directory_page(worker_cx, fs.as_ref(), task, &limits, kind, &charged)
+                })?;
+                pending.push((worker, receiver));
+            }
+            // Consume in submission order. Scheduling affects neither counts
+            // nor the order in which children enter the next bounded batch.
+            // MountIoWorker's Drop cancels and drains all remaining regions on
+            // any early return, including startup and completion failures.
+            for (index, (mut worker, mut ready)) in pending.into_iter().enumerate() {
+                while !ready.is_ready() && !ready.is_closed() {
+                    walk_checkpoint(cx)?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let page = worker.stop()?.ok_or(FfsError::Cancelled)?;
+                let _ = ready.try_recv();
+                merge_walk_page(
+                    page,
+                    options,
+                    &mut summary,
+                    &mut queue,
+                    &mut visited,
+                    count - index - 1,
+                )?;
+            }
+        } else {
+            let task = queue
+                .pop_front()
+                .context("walk work queue unexpectedly empty")?;
+            let page =
+                walk_directory_page(cx, filesystem.as_ref(), task, options, kind, &examined)?;
+            merge_walk_page(page, options, &mut summary, &mut queue, &mut visited, 0)?;
+        }
+    }
+    walk_checkpoint(cx)?;
+    Ok(summary)
+}
+
+fn print_walk_summary(
+    kind: FsFormatKind,
+    summary: WalkSummary,
+    options: &WalkOptions,
+    elapsed: Duration,
+) -> Result<()> {
+    let timing = format!(
+        "walk ({}) dirs={} files={} stats={} bytes={} elapsed_ms={:.2}",
+        kind.as_str(),
+        summary.directories,
+        summary.files,
+        summary.stats,
+        summary.bytes,
+        elapsed.as_secs_f64() * 1000.0,
+    );
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "filesystem": kind.as_str(),
+                "directories": summary.directories,
+                "files": summary.files,
+                "stats": summary.stats,
+                "bytes": summary.bytes,
+            }))?
+        );
+        eprintln!("{timing}");
+    } else {
+        // Preserve the native-router text record for existing CLI consumers.
+        println!("{timing}");
+    }
+    Ok(())
+}
+
 pub fn maybe_route_walk_cmd(
     path: &PathBuf,
-    no_stat: bool,
-    read_data: bool,
+    options: &WalkCliOptions,
     six: &SixFormatCliArgs,
 ) -> Result<bool> {
+    let limits = options.resolve()?;
     let cx = cli_cx();
     let (kind, _detected, part_entry, _part_dev) = detect_target_format(&cx, path, six)?;
     six.validate_format_compatibility(kind)?;
-    if part_entry.is_none() && matches!(kind, FsFormatKind::Ext4 | FsFormatKind::Btrfs) {
+    if part_entry.is_none()
+        && matches!(kind, FsFormatKind::Ext4 | FsFormatKind::Btrfs)
+        && !options.bounded_requested()
+    {
         return Ok(false);
     }
 
@@ -1247,85 +1769,9 @@ pub fn maybe_route_walk_cmd(
     let ro_opts = six.build_read_only_options(kind, None, &[], 0, 0)?;
     let opened = open_read_only(&cx, path, &ro_opts)
         .with_context(|| format!("failed to open {} ({})", path.display(), kind.as_str()))?;
-    let mut queue = std::collections::VecDeque::from([InodeNumber(1)]);
-    let mut visited_dirs = std::collections::BTreeSet::from([1_u64]);
-    let mut dirs = 1_u64;
-    let mut files = 0_u64;
-    let mut stats = 0_u64;
-    let mut bytes = 0_u64;
-
-    while let Some(dir_ino) = queue.pop_front() {
-        let mut offset = 0_u64;
-        let mut seen_offsets = std::collections::BTreeSet::new();
-        loop {
-            let mut scope = opened
-                .filesystem
-                .begin_request_scope(&cx, RequestOp::Readdir)?;
-            let batch = opened
-                .filesystem
-                .readdir(&cx, &mut scope, dir_ino, offset)?;
-            drop(scope);
-            if batch.is_empty() {
-                break;
-            }
-            let mut next_offset = offset;
-            for entry in &batch {
-                next_offset = entry.offset;
-                if entry.name == b"." || entry.name == b".." || entry.name == b".zfs" {
-                    continue;
-                }
-                let file_size = if !no_stat || read_data {
-                    let mut attr_scope = opened
-                        .filesystem
-                        .begin_request_scope(&cx, RequestOp::Getattr)?;
-                    let attr = opened.filesystem.getattr(&cx, &mut attr_scope, entry.ino)?;
-                    stats += 1;
-                    attr.size
-                } else {
-                    0_u64
-                };
-                if entry.kind == FileType::Directory {
-                    if visited_dirs.insert(entry.ino.0) {
-                        dirs += 1;
-                        queue.push_back(entry.ino);
-                    }
-                } else {
-                    files += 1;
-                    if read_data && entry.kind == FileType::RegularFile {
-                        let mut off = 0_u64;
-                        while off < file_size {
-                            let want =
-                                u32::try_from((file_size - off).min(262_144)).unwrap_or(262_144);
-                            let mut rscope = opened
-                                .filesystem
-                                .begin_request_scope(&cx, RequestOp::Read)?;
-                            let data =
-                                opened
-                                    .filesystem
-                                    .read(&cx, &mut rscope, entry.ino, off, want)?;
-                            if data.is_empty() {
-                                break;
-                            }
-                            let n = u64::try_from(data.len()).unwrap_or(0);
-                            off += n;
-                            bytes += n;
-                        }
-                    }
-                }
-            }
-            if next_offset == 0 || !seen_offsets.insert(next_offset) {
-                break;
-            }
-            offset = next_offset;
-        }
-    }
-
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "walk ({}) dirs={dirs} files={files} stats={stats} bytes={bytes} elapsed_ms={elapsed_ms:.2}",
-        kind.as_str()
-    );
-    drop(opened);
+    let filesystem: Arc<dyn FsOps> = Arc::from(opened.filesystem);
+    let summary = walk_filesystem(&cx, &filesystem, kind, &limits)?;
+    print_walk_summary(kind, summary, &limits, started.elapsed())?;
     emit_router_telemetry(
         "walk",
         kind.as_str(),
@@ -3738,6 +4184,656 @@ mod tests {
         six: SixFormatCliArgs,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WalkFault {
+        None,
+        RepeatedCookie,
+        CookieCycle,
+        ZeroCookie,
+        DirectoryCycle,
+        FilteredPages,
+        EarlyEof,
+        OversizedRead,
+        AttributeFailure,
+        CommitFailure,
+        CleanupFailure,
+        AttributePanic,
+        ChildFailure,
+    }
+
+    struct WalkFixture {
+        fault: WalkFault,
+        overlap: Option<Arc<WalkOverlap>>,
+        began: std::sync::atomic::AtomicU64,
+        ended: std::sync::atomic::AtomicU64,
+        committed: std::sync::atomic::AtomicU64,
+    }
+
+    #[derive(Debug, Default)]
+    struct WalkOverlap {
+        arrivals: std::sync::Mutex<usize>,
+        changed: std::sync::Condvar,
+    }
+
+    impl WalkOverlap {
+        fn enter(&self) -> ffs_error::Result<()> {
+            let mut arrivals = self.arrivals.lock().unwrap();
+            *arrivals += 1;
+            self.changed.notify_all();
+            let (arrivals, _) = self
+                .changed
+                .wait_timeout_while(arrivals, Duration::from_secs(5), |count| *count < 2)
+                .unwrap();
+            if *arrivals < 2 {
+                return Err(FfsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "parallel walk did not overlap two directory reads",
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl WalkFixture {
+        fn new(fault: WalkFault) -> Arc<Self> {
+            Arc::new(Self {
+                fault,
+                overlap: None,
+                began: std::sync::atomic::AtomicU64::new(0),
+                ended: std::sync::atomic::AtomicU64::new(0),
+                committed: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+
+        fn entry(ino: u64, name: &[u8], offset: u64) -> ffs_core::DirEntry {
+            ffs_core::DirEntry {
+                ino: InodeNumber(ino),
+                offset,
+                kind: if ino <= 3 {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                },
+                name: name.to_vec(),
+            }
+        }
+
+        fn assert_drained(&self) {
+            assert_eq!(
+                self.began.load(Ordering::Acquire),
+                self.ended.load(Ordering::Acquire),
+                "every opened read scope must be ended"
+            );
+        }
+    }
+
+    impl FsOps for WalkFixture {
+        fn getattr(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            ino: InodeNumber,
+        ) -> ffs_error::Result<ffs_core::InodeAttr> {
+            if self.fault == WalkFault::AttributeFailure {
+                return Err(FfsError::PermissionDenied);
+            }
+            assert_ne!(self.fault, WalkFault::AttributePanic, "planted walk panic");
+            let size = match ino.0 {
+                1..=3 => 0,
+                4 => 7,
+                5 => 5,
+                6 => 2,
+                _ => return Err(FfsError::NotFound("walk fixture inode".to_owned())),
+            };
+            Ok(ffs_core::InodeAttr {
+                ino,
+                size,
+                blocks: 0,
+                atime: std::time::UNIX_EPOCH,
+                mtime: std::time::UNIX_EPOCH,
+                ctime: std::time::UNIX_EPOCH,
+                crtime: std::time::UNIX_EPOCH,
+                kind: if ino.0 <= 3 {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                },
+                perm: 0o644,
+                nlink: 1,
+                uid: 1000,
+                gid: 1000,
+                rdev: 0,
+                blksize: 4096,
+                generation: 1,
+            })
+        }
+
+        fn lookup(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _parent: InodeNumber,
+            _name: &OsStr,
+        ) -> ffs_error::Result<ffs_core::InodeAttr> {
+            Err(FfsError::NotFound("walk fixture inode".to_owned()))
+        }
+
+        fn readdir(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            ino: InodeNumber,
+            offset: u64,
+        ) -> ffs_error::Result<ffs_core::ReaddirPage> {
+            if offset == 0 && matches!(ino.0, 2 | 3) {
+                if let Some(overlap) = &self.overlap {
+                    overlap.enter()?;
+                }
+                if self.fault == WalkFault::ChildFailure && ino == InodeNumber(2) {
+                    return Err(FfsError::PermissionDenied);
+                }
+            }
+            if ino == InodeNumber(1) {
+                let broken = match self.fault {
+                    WalkFault::RepeatedCookie => Some(1),
+                    WalkFault::CookieCycle => Some(match offset {
+                        0 => 9,
+                        9 | 7 => 4,
+                        _ => 7,
+                    }),
+                    WalkFault::ZeroCookie => Some(0),
+                    WalkFault::FilteredPages => Some(offset + 1),
+                    _ => None,
+                };
+                if let Some(cookie) = broken {
+                    return Ok(ffs_core::ReaddirPage::new(vec![Self::entry(
+                        1, b".", cookie,
+                    )]));
+                }
+            }
+            if self.fault == WalkFault::DirectoryCycle && ino == InodeNumber(2) && offset == 0 {
+                return Ok(ffs_core::ReaddirPage::new(vec![Self::entry(1, b"back", 1)]));
+            }
+            let entries = match (ino.0, offset) {
+                (1, 0) => vec![Self::entry(2, b"child", 11), Self::entry(3, b".zfs", 7)],
+                (1, 7) => vec![Self::entry(4, b"root.bin", 3)],
+                (2, 0) => vec![Self::entry(5, b"nested.bin", 1)],
+                (3, 0) => vec![Self::entry(6, b"hidden.bin", 1)],
+                _ => Vec::new(),
+            };
+            Ok(ffs_core::ReaddirPage::new(entries))
+        }
+
+        fn read(
+            &self,
+            cx: &Cx,
+            scope: &mut RequestScope,
+            ino: InodeNumber,
+            offset: u64,
+            size: u32,
+        ) -> ffs_error::Result<Vec<u8>> {
+            if self.fault == WalkFault::EarlyEof {
+                return Ok(Vec::new());
+            }
+            if self.fault == WalkFault::OversizedRead {
+                return Ok(vec![0; usize::try_from(size).unwrap() + 1]);
+            }
+            let attr = self.getattr(cx, scope, ino)?;
+            let count = attr.size.saturating_sub(offset).min(u64::from(size)).min(2);
+            Ok(vec![0x5A; usize::try_from(count).unwrap()])
+        }
+
+        fn readlink(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+            _ino: InodeNumber,
+        ) -> ffs_error::Result<Vec<u8>> {
+            Err(FfsError::NotFound("walk fixture inode".to_owned()))
+        }
+
+        fn begin_request_scope(&self, _cx: &Cx, _op: RequestOp) -> ffs_error::Result<RequestScope> {
+            self.began.fetch_add(1, Ordering::AcqRel);
+            Ok(RequestScope::empty())
+        }
+
+        fn commit_request_scope(
+            &self,
+            _cx: &Cx,
+            _scope: &mut RequestScope,
+        ) -> ffs_error::Result<ffs_types::CommitSeq> {
+            if self.fault == WalkFault::CommitFailure {
+                return Err(FfsError::PermissionDenied);
+            }
+            self.committed.fetch_add(1, Ordering::AcqRel);
+            Ok(ffs_types::CommitSeq(0))
+        }
+
+        fn end_request_scope(
+            &self,
+            _cx: &Cx,
+            _op: RequestOp,
+            _scope: RequestScope,
+        ) -> ffs_error::Result<()> {
+            self.ended.fetch_add(1, Ordering::AcqRel);
+            if self.fault == WalkFault::CleanupFailure {
+                return Err(FfsError::PermissionDenied);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bounded_walk_parallel_overlaps_directory_reads_and_drains_after_failure() {
+        for fault in [WalkFault::None, WalkFault::ChildFailure] {
+            let overlap = Arc::new(WalkOverlap::default());
+            let mut fixture = WalkFixture::new(fault);
+            Arc::get_mut(&mut fixture).unwrap().overlap = Some(Arc::clone(&overlap));
+            let result = walk_filesystem_with_workers(
+                &cli_cx(),
+                &(fixture.clone() as Arc<dyn FsOps>),
+                FsFormatKind::Fat16,
+                &WalkOptions {
+                    no_stat: true,
+                    ..WalkOptions::default()
+                },
+                2,
+            );
+            assert_eq!(*overlap.arrivals.lock().unwrap(), 2);
+            if fault == WalkFault::None {
+                assert_eq!(
+                    result.unwrap(),
+                    WalkSummary {
+                        directories: 3,
+                        files: 3,
+                        stats: 0,
+                        bytes: 0,
+                    }
+                );
+            } else {
+                assert!(result.is_err());
+            }
+            fixture.assert_drained();
+        }
+    }
+
+    #[test]
+    fn bounded_walk_cancelled_parent_starts_no_scope() {
+        for workers in [1, 2] {
+            let cx = Cx::for_testing();
+            cx.set_cancel_requested(true);
+            let fixture = WalkFixture::new(WalkFault::None);
+            let error = walk_filesystem_with_workers(
+                &cx,
+                &(fixture.clone() as Arc<dyn FsOps>),
+                FsFormatKind::Ext4,
+                &WalkOptions::default(),
+                workers,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<FfsError>(),
+                Some(FfsError::Cancelled)
+            ));
+            assert_eq!(fixture.began.load(Ordering::Acquire), 0);
+            fixture.assert_drained();
+        }
+    }
+
+    #[test]
+    fn walk_cli_explicit_default_limits_select_bounded_traversal() {
+        assert!(!WalkCliOptions::default().bounded_requested());
+        let cli = crate::Cli::try_parse_from([
+            "ffs-cli",
+            "walk",
+            "image.img",
+            "--max-entries",
+            "1000000",
+        ])
+        .unwrap();
+        let crate::Command::Walk { options, .. } = cli.command else {
+            panic!("expected walk command");
+        };
+        assert!(options.bounded_requested());
+        assert_eq!(options.resolve().unwrap().max_entries, 1_000_000);
+        for options in [
+            WalkCliOptions {
+                max_entries: Some(0),
+                ..WalkCliOptions::default()
+            },
+            WalkCliOptions {
+                max_pending: Some(0),
+                ..WalkCliOptions::default()
+            },
+        ] {
+            assert!(options.resolve().is_err());
+        }
+    }
+
+    #[test]
+    fn bounded_walk_parallel_matches_serial_with_short_reads_and_opaque_cookies() {
+        let cx = cli_cx();
+        for workers in [1, 2] {
+            let fixture = WalkFixture::new(WalkFault::None);
+            let filesystem: Arc<dyn FsOps> = fixture.clone();
+            let summary = walk_filesystem_with_workers(
+                &cx,
+                &filesystem,
+                FsFormatKind::Fat16,
+                &WalkOptions {
+                    no_stat: true,
+                    read_data: true,
+                    ..WalkOptions::default()
+                },
+                workers,
+            )
+            .unwrap();
+            assert_eq!(
+                summary,
+                WalkSummary {
+                    directories: 3,
+                    files: 3,
+                    stats: 5,
+                    bytes: 14,
+                }
+            );
+            fixture.assert_drained();
+            assert_eq!(
+                fixture.began.load(Ordering::Acquire),
+                fixture.committed.load(Ordering::Acquire)
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_walk_only_excludes_zfs_root_control_directory() {
+        let cx = cli_cx();
+        let fixture = WalkFixture::new(WalkFault::None);
+        let summary = walk_filesystem(
+            &cx,
+            &(fixture.clone() as Arc<dyn FsOps>),
+            FsFormatKind::Zfs,
+            &WalkOptions {
+                read_data: true,
+                ..WalkOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            summary,
+            WalkSummary {
+                directories: 2,
+                files: 2,
+                stats: 3,
+                bytes: 12,
+            }
+        );
+        fixture.assert_drained();
+    }
+
+    #[test]
+    fn bounded_walk_rejects_incomplete_traversal_and_releases_every_scope() {
+        let cx = cli_cx();
+        for workers in [1, 2] {
+            for fault in [
+                WalkFault::RepeatedCookie,
+                WalkFault::CookieCycle,
+                WalkFault::ZeroCookie,
+                WalkFault::DirectoryCycle,
+                WalkFault::FilteredPages,
+                WalkFault::EarlyEof,
+                WalkFault::OversizedRead,
+                WalkFault::AttributeFailure,
+                WalkFault::CommitFailure,
+                WalkFault::CleanupFailure,
+            ] {
+                let fixture = WalkFixture::new(fault);
+                let result = walk_filesystem_with_workers(
+                    &cx,
+                    &(fixture.clone() as Arc<dyn FsOps>),
+                    FsFormatKind::Fat32,
+                    &WalkOptions {
+                        read_data: true,
+                        max_entries: 12,
+                        ..WalkOptions::default()
+                    },
+                    workers,
+                );
+                assert!(result.is_err(), "{fault:?} must refuse incomplete success");
+                fixture.assert_drained();
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_walk_honors_depth_entry_and_frontier_limits_in_both_modes() {
+        let cx = cli_cx();
+        for workers in [1, 2] {
+            for (options, expected) in [
+                (
+                    WalkOptions {
+                        max_depth: 0,
+                        ..WalkOptions::default()
+                    },
+                    "--max-depth",
+                ),
+                (
+                    WalkOptions {
+                        max_entries: 1,
+                        ..WalkOptions::default()
+                    },
+                    "--max-entries",
+                ),
+                (
+                    WalkOptions {
+                        max_pending: 2,
+                        ..WalkOptions::default()
+                    },
+                    "--max-pending",
+                ),
+            ] {
+                let fixture = WalkFixture::new(WalkFault::None);
+                let error = walk_filesystem_with_workers(
+                    &cx,
+                    &(fixture.clone() as Arc<dyn FsOps>),
+                    FsFormatKind::Ext4,
+                    &options,
+                    workers,
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains(expected), "{error:#}");
+                fixture.assert_drained();
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_walk_unwind_releases_the_current_scope() {
+        let fixture = WalkFixture::new(WalkFault::AttributePanic);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            walk_filesystem(
+                &cli_cx(),
+                &(fixture.clone() as Arc<dyn FsOps>),
+                FsFormatKind::Ext4,
+                &WalkOptions::default(),
+            )
+        }));
+        assert!(result.is_err());
+        fixture.assert_drained();
+    }
+
+    #[test]
+    fn walk_cli_parses_limits_and_json_for_all_routes() {
+        let parsed = crate::Cli::try_parse_from([
+            "ffs-cli",
+            "--partition",
+            "1",
+            "walk",
+            "image.img",
+            "--parallel",
+            "--json",
+            "--no-stat",
+            "--read-data",
+            "--max-entries",
+            "123",
+            "--max-depth",
+            "9",
+            "--max-pending",
+            "17",
+        ])
+        .unwrap();
+        let crate::Command::Walk { options, .. } = parsed.command else {
+            panic!("expected walk command");
+        };
+        assert!(options.parallel && options.json && options.no_stat && options.read_data);
+        assert_eq!(options.max_entries, Some(123));
+        assert_eq!(options.max_depth, Some(9));
+        assert_eq!(options.max_pending, Some(17));
+    }
+
+    #[test]
+    fn bounded_walk_reads_real_native_fat_ntfs_and_zfs_images_in_both_modes() {
+        let cx = cli_cx();
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir_all(source.join("child")).unwrap();
+        fs::create_dir_all(source.join(".zfs")).unwrap();
+        fs::write(source.join("root.bin"), b"1234567").unwrap();
+        fs::write(source.join("child/nested.bin"), b"12345").unwrap();
+        fs::write(source.join(".zfs/hidden.bin"), b"12").unwrap();
+        let offline = SixFormatCliArgs {
+            offline_image: true,
+            ..SixFormatCliArgs::default()
+        };
+        let mut cases = Vec::new();
+        for (kind, native_kind, size_mib) in [
+            (
+                FsFormatKind::Fat16,
+                ffs_fat::formatter::FormatKind::Fat16,
+                8,
+            ),
+            (
+                FsFormatKind::Fat32,
+                ffs_fat::formatter::FormatKind::Fat32,
+                64,
+            ),
+        ] {
+            let image = directory.path().join(format!("{}.img", kind.as_str()));
+            ffs_fat::formatter::create(
+                &cx,
+                &ffs_fat::formatter::FormatArgs {
+                    image: image.clone(),
+                    kind: native_kind,
+                    size_mib,
+                    sectors_per_cluster: None,
+                    label: None,
+                    serial: Some(0x1234_5678),
+                    source_dir: Some(source.clone()),
+                    sidecar: None,
+                },
+            )
+            .unwrap();
+            cases.push((image, kind, 3, 3, 14));
+        }
+        let ntfs = directory.path().join("ntfs.img");
+        fs::write(&ntfs, build_synthetic_ntfs_image()).unwrap();
+        cases.push((ntfs, FsFormatKind::Ntfs, 1, 1, 15));
+        let zfs = directory.path().join("zfs.img");
+        fs::write(&zfs, build_synthetic_zfs_image()).unwrap();
+        cases.push((zfs, FsFormatKind::Zfs, 1, 1, 14));
+
+        for (image, kind, directories, files, bytes) in cases {
+            let before = sha256_regular_file(&image).unwrap();
+            let options = offline
+                .build_read_only_options(kind, None, &[], 0, 0)
+                .unwrap();
+            let opened = open_read_only(&cx, &image, &options).unwrap();
+            let filesystem: Arc<dyn FsOps> = Arc::from(opened.filesystem);
+            let limits = WalkOptions {
+                read_data: true,
+                ..WalkOptions::default()
+            };
+            for workers in [1, 2] {
+                let summary =
+                    walk_filesystem_with_workers(&cx, &filesystem, kind, &limits, workers).unwrap();
+                assert_eq!(summary.directories, directories, "{kind:?}");
+                assert_eq!(summary.files, files, "{kind:?}");
+                assert_eq!(summary.bytes, bytes, "{kind:?}");
+                assert_eq!(summary.stats, directories - 1 + files, "{kind:?}");
+            }
+            drop(filesystem);
+            assert_eq!(sha256_regular_file(&image).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn bounded_walk_preserves_gpt_and_neighboring_partition_bytes() {
+        let cx = cli_cx();
+        let directory = tempfile::tempdir().unwrap();
+        let (image, _, _, _) = build_gpt_with_fat16_and_sentinel(&cx, directory.path());
+        let six = SixFormatCliArgs {
+            offline_image: true,
+            partition: Some("1".to_owned()),
+            ..SixFormatCliArgs::default()
+        };
+        let options = six
+            .build_read_write_options(FsFormatKind::Fat16, None, &[], 1000, 1000)
+            .unwrap();
+        let writer = open_read_write(&cx, &image, &options).unwrap();
+        let mut scope = RequestScope::empty();
+        let file = writer
+            .filesystem
+            .create(
+                &cx,
+                &mut scope,
+                InodeNumber(1),
+                OsStr::new("payload"),
+                0o644,
+                1000,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(
+            writer
+                .filesystem
+                .write(&cx, &mut scope, file.ino, 0, b"partition")
+                .unwrap(),
+            9
+        );
+        writer.sync(&cx).unwrap();
+        drop(writer);
+
+        let before = fs::read(&image).unwrap();
+        let options = six
+            .build_read_only_options(FsFormatKind::Fat16, None, &[], 0, 0)
+            .unwrap();
+        let opened = open_read_only(&cx, &image, &options).unwrap();
+        let filesystem: Arc<dyn FsOps> = Arc::from(opened.filesystem);
+        for workers in [1, 2] {
+            assert_eq!(
+                walk_filesystem_with_workers(
+                    &cx,
+                    &filesystem,
+                    FsFormatKind::Fat16,
+                    &WalkOptions {
+                        read_data: true,
+                        ..WalkOptions::default()
+                    },
+                    workers,
+                )
+                .unwrap(),
+                WalkSummary {
+                    directories: 1,
+                    files: 1,
+                    stats: 1,
+                    bytes: 9,
+                }
+            );
+        }
+        drop(filesystem);
+        assert_eq!(fs::read(&image).unwrap(), before);
+    }
+
     #[test]
     fn ntfs_mount_security_flags_route_and_reject_inapplicable_commands() {
         use ffs_ntfs::NtfsSidPolicy;
@@ -4235,7 +5331,17 @@ mod tests {
         streams_cmd(&ntfs_path, "/hello.txt", None, false, true, &offline).expect("ntfs streams");
         ls_cmd(&ntfs_path, "/", true, &offline).expect("ntfs ls");
         assert!(maybe_route_read_cmd(&ntfs_path, "/hello.txt", true, false, &offline).unwrap());
-        assert!(maybe_route_walk_cmd(&ntfs_path, false, true, &offline).unwrap());
+        assert!(
+            maybe_route_walk_cmd(
+                &ntfs_path,
+                &WalkCliOptions {
+                    read_data: true,
+                    ..WalkCliOptions::default()
+                },
+                &offline,
+            )
+            .unwrap()
+        );
 
         // ZFS pool, dataset list/snapshots/scrub, fsck, read, walk:
         pool_cmd(
@@ -4283,7 +5389,17 @@ mod tests {
         )
         .expect("zfs dataset scrub");
         assert!(maybe_route_read_cmd(&zfs_path, "/hello.txt", true, false, &offline).unwrap());
-        assert!(maybe_route_walk_cmd(&zfs_path, false, true, &offline).unwrap());
+        assert!(
+            maybe_route_walk_cmd(
+                &zfs_path,
+                &WalkCliOptions {
+                    read_data: true,
+                    ..WalkCliOptions::default()
+                },
+                &offline,
+            )
+            .unwrap()
+        );
 
         assert_eq!(sha256_regular_file(&ntfs_path), Some(ntfs_before));
         assert_eq!(sha256_regular_file(&zfs_path), Some(zfs_before));
