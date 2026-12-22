@@ -168,7 +168,7 @@ fn flush_epoch_guard_blocks_gc_until_writeback_finishes() {
     let lifecycle = Arc::new(StoreBackedMvccFlushLifecycle::new(Arc::clone(
         &shared_store,
     )));
-    let gated_device = GatedMemBlockDevice::new(4096, 32);
+    let gated_device = GatedMemBlockDevice::new(4096, block.0 + 1);
     let gate_handle = gated_device.clone();
 
     let cache = Arc::new(

@@ -3396,12 +3396,18 @@ impl ShardedMvccStore {
         let mut shard_guards = self.lock_shards(&self.prepared_shards(&prepared, None));
         self.release_holds_locked(&mut shard_guards, &prepared);
         drop(shard_guards);
+        let PreparedCommit {
+            txn_id,
+            writes,
+            read_set,
+            ..
+        } = prepared;
         self.emit_txn_aborted(TxnAbortedDetail {
-            txn_id: prepared.txn_id.0,
+            txn_id: txn_id.0,
             reason: TxnAbortReason::UserAbort,
             detail: Some("prepared transaction discarded".to_owned()),
-            read_set_size: prepared.read_set.len(),
-            write_set_size: prepared.writes.len(),
+            read_set_size: read_set.len(),
+            write_set_size: writes.len(),
         });
     }
 
@@ -5680,42 +5686,38 @@ mod tests {
                     checked += 1;
                 }
             });
-            let writers: Vec<_> = (0..4_u64)
-                .map(|writer| {
-                    let (store, balance) = (&store, &balance);
-                    scope.spawn(move || {
-                        let mut published = 0_u32;
-                        for round in 0..400_u64 {
-                            let from = (writer * 3 + round) % ACCOUNTS;
-                            let to = (from + 1 + round % (ACCOUNTS - 1)) % ACCOUNTS;
-                            let mut txn = store.begin();
-                            let at = txn.snapshot();
-                            let (rich, poor) = (balance(store, from, at), balance(store, to, at));
-                            if rich == 0 {
-                                continue;
-                            }
-                            for (account, amount) in [(from, rich - 1), (to, poor + 1)] {
-                                txn.stage_write(
-                                    BlockNumber(account),
-                                    amount.to_le_bytes().to_vec(),
-                                );
-                            }
-                            if writer % 2 == 0 {
-                                published += u32::from(store.commit(txn).is_ok());
-                            } else if let Ok(prepared) = store.prepare_commit(txn, false) {
-                                std::thread::yield_now();
-                                if round % 3 == 0 {
-                                    store.discard_prepared(prepared);
-                                } else {
-                                    store.publish_prepared(prepared, None).expect("publish");
-                                    published += 1;
-                                }
+            let mut writers = Vec::new();
+            for writer in 0..4_u64 {
+                let (store, balance) = (&store, &balance);
+                writers.push(scope.spawn(move || {
+                    let mut published = 0_u32;
+                    for round in 0..400_u64 {
+                        let from = (writer * 3 + round) % ACCOUNTS;
+                        let to = (from + 1 + round % (ACCOUNTS - 1)) % ACCOUNTS;
+                        let mut txn = store.begin();
+                        let at = txn.snapshot();
+                        let (rich, poor) = (balance(store, from, at), balance(store, to, at));
+                        if rich == 0 {
+                            continue;
+                        }
+                        for (account, amount) in [(from, rich - 1), (to, poor + 1)] {
+                            txn.stage_write(BlockNumber(account), amount.to_le_bytes().to_vec());
+                        }
+                        if writer % 2 == 0 {
+                            published += u32::from(store.commit(txn).is_ok());
+                        } else if let Ok(prepared) = store.prepare_commit(txn, false) {
+                            std::thread::yield_now();
+                            if round % 3 == 0 {
+                                store.discard_prepared(prepared);
+                            } else {
+                                store.publish_prepared(prepared, None).expect("publish");
+                                published += 1;
                             }
                         }
-                        published
-                    })
-                })
-                .collect();
+                    }
+                    published
+                }));
+            }
             let published: Vec<u32> = writers
                 .into_iter()
                 .map(|writer| writer.join().expect("writer"))
