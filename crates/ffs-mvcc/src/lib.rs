@@ -1360,6 +1360,10 @@ pub enum CommitError {
         critical_len: usize,
         watermark: CommitSeq,
     },
+    /// The block belongs to a transaction that was prepared and whose outcome
+    /// is still open (see [`sharded::ShardedMvccStore::prepare_commit`]).
+    #[error("block {block} is held by prepared transaction {holder:?}")]
+    Held { block: BlockNumber, holder: TxnId },
     #[error("commit durability failure: {detail}")]
     DurabilityFailure { detail: String },
 }

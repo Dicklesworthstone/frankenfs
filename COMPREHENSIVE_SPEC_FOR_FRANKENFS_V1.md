@@ -1973,6 +1973,31 @@ not expose the discarded tail or modify a reflink peer (`bd-wcbvk`).
 3. **Replay:** only transactions with complete journal commit records are restored; incomplete ones discarded.
 4. **Native COW mode:** journal is redo log for MVCC metadata (chain pointers, counters) not block data (COW, never overwritten in place).
 
+#### 5.8.1 Publications Decided Outside the Library (ext4)
+
+A kernel that must know the outcome of a request even if its file server dies cannot learn it from the server's reply. For this case `ffs_core::publication` separates what `commit_request_scope` does in one step (`bd-fos-ucr-37-ied`):
+
+| Step | Call | Effect |
+|------|------|--------|
+| Stage | `begin_publication_scope` | Every operation of the request is private. One that cannot be private (`O_TMPFILE`) is refused. |
+| Prepare | `prepare_publication` | Validates the scope and exports a frozen record: block images, digests of the content they replace, counter differences, orphan-list change and the caller's payload. No lock, snapshot or gate is kept. |
+| Decide | none | The caller alone decides: committed under the next LSN, or aborted. |
+| Publish | `apply_publication`, `discard_publication` | One MVCC commit, or no trace. |
+| Recover | `replay_publication` | Applies a committed record above the recovered watermark; recognises one at or below it. |
+
+**Rules:**
+
+1. A prepared transaction holds the blocks it wrote exclusively and, under SSI, the blocks it read. Any other commit or preparation that needs one of them MUST fail with `MvccConflict`. The same holds for the ext4 orphan-list head if the preparation moves it. Snapshot readers never wait.
+2. Publishing a prepared transaction MUST NOT fail validation. If it fails for any reason, the mount is fenced: it becomes read-only and accepts no further publication, since a committed change is missing from it.
+3. Publications apply in contiguous LSN order. The MVCC commit that publishes one also writes the watermark `(lineage, LSN, decision digest, server generation)`, sealed with the mount's key, into a preallocated extended-attribute block of the immutable root file `.ffs-publication`. One JBD2 transaction therefore carries both, and an attached JBD2 writer is REQUIRED.
+4. A record MUST NOT rest on a change that a crash can undo, except on an earlier publication. `prepare_publication` runs a journal boundary when a block it holds, or the orphan list it moves, was last changed by any other commit that is not durable.
+5. Replay compares every journaled block with the digest in the record before it stages anything. A difference, a gap, another lineage or a newer server generation is refused. Ordered-mode file data has no such digest, because a boundary writes it in place before its journal commit.
+6. `durable_publication_lsn` is the highest LSN that a crash cannot undo. The caller MUST keep all later records.
+7. A preparation that frees an inode names it. If somebody opens that inode before the decision, the caller MUST abort and prepare again. Publishing it anyway fences the mount.
+8. Orphan recovery rewrites blocks that records rest on. A mount that will replay MUST be opened with `ext4_defer_orphan_recovery` and calls `reclaim_deferred_ext4_orphans` after the last replay.
+
+Conflicts are per block. Two requests that allocate from the same bitmap, or change inodes in the same inode-table block, cannot both be prepared at once.
+
 ---
 
 ### 5.9 Durable Version Store (planned; bd-1u7)

@@ -585,6 +585,40 @@ struct MvccShard {
     /// blocks (the common case under write-once/overwrite workloads, ~6% of a
     /// write-bench overwrite) and touch only O(changed) (bd-cc-prunecand).
     prune_candidates: FxHashSet<BlockNumber>,
+    /// Blocks of prepared transactions whose outcome is still open. Empty
+    /// unless a caller uses [`ShardedMvccStore::prepare_commit`].
+    holds: FxHashMap<BlockNumber, PreparedHold>,
+}
+
+/// What prepared transactions still need from one block. A written block is
+/// held exclusively; a block read under SSI is shared between readers.
+#[derive(Debug, Default)]
+struct PreparedHold {
+    writer: Option<PreparedWriter>,
+    readers: SmallVec<[TxnId; 2]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreparedWriter {
+    txn_id: TxnId,
+    /// The transaction already has an outgoing rw edge. One more incoming edge
+    /// would make it the pivot of a cycle after its outcome can no longer be
+    /// refused.
+    has_outgoing_rw: bool,
+}
+
+/// How much of a transaction's footprint must be free of prepared holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldCheck {
+    /// First-committer-wins: only its writes.
+    Writes,
+    /// SSI: its writes, and its reads of blocks whose prepared writer already
+    /// has an outgoing edge.
+    WritesAndPivotReads,
+    /// Another preparation under SSI: its writes and all its reads. Two open
+    /// outcomes may be published in either order, so no edge may lie between
+    /// them.
+    WritesAndReads,
 }
 
 type ShardVersionChain = SmallVec<[BlockVersion; 1]>;
@@ -1036,6 +1070,38 @@ pub enum CommitHookError<E> {
     Hook(E),
 }
 
+/// A validated transaction whose outcome is decided outside the store.
+///
+/// Its final block images are fixed and readable but cannot be changed, and
+/// nothing of it is visible to readers. Until it is passed to
+/// [`ShardedMvccStore::publish_prepared`] or
+/// [`ShardedMvccStore::discard_prepared`] its blocks stay held: conflicting
+/// commits fail with [`CommitError::Held`]. Dropping it without either call
+/// keeps the holds for the lifetime of the store.
+#[derive(Debug)]
+#[must_use = "a prepared commit holds its blocks until it is published or discarded"]
+pub struct PreparedCommit {
+    txn_id: TxnId,
+    snapshot: Snapshot,
+    ssi: bool,
+    writes: Vec<(BlockNumber, Vec<u8>)>,
+    read_set: BTreeMap<BlockNumber, CommitSeq>,
+    outgoing_rw: Option<SsiRwEdge>,
+}
+
+impl PreparedCommit {
+    #[must_use]
+    pub const fn txn_id(&self) -> TxnId {
+        self.txn_id
+    }
+
+    /// The exact block images that publication will install, in block order.
+    #[must_use]
+    pub fn writes(&self) -> &[(BlockNumber, Vec<u8>)] {
+        &self.writes
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum FlushMode {
     Cloned,
@@ -1304,13 +1370,15 @@ impl ShardedMvccStore {
         error: &CommitError,
     ) {
         match error {
-            CommitError::Conflict { .. } => self.emit_txn_aborted(TxnAbortedDetail {
-                txn_id,
-                reason: TxnAbortReason::FcwConflict,
-                detail: Some(error.to_string()),
-                read_set_size,
-                write_set_size,
-            }),
+            CommitError::Conflict { .. } | CommitError::Held { .. } => {
+                self.emit_txn_aborted(TxnAbortedDetail {
+                    txn_id,
+                    reason: TxnAbortReason::FcwConflict,
+                    detail: Some(error.to_string()),
+                    read_set_size,
+                    write_set_size,
+                });
+            }
             CommitError::SsiConflict { concurrent_txn, .. } => {
                 self.emit_txn_aborted(TxnAbortedDetail {
                     txn_id,
@@ -1830,14 +1898,61 @@ impl ShardedMvccStore {
             .collect()
     }
 
+    /// Refuse a transaction that meets a block of a prepared transaction whose
+    /// outcome is still open. No merge proof lifts a hold: publication installs
+    /// exactly the images that were prepared.
+    fn check_holds_locked(
+        &self,
+        txn: &Transaction,
+        shard_guards: &[(usize, ShardWriteGuard<'_>)],
+        check: HoldCheck,
+    ) -> Result<(), CommitError> {
+        if shard_guards.iter().all(|(_, shard)| shard.holds.is_empty()) {
+            return Ok(());
+        }
+        let hold = |block: BlockNumber| {
+            let shard_idx = self.shard_index(block);
+            shard_guards
+                .binary_search_by_key(&shard_idx, |(idx, _)| *idx)
+                .ok()
+                .and_then(|pos| shard_guards[pos].1.holds.get(&block))
+        };
+        for &block in txn.write_set().keys() {
+            let holder = hold(block).and_then(|held| {
+                held.writer
+                    .map(|writer| writer.txn_id)
+                    .or_else(|| held.readers.first().copied())
+            });
+            if let Some(holder) = holder {
+                return Err(CommitError::Held { block, holder });
+            }
+        }
+        if check == HoldCheck::Writes {
+            return Ok(());
+        }
+        for &block in txn.read_set().keys() {
+            if let Some(writer) = hold(block).and_then(|held| held.writer)
+                && (check == HoldCheck::WritesAndReads || writer.has_outgoing_rw)
+            {
+                return Err(CommitError::Held {
+                    block,
+                    holder: writer.txn_id,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn preflight_fcw_locked(
         &self,
         txn: &Transaction,
         shard_guards: &[(usize, ShardWriteGuard<'_>)],
+        holds: HoldCheck,
         effective: ConflictPolicy,
         record_metrics: bool,
         merge_log_event: &'static str,
     ) -> Result<(), CommitError> {
+        self.check_holds_locked(txn, shard_guards, holds)?;
         let mut had_conflict = false;
         let mut merge_succeeded = false;
         let has_evidence = self.has_evidence_sink.load(Ordering::Relaxed);
@@ -2673,6 +2788,7 @@ impl ShardedMvccStore {
         if let Err(error) = self.preflight_fcw_locked(
             &txn,
             &shard_guards,
+            HoldCheck::Writes,
             effective,
             record_metrics,
             "sharded_fcw_conflict_merged",
@@ -2787,6 +2903,7 @@ impl ShardedMvccStore {
         if let Err(error) = self.preflight_fcw_locked(
             &txn,
             &shard_guards,
+            HoldCheck::WritesAndPivotReads,
             effective,
             record_metrics,
             "sharded_ssi_fcw_conflict_merged",
@@ -2936,6 +3053,11 @@ impl ShardedMvccStore {
         if let Err(error) = self.preflight_fcw_locked(
             &txn,
             &shard_guards,
+            if ssi {
+                HoldCheck::WritesAndPivotReads
+            } else {
+                HoldCheck::Writes
+            },
             effective,
             record_metrics,
             if ssi {
@@ -2962,39 +3084,8 @@ impl ShardedMvccStore {
             None
         };
 
-        // Resolve final merged block payloads under the locked shards so the
-        // durability barrier persists the EXACT bytes that MVCC will publish.
-        let resolved_res: Result<Vec<(BlockNumber, Vec<u8>)>, CommitError> = (|| {
-            let mut resolved = Vec::with_capacity(txn.write_set().len());
-            for &block in txn.write_set().keys() {
-                let Some(staged_bytes) = txn.staged_write(block) else {
-                    return Err(CommitError::DurabilityFailure {
-                        detail: format!("write_set key missing staged bytes for block {block:?}"),
-                    });
-                };
-                let shard_idx = self.shard_index(block);
-                let Some(shard) = shard_guards
-                    .binary_search_by_key(&shard_idx, |(idx, _)| *idx)
-                    .ok()
-                    .map(|pos| &shard_guards[pos].1)
-                else {
-                    return Err(CommitError::DurabilityFailure {
-                        detail: format!("shard guard missing for block {block:?}"),
-                    });
-                };
-                let merged = Self::merged_write_bytes_locked(
-                    shard,
-                    block,
-                    txn.snapshot(),
-                    staged_bytes.to_vec(),
-                    txn.merge_proof(block),
-                    txn.staged_base(block),
-                );
-                resolved.push((block, merged));
-            }
-            Ok(resolved)
-        })();
-        let resolved_writes = match resolved_res {
+        // The durability barrier persists the EXACT bytes that MVCC will publish.
+        let resolved_writes = match self.resolve_writes_locked(&txn, &shard_guards) {
             Ok(writes) => writes,
             Err(error) => {
                 drop(shard_guards);
@@ -3028,19 +3119,72 @@ impl ShardedMvccStore {
             txn_id: txn.id(),
             dedup_enabled: self.compression_policy.dedup_identical,
         };
-        let read_set = if ssi {
-            txn.read_set().clone()
-        } else {
-            BTreeMap::new()
-        };
-        let write_keys: BTreeSet<BlockNumber> = if ssi {
-            resolved_writes.iter().map(|(block, _)| *block).collect()
-        } else {
-            BTreeSet::new()
-        };
+        let ssi_record = ssi.then(|| CommittedTxnRecord {
+            txn_id: install_ctx.txn_id,
+            commit_seq,
+            snapshot: install_ctx.snapshot,
+            write_set: resolved_writes.iter().map(|(block, _)| *block).collect(),
+            read_set: txn.read_set().clone(),
+            outgoing_rw,
+        });
+        self.install_resolved_writes_locked(&mut shard_guards, resolved_writes, install_ctx);
+        if let Some(record) = &ssi_record {
+            Self::append_ssi_record_locked(&mut shard_guards, record);
+        }
 
+        drop(shard_guards);
+        self.publication_gate.publish(commit_seq);
+        self.emit_transaction_commit(txn_id, commit_seq, write_set_size, started);
+
+        Ok((commit_seq, hook_val))
+    }
+
+    /// Final merged block payloads, resolved under the locked shards.
+    fn resolve_writes_locked(
+        &self,
+        txn: &Transaction,
+        shard_guards: &[(usize, ShardWriteGuard<'_>)],
+    ) -> Result<Vec<(BlockNumber, Vec<u8>)>, CommitError> {
+        let mut resolved = Vec::with_capacity(txn.write_set().len());
+        for &block in txn.write_set().keys() {
+            let Some(staged_bytes) = txn.staged_write(block) else {
+                return Err(CommitError::DurabilityFailure {
+                    detail: format!("write_set key missing staged bytes for block {block:?}"),
+                });
+            };
+            let shard_idx = self.shard_index(block);
+            let Some(shard) = shard_guards
+                .binary_search_by_key(&shard_idx, |(idx, _)| *idx)
+                .ok()
+                .map(|pos| &shard_guards[pos].1)
+            else {
+                return Err(CommitError::DurabilityFailure {
+                    detail: format!("shard guard missing for block {block:?}"),
+                });
+            };
+            let merged = Self::merged_write_bytes_locked(
+                shard,
+                block,
+                txn.snapshot(),
+                staged_bytes.to_vec(),
+                txn.merge_proof(block),
+                txn.staged_base(block),
+            );
+            resolved.push((block, merged));
+        }
+        Ok(resolved)
+    }
+
+    /// Install resolved payloads under one commit sequence. The caller holds
+    /// every shard concerned and publishes the sequence afterwards.
+    fn install_resolved_writes_locked(
+        &self,
+        shard_guards: &mut [(usize, ShardWriteGuard<'_>)],
+        writes: Vec<(BlockNumber, Vec<u8>)>,
+        ctx: CommitInstallContext,
+    ) {
         let mut installed_writes = 0_u64;
-        for (block, bytes) in resolved_writes {
+        for (block, bytes) in writes {
             let shard_idx = self.shard_index(block);
             let Some(shard) = shard_guards
                 .binary_search_by_key(&shard_idx, |(idx, _)| *idx)
@@ -3050,7 +3194,7 @@ impl ShardedMvccStore {
                 tracing::error!("missing shard guard for block {block:?}");
                 continue;
             };
-            Self::install_resolved_version_locked(shard, block, bytes, install_ctx);
+            Self::install_resolved_version_locked(shard, block, bytes, ctx);
             installed_writes = installed_writes.saturating_add(1);
         }
         if installed_writes > 0 {
@@ -3063,24 +3207,269 @@ impl ShardedMvccStore {
                 self.any_version_installed.store(true, Ordering::Release);
             }
         }
+    }
 
-        if ssi {
-            let ssi_record = CommittedTxnRecord {
-                txn_id: install_ctx.txn_id,
-                commit_seq,
-                snapshot: install_ctx.snapshot,
-                write_set: write_keys,
-                read_set,
-                outgoing_rw,
-            };
-            Self::append_ssi_record_locked(&mut shard_guards, &ssi_record);
+    // ── Prepared commits: validated here, decided elsewhere ─────────────
+
+    /// Validate a transaction and fix its final block images without
+    /// publishing anything.
+    ///
+    /// All checks of a commit run here. On success the written blocks (and,
+    /// under SSI, the blocks read) are held, so publication cannot meet a
+    /// conflict later. No lock and no commit sequence is kept: the outcome may
+    /// take as long as it takes, unrelated commits proceed, and readers see
+    /// the state from before.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_commit(
+        &self,
+        txn: Transaction,
+        ssi: bool,
+    ) -> Result<PreparedCommit, (CommitError, Transaction)> {
+        let shard_indices = if ssi {
+            self.ssi_shards_for_txn(&txn)
+        } else {
+            self.involved_shards(&txn)
+        };
+        let (effective, record_metrics) = self.commit_policy();
+        let mut shard_guards = self.lock_shards(&shard_indices);
+        let validated = validate_transaction_id(txn.id())
+            .and_then(|()| {
+                self.preflight_fcw_locked(
+                    &txn,
+                    &shard_guards,
+                    if ssi {
+                        HoldCheck::WritesAndReads
+                    } else {
+                        HoldCheck::Writes
+                    },
+                    effective,
+                    record_metrics,
+                    "sharded_prepare_fcw_conflict_merged",
+                )
+            })
+            .and_then(|()| {
+                if ssi {
+                    self.validate_ssi_read_set_locked(&txn, &shard_guards)
+                } else {
+                    Ok(None)
+                }
+            })
+            .and_then(|outgoing_rw| {
+                self.resolve_writes_locked(&txn, &shard_guards)
+                    .map(|writes| (outgoing_rw, writes))
+            });
+        let (outgoing_rw, writes) = match validated {
+            Ok(validated) => validated,
+            Err(error) => {
+                drop(shard_guards);
+                self.record_commit_abort(
+                    txn.id().0,
+                    txn.read_set().len(),
+                    txn.pending_writes(),
+                    &error,
+                );
+                return Err((error, txn));
+            }
+        };
+        let prepared = PreparedCommit {
+            txn_id: txn.id(),
+            snapshot: txn.snapshot(),
+            ssi,
+            writes,
+            read_set: if ssi {
+                txn.read_set().clone()
+            } else {
+                BTreeMap::new()
+            },
+            outgoing_rw,
+        };
+        for (block, _) in &prepared.writes {
+            if let Some(shard) = self.shard_of_mut(&mut shard_guards, *block) {
+                shard.holds.entry(*block).or_default().writer = Some(PreparedWriter {
+                    txn_id: prepared.txn_id,
+                    has_outgoing_rw: prepared.outgoing_rw.is_some(),
+                });
+            }
+        }
+        for block in prepared.read_set.keys() {
+            if let Some(shard) = self.shard_of_mut(&mut shard_guards, *block) {
+                shard
+                    .holds
+                    .entry(*block)
+                    .or_default()
+                    .readers
+                    .push(prepared.txn_id);
+            }
+        }
+        drop(shard_guards);
+        Ok(prepared)
+    }
+
+    /// Publish a prepared transaction: all its blocks under one new commit
+    /// sequence.
+    ///
+    /// `stamp` is one more block for whoever orders the publications, such as
+    /// a watermark of the last one applied. It becomes visible in the same
+    /// instant as the rest. It must belong neither to this transaction nor to
+    /// another prepared one.
+    ///
+    /// On error nothing was published, and the transaction is still prepared.
+    #[allow(clippy::result_large_err)]
+    pub fn publish_prepared(
+        &self,
+        mut prepared: PreparedCommit,
+        stamp: Option<(BlockNumber, Vec<u8>)>,
+    ) -> Result<CommitSeq, (CommitError, PreparedCommit)> {
+        let write_set_size = prepared.writes.len();
+        let started = self
+            .has_evidence_sink
+            .load(Ordering::Relaxed)
+            .then(Instant::now);
+        if prepared.writes.is_empty() && prepared.read_set.is_empty() && stamp.is_none() {
+            let commit_seq = self.current_snapshot().high;
+            self.emit_transaction_commit(prepared.txn_id.0, commit_seq, 0, started);
+            return Ok(commit_seq);
         }
 
+        let shard_indices = self.prepared_shards(&prepared, stamp.as_ref().map(|stamp| stamp.0));
+        let mut shard_guards = self.lock_shards(&shard_indices);
+        if let Some((block, _)) = &stamp
+            && let Some(hold) = self
+                .shard_of_mut(&mut shard_guards, *block)
+                .and_then(|shard| shard.holds.get(block))
+        {
+            let holder = hold
+                .writer
+                .map(|writer| writer.txn_id)
+                .or_else(|| hold.readers.first().copied())
+                .unwrap_or(prepared.txn_id);
+            drop(shard_guards);
+            return Err((
+                CommitError::Held {
+                    block: *block,
+                    holder,
+                },
+                prepared,
+            ));
+        }
+        let commit_seq = match self.next_commit_seq() {
+            Ok(seq) => seq,
+            Err(error) => {
+                drop(shard_guards);
+                return Err((error, prepared));
+            }
+        };
+
+        self.release_holds_locked(&mut shard_guards, &prepared);
+        let mut writes = std::mem::take(&mut prepared.writes);
+        writes.extend(stamp);
+        let ssi_record = prepared.ssi.then(|| CommittedTxnRecord {
+            txn_id: prepared.txn_id,
+            commit_seq,
+            snapshot: prepared.snapshot,
+            write_set: writes.iter().map(|(block, _)| *block).collect(),
+            read_set: std::mem::take(&mut prepared.read_set),
+            outgoing_rw: prepared.outgoing_rw,
+        });
+        self.install_resolved_writes_locked(
+            &mut shard_guards,
+            writes,
+            CommitInstallContext {
+                snapshot: prepared.snapshot,
+                commit_seq,
+                txn_id: prepared.txn_id,
+                dedup_enabled: self.compression_policy.dedup_identical,
+            },
+        );
+        if let Some(record) = &ssi_record {
+            Self::append_ssi_record_locked(&mut shard_guards, record);
+        }
         drop(shard_guards);
         self.publication_gate.publish(commit_seq);
-        self.emit_transaction_commit(txn_id, commit_seq, write_set_size, started);
+        self.emit_transaction_commit(prepared.txn_id.0, commit_seq, write_set_size, started);
+        Ok(commit_seq)
+    }
 
-        Ok((commit_seq, hook_val))
+    /// Give up a prepared transaction. Its blocks become free, and nothing of
+    /// it was ever visible.
+    pub fn discard_prepared(&self, prepared: PreparedCommit) {
+        let mut shard_guards = self.lock_shards(&self.prepared_shards(&prepared, None));
+        self.release_holds_locked(&mut shard_guards, &prepared);
+        drop(shard_guards);
+        self.emit_txn_aborted(TxnAbortedDetail {
+            txn_id: prepared.txn_id.0,
+            reason: TxnAbortReason::UserAbort,
+            detail: Some("prepared transaction discarded".to_owned()),
+            read_set_size: prepared.read_set.len(),
+            write_set_size: prepared.writes.len(),
+        });
+    }
+
+    /// Number of blocks held by prepared transactions.
+    #[must_use]
+    pub fn held_block_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read().holds.len())
+            .sum()
+    }
+
+    fn prepared_shards(
+        &self,
+        prepared: &PreparedCommit,
+        stamp: Option<BlockNumber>,
+    ) -> ShardIndexVec {
+        let mut indices: ShardIndexVec = prepared
+            .writes
+            .iter()
+            .map(|(block, _)| *block)
+            .chain(prepared.read_set.keys().copied())
+            .chain(stamp)
+            .map(|block| self.shard_index(block))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    fn release_holds_locked(
+        &self,
+        shard_guards: &mut [(usize, ShardWriteGuard<'_>)],
+        prepared: &PreparedCommit,
+    ) {
+        let blocks = prepared.writes.iter().map(|(block, _)| *block);
+        for block in blocks.chain(prepared.read_set.keys().copied()) {
+            let Some(shard) = self.shard_of_mut(shard_guards, block) else {
+                continue;
+            };
+            let Some(hold) = shard.holds.get_mut(&block) else {
+                continue;
+            };
+            if hold
+                .writer
+                .is_some_and(|writer| writer.txn_id == prepared.txn_id)
+            {
+                hold.writer = None;
+            }
+            hold.readers.retain(|reader| *reader != prepared.txn_id);
+            if hold.writer.is_none() && hold.readers.is_empty() {
+                shard.holds.remove(&block);
+            }
+        }
+    }
+
+    /// The locked shard that stores `block`, if the caller locked it.
+    fn shard_of_mut<'g>(
+        &self,
+        shard_guards: &'g mut [(usize, ShardWriteGuard<'_>)],
+        block: BlockNumber,
+    ) -> Option<&'g mut MvccShard> {
+        let shard_idx = self.shard_index(block);
+        let pos = shard_guards
+            .binary_search_by_key(&shard_idx, |(idx, _)| *idx)
+            .ok();
+        debug_assert!(pos.is_some(), "missing shard guard for block {block:?}");
+        pos.map(|pos| &mut *shard_guards[pos].1)
     }
 
     // ── Snapshot tracking (inline, for compatibility) ────────────────────
@@ -4837,6 +5226,505 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn txn_writing(store: &ShardedMvccStore, writes: &[(u64, u8)]) -> Transaction {
+        let mut txn = store.begin();
+        for &(block, byte) in writes {
+            txn.stage_write(BlockNumber(block), vec![byte; 8]);
+        }
+        txn
+    }
+
+    fn visible_byte(store: &ShardedMvccStore, block: u64) -> Option<u8> {
+        store
+            .read_visible(BlockNumber(block), store.current_snapshot())
+            .map(|bytes| bytes[0])
+    }
+
+    #[test]
+    fn prepared_commit_is_invisible_holds_its_blocks_and_publishes_at_once() {
+        let store = ShardedMvccStore::new(4);
+        store
+            .commit(txn_writing(&store, &[(1, 10), (2, 20)]))
+            .expect("seed");
+        let seeded = store.current_snapshot();
+
+        let prepared = store
+            .prepare_commit(txn_writing(&store, &[(1, 11), (2, 21), (9, 91)]), false)
+            .expect("prepare");
+        assert_eq!(
+            prepared.writes(),
+            [
+                (BlockNumber(1), vec![11; 8]),
+                (BlockNumber(2), vec![21; 8]),
+                (BlockNumber(9), vec![91; 8]),
+            ]
+        );
+        assert_eq!(
+            store.current_snapshot(),
+            seeded,
+            "preparing publishes nothing"
+        );
+        assert_eq!(visible_byte(&store, 1), Some(10));
+        assert_eq!(visible_byte(&store, 9), None);
+        assert_eq!(store.held_block_count(), 3);
+
+        // An unrelated commit goes through, a conflicting one is told who holds
+        // the block, whichever way it commits.
+        store
+            .commit(txn_writing(&store, &[(3, 30)]))
+            .expect("unrelated commit while an outcome is open");
+        let held = CommitError::Held {
+            block: BlockNumber(2),
+            holder: prepared.txn_id(),
+        };
+        let conflicting = || txn_writing(&store, &[(2, 99), (4, 40)]);
+        assert_eq!(store.commit(conflicting()).expect_err("fcw").0, held);
+        assert_eq!(store.commit_ssi(conflicting()).expect_err("ssi").0, held);
+        assert!(matches!(
+            store.commit_with_durability_hook(conflicting(), false, |_| Ok::<(), ()>(())),
+            Err((CommitHookError::Commit(error), _)) if error == held
+        ));
+        assert_eq!(
+            store
+                .prepare_commit(conflicting(), false)
+                .expect_err("prepare")
+                .0,
+            held
+        );
+        assert_eq!(
+            visible_byte(&store, 4),
+            None,
+            "a refused commit leaves nothing"
+        );
+
+        let before = store.current_snapshot();
+        let seq = store.publish_prepared(prepared, None).expect("publish");
+        assert_eq!(seq.0, before.high.0 + 1, "one sequence for all blocks");
+        assert_eq!(
+            [1, 2, 9].map(|block| visible_byte(&store, block)),
+            [Some(11), Some(21), Some(91)]
+        );
+        assert_eq!(
+            store.read_visible(BlockNumber(1), before),
+            Some(vec![10; 8]),
+            "an older snapshot keeps its view"
+        );
+        assert_eq!(store.held_block_count(), 0);
+        store.commit(conflicting()).expect("the hold is gone");
+    }
+
+    #[test]
+    fn discarded_preparation_leaves_no_version_sequence_or_hold() {
+        let store = ShardedMvccStore::new(4);
+        store.commit(txn_writing(&store, &[(1, 10)])).expect("seed");
+        let head = store.current_snapshot();
+        let versions = store.version_count();
+        let next = store.next_commit_seq_peek();
+
+        let prepared = store
+            .prepare_commit(txn_writing(&store, &[(1, 11), (5, 50)]), false)
+            .expect("prepare");
+        store.discard_prepared(prepared);
+
+        assert_eq!(store.current_snapshot(), head);
+        assert_eq!(store.version_count(), versions);
+        assert_eq!(store.next_commit_seq_peek(), next);
+        assert_eq!(store.held_block_count(), 0);
+        assert_eq!(visible_byte(&store, 1), Some(10));
+        assert_eq!(visible_byte(&store, 5), None);
+        assert_eq!(store.transaction_outcome_stats().aborted_transactions, 1);
+        store
+            .commit(txn_writing(&store, &[(1, 12), (5, 51)]))
+            .expect("the blocks are free again");
+    }
+
+    #[test]
+    fn a_merge_proof_does_not_lift_a_hold() {
+        // Both writers change their own byte range, which commits merge.
+        let slot = |store: &ShardedMvccStore, start: usize, byte: u8| {
+            let mut txn = store.begin();
+            let mut bytes = store
+                .read_visible(BlockNumber(1), store.current_snapshot())
+                .expect("seeded");
+            bytes[start..start + 4].fill(byte);
+            txn.stage_write_with_proof(
+                BlockNumber(1),
+                bytes,
+                MergeProof::independent_key_range(start, 4),
+            );
+            txn
+        };
+        let store = ShardedMvccStore::new(4);
+        store.commit(txn_writing(&store, &[(1, 0)])).expect("seed");
+
+        // Control: without a preparation the second writer merges.
+        let (first, second) = (slot(&store, 0, 1), slot(&store, 4, 2));
+        store.commit(first).expect("first slot");
+        store.commit(second).expect("disjoint slots merge");
+
+        let (first, second) = (slot(&store, 0, 3), slot(&store, 4, 4));
+        let prepared = store.prepare_commit(first, false).expect("prepare");
+        let (error, second) = store.commit(second).expect_err("held");
+        assert!(matches!(error, CommitError::Held { .. }));
+        store.publish_prepared(prepared, None).expect("publish");
+        store
+            .commit(second)
+            .expect("merges with the published image");
+        assert_eq!(
+            store.read_visible(BlockNumber(1), store.current_snapshot()),
+            Some(vec![3, 3, 3, 3, 4, 4, 4, 4])
+        );
+    }
+
+    #[test]
+    fn a_preparation_resolves_merges_before_it_is_decided() {
+        let store = ShardedMvccStore::new(4);
+        store.commit(txn_writing(&store, &[(1, 0)])).expect("seed");
+        let mut late = store.begin();
+        late.stage_write_with_proof(
+            BlockNumber(1),
+            vec![0, 0, 0, 0, 7, 7, 7, 7],
+            MergeProof::independent_key_range(4, 4),
+        );
+        let mut early = store.begin();
+        early.stage_write_with_proof(
+            BlockNumber(1),
+            vec![5, 5, 5, 5, 0, 0, 0, 0],
+            MergeProof::independent_key_range(0, 4),
+        );
+        store.commit(early).expect("early");
+
+        let prepared = store.prepare_commit(late, false).expect("prepare");
+        let merged = vec![5, 5, 5, 5, 7, 7, 7, 7];
+        assert_eq!(prepared.writes(), [(BlockNumber(1), merged.clone())]);
+        store.publish_prepared(prepared, None).expect("publish");
+        assert_eq!(
+            store.read_visible(BlockNumber(1), store.current_snapshot()),
+            Some(merged)
+        );
+    }
+
+    #[test]
+    fn a_stamp_is_published_with_the_transaction_or_not_at_all() {
+        let store = ShardedMvccStore::new(4);
+        let first = store
+            .prepare_commit(txn_writing(&store, &[(1, 11)]), false)
+            .expect("first");
+        let second = store
+            .prepare_commit(txn_writing(&store, &[(2, 22)]), false)
+            .expect("second");
+        let head = store.current_snapshot();
+
+        // The stamp may hit neither the transaction itself nor another one.
+        for (block, holder) in [(1, first.txn_id()), (2, second.txn_id())] {
+            let (error, _still_prepared) = store
+                .publish_prepared(
+                    PreparedCommit {
+                        txn_id: first.txn_id,
+                        snapshot: first.snapshot,
+                        ssi: first.ssi,
+                        writes: first.writes.clone(),
+                        read_set: first.read_set.clone(),
+                        outgoing_rw: first.outgoing_rw,
+                    },
+                    Some((BlockNumber(block), vec![1; 8])),
+                )
+                .expect_err("held stamp block");
+            assert_eq!(
+                error,
+                CommitError::Held {
+                    block: BlockNumber(block),
+                    holder
+                }
+            );
+        }
+        assert_eq!(store.current_snapshot(), head);
+        assert_eq!(store.held_block_count(), 2, "both are still prepared");
+
+        let seq = store
+            .publish_prepared(second, Some((BlockNumber(7), vec![1; 8])))
+            .expect("second first");
+        let at = |high| Snapshot { high };
+        assert_eq!(store.read_visible(BlockNumber(7), at(head.high)), None);
+        assert_eq!(
+            store.read_visible(BlockNumber(7), at(seq)),
+            Some(vec![1; 8])
+        );
+        assert_eq!(
+            store.read_visible(BlockNumber(2), at(seq)),
+            Some(vec![22; 8])
+        );
+        store
+            .publish_prepared(first, Some((BlockNumber(7), vec![2; 8])))
+            .expect("the order is the caller's");
+        assert_eq!(visible_byte(&store, 7), Some(2));
+    }
+
+    #[test]
+    fn open_outcomes_cannot_complete_a_serialization_cycle() {
+        const X: BlockNumber = BlockNumber(1);
+        const Y: BlockNumber = BlockNumber(2);
+        const Z: BlockNumber = BlockNumber(3);
+        let seeded = || {
+            let store = ShardedMvccStore::new(4);
+            store
+                .commit_ssi(txn_writing(&store, &[(1, 50), (2, 50), (3, 50)]))
+                .expect("seed");
+            store
+        };
+        let step = |store: &ShardedMvccStore, read: BlockNumber, write: BlockNumber| {
+            let mut txn = store.begin();
+            txn.record_read(read, store.latest_commit_seq(read));
+            txn.stage_write(write, vec![0; 8]);
+            txn
+        };
+
+        // Write skew: each reads what the other writes.
+        let store = seeded();
+        let (left, right) = (step(&store, X, Y), step(&store, Y, X));
+        let prepared = store.prepare_commit(left, true).expect("left");
+        let (error, right) = store.commit_ssi(right).expect_err("skew");
+        assert!(matches!(error, CommitError::Held { block: X, .. }));
+        let (error, _right) = store.prepare_commit(right, true).expect_err("skew");
+        assert!(matches!(error, CommitError::Held { block: X, .. }));
+        store.publish_prepared(prepared, None).expect("publish");
+
+        // Control: first-committer-wins alone lets the same skew through.
+        let store = seeded();
+        let (left, right) = (step(&store, X, Y), step(&store, Y, X));
+        let prepared = store.prepare_commit(left, false).expect("left");
+        store.commit(right).expect("snapshot isolation permits it");
+        store.publish_prepared(prepared, None).expect("publish");
+
+        // A preparation that already has an outgoing edge must not gain an
+        // incoming one.
+        let store = seeded();
+        let (pivot, incoming) = (step(&store, X, Y), step(&store, Y, Z));
+        store.commit_ssi(step(&store, Z, X)).expect("outgoing");
+        let prepared = store.prepare_commit(pivot, true).expect("pivot");
+        let (error, _) = store.commit_ssi(incoming).expect_err("closes the cycle");
+        assert!(matches!(error, CommitError::Held { block: Y, .. }));
+        store.discard_prepared(prepared);
+
+        // Control: without that edge a reader of the old version commits, but
+        // a second open outcome may not depend on the first.
+        let store = seeded();
+        let (plain, reader) = (step(&store, X, Y), step(&store, Y, Z));
+        let prepared = store.prepare_commit(plain, true).expect("plain");
+        let (error, reader) = store
+            .prepare_commit(reader, true)
+            .expect_err("two open outcomes with an edge between them");
+        assert!(matches!(error, CommitError::Held { block: Y, .. }));
+        store.commit_ssi(reader).expect("reads the old version");
+        store.publish_prepared(prepared, None).expect("publish");
+        assert_eq!(store.held_block_count(), 0);
+    }
+
+    /// Random schedules against a model that knows nothing of shards, holds or
+    /// version chains: the last committed bytes, when each block was last
+    /// written, and which open preparation owns a block.
+    #[test]
+    fn prepared_commits_match_a_sequential_model() {
+        const BLOCKS: u64 = 6;
+
+        struct Active {
+            txn: Transaction,
+            begun_at: u64,
+            writes: BTreeMap<u64, u8>,
+        }
+        let mut outcomes = [0_u32; 5];
+        for seed in 1..=200_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut pick = |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let store = ShardedMvccStore::new(4);
+            let mut clock = 0_u64;
+            let mut visible: BTreeMap<u64, u8> = BTreeMap::new();
+            let mut written_at: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut active: Vec<Active> = Vec::new();
+            let mut open: Vec<(PreparedCommit, BTreeMap<u64, u8>)> = Vec::new();
+
+            for _ in 0..60 {
+                let choice = pick(10);
+                match choice {
+                    0..=3 => {
+                        let mut writes = BTreeMap::new();
+                        let mut txn = store.begin();
+                        for _ in 0..=pick(3) {
+                            let block = pick(BLOCKS);
+                            let byte = u8::try_from(pick(250)).expect("byte");
+                            txn.stage_write(BlockNumber(block), vec![byte; 8]);
+                            writes.insert(block, byte);
+                        }
+                        active.push(Active {
+                            txn,
+                            begun_at: clock,
+                            writes,
+                        });
+                    }
+                    4..=7 if !active.is_empty() => {
+                        let index = usize::try_from(pick(active.len() as u64)).expect("index");
+                        let Active {
+                            txn,
+                            begun_at,
+                            writes,
+                        } = active.swap_remove(index);
+                        let owned = writes
+                            .keys()
+                            .any(|block| open.iter().any(|(_, held)| held.contains_key(block)));
+                        let overtaken = writes
+                            .keys()
+                            .any(|block| written_at.get(block).is_some_and(|at| *at > begun_at));
+                        let error = if choice < 6 {
+                            match store.commit(txn) {
+                                Ok(_) => {
+                                    clock += 1;
+                                    written_at.extend(writes.keys().map(|block| (*block, clock)));
+                                    visible.extend(writes);
+                                    outcomes[0] += 1;
+                                    None
+                                }
+                                Err((error, _)) => Some(error),
+                            }
+                        } else {
+                            match store.prepare_commit(txn, false) {
+                                Ok(prepared) => {
+                                    open.push((prepared, writes));
+                                    None
+                                }
+                                Err((error, _)) => Some(error),
+                            }
+                        };
+                        match error {
+                            None => assert!(!owned && !overtaken, "seed {seed}: must be refused"),
+                            Some(CommitError::Held { .. }) => {
+                                assert!(owned, "seed {seed}: nobody holds these blocks");
+                                outcomes[1] += 1;
+                            }
+                            Some(CommitError::Conflict { .. }) => {
+                                assert!(overtaken && !owned, "seed {seed}: no newer version");
+                                outcomes[2] += 1;
+                            }
+                            Some(other) => panic!("seed {seed}: unexpected {other}"),
+                        }
+                    }
+                    8..=9 if !open.is_empty() => {
+                        let index = usize::try_from(pick(open.len() as u64)).expect("index");
+                        let (prepared, writes) = open.swap_remove(index);
+                        if choice == 8 {
+                            store
+                                .publish_prepared(prepared, None)
+                                .expect("a prepared transaction cannot conflict");
+                            clock += 1;
+                            written_at.extend(writes.keys().map(|block| (*block, clock)));
+                            visible.extend(writes);
+                            outcomes[3] += 1;
+                        } else {
+                            store.discard_prepared(prepared);
+                            outcomes[4] += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                for block in 0..BLOCKS {
+                    assert_eq!(
+                        visible_byte(&store, block),
+                        visible.get(&block).copied(),
+                        "seed {seed}: block {block}"
+                    );
+                }
+                assert_eq!(
+                    store.held_block_count(),
+                    open.iter().map(|(_, held)| held.len()).sum::<usize>(),
+                    "seed {seed}: holds"
+                );
+            }
+        }
+        // Commit, held, conflict, publish, discard: the schedules met them all.
+        assert!(outcomes.iter().all(|count| *count > 100), "{outcomes:?}");
+    }
+
+    #[test]
+    fn concurrent_readers_never_see_part_of_a_prepared_transfer() {
+        const ACCOUNTS: u64 = 8;
+        const START: u64 = 1000;
+        let store = Arc::new(ShardedMvccStore::new(4));
+        let mut seed = store.begin();
+        for account in 0..ACCOUNTS {
+            seed.stage_write(BlockNumber(account), START.to_le_bytes().to_vec());
+        }
+        store.commit(seed).expect("seed");
+        let balance = |store: &ShardedMvccStore, account: u64, at: Snapshot| {
+            let bytes = store
+                .read_visible(BlockNumber(account), at)
+                .expect("account");
+            u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+        };
+        let done = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut checked = 0_u64;
+                while !done.load(Ordering::Acquire) || checked == 0 {
+                    let at = store.current_snapshot();
+                    let total: u64 = (0..ACCOUNTS)
+                        .map(|account| balance(&store, account, at))
+                        .sum();
+                    assert_eq!(total, ACCOUNTS * START, "torn transfer at {at:?}");
+                    checked += 1;
+                }
+            });
+            let writers: Vec<_> = (0..4_u64)
+                .map(|writer| {
+                    let (store, balance) = (&store, &balance);
+                    scope.spawn(move || {
+                        let mut published = 0_u32;
+                        for round in 0..400_u64 {
+                            let from = (writer * 3 + round) % ACCOUNTS;
+                            let to = (from + 1 + round % (ACCOUNTS - 1)) % ACCOUNTS;
+                            let mut txn = store.begin();
+                            let at = txn.snapshot();
+                            let (rich, poor) = (balance(store, from, at), balance(store, to, at));
+                            if rich == 0 {
+                                continue;
+                            }
+                            for (account, amount) in [(from, rich - 1), (to, poor + 1)] {
+                                txn.stage_write(
+                                    BlockNumber(account),
+                                    amount.to_le_bytes().to_vec(),
+                                );
+                            }
+                            if writer % 2 == 0 {
+                                published += u32::from(store.commit(txn).is_ok());
+                            } else if let Ok(prepared) = store.prepare_commit(txn, false) {
+                                std::thread::yield_now();
+                                if round % 3 == 0 {
+                                    store.discard_prepared(prepared);
+                                } else {
+                                    store.publish_prepared(prepared, None).expect("publish");
+                                    published += 1;
+                                }
+                            }
+                        }
+                        published
+                    })
+                })
+                .collect();
+            let published: Vec<u32> = writers
+                .into_iter()
+                .map(|writer| writer.join().expect("writer"))
+                .collect();
+            done.store(true, Ordering::Release);
+            reader.join().expect("reader");
+            assert!(published.iter().all(|count| *count > 0), "{published:?}");
+        });
+        assert_eq!(store.held_block_count(), 0);
     }
 
     #[test]

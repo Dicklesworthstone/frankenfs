@@ -60,6 +60,14 @@ impl OpenFs {
         new_projid: Option<u32>,
     ) -> ffs_error::Result<()> {
         let canonical = Self::ext4_canonical_inode(ino);
+        // Every other change to the watermark's inode is already refused by its
+        // immutable flag, so the flag itself must not come off.
+        if self.is_publication_inode(canonical) {
+            return Err(FfsError::RequestRejected {
+                errno: libc::EPERM,
+                detail: "the publication watermark's inode flags are fixed".into(),
+            });
+        }
         let alloc_mutex = self.require_alloc_state()?;
         let block_dev = self.block_device_adapter();
         let sb = self
@@ -1948,6 +1956,13 @@ impl FsOps for OpenFs {
     ) -> ffs_error::Result<InodeAttr> {
         let _mutation = self.mutation_gate_guard_with_pressure(cx);
         let _view = self.btrfs_semantic_view_guard()?;
+        // The birth below commits on its own. In a composite scope that would
+        // publish one step of an operation that may still be abandoned.
+        if scope.composite && self.is_ext4() {
+            return Err(FfsError::UnsupportedFeature(
+                "O_TMPFILE cannot be staged in a composite request scope".to_owned(),
+            ));
+        }
         self.reject_dir_entry_change(cx, scope, parent, false)?;
         let (mode, gid) = self.setgid_dir_owner(cx, scope, parent, mode, gid, false)?;
         match &self.flavor {

@@ -625,13 +625,15 @@ impl MvccStore {
     ) {
         self.runtime_metrics.record_commit_abort(error);
         match error {
-            CommitError::Conflict { .. } => self.emit_txn_aborted(TxnAbortedDetail {
-                txn_id,
-                reason: TxnAbortReason::FcwConflict,
-                detail: Some(error.to_string()),
-                read_set_size,
-                write_set_size,
-            }),
+            CommitError::Conflict { .. } | CommitError::Held { .. } => {
+                self.emit_txn_aborted(TxnAbortedDetail {
+                    txn_id,
+                    reason: TxnAbortReason::FcwConflict,
+                    detail: Some(error.to_string()),
+                    read_set_size,
+                    write_set_size,
+                });
+            }
             CommitError::SsiConflict { concurrent_txn, .. } => {
                 self.emit_txn_aborted(TxnAbortedDetail {
                     txn_id,

@@ -17,6 +17,8 @@ mod fs_mvcc_store;
 mod fs_ops;
 /// Offline allocator ownership for native ext4 repair storage.
 pub mod native_repair;
+/// Private preparation of a mutation whose one outcome is decided elsewhere.
+pub mod publication;
 /// bd-bhh0i step 5: per-group allocator lock decomposition (default-off primitive).
 #[cfg(feature = "bhh0i_sharded_alloc")]
 mod sharded_alloc;
@@ -1188,6 +1190,13 @@ pub struct OpenOptions {
     /// image, writes into an in-memory overlay, or is skipped entirely.
     /// Path-based read-only opens interpret `Apply` as `SimulateOverlay`.
     pub ext4_journal_replay_mode: Ext4JournalReplayMode,
+    /// Leave the ext4 orphan list as the journal left it (default off).
+    ///
+    /// Opening normally reclaims inodes that were unlinked while still open,
+    /// which rewrites bitmaps and inode blocks. A caller with publications to
+    /// replay needs those blocks untouched, so it defers the reclaim and calls
+    /// [`OpenFs::reclaim_deferred_ext4_orphans`] after the last one.
+    pub ext4_defer_orphan_recovery: bool,
     /// Filesystem mount mode (compat or native).
     ///
     /// In `Compat` mode (default), only standard ext4/btrfs on-disk mutations
@@ -1280,6 +1289,7 @@ impl Default for OpenOptions {
         Self {
             skip_validation: false,
             ext4_journal_replay_mode: Ext4JournalReplayMode::Apply,
+            ext4_defer_orphan_recovery: false,
             mount_mode: MountMode::Compat,
             native_repair_max_working_bytes: None,
             mvcc_wal_path: None,
@@ -3719,6 +3729,17 @@ pub struct OpenFs {
     /// inode (xfstests CI: mount-time recovery "double-free"). `u64::MAX` =
     /// unset: fall back to the mount-time superblock copy.
     ext4_orphan_head: std::sync::atomic::AtomicU64,
+    /// A prepared publication that moves the orphan-list head is waiting for
+    /// its outcome. Written under the allocation lock; see
+    /// [`Self::ext4_orphan_head_for_update`].
+    ext4_orphan_head_held: AtomicBool,
+    /// Prepared publications whose outcome is decided by the caller's kernel,
+    /// and the watermark of the last one applied. `None` until
+    /// [`Self::open_publications`].
+    publications: Mutex<Option<Box<publication::PublicationState>>>,
+    /// Inode that carries the watermark; `0` while publications are closed.
+    /// Clients cannot change it.
+    publication_inode: AtomicU64,
     /// Block device for I/O operations.
     dev: Arc<dyn ByteDevice>,
     /// Authority retained at open time, independent of allocator activation.
@@ -9749,6 +9770,9 @@ impl OpenFs {
             ext4_orphan_activity: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             btrfs_pending_orphans: Mutex::new(rustc_hash::FxHashSet::default()),
             ext4_orphan_head: std::sync::atomic::AtomicU64::new(u64::MAX),
+            ext4_orphan_head_held: AtomicBool::new(false),
+            publications: Mutex::new(None),
+            publication_inode: AtomicU64::new(0),
             dev,
             write_authority,
             btrfs_devices,
@@ -10010,7 +10034,9 @@ impl OpenFs {
                 fs.maybe_probe_external_journal(cx, external_journal.as_deref())?;
 
             fs.crash_recovery = fs.detect_and_recover_crash();
-            if options.ext4_journal_replay_mode != Ext4JournalReplayMode::Skip {
+            if options.ext4_journal_replay_mode != Ext4JournalReplayMode::Skip
+                && !options.ext4_defer_orphan_recovery
+            {
                 match fs.maybe_recover_ext4_orphans(cx) {
                     Ok(stats) => {
                         if stats.scanned > 0 {
@@ -11242,6 +11268,22 @@ impl OpenFs {
         self.ext4_superblock().map_or(0, |sb| sb.last_orphan)
     }
 
+    /// The live orphan-list head for a caller that is about to move it.
+    ///
+    /// The head is an in-memory value, not a block, so no block hold protects
+    /// it while a prepared publication that moves it waits for its outcome.
+    /// Until then every other move is refused as a conflict. Callers hold the
+    /// allocation lock.
+    fn ext4_orphan_head_for_update(&self) -> Result<u32, FfsError> {
+        if self.ext4_orphan_head_held.load(Ordering::Acquire) {
+            return Err(FfsError::MvccConflict {
+                tx: 0,
+                block: self.ext4_superblock_location().0.0,
+            });
+        }
+        Ok(self.ext4_read_orphan_head())
+    }
+
     /// Set the runtime orphan-list head (bd-90aey). It is persisted by the
     /// superblock free-count sync at the next durability boundary
     /// ([`Self::ext4_write_superblock_free_totals`]), in the same boundary as
@@ -11311,7 +11353,7 @@ impl OpenFs {
             block: 0,
             detail: format!("orphan push: inode {ino} exceeds ext4 range"),
         })?;
-        inode.dtime = self.ext4_read_orphan_head();
+        inode.dtime = self.ext4_orphan_head_for_update()?;
         ffs_inode::write_inode(cx, tx_dev, &alloc.geo, &alloc.groups, ino, inode, csum_seed)?;
         Ok(ino_u32)
     }
@@ -11356,7 +11398,7 @@ impl OpenFs {
                         detail: format!("orphan push: inode {ino} exceeds ext4 range"),
                     })?);
                 retirement.orphan_activity_token = orphan_token;
-                inode.dtime = self.ext4_read_orphan_head();
+                inode.dtime = self.ext4_orphan_head_for_update()?;
             } else {
                 drop(orphan_token);
                 retirement.reclaimed_inode = Some(inode.clone());
@@ -11469,10 +11511,13 @@ impl OpenFs {
                     block: 0,
                     detail: format!("orphan push: inode {ino} exceeds ext4 range"),
                 })?;
-                let prev_head = scope
-                    .ext4_staged
-                    .orphan_head
-                    .unwrap_or_else(|| self.ext4_read_orphan_head());
+                let prev_head = if let Some(staged) = scope.ext4_staged.orphan_head {
+                    staged
+                } else {
+                    let live = self.ext4_orphan_head_for_update()?;
+                    scope.ext4_staged.orphan_base = Some(live);
+                    live
+                };
                 inode.dtime = prev_head;
                 scope.ext4_staged.orphan_head = Some(ino_u32);
                 scope.ext4_staged.pending_orphans_add.insert(ino.0);
@@ -11487,6 +11532,7 @@ impl OpenFs {
                     .extent_invalidate_inodes
                     .push(inode.clone());
                 scope.ext4_staged.forget_inodes.push(ino);
+                scope.ext4_staged.reclaimed_inodes.insert(ino.0);
                 let is_dir = ffs_inode::release_inode_storage_deferring_writeback(
                     cx,
                     dev,
@@ -11798,6 +11844,7 @@ impl OpenFs {
         {
             let head = self.ext4_read_orphan_head();
             if head == ino_u32 {
+                self.ext4_orphan_head_for_update()?;
                 return Ok((Some(victim_next), None));
             }
             if let Some(prev_u32) = self.ext4_orphan_prev.lock().get(&ino_u32).copied()
@@ -11850,7 +11897,12 @@ impl OpenFs {
             });
         }
         match prev {
-            None => Ok((Some(victim_next), None)),
+            None => {
+                if head_override.is_none() {
+                    self.ext4_orphan_head_for_update()?;
+                }
+                Ok((Some(victim_next), None))
+            }
             Some((predecessor, mut inode)) => {
                 inode.dtime = victim_next;
                 ffs_inode::write_inode(cx, dev, geo, groups, predecessor, &inode, csum_seed)?;
@@ -14732,6 +14784,16 @@ impl OpenFs {
                     write_version = write_version.0,
                     concurrent_txn = concurrent_txn.0,
                     conflict_type = "ssi",
+                    "txn_commit_conflict"
+                );
+            }
+            Err(CommitError::Held { block, holder }) => {
+                warn!(
+                    target: "ffs::mvcc",
+                    txn_id = txn_id.0,
+                    conflict_block = block.0,
+                    holder = holder.0,
+                    conflict_type = "held",
                     "txn_commit_conflict"
                 );
             }
@@ -17816,12 +17878,12 @@ impl OpenFs {
             "{event}"
         );
         match error {
-            CommitError::Conflict { block, .. } | CommitError::ChainBackpressure { block, .. } => {
-                FfsError::MvccConflict {
-                    tx: txn_id,
-                    block: block.0,
-                }
-            }
+            CommitError::Conflict { block, .. }
+            | CommitError::Held { block, .. }
+            | CommitError::ChainBackpressure { block, .. } => FfsError::MvccConflict {
+                tx: txn_id,
+                block: block.0,
+            },
             CommitError::SsiConflict { pivot_block, .. } => FfsError::MvccConflict {
                 tx: txn_id,
                 block: pivot_block.0,
@@ -24784,11 +24846,18 @@ impl OpenFs {
     /// This is read-only diagnostic behavior: traversal validates bounds and
     /// detects cycles but does not mutate image state.
     pub fn read_ext4_orphan_list(&self, cx: &Cx) -> Result<Ext4OrphanList, FfsError> {
+        let head = self
+            .ext4_superblock()
+            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?
+            .last_orphan;
+        self.read_ext4_orphan_chain(cx, head)
+    }
+
+    /// [`Self::read_ext4_orphan_list`] from a given head, over the current view.
+    fn read_ext4_orphan_chain(&self, cx: &Cx, head: u32) -> Result<Ext4OrphanList, FfsError> {
         let sb = self
             .ext4_superblock()
             .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
-
-        let head = sb.last_orphan;
         let mut next = head;
         let mut seen = BTreeSet::new();
         let mut inodes = Vec::new();
@@ -30885,35 +30954,56 @@ impl OpenFs {
         &self,
         scope: &mut RequestScope,
     ) -> Result<CommitSeq, FfsError> {
-        if self.ext4_data_mode != Ext4DataMode::Ordered || !self.is_ext4() {
+        let written: SmallVec<[BlockNumber; 8]> = if self.ext4_tracks_ordered_commits() {
+            scope.tx.as_ref().map_or_else(SmallVec::new, |tx| {
+                tx.write_set().keys().copied().collect()
+            })
+        } else {
+            SmallVec::new()
+        };
+        self.publish_with_ordered_tracking(scope, &written, |scope| {
+            scope.commit_if_write(&self.mvcc_store)
+        })
+    }
+
+    fn ext4_tracks_ordered_commits(&self) -> bool {
+        self.ext4_data_mode == Ext4DataMode::Ordered && self.is_ext4()
+    }
+
+    /// Run `publish`, which makes `written` visible under one commit sequence,
+    /// and give the ordered-mode tracker what the next boundary has to know.
+    fn publish_with_ordered_tracking(
+        &self,
+        scope: &mut RequestScope,
+        written: &[BlockNumber],
+        publish: impl FnOnce(&mut RequestScope) -> Result<CommitSeq, FfsError>,
+    ) -> Result<CommitSeq, FfsError> {
+        if !self.ext4_tracks_ordered_commits() {
             scope.ext4_ordered_data_blocks.clear();
             scope.ext4_had_block_frees = false;
-            return scope.commit_if_write(&self.mvcc_store);
+            return publish(scope);
         }
         let ordered_data = std::mem::take(&mut scope.ext4_ordered_data_blocks);
         let had_block_frees = std::mem::take(&mut scope.ext4_had_block_frees)
             || scope.ext4_block_deltas.values().any(|&delta| delta > 0);
-        let meta_blocks: SmallVec<[BlockNumber; 8]> =
-            scope.tx.as_ref().map_or_else(SmallVec::new, |tx| {
-                if ordered_data.is_empty() {
-                    tx.write_set().keys().copied().collect()
-                } else if ordered_data.len() <= 16 {
-                    tx.write_set()
-                        .keys()
-                        .copied()
-                        .filter(|block| !ordered_data.contains(block))
-                        .collect()
-                } else {
-                    let data_set: std::collections::BTreeSet<BlockNumber> =
-                        ordered_data.iter().copied().collect();
-                    tx.write_set()
-                        .keys()
-                        .copied()
-                        .filter(|block| !data_set.contains(block))
-                        .collect()
-                }
-            });
-        let result = scope.commit_if_write(&self.mvcc_store);
+        let meta_blocks: SmallVec<[BlockNumber; 8]> = if ordered_data.is_empty() {
+            written.iter().copied().collect()
+        } else if ordered_data.len() <= 16 {
+            written
+                .iter()
+                .copied()
+                .filter(|block| !ordered_data.contains(block))
+                .collect()
+        } else {
+            let data_set: std::collections::BTreeSet<BlockNumber> =
+                ordered_data.iter().copied().collect();
+            written
+                .iter()
+                .copied()
+                .filter(|block| !data_set.contains(block))
+                .collect()
+        };
+        let result = publish(scope);
         if let Ok(seq) = result
             && (!ordered_data.is_empty() || !meta_blocks.is_empty() || had_block_frees)
         {
@@ -30990,6 +31080,29 @@ impl OpenFs {
                 "scoped block accounting has no transaction".into(),
             ));
         }
+        self.publish_ext4_scope_effects_locked(scope, alloc, |scope| {
+            self.commit_scope_tx_with_ordered_tracking(scope)
+        })
+    }
+
+    /// Apply the staged counters, orphan list and cache effects of `scope`
+    /// around `publish`, which makes its blocks visible. Either all of it
+    /// happens or, if `publish` fails, none of it.
+    #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
+    fn publish_ext4_scope_effects_locked(
+        &self,
+        scope: &mut RequestScope,
+        alloc: &mut Ext4AllocState,
+        publish: impl FnOnce(&mut RequestScope) -> Result<CommitSeq, FfsError>,
+    ) -> Result<CommitSeq, FfsError> {
+        if let Some(base) = scope.ext4_staged.orphan_base
+            && self.ext4_orphan_head_for_update()? != base
+        {
+            return Err(FfsError::MvccConflict {
+                tx: scope.tx.as_ref().map_or(0, |tx| tx.id().0),
+                block: self.ext4_superblock_location().0.0,
+            });
+        }
         #[cfg(feature = "bhh0i_sharded_alloc")]
         let sharded = self
             .ext4_sharded_alloc
@@ -31047,7 +31160,7 @@ impl OpenFs {
             .map(|shard| self.ext4_xattr_cache_gates[shard].write())
             .collect();
 
-        let result = self.commit_scope_tx_with_ordered_tracking(scope);
+        let result = publish(scope);
         if result.is_ok() {
             #[cfg(feature = "bhh0i_sharded_alloc")]
             {
@@ -39336,6 +39449,9 @@ impl OpenFs {
                 csum_seed,
             )?;
             if let Some(head) = new_head {
+                if scope.ext4_staged.orphan_head.is_none() {
+                    scope.ext4_staged.orphan_base = Some(self.ext4_read_orphan_head());
+                }
                 scope.ext4_staged.orphan_head = Some(head);
             }
             if !scope.ext4_staged.pending_orphans_add.remove(&ino.0) {

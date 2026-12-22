@@ -638,9 +638,16 @@ impl Drop for Ext4OrphanActivityToken {
 pub(crate) struct Ext4StagedScopeState {
     pub(crate) group_deltas: BTreeMap<usize, Ext4StagedGroupDelta>,
     pub(crate) orphan_head: Option<u32>,
+    /// The live list head that `orphan_head` was staged over. The head is not
+    /// part of any staged block, so publication compares it explicitly: a head
+    /// that moved in between would otherwise drop the inodes pushed since.
+    pub(crate) orphan_base: Option<u32>,
     pub(crate) pending_orphans_add: std::collections::BTreeSet<u64>,
     pub(crate) pending_orphans_remove: std::collections::BTreeSet<u64>,
     pub(crate) orphan_activity_tokens: Vec<Ext4OrphanActivityToken>,
+    /// Inodes whose storage the scope frees, because nobody had them open when
+    /// their last name went. A subset of `forget_inodes`.
+    pub(crate) reclaimed_inodes: std::collections::BTreeSet<u64>,
     pub(crate) forget_inodes: Vec<InodeNumber>,
     pub(crate) extent_invalidate_inodes: Vec<ffs_ondisk::Ext4Inode>,
     pub(crate) xattr_invalidate_inodes: Vec<InodeNumber>,
@@ -663,9 +670,11 @@ impl Ext4StagedScopeState {
     pub(crate) fn clear(&mut self) {
         self.group_deltas.clear();
         self.orphan_head = None;
+        self.orphan_base = None;
         self.pending_orphans_add.clear();
         self.pending_orphans_remove.clear();
         self.orphan_activity_tokens.clear();
+        self.reclaimed_inodes.clear();
         self.forget_inodes.clear();
         self.extent_invalidate_inodes.clear();
         self.xattr_invalidate_inodes.clear();
@@ -908,27 +917,33 @@ impl RequestScope {
             } else {
                 mvcc_store.commit(tx)
             };
-            commit_res.map_err(|error| match error {
-                ffs_mvcc::CommitError::Conflict { block, .. }
-                | ffs_mvcc::CommitError::ChainBackpressure { block, .. } => {
-                    ffs_error::FfsError::MvccConflict {
-                        tx: tx_id,
-                        block: block.0,
-                    }
-                }
-                ffs_mvcc::CommitError::SsiConflict { pivot_block, .. } => {
-                    ffs_error::FfsError::MvccConflict {
-                        tx: tx_id,
-                        block: pivot_block.0,
-                    }
-                }
-                ffs_mvcc::CommitError::DurabilityFailure { detail } => {
-                    ffs_error::FfsError::Io(std::io::Error::other(format!(
-                        "MVCC durability failure during request-scope commit: {detail}"
-                    )))
-                }
-            })
+            commit_res.map_err(|error| Self::commit_error(tx_id, &error))
         })
+    }
+
+    /// The request-level meaning of a refused commit or preparation.
+    pub(crate) fn commit_error(tx_id: u64, error: &ffs_mvcc::CommitError) -> ffs_error::FfsError {
+        match error {
+            ffs_mvcc::CommitError::Conflict { block, .. }
+            | ffs_mvcc::CommitError::Held { block, .. }
+            | ffs_mvcc::CommitError::ChainBackpressure { block, .. } => {
+                ffs_error::FfsError::MvccConflict {
+                    tx: tx_id,
+                    block: block.0,
+                }
+            }
+            ffs_mvcc::CommitError::SsiConflict { pivot_block, .. } => {
+                ffs_error::FfsError::MvccConflict {
+                    tx: tx_id,
+                    block: pivot_block.0,
+                }
+            }
+            ffs_mvcc::CommitError::DurabilityFailure { detail } => {
+                ffs_error::FfsError::Io(std::io::Error::other(format!(
+                    "MVCC durability failure during request-scope commit: {detail}"
+                )))
+            }
+        }
     }
 }
 

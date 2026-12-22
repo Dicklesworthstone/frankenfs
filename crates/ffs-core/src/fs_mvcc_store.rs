@@ -8,7 +8,9 @@
 use asupersync::Cx;
 use ffs_block::{BlockBuf, BlockDevice};
 use ffs_error::{FfsError, Result as FfsResult};
-use ffs_mvcc::sharded::{CommitHookError, PublicationMode, ShardedMvccStore, ShardedSnapshotPin};
+use ffs_mvcc::sharded::{
+    CommitHookError, PreparedCommit, PublicationMode, ShardedMvccStore, ShardedSnapshotPin,
+};
 use ffs_mvcc::{
     BlockVersionStats, CommitError, EbrVersionStats, MergeProof, MvccStore, Transaction,
     TransactionOutcomeStats, TxnAbortReason,
@@ -49,10 +51,12 @@ pub fn take_last_ssi_read() -> Option<(BlockNumber, CommitSeq)> {
 /// (bd-y2t0r).
 fn commit_error_to_ffs(error: &CommitError) -> FfsError {
     match error {
-        CommitError::Conflict { block, .. } => FfsError::MvccConflict {
-            tx: 0,
-            block: block.0,
-        },
+        CommitError::Conflict { block, .. } | CommitError::Held { block, .. } => {
+            FfsError::MvccConflict {
+                tx: 0,
+                block: block.0,
+            }
+        }
         CommitError::SsiConflict { pivot_block, .. } => FfsError::MvccConflict {
             tx: 0,
             block: pivot_block.0,
@@ -407,6 +411,68 @@ impl FsMvccStore {
             cache.invalidate_blocks(&staged_blocks);
         }
         res
+    }
+
+    /// Validate `txn` and fix its block images while its outcome is decided
+    /// elsewhere. See [`ShardedMvccStore::prepare_commit`].
+    #[allow(clippy::result_large_err)]
+    pub(super) fn prepare_commit(
+        &self,
+        txn: Transaction,
+        ssi: bool,
+    ) -> Result<PreparedCommit, (CommitError, Transaction)> {
+        match self {
+            Self::Single { .. } => Err((Self::prepared_unsupported(), txn)),
+            Self::Sharded { store, .. } => store.prepare_commit(txn, ssi),
+        }
+    }
+
+    /// Publish a prepared transaction together with `stamp`.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn publish_prepared(
+        &self,
+        prepared: PreparedCommit,
+        stamp: (BlockNumber, Vec<u8>),
+    ) -> Result<CommitSeq, (CommitError, PreparedCommit)> {
+        let blocks: Vec<BlockNumber> = prepared
+            .writes()
+            .iter()
+            .map(|(block, _)| *block)
+            .chain(std::iter::once(stamp.0))
+            .collect();
+        let Self::Sharded { store, .. } = self else {
+            return Err((Self::prepared_unsupported(), prepared));
+        };
+        // Both sides, as for an ordinary commit: a reader may fill the cache
+        // from the device between the first pass and the new versions.
+        if let Some(cache) = self.extent_cache() {
+            cache.invalidate_blocks(&blocks);
+        }
+        let seq = store.publish_prepared(prepared, Some(stamp))?;
+        if let Some(cache) = self.extent_cache() {
+            cache.invalidate_blocks(&blocks);
+        }
+        Ok(seq)
+    }
+
+    pub(super) fn discard_prepared(&self, prepared: PreparedCommit) {
+        if let Self::Sharded { store, .. } = self {
+            store.discard_prepared(prepared);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn held_block_count(&self) -> usize {
+        match self {
+            Self::Single { .. } => 0,
+            Self::Sharded { store, .. } => store.held_block_count(),
+        }
+    }
+
+    fn prepared_unsupported() -> CommitError {
+        CommitError::DurabilityFailure {
+            detail: "prepared commits need the sharded store".to_owned(),
+        }
     }
 
     pub(super) fn abort(&self, txn: Transaction, reason: TxnAbortReason, detail: Option<String>) {
