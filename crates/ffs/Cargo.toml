@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 asupersync = { workspace = true }
 ffs-block = { workspace = true }
-ffs-core = { workspace = true }
+ffs-core = { workspace = true, features = ["zstd"] }
 ffs-error = { workspace = true }
 ffs-fat = { workspace = true }
 ffs-ntfs = { workspace = true }

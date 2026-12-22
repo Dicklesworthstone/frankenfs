@@ -142,7 +142,10 @@ ffs-zfs = { path = "crates/ffs-zfs" }
 ffs-btree = { path = "crates/ffs-btree" }
 ffs-btrfs = { path = "crates/ffs-btrfs" }
 ffs-cli = { path = "crates/ffs-cli" }
-ffs-core = { path = "crates/ffs-core" }
+# ffs-core, ffs-mvcc and ffs-ondisk link the C library `zstd` only on request, so
+# that an ext4-only program can do without it (bd-d8zgl). A crate that opens
+# btrfs or ZFS images asks for `ffs-core/zstd`, which covers all three.
+ffs-core = { path = "crates/ffs-core", default-features = false }
 ffs-dir = { path = "crates/ffs-dir" }
 ffs-error = { path = "crates/ffs-error" }
 ffs-ext4 = { path = "crates/ffs-ext4" }
@@ -152,8 +155,8 @@ ffs-harness = { path = "crates/ffs-harness" }
 ffs-ops = { path = "tools/ffs-ops" }
 ffs-inode = { path = "crates/ffs-inode" }
 ffs-journal = { path = "crates/ffs-journal" }
-ffs-mvcc = { path = "crates/ffs-mvcc" }
-ffs-ondisk = { path = "crates/ffs-ondisk" }
+ffs-mvcc = { path = "crates/ffs-mvcc", default-features = false }
+ffs-ondisk = { path = "crates/ffs-ondisk", default-features = false }
 ffs-repair = { path = "crates/ffs-repair" }
 ffs-tui = { path = "crates/ffs-tui" }
 ffs-types = { path = "crates/ffs-types" }

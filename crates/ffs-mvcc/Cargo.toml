@@ -7,7 +7,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = []
+default = ["zstd"]
+# Versions compressed with Zstandard, through the C library. Without it no policy
+# can ask for them, and one that was stored cannot be read.
+zstd = ["dep:zstd"]
 bench-instrumentation = []
 
 [dependencies]
@@ -27,7 +30,7 @@ smallvec = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-zstd = { workspace = true }
+zstd = { workspace = true, optional = true }
 brotli = { workspace = true }
 
 [dev-dependencies]
@@ -70,6 +73,7 @@ harness = false
 [[bench]]
 name = "write_batch"
 harness = false
+required-features = ["zstd"]
 
 [lints]
 workspace = true
@@ -77,6 +81,7 @@ workspace = true
 [[bench]]
 name = "zstd_decompress_reuse"
 harness = false
+required-features = ["zstd"]
 
 [[bench]]
 name = "merge_range_overlay"

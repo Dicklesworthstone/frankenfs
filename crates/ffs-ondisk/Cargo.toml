@@ -18,7 +18,7 @@ blake2 = { workspace = true }
 # Native ZFS gzip-1 through gzip-9 use the existing zlib-rs backend.
 flate2 = { workspace = true }
 # Native ZFS Zstandard uses bounded magicless frame decoding.
-zstd = { workspace = true }
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 rustc-hash = "2"
@@ -26,6 +26,10 @@ criterion = { workspace = true }
 proptest = { workspace = true }
 
 [features]
+default = ["zstd"]
+# ZFS blocks compressed with Zstandard, through the C library. Without it such a
+# block is refused.
+zstd = ["dep:zstd"]
 bench-instrumentation = []
 
 [[bench]]

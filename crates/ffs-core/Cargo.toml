@@ -7,6 +7,11 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+default = ["zstd"]
+# btrfs and ZFS data and MVCC versions compressed with Zstandard, through the C
+# library. No ext4 image needs it. A build without it refuses such data
+# (bd-d8zgl).
+zstd = ["dep:zstd", "ffs-mvcc/zstd", "ffs-ondisk/zstd"]
 # bd-bhh0i step 5: per-group ext4 allocator lock decomposition.
 #
 # TWO SEPARATE SWITCHES, and conflating them is how bd-y2t0r's readers got the
@@ -57,7 +62,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 flate2 = { workspace = true }
 lzokay-native = { workspace = true }
-zstd = { workspace = true }
+zstd = { workspace = true, optional = true }
 lzo = "0.1"
 
 [dev-dependencies]
@@ -144,10 +149,12 @@ harness = false
 [[bench]]
 name = "btrfs_decompress_extents"
 harness = false
+required-features = ["zstd"]
 
 [[bench]]
 name = "btrfs_read_io_overlap"
 harness = false
+required-features = ["zstd"]
 
 [[bench]]
 name = "btrfs_uncompressed_read_overlap"

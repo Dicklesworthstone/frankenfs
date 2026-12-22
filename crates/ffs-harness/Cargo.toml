@@ -16,7 +16,7 @@ asupersync = { workspace = true }
 ctrlc = { workspace = true, features = ["termination"] }
 ffs-block = { workspace = true }
 ffs-btrfs = { workspace = true }
-ffs-core = { workspace = true }
+ffs-core = { workspace = true, features = ["zstd"] }
 ffs-error = { workspace = true }
 ffs-fuse = { workspace = true }
 ffs-ondisk = { workspace = true }

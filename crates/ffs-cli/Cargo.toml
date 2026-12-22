@@ -21,7 +21,7 @@ ffs = { workspace = true }
 ffs-error = { workspace = true }
 ffs-block = { workspace = true }
 ffs-btrfs = { workspace = true }
-ffs-core = { workspace = true }
+ffs-core = { workspace = true, features = ["zstd"] }
 ffs-fuse = { workspace = true }
 ffs-mvcc = { workspace = true }
 ffs-ntfs = { workspace = true }
