@@ -1146,7 +1146,7 @@ mod tests {
         struct CancellingNotification;
         impl RepairFlushLifecycle for CancellingNotification {
             fn on_flush_committed(&self, cx: &Cx, blocks: &[BlockNumber]) -> Result<()> {
-                assert!(!blocks.is_empty());
+                assert_ne!(blocks, []);
                 cx.set_cancel_requested(true);
                 Err(FfsError::Cancelled)
             }

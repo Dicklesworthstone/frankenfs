@@ -1513,7 +1513,7 @@ fn walk_directory_page(
         }
         let count = u64::try_from(entries.len())?;
         examined
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(count)
                     .filter(|next| *next <= options.max_entries)

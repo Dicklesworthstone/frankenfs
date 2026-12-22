@@ -71,6 +71,7 @@ use ffs_mvcc::sharded::PreparedCommit;
 use ffs_ondisk::Ext4Inode;
 use ffs_types::{BlockNumber, CommitSeq, InodeNumber};
 use ffs_xattr::{XattrReadAccess, XattrStorage, XattrWriteAccess};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::sync::atomic::Ordering;
@@ -696,11 +697,11 @@ impl OpenFs {
                 Some(state) => {
                     if let Err(error) = state.check_live() {
                         error
-                    } else if state.pending.contains_key(&key) {
-                        PublicationError::Duplicate(key)
-                    } else {
-                        state.pending.insert(key, pending);
+                    } else if let Entry::Vacant(free) = state.pending.entry(key) {
+                        free.insert(pending);
                         return Ok(());
+                    } else {
+                        PublicationError::Duplicate(key)
                     }
                 }
             }

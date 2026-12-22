@@ -1,5 +1,21 @@
 # FEATURE_PARITY
 
+> **Ext4 publications decided outside the library (2026-12-22, bd-fos-ucr-37-ied):**
+> `ffs_core::publication` prepares a whole ext4 request privately, exports it as
+> one frozen record, and later publishes it in a single MVCC commit or drops it
+> without a trace. The caller alone decides. The commit also advances a sealed
+> watermark in a preallocated extended attribute, so one JBD2 transaction carries
+> both and replay applies a committed record exactly once (specification 5.8.1).
+> The end-to-end test runs 17 cases against real ext4 images with
+> `FFS_REQUIRE_ORACLES=1`: 17 passed on x86_64 and 17 on aarch64 Linux, including
+> cancellation against the verdict, a crash at every write, and a crash during
+> recovery. Seven planted defects (two in `ffs-mvcc`, five in `ffs-core`) each
+> fail at least one test. Limits: conflicts are per block, so two requests that
+> allocate from one bitmap cannot both be prepared; `O_TMPFILE` is refused; a
+> caller that lets someone open an inode which a preparation frees must abort;
+> replay needs deferred orphan recovery; only ext4 with an attached JBD2 writer
+> is supported. The mounted FUSE path does not use this boundary.
+
 > **Owned FAT orphan recovery on clean writable reopen (2026-12-11):**
 > FAT16/FAT32 retained deletions normally move into a hidden/system FFSORPHN
 > directory with an OWNER.FFS marker bound to the volume boot identity and

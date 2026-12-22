@@ -412,7 +412,9 @@ impl Model {
 
     fn after(&self, steps: &[Step]) -> Self {
         let mut next = self.clone();
-        steps.iter().for_each(|step| next.step(step));
+        for step in steps {
+            next.step(step);
+        }
         next
     }
 
@@ -1654,7 +1656,7 @@ fn a_file_opened_after_its_unlink_was_prepared_is_not_reused() {
     handles.lock().insert(ino);
     fs.discard_publication(frozen.key).expect("discard");
     let frozen = kernel.prepare(&fs, &cx, &unlink).expect("prepare");
-    assert!(frozen.reclaims.is_empty());
+    assert_eq!(frozen.reclaims, [] as [InodeNumber; 0]);
     let decision = kernel.commit(&frozen);
     fs.apply_publication(&cx, &decision).expect("apply");
     assert_eq!(contents(&fs, &cx, ino), vec![b'f'; 9000]);
