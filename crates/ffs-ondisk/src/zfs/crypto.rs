@@ -1847,6 +1847,31 @@ fn compress_lz4_payload(input: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(not(feature = "zstd"))]
+fn compress_zstd_payload(_input: &[u8], _level: u8) -> Result<Vec<u8>, ParseError> {
+    Err(invalid("built without Zstandard"))
+}
+
+#[cfg(feature = "zstd")]
+fn compress_zstd_payload(input: &[u8], level: u8) -> Result<Vec<u8>, ParseError> {
+    if !matches!(level, 1..=19) {
+        return Err(invalid("unsupported ZFS zstd compression level"));
+    }
+    let frame = zstd::bulk::compress(input, i32::from(level))
+        .map_err(|_| invalid("ZFS zstd compression failed"))?;
+    if frame.len() < 4 || frame[..4] != [0x28, 0xB5, 0x2F, 0xFD] {
+        return Err(invalid("unexpected zstd frame magic"));
+    }
+    let magicless = &frame[4..];
+    let packed = u32::try_from(magicless.len()).map_err(|_| invalid("ZFS zstd length overflow"))?;
+    let mut framed = Vec::with_capacity(8 + magicless.len());
+    framed.extend_from_slice(&packed.to_be_bytes());
+    // Native OpenZFS zstd header[4..8]: big-endian level in byte 7, zero padding in 4..7.
+    framed.extend_from_slice(&[0, 0, 0, level]);
+    framed.extend_from_slice(magicless);
+    Ok(framed)
+}
+
 /// Compress a logical block using OpenZFS wire framing (`OFF=2`, `LZJB=3`,
 /// `EMPTY=4`, `ZLE=14`, `LZ4=15`, `gzip-1..9 = 5..=13`, `zstd = 16`), zero-padded
 /// to `align_bytes` (e.g. `1 << ashift`). Resolve `INHERIT` and `ON` using the
@@ -1897,26 +1922,7 @@ pub fn compress_block(
             dst.truncate(usize::try_from(enc.total_out()).unwrap_or(input.len()));
             dst
         }
-        16 => {
-            let level = zstd_level.unwrap_or(3);
-            if !matches!(level, 1..=19) {
-                return Err(invalid("unsupported ZFS zstd compression level"));
-            }
-            let frame = zstd::bulk::compress(input, i32::from(level))
-                .map_err(|_| invalid("ZFS zstd compression failed"))?;
-            if frame.len() < 4 || frame[..4] != [0x28, 0xB5, 0x2F, 0xFD] {
-                return Err(invalid("unexpected zstd frame magic"));
-            }
-            let magicless = &frame[4..];
-            let packed =
-                u32::try_from(magicless.len()).map_err(|_| invalid("ZFS zstd length overflow"))?;
-            let mut framed = Vec::with_capacity(8 + magicless.len());
-            framed.extend_from_slice(&packed.to_be_bytes());
-            // Native OpenZFS zstd header[4..8]: big-endian level in byte 7, zero padding in 4..7.
-            framed.extend_from_slice(&[0, 0, 0, level]);
-            framed.extend_from_slice(magicless);
-            framed
-        }
+        16 => compress_zstd_payload(input, zstd_level.unwrap_or(3))?,
         _ => return Err(invalid("unsupported ZFS write compression algorithm")),
     };
 
@@ -2194,6 +2200,7 @@ mod tests {
             (14, None),
             (15, None),
             (6, None),
+            #[cfg(feature = "zstd")]
             (16, Some(3)),
         ] {
             let (phys, actual_alg) = compress_block(&block, alg, lvl, 512).unwrap();
@@ -2234,7 +2241,14 @@ mod tests {
             state ^= state << 5;
             *byte = (state & 255) as u8;
         }
-        for algorithm in [3, 5, 14, 15, 16] {
+        for algorithm in [
+            3,
+            5,
+            14,
+            15,
+            #[cfg(feature = "zstd")]
+            16,
+        ] {
             let (physical, selected) = compress_block(&random, algorithm, Some(3), 512).unwrap();
             assert_eq!(selected, 2);
             assert_eq!(physical, random);
@@ -2258,12 +2272,32 @@ mod tests {
             state ^= state << 5;
             *byte = (state & 255) as u8;
         }
-        for algorithm in [5, 15, 16] {
+        for algorithm in [
+            5,
+            15,
+            #[cfg(feature = "zstd")]
+            16,
+        ] {
             assert_eq!(
                 compress_block(&marginal, algorithm, Some(3), 512).unwrap(),
                 (marginal.clone(), 2)
             );
         }
+    }
+
+    /// A build without the library refuses Zstandard in both directions. It
+    /// neither stores the block in another form nor returns undecoded bytes.
+    #[test]
+    fn zstandard_needs_the_library() {
+        let library = cfg!(feature = "zstd");
+        // A frame with one raw block of 512 bytes, stored at level 3.
+        let mut stored = vec![0, 0, 2, 6, 0, 0, 0, 3, 0x60, 0, 1, 1, 0x10, 0];
+        stored.resize(stored.len() + 512, 7);
+        let decoded = decompress(&stored, 16, 512);
+        assert_eq!(decoded.ok(), library.then(|| vec![7; 512]));
+
+        let written = compress_block(&[0; 4096], 16, Some(3), 512);
+        assert_eq!(written.ok().map(|(_, used)| used), library.then_some(16));
     }
 
     #[test]

@@ -368,6 +368,7 @@ fn corrupt_history_cannot_replace_a_checkpoint_or_authorize_wal_truncation() {
     }
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn checkpoint_stream_roundtrips_compression_dedup_and_genuinely_empty_versions() {
     let directory = tempdir().unwrap();

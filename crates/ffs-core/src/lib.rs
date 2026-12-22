@@ -141,9 +141,14 @@ thread_local! {
     static JBD2_CRASH_AFTER_COMMIT_SYNC_ON_THIS_THREAD: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
+#[cfg(not(feature = "zstd"))]
+const BTRFS_WITHOUT_ZSTD: &str = "btrfs zstd compression: built without Zstandard";
+#[cfg(feature = "zstd")]
 thread_local! {
     static BTRFS_ZSTD_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { std::cell::RefCell::new(None) };
+}
+thread_local! {
     // Per-thread reusable zlib inflate context (bd-4tw2n sibling), shared by BOTH
     // deflate readers — btrfs `compress=zlib` extents and ext4 e2compr gzip
     // clusters — so the ~32 KiB inflate window is allocated + zeroed once per
@@ -21485,48 +21490,67 @@ impl OpenFs {
                 Self::validate_btrfs_decompressed_len("zlib", out, uncompressed_size)
             }
             2 => Self::btrfs_decompress_lzo(compressed, uncompressed_size, BTRFS_LZO_SECTOR_SIZE),
-            3 => {
-                // ZSTD. btrfs rounds a compressed extent's on-disk length UP to the
-                // sector size, so `compressed` is `[one zstd frame][zero/garbage
-                // padding to the sector]`. `zstd::decode_all` (streaming, multi-frame)
-                // decodes the frame and then chokes on the trailing padding —
-                // "Unknown frame descriptor" — which made frankenfs unable to read
-                // kernel-written zstd btrfs files (bd-pokmq). frankenfs's own writes
-                // were not sector-padded, so the W144 round-trip masked it. Use the
-                // The one-shot decoder requires `src` to be EXACTLY one frame (it
-                // rejects trailing bytes with "Src size is incorrect"), so first find
-                // the first frame's exact compressed length and slice the padding off.
-                let frame_len =
-                    zstd::zstd_safe::find_frame_compressed_size(compressed).map_err(|code| {
-                        FfsError::Corruption {
-                            block: 0,
-                            detail: format!(
-                                "btrfs zstd frame size probe failed: {}",
-                                zstd::zstd_safe::get_error_name(code)
-                            ),
-                        }
-                    })?;
-                let frame = compressed
-                    .get(..frame_len)
-                    .ok_or_else(|| FfsError::Corruption {
-                        block: 0,
-                        detail: format!(
-                            "btrfs zstd frame length {frame_len} exceeds compressed extent {}",
-                            compressed.len()
-                        ),
-                    })?;
-                Self::btrfs_decompress_zstd_frame(frame, uncompressed_size)
-            }
+            3 => Self::btrfs_decompress_zstd(compressed, uncompressed_size),
             other => Err(FfsError::UnsupportedFeature(format!(
                 "btrfs compression type {other} not supported"
             ))),
         }
     }
 
-    fn btrfs_decompress_zstd_frame(
-        frame: &[u8],
+    #[cfg(not(feature = "zstd"))]
+    fn btrfs_decompress_zstd(
+        _compressed: &[u8],
+        _uncompressed_size: usize,
+    ) -> Result<Vec<u8>, FfsError> {
+        Err(FfsError::UnsupportedFeature(BTRFS_WITHOUT_ZSTD.to_owned()))
+    }
+
+    #[cfg(not(feature = "zstd"))]
+    fn btrfs_decompress_zstd_into(_compressed: &[u8], _dst: &mut [u8]) -> Result<(), FfsError> {
+        Err(FfsError::UnsupportedFeature(BTRFS_WITHOUT_ZSTD.to_owned()))
+    }
+
+    /// The zstd frame at the start of a compressed btrfs extent.
+    ///
+    /// btrfs rounds a compressed extent's on-disk length UP to the
+    /// sector size, so `compressed` is `[one zstd frame][zero/garbage
+    /// padding to the sector]`. `zstd::decode_all` (streaming, multi-frame)
+    /// decodes the frame and then chokes on the trailing padding —
+    /// "Unknown frame descriptor" — which made frankenfs unable to read
+    /// kernel-written zstd btrfs files (bd-pokmq). frankenfs's own writes
+    /// were not sector-padded, so the W144 round-trip masked it.
+    /// The one-shot decoder requires `src` to be EXACTLY one frame (it
+    /// rejects trailing bytes with "Src size is incorrect"), so first find
+    /// the first frame's exact compressed length and slice the padding off.
+    #[cfg(feature = "zstd")]
+    fn btrfs_first_zstd_frame(compressed: &[u8]) -> Result<&[u8], FfsError> {
+        let frame_len =
+            zstd::zstd_safe::find_frame_compressed_size(compressed).map_err(|code| {
+                FfsError::Corruption {
+                    block: 0,
+                    detail: format!(
+                        "btrfs zstd frame size probe failed: {}",
+                        zstd::zstd_safe::get_error_name(code)
+                    ),
+                }
+            })?;
+        compressed
+            .get(..frame_len)
+            .ok_or_else(|| FfsError::Corruption {
+                block: 0,
+                detail: format!(
+                    "btrfs zstd frame length {frame_len} exceeds compressed extent {}",
+                    compressed.len()
+                ),
+            })
+    }
+
+    #[cfg(feature = "zstd")]
+    fn btrfs_decompress_zstd(
+        compressed: &[u8],
         uncompressed_size: usize,
     ) -> Result<Vec<u8>, FfsError> {
+        let frame = Self::btrfs_first_zstd_frame(compressed)?;
         // The btrfs read path often sees hundreds of independent 4 KiB zstd
         // frames that expand to 128 KiB extents. Reusing the decoder context
         // per worker thread avoids reinitializing zstd workspace for every
@@ -21563,28 +21587,11 @@ impl OpenFs {
     /// decode at ~3%, so eliminating that copy is the win. Only valid when the
     /// window receives the WHOLE extent (`dst.len() == uncompressed_size`,
     /// source offset 0); partial / non-zstd reads keep the `Vec` path. Uses the
-    /// same reused thread-local decoder as `btrfs_decompress_zstd_frame` and is
+    /// same reused thread-local decoder as `btrfs_decompress_zstd` and is
     /// byte-identical to it followed by a full-extent copy.
+    #[cfg(feature = "zstd")]
     fn btrfs_decompress_zstd_into(compressed: &[u8], dst: &mut [u8]) -> Result<(), FfsError> {
-        let frame_len =
-            zstd::zstd_safe::find_frame_compressed_size(compressed).map_err(|code| {
-                FfsError::Corruption {
-                    block: 0,
-                    detail: format!(
-                        "btrfs zstd frame size probe failed: {}",
-                        zstd::zstd_safe::get_error_name(code)
-                    ),
-                }
-            })?;
-        let frame = compressed
-            .get(..frame_len)
-            .ok_or_else(|| FfsError::Corruption {
-                block: 0,
-                detail: format!(
-                    "btrfs zstd frame length {frame_len} exceeds compressed extent {}",
-                    compressed.len()
-                ),
-            })?;
+        let frame = Self::btrfs_first_zstd_frame(compressed)?;
         let written = BTRFS_ZSTD_DECOMPRESSOR.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.is_none() {
@@ -82344,6 +82351,26 @@ mod tests {
     }
 
     #[test]
+    fn btrfs_zstd_extent_needs_the_library() {
+        // A frame with one raw block of three bytes, padded as on disk.
+        let mut extent = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 3, 0x19, 0, 0, 1, 2, 3];
+        extent.resize(512, 0);
+        let mut window = [9; 3];
+        let read = OpenFs::btrfs_decompress(&extent, 3, 3);
+        let into = OpenFs::btrfs_decompress_zstd_into(&extent, &mut window);
+        if cfg!(feature = "zstd") {
+            assert_eq!(read.expect("valid frame"), [1, 2, 3]);
+            into.expect("valid frame");
+            assert_eq!(window, [1, 2, 3]);
+        } else {
+            assert!(matches!(read, Err(FfsError::UnsupportedFeature(_))));
+            assert!(matches!(into, Err(FfsError::UnsupportedFeature(_))));
+            assert_eq!(window, [9; 3]);
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
     fn btrfs_decompress_zstd_short_frame_zero_fills_to_ram_bytes() {
         // btrfs sector-rounds a file's TAIL compressed extent, so its `ram_bytes`
         // can exceed the zstd frame's actual decompressed length; the kernel
@@ -82368,6 +82395,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "zstd")]
     #[test]
     fn btrfs_decompress_zstd_rejects_oversized_frame() {
         // A frame that decodes to MORE than ram_bytes is still rejected: the one-shot

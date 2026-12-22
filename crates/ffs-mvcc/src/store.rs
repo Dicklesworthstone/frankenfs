@@ -1498,6 +1498,7 @@ impl MvccStore {
     pub(crate) fn compress_data(&self, new_bytes: &[u8]) -> VersionData {
         match self.compression_policy.algo {
             compression::CompressionAlgo::None => VersionData::full(new_bytes.to_vec()),
+            #[cfg(feature = "zstd")]
             compression::CompressionAlgo::Zstd { level } => {
                 if let Ok(compressed) = zstd::encode_all(new_bytes, level)
                     && compressed.len() < new_bytes.len()

@@ -218,6 +218,7 @@ Core MVCC types are defined in `ffs-types` / `ffs-mvcc` and specified in §5 (MV
 
 - MUST NOT introduce `tokio`, `async-std`, `smol`, or any general-purpose async runtime. All concurrency flows through `asupersync`.
 - Third-party crates with transitive `tokio` dependency MUST NOT be added unless the tokio feature can be disabled.
+- The C library `zstd` MUST stay optional: feature `zstd` of `ffs-core`, `ffs-mvcc` and `ffs-ondisk`, on by default and on in every shipped program. A build without it MUST serve ext4 unchanged and MUST refuse btrfs extents, ZFS blocks and MVCC versions compressed with Zstandard; it MUST NOT return undecoded bytes.
 
 ### 1.5 Workspace Crates
 

@@ -164,6 +164,19 @@ impl<'de> Visitor<'de> for VersionDataVisitor {
     }
 }
 
+#[cfg(feature = "zstd")]
+fn decode_zstd(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    zstd::decode_all(bytes)
+}
+
+#[cfg(not(feature = "zstd"))]
+fn decode_zstd(_bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "built without Zstandard",
+    ))
+}
+
 /// Resolve the actual bytes for a version at `index` in a chain.
 ///
 /// If the version at `index` is `Identical`, walks backward through the
@@ -190,7 +203,7 @@ where
         match get_data(&chain[i]) {
             VersionData::Full(bytes) => return Some(Cow::Borrowed(bytes.as_slice())),
             VersionData::Zstd(bytes) => {
-                return match zstd::decode_all(bytes.as_slice()) {
+                return match decode_zstd(bytes) {
                     Ok(decoded) => Some(Cow::Owned(decoded)),
                     Err(e) => {
                         tracing::error!(
@@ -243,7 +256,7 @@ where
                 return Some(BlockBuf::from_shared_aligned(Arc::clone(bytes)));
             }
             VersionData::Zstd(bytes) => {
-                return match zstd::decode_all(bytes.as_slice()) {
+                return match decode_zstd(bytes) {
                     Ok(decoded) => Some(BlockBuf::new(decoded)),
                     Err(e) => {
                         tracing::error!(
@@ -286,8 +299,13 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompressionAlgo {
     None,
-    Zstd { level: i32 },
-    Brotli { level: u32 },
+    #[cfg(feature = "zstd")]
+    Zstd {
+        level: i32,
+    },
+    Brotli {
+        level: u32,
+    },
 }
 
 /// Configuration for version chain compression behavior.
@@ -437,6 +455,20 @@ mod tests {
         let chain = vec![VersionData::Zstd(vec![0xFF, 0x00, 0x12, 0x34, 0x56, 0x78])];
         let result = resolve_data_with(&chain, 0, |d| d);
         assert!(result.is_none(), "corrupt zstd must resolve to None");
+    }
+
+    #[test]
+    fn stored_zstd_version_needs_the_library() {
+        // A frame with one raw block of three bytes.
+        let frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 3, 0x19, 0, 0, 1, 2, 3];
+        let chain = [VersionData::Zstd(frame), VersionData::Identical];
+        let expected = cfg!(feature = "zstd").then_some(&[1, 2, 3][..]);
+        for index in 0..chain.len() {
+            let bytes = resolve_data_with(&chain, index, |d| d);
+            assert_eq!(bytes.as_deref(), expected);
+            let block = resolve_block_buf_with(&chain, index, |d| d);
+            assert_eq!(block.as_ref().map(BlockBuf::as_slice), expected);
+        }
     }
 
     #[test]

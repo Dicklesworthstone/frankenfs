@@ -17,6 +17,7 @@ pub mod send_stream;
 use ffs_types::ParseError;
 use flate2::{Decompress, FlushDecompress, Status};
 use sha2::{Digest, Sha256, Sha512_256};
+#[cfg(feature = "zstd")]
 use zstd::zstd_safe::{self, DCtx, DParameter};
 
 pub const LABEL_BYTES: u64 = 256 * 1024;
@@ -1094,6 +1095,7 @@ pub fn decompress(
 // Decode these sizes before libzstd parses the header: its helper rejects very
 // large windows first and uses the largest u64 values as status sentinels.
 // A stored content size must never become an absent size through that API.
+#[cfg(feature = "zstd")]
 fn zstd_frame_sizes(payload: &[u8]) -> Result<(u64, Option<u64>), ParseError> {
     let descriptor = *payload
         .first()
@@ -1137,8 +1139,14 @@ fn zstd_frame_sizes(payload: &[u8]) -> Result<(u64, Option<u64>), ParseError> {
     Ok((window, content_size))
 }
 
+#[cfg(not(feature = "zstd"))]
+fn decompress_zstd(_input: &[u8], _output: &mut [u8]) -> Result<(), ParseError> {
+    Err(invalid("built without Zstandard"))
+}
+
 /// OpenZFS zfs-2.3.0 zstd.h/zfs_zstd.c: an eight-byte native wrapper
 /// followed by one magicless Zstandard frame. The wrapper is always big-endian.
+#[cfg(feature = "zstd")]
 fn decompress_zstd(input: &[u8], output: &mut [u8]) -> Result<(), ParseError> {
     let header = input
         .get(..8)
@@ -1267,7 +1275,7 @@ mod tests;
 #[cfg(test)]
 mod zle_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "zstd"))]
 mod zstd_tests;
 
 #[cfg(test)]
