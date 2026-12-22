@@ -30955,9 +30955,10 @@ impl OpenFs {
         scope: &mut RequestScope,
     ) -> Result<CommitSeq, FfsError> {
         let written: SmallVec<[BlockNumber; 8]> = if self.ext4_tracks_ordered_commits() {
-            scope.tx.as_ref().map_or_else(SmallVec::new, |tx| {
-                tx.write_set().keys().copied().collect()
-            })
+            scope
+                .tx
+                .as_ref()
+                .map_or_else(SmallVec::new, |tx| tx.write_set().keys().copied().collect())
         } else {
             SmallVec::new()
         };
