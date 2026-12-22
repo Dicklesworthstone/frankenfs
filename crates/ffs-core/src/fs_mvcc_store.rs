@@ -461,14 +461,6 @@ impl FsMvccStore {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn held_block_count(&self) -> usize {
-        match self {
-            Self::Single { .. } => 0,
-            Self::Sharded { store, .. } => store.held_block_count(),
-        }
-    }
-
     fn prepared_unsupported() -> CommitError {
         CommitError::DurabilityFailure {
             detail: "prepared commits need the sharded store".to_owned(),
