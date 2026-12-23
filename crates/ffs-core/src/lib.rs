@@ -3738,6 +3738,12 @@ pub struct OpenFs {
     /// its outcome. Written under the allocation lock; see
     /// [`Self::ext4_orphan_head_for_update`].
     ext4_orphan_head_held: AtomicBool,
+    /// An extended attribute was stored since the mount, so the superblock has
+    /// to declare `ext_attr` (bd-qtlyr). `mke2fs` can leave the feature out;
+    /// Linux adds it with the first attribute, and without it `e2fsck` takes
+    /// attribute blocks for damage. It reaches disk like the orphan-list head.
+    /// Never cleared: Linux keeps the feature when the last attribute goes.
+    ext4_xattr_stored: AtomicBool,
     /// Prepared publications whose outcome is decided by the caller's kernel,
     /// and the watermark of the last one applied. `None` until
     /// [`Self::open_publications`].
@@ -9776,6 +9782,7 @@ impl OpenFs {
             btrfs_pending_orphans: Mutex::new(rustc_hash::FxHashSet::default()),
             ext4_orphan_head: std::sync::atomic::AtomicU64::new(u64::MAX),
             ext4_orphan_head_held: AtomicBool::new(false),
+            ext4_xattr_stored: AtomicBool::new(false),
             publications: Mutex::new(None),
             publication_inode: AtomicU64::new(0),
             dev,
@@ -23989,6 +23996,9 @@ impl OpenFs {
         self.ext4_orphan_head
             .load(std::sync::atomic::Ordering::Acquire)
             .hash(&mut hasher);
+        self.ext4_xattr_stored
+            .load(std::sync::atomic::Ordering::Acquire)
+            .hash(&mut hasher);
         self.ext4_sb_mutation_epoch
             .load(std::sync::atomic::Ordering::Acquire)
             .hash(&mut hasher);
@@ -34786,6 +34796,18 @@ impl OpenFs {
             let head = u32::try_from(orphan_head).unwrap_or(0);
             block_data[sb_off + 0xE8..sb_off + 0xEC].copy_from_slice(&head.to_le_bytes());
         }
+        // The feature goes with the boundary that carries the first attribute.
+        if self
+            .ext4_xattr_stored
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let declared = ffs_ondisk::ext4::Ext4CompatFeatures::EXT_ATTR
+                .0
+                .to_le_bytes();
+            for (byte, bits) in block_data[sb_off + 0x5C..].iter_mut().zip(declared) {
+                *byte |= bits;
+            }
+        }
         if has_csum {
             let csum = ffs_ondisk::ext4::ext4_chksum_skip_zero_tail(
                 !0u32,
@@ -44370,6 +44392,11 @@ impl OpenFs {
             }
         }
         self.stage_ext4_xattr_actions(cx, block_dev, alloc, &actions)?;
+        // Set before the commit, so that no boundary can carry the attribute
+        // without the feature. If the commit fails, the feature may be declared
+        // without an attribute, which is what `mke2fs` does by default.
+        self.ext4_xattr_stored
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(storage)
     }
 

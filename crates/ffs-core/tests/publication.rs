@@ -173,6 +173,11 @@ fn tool(name: &str, args: &[&str]) -> Option<(bool, Vec<u8>)> {
 
 /// A fresh 16 MiB image with a 4 MiB journal.
 fn formatted() -> Option<Vec<u8>> {
+    formatted_with("ext_attr")
+}
+
+/// The same with this change to the usual features.
+fn formatted_with(features: &str) -> Option<Vec<u8>> {
     let dir = tempfile::TempDir::new().expect("temporary directory");
     let path = dir.path().join("fixture.ext4");
     let file = std::fs::File::create(&path).expect("create image");
@@ -191,6 +196,8 @@ fn formatted() -> Option<Vec<u8>> {
             "512",
             "-J",
             "size=4",
+            "-O",
+            features,
             path.to_str().expect("UTF-8 path"),
         ],
     )?;
@@ -989,6 +996,80 @@ fn what_cannot_be_staged_or_journaled_is_refused() {
             _
         )))
     ));
+}
+
+// ── Attributes on an image that does not declare them ────────────────────
+
+/// Whether the superblock of `image` declares the feature `ext_attr`.
+fn declares_attributes(image: &[u8]) -> bool {
+    image[1024 + 0x5C] & 0x08 != 0
+}
+
+/// `mke2fs` can leave `ext_attr` out. As on Linux, the first attribute that is
+/// stored declares it, whether it fits into the inode or needs its own block.
+/// No crash separates the two (bd-qtlyr).
+#[test]
+fn the_first_attribute_declares_its_feature() {
+    let cx = Cx::for_testing();
+    let dir = tempfile::TempDir::new().expect("temporary directory");
+    for mode in MODES {
+        for size in [5, 900] {
+            let Some(image) = formatted_with("^ext_attr") else {
+                return;
+            };
+            assert!(!declares_attributes(&image));
+            let disk = Disk::new(image);
+            let fs = mount(&cx, &disk, mode);
+            ordinary(&fs, &cx, &[Step::Create("a"), Step::Append("a", b'a', 100)]).expect("write");
+            let file = find(&fs, &cx, "a").expect("created");
+            let set = |size| fs.setxattr(&cx, file, LABEL, &vec![b'x'; size], XattrSetMode::Set);
+            assert!(set(5000).is_err(), "it fits nowhere");
+            fs.sync_all_to_device(&cx).expect("sync");
+            assert!(!declares_attributes(&disk.bytes()), "none is stored");
+
+            let base = disk.start_history();
+            set(size).expect("store");
+            fs.sync_all_to_device(&cx).expect("sync");
+            assert!(declares_attributes(&disk.bytes()));
+            let events = disk.events();
+            let (mut without, mut with) = (0, 0);
+            for cut in 0..=events.len() {
+                for tail in [Tail::AllArrived, Tail::Half(cut as u64 * 31 + 7)] {
+                    let context = format!("{mode:?}, {size} bytes, crash at {cut}, {tail:?}");
+                    let disk = Disk::new(crash_image(&base, &events, cut, tail));
+                    let fs = mount(&cx, &disk, mode);
+                    let label = FsOps::getxattr(&fs, &cx, file, LABEL).expect("getxattr");
+                    fs.sync_all_to_device(&cx).expect("sync");
+                    let image = disk.bytes();
+                    if let Some(label) = label {
+                        assert_eq!(label, vec![b'x'; size], "{context}");
+                        assert!(declares_attributes(&image), "{context}");
+                        with += 1;
+                    } else {
+                        without += 1;
+                    }
+                    assert_clean(dir.path(), "attribute", &image, &context);
+                }
+            }
+            assert!(without > 0 && with > 0, "{without} without, {with} with");
+            eprintln!(
+                "ATTRIBUTE_FEATURE|mode={mode:?}|bytes={size}|events={}|without={without}|with={with}",
+                events.len()
+            );
+        }
+
+        // The watermark of publications is an attribute as well.
+        let Some(image) = formatted_with("^ext_attr") else {
+            return;
+        };
+        let disk = Disk::new(image);
+        let fs = mount(&cx, &disk, mode);
+        fs.open_publications(&cx, config(1)).expect("open");
+        Kernel::default().publish(&fs, &cx, &[Step::Create("b")]);
+        fs.sync_all_to_device(&cx).expect("sync");
+        assert!(declares_attributes(&disk.bytes()));
+        assert_clean(dir.path(), "watermark", &disk.bytes(), "publications");
+    }
 }
 
 // ── The watermark ────────────────────────────────────────────────────────
