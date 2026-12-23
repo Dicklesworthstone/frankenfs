@@ -1639,6 +1639,13 @@ struct ext4_xattr_header {
 
 **Maximum reference count:** `EXT4_XATTR_REFCOUNT_MAX = 1024`
 
+**On an image without the `EXT_ATTR` feature:** the first attribute that is
+stored, in the inode or in a block, declares the feature in the superblock,
+with a journal and without one. A refused `setxattr` and the removal of a name
+that is not there leave it unset. Observed on Linux 6.12.123 with images from
+`mke2fs` 1.47.2 (bd-qtlyr). `e2fsck` 1.47 calls an attribute block on an image
+without the feature damage.
+
 ### 9.4 Xattr Entry Format
 
 Both inline and block-based xattrs use the same entry format:

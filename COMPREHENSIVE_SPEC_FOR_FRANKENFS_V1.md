@@ -4639,6 +4639,12 @@ value_offset, value_size}` headers). **External xattr block** via `i_file_acl`
 when inline space exhausted (shared across inodes via refcount). Limits:
 65536 bytes per value, one block total for external xattrs plus inline space.
 
+The first attribute stored since the mount declares `EXT_ATTR` in the
+superblock. The durability boundary that carries the attribute writes the
+feature with it, so no image ever holds an attribute without the feature. The
+other way round is allowed: if the commit fails after staging, the feature may
+stay without an attribute. It is never taken back.
+
 MVCC: xattr modifications are transactions touching inode table block (inline)
 or xattr block (external). Standard versioning/SSI rules apply.
 
