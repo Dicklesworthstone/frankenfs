@@ -62,8 +62,7 @@
 
 use crate::vfs::{Ext4StagedGroupDelta, Ext4StagedScopeState};
 use crate::{
-    Ext4AllocState, FsOps, MvccIsolationMode, OpenFs, RequestOp, RequestScope, XattrSetMode,
-    clear_readdir_snapshot,
+    FsOps, MvccIsolationMode, OpenFs, RequestOp, RequestScope, XattrSetMode, clear_readdir_snapshot,
 };
 use asupersync::Cx;
 use ffs_error::FfsError;
@@ -580,7 +579,19 @@ impl OpenFs {
             }
             .into());
         }
-        self.check_scoped_counts(scope, &alloc)?;
+        // The counter changes must fit now, because nothing may fail later.
+        #[cfg(feature = "bhh0i_sharded_alloc")]
+        let mut groups = match self
+            .ext4_sharded_alloc
+            .as_ref()
+            .filter(|_| self.bhh0i_sharded_ops_active())
+        {
+            Some(sharded) => sharded.birth_group_stats(&alloc.groups)?,
+            None => alloc.groups.clone(),
+        };
+        #[cfg(not(feature = "bhh0i_sharded_alloc"))]
+        let mut groups = alloc.groups.clone();
+        Self::ext4_apply_scoped_block_counts(scope, &mut groups)?;
         let mut tx = scope.tx.take().ok_or_else(|| {
             FfsError::Format("the publication scope has no open transaction".to_owned())
         })?;
@@ -610,26 +621,6 @@ impl OpenFs {
         }
         drop(alloc);
         Ok((prepared, effects))
-    }
-
-    /// The counter changes must fit now, because nothing may fail later.
-    fn check_scoped_counts(
-        &self,
-        scope: &RequestScope,
-        alloc: &Ext4AllocState,
-    ) -> Result<(), FfsError> {
-        #[cfg(feature = "bhh0i_sharded_alloc")]
-        let mut groups = match self
-            .ext4_sharded_alloc
-            .as_ref()
-            .filter(|_| self.bhh0i_sharded_ops_active())
-        {
-            Some(sharded) => sharded.birth_group_stats(&alloc.groups)?,
-            None => alloc.groups.clone(),
-        };
-        #[cfg(not(feature = "bhh0i_sharded_alloc"))]
-        let mut groups = alloc.groups.clone();
-        Self::ext4_apply_scoped_block_counts(scope, &mut groups)
     }
 
     /// Pair every prepared block with a digest of what it replaces.
