@@ -1049,8 +1049,12 @@ pub fn delete_range(
 
     if header.depth == 0 {
         let extents = parse_leaf_entries(root_bytes, &header)?;
-        let (remaining, freed) = trim_extents(extents, u64::from(logical_start), logical_end)?;
+        let (mut remaining, freed) = trim_extents(extents, u64::from(logical_start), logical_end)?;
+        let displaced = take_displaced(&mut remaining, header.max_entries, logical_end);
         write_leaf_root(root_bytes, &header, &remaining);
+        if let Some(piece) = displaced {
+            insert(cx, dev, root_bytes, piece, alloc)?;
+        }
         trace!(
             logical_start,
             count,
@@ -1063,6 +1067,7 @@ pub fn delete_range(
     // Multi-level tree: descend, collapse empty children, and refresh separators.
     let mut indexes = parse_index_entries(root_bytes, &header)?;
     let mut all_freed = Vec::new();
+    let mut displaced = None;
     let mut empty_children = Vec::new();
 
     let mut idx_pos = 0;
@@ -1094,6 +1099,7 @@ pub fn delete_range(
             alloc,
         )?;
         all_freed.extend(child_result.freed_ranges);
+        displaced = displaced.or(child_result.displaced);
 
         if child_result.empty {
             empty_children.push(child_block);
@@ -1141,6 +1147,9 @@ pub fn delete_range(
         );
         alloc.free_block(cx, BlockNumber(child_block))?;
     }
+    if let Some(piece) = displaced {
+        insert(cx, dev, root_bytes, piece, alloc)?;
+    }
 
     trace!(
         logical_start,
@@ -1157,6 +1166,23 @@ pub fn delete_range(
 pub struct FreedRange {
     pub physical_start: u64,
     pub count: u16,
+}
+
+/// A cut inside one extent leaves two pieces, which a full node has no room
+/// for (bd-yhlic). Takes out the piece behind the cut, for the caller to
+/// [`insert`], which splits nodes where it has to.
+fn take_displaced(
+    remaining: &mut Vec<Ext4Extent>,
+    max_entries: u16,
+    logical_end: u64,
+) -> Option<Ext4Extent> {
+    if remaining.len() <= usize::from(max_entries) {
+        return None;
+    }
+    let behind = remaining
+        .iter()
+        .position(|extent| u64::from(extent.logical_block) == logical_end)?;
+    Some(remaining.remove(behind))
 }
 
 fn delete_range_subtree(
@@ -1188,17 +1214,20 @@ fn delete_range_subtree(
 
     if depth == 0 {
         let extents = parse_leaf_entries(data, &header)?;
-        let (remaining, freed) = trim_extents(extents, logical_start, logical_end)?;
+        let (mut remaining, freed) = trim_extents(extents, logical_start, logical_end)?;
+        let displaced = take_displaced(&mut remaining, max, logical_end);
         let new_data = serialize_leaf_block(block_size, &remaining);
         write_node(cx, dev, &*alloc, BlockNumber(block), new_data)?;
         Ok(DeleteSubtreeResult {
             freed_ranges: freed,
+            displaced,
             first_logical: remaining.first().map(|ext| ext.logical_block),
             empty: remaining.is_empty(),
         })
     } else {
         let mut indexes = parse_index_entries(data, &header)?;
         let mut all_freed = Vec::new();
+        let mut displaced = None;
         let mut empty_children = Vec::new();
         let mut idx_pos = 0;
         while idx_pos < indexes.len() {
@@ -1229,6 +1258,7 @@ fn delete_range_subtree(
                 alloc,
             )?;
             all_freed.extend(child_result.freed_ranges);
+            displaced = displaced.or(child_result.displaced);
 
             if child_result.empty {
                 empty_children.push(child_block);
@@ -1263,6 +1293,7 @@ fn delete_range_subtree(
 
         Ok(DeleteSubtreeResult {
             freed_ranges: all_freed,
+            displaced,
             first_logical: indexes.first().map(|idx| idx.logical_block),
             empty: indexes.is_empty(),
         })
@@ -1271,6 +1302,8 @@ fn delete_range_subtree(
 
 struct DeleteSubtreeResult {
     freed_ranges: Vec<FreedRange>,
+    /// See [`take_displaced`].
+    displaced: Option<Ext4Extent>,
     first_logical: Option<u32>,
     empty: bool,
 }
@@ -2724,6 +2757,79 @@ Hole { hole_len: 90 }
         // Block 5 should be a hole.
         let result = search(&cx, &dev, &root, 5).unwrap();
         assert!(matches!(result, SearchResult::Hole { .. }));
+    }
+
+    /// Fill a leaf with `entries` extents of three blocks each, behind `before`
+    /// others that lie in the leaf ahead of it. Cut the middle out of its first,
+    /// a middle and its last extent, and compare all mappings with a simple
+    /// model. Each cut makes one entry more than the leaf has room for (bd-yhlic).
+    fn cut_inside_extents_of_a_full_leaf(before: u16, entries: u16, depth: u16) {
+        type Blocks = BTreeMap<u32, (u64, bool)>;
+        let cx = test_cx();
+        for cut in [before, before + entries / 2, before + entries - 1] {
+            let dev = MemBlockDevice::new(1024);
+            let mut root = make_root();
+            let mut alloc = SeqAllocator::new(100);
+            let mut expected = Blocks::new();
+            for i in 0..before + entries {
+                let extent = Ext4Extent {
+                    logical_block: u32::from(i) * 4,
+                    raw_len: encode_len(3, i % 2 == 1),
+                    physical_start: 10_000 + u64::from(i) * 8,
+                };
+                insert(&cx, &dev, &mut root, extent, &mut alloc).unwrap();
+                for block in 0..3 {
+                    let physical = extent.physical_start + u64::from(block);
+                    expected.insert(extent.logical_block + block, (physical, i % 2 == 1));
+                }
+            }
+            let (header, _) = parse_header(&root).unwrap();
+            assert_eq!(header.depth, depth);
+            if depth == 0 {
+                assert_eq!((header.entries, header.max_entries), (entries, entries));
+            } else {
+                let children = parse_index_entries(&root, &header).unwrap();
+                let last = BlockNumber(children.last().unwrap().leaf_block);
+                let last = dev.read_block(&cx, last).unwrap();
+                let (last, _) = parse_header(last.as_slice()).unwrap();
+                assert_eq!((last.entries, last.max_entries), (entries, entries));
+            }
+
+            let middle = u32::from(cut) * 4 + 1;
+            let freed = delete_range(&cx, &dev, &mut root, middle, 1, &mut alloc).unwrap();
+            let (physical_start, _) = expected.remove(&middle).unwrap();
+            assert_eq!(
+                freed,
+                [FreedRange {
+                    physical_start,
+                    count: 1
+                }]
+            );
+            let mut found = Blocks::new();
+            walk(&cx, &dev, &root, &mut |extent: &Ext4Extent| {
+                for block in 0..u32::from(actual_len(extent.raw_len)) {
+                    let physical = extent.physical_start + u64::from(block);
+                    let mapping = (physical, extent.is_unwritten());
+                    let double = found.insert(extent.logical_block + block, mapping);
+                    assert_eq!(double, None, "cut {cut}");
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(found, expected, "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn delete_range_cuts_inside_an_extent_of_a_full_root() {
+        cut_inside_extents_of_a_full_leaf(0, ROOT_MAX_ENTRIES, 0);
+    }
+
+    #[test]
+    fn delete_range_cuts_inside_an_extent_of_a_full_leaf() {
+        // A root that overflows leaves half of its entries in the first leaf.
+        // All that is appended later goes to the second.
+        cut_inside_extents_of_a_full_leaf(ROOT_MAX_ENTRIES / 2, max_entries_external(1024), 1);
     }
 
     #[test]

@@ -60463,58 +60463,85 @@ impl OpenFs {
         };
 
         let mut alloc = alloc_mutex.write();
-        let mut apply_exchange =
-            |dev: &dyn BlockDevice, alloc: &mut Ext4AllocState| -> ffs_error::Result<()> {
-                Self::ext4_move_ext_exchange_ranges(
-                    cx,
-                    dev,
-                    alloc,
-                    &mut orig_root,
-                    &mut donor_root,
-                    range,
-                    orig_owner,
-                    donor_owner,
-                )?;
+        let mut apply_exchange = |dev: &dyn BlockDevice,
+                                  alloc: &mut Ext4AllocState|
+         -> ffs_error::Result<()> {
+            // The files give each other as many data blocks as they take.
+            // Their trees can grow and shrink, and those blocks count too.
+            let tree_blocks =
+                |root: &[u8; 60]| Self::ext4_count_extent_tree_meta_blocks_via_dev(cx, dev, root);
+            let orig_before = tree_blocks(&orig_root)?;
+            let donor_before = tree_blocks(&donor_root)?;
+            Self::ext4_move_ext_exchange_ranges(
+                cx,
+                dev,
+                alloc,
+                &mut orig_root,
+                &mut donor_root,
+                range,
+                orig_owner,
+                donor_owner,
+            )?;
+            let sectors = block_size / 512;
+            let orig_after = tree_blocks(&orig_root)?;
+            let donor_after = tree_blocks(&donor_root)?;
+            Self::ext4_apply_extent_meta_delta(
+                &mut orig_inode,
+                orig_ino,
+                orig_before,
+                orig_after,
+                sectors,
+            )?;
+            Self::ext4_apply_extent_meta_delta(
+                &mut donor_inode,
+                donor_ino,
+                donor_before,
+                donor_after,
+                sectors,
+            )?;
 
-                self.invalidate_ext4_write_extent_snapshot(&orig_inode);
-                self.invalidate_ext4_write_extent_snapshot(&donor_inode);
-                Self::set_extent_root(&mut orig_inode, &orig_root);
-                Self::set_extent_root(&mut donor_inode, &donor_root);
-                ffs_inode::touch_ctime(&mut orig_inode, tstamp_secs, tstamp_nanos);
-                ffs_inode::touch_ctime(&mut donor_inode, tstamp_secs, tstamp_nanos);
+            self.invalidate_ext4_write_extent_snapshot(&orig_inode);
+            self.invalidate_ext4_write_extent_snapshot(&donor_inode);
+            Self::set_extent_root(&mut orig_inode, &orig_root);
+            Self::set_extent_root(&mut donor_inode, &donor_root);
+            ffs_inode::touch_ctime(&mut orig_inode, tstamp_secs, tstamp_nanos);
+            ffs_inode::touch_ctime(&mut donor_inode, tstamp_secs, tstamp_nanos);
 
-                ffs_inode::write_inode(
-                    cx,
-                    dev,
-                    &alloc.geo,
-                    &alloc.groups,
-                    orig_ino,
-                    &orig_inode,
-                    csum_seed,
-                )?;
-                ffs_inode::write_inode(
-                    cx,
-                    dev,
-                    &alloc.geo,
-                    &alloc.groups,
-                    donor_ino,
-                    &donor_inode,
-                    csum_seed,
-                )?;
-                Ok(())
+            ffs_inode::write_inode(
+                cx,
+                dev,
+                &alloc.geo,
+                &alloc.groups,
+                orig_ino,
+                &orig_inode,
+                csum_seed,
+            )?;
+            ffs_inode::write_inode(
+                cx,
+                dev,
+                &alloc.geo,
+                &alloc.groups,
+                donor_ino,
+                &donor_inode,
+                csum_seed,
+            )?;
+            Ok(())
+        };
+
+        // The exchange may take or free nodes of an extent tree. Their counts
+        // stay with the scope like its blocks, until it commits.
+        Self::with_ext4_block_counts(self, scope, &mut alloc, |scope, alloc| {
+            let Some(tx) = &mut scope.tx else {
+                return apply_exchange(&block_dev, alloc);
             };
-
-        if let Some(tx) = &mut scope.tx {
             let snapshot_dev =
                 RegisteredSnapshotBlockAdapter::new(&block_dev, &self.mvcc_store, tx.snapshot());
             let tx_dev = TransactionBlockAdapter {
                 base: &snapshot_dev,
                 tx: Mutex::new(tx),
             };
-            apply_exchange(&tx_dev, &mut alloc)?;
-        } else {
-            apply_exchange(&block_dev, &mut alloc)?;
-        }
+            apply_exchange(&tx_dev, alloc)
+        })?;
 
         self.extent_cache.invalidate_all();
         self.invalidate_all_ext4_write_extent_snapshots();
