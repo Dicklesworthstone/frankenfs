@@ -3957,8 +3957,8 @@ pub struct OpenFs {
     /// This sits below the MVCC overlay and is ext4-only: htree/name-index
     /// mutation streams repeatedly re-read the same root/node blocks through
     /// `read_block_vec`, while btrfs has raw physical write paths outside this
-    /// adapter. Direct adapter writes invalidate matching entries before they
-    /// reach the device, so recovery and journal replay do not publish stale
+    /// adapter. Direct adapter writes drop matching entries once they have
+    /// reached the device, so recovery and journal replay do not publish stale
     /// post-write reads.
     ext4_base_block_cache: ShardedCache<BlockNumber, BlockBuf>,
     /// Fast-path flag: true while `root_tree` may still contain a deferred
@@ -5590,6 +5590,8 @@ struct ShardedCacheShard<K, V> {
     map: rustc_hash::FxHashMap<K, V>,
     hits: u64,
     misses: u64,
+    /// Counts the removals, also those that found nothing.
+    epoch: u64,
 }
 
 impl<K, V> Default for ShardedCacheShard<K, V> {
@@ -5598,8 +5600,15 @@ impl<K, V> Default for ShardedCacheShard<K, V> {
             map: rustc_hash::FxHashMap::default(),
             hits: 0,
             misses: 0,
+            epoch: 0,
         }
     }
+}
+
+/// Says when a key was not in a [`ShardedCache`]. See [`ShardedCache::fill`].
+#[derive(Debug, Clone, Copy)]
+struct CacheMiss {
+    epoch: u64,
 }
 
 type CacheShards<K, V> = Box<[Mutex<ShardedCacheShard<K, V>>]>;
@@ -5655,13 +5664,35 @@ impl<K: std::hash::Hash + Eq + CacheShard, V: Clone> ShardedCache<K, V> {
     /// Never touches the cross-shard atomic count, so concurrent gets on other
     /// shards run fully in parallel while updating shard-local hit/miss stats.
     fn get(&self, key: &K) -> Option<V> {
+        self.lookup(key).ok()
+    }
+
+    /// [`Self::get`] for a value that others may change while it is read. A
+    /// caller that gets a [`CacheMiss`] reads the value and hands both to
+    /// [`Self::fill`].
+    fn lookup(&self, key: &K) -> Result<V, CacheMiss> {
         let mut shard = self.shard(key).lock();
         if let Some(val) = shard.map.get(key).cloned() {
             shard.hits = shard.hits.saturating_add(1);
-            Some(val)
+            Ok(val)
         } else {
             shard.misses = shard.misses.saturating_add(1);
-            None
+            Err(CacheMiss { epoch: shard.epoch })
+        }
+    }
+
+    /// Keep a value that was read after `miss`, unless something was removed
+    /// from its shard since then: the value could be older than the write that
+    /// the removal belongs to. Whoever changes a value must therefore remove
+    /// its key after the change. A removal of another key in the shard only
+    /// costs this one fill.
+    fn fill(&self, key: K, value: V, miss: CacheMiss, limit: usize) {
+        if self.len.load(std::sync::atomic::Ordering::Relaxed) >= limit {
+            return;
+        }
+        let mut shard = self.shard(&key).lock();
+        if shard.epoch == miss.epoch && shard.map.insert(key, value).is_none() {
+            self.len.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -5679,30 +5710,37 @@ impl<K: std::hash::Hash + Eq + CacheShard, V: Clone> ShardedCache<K, V> {
         if self.len.load(std::sync::atomic::Ordering::Relaxed) >= limit {
             return;
         }
-        if self.shard(&key).lock().map.insert(key, value).is_none() {
-            self.len.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.insert(key, value);
     }
 
     /// Unconditional insert (no admission cap), for caches bounded by explicit
-    /// invalidation rather than size. Keeps the atomic count accurate.
+    /// invalidation rather than size. Counts under the shard's lock, so that no
+    /// removal can take off an entry that is not counted yet.
     fn insert(&self, key: K, value: V) {
-        if self.shard(&key).lock().map.insert(key, value).is_none() {
+        let mut shard = self.shard(&key).lock();
+        if shard.map.insert(key, value).is_none() {
             self.len.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     fn remove(&self, key: &K) {
-        if self.shard(key).lock().map.remove(key).is_some() {
+        let mut shard = self.shard(key).lock();
+        shard.epoch = shard.epoch.wrapping_add(1);
+        if shard.map.remove(key).is_some() {
             self.len.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     fn clear(&self) {
         for shard in &self.shards {
-            shard.lock().map.clear();
+            let mut shard = shard.lock();
+            shard.epoch = shard.epoch.wrapping_add(1);
+            // Not a store of zero at the end: that would forget what others
+            // insert meanwhile, and its removal would then wrap the count.
+            self.len
+                .fetch_sub(shard.map.len(), std::sync::atomic::Ordering::Relaxed);
+            shard.map.clear();
         }
-        self.len.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Aggregate `(hits, misses, resident_entries)` across all shards.
@@ -7577,7 +7615,7 @@ impl BlockDevice for ByteDeviceBlockAdapter<'_> {
 /// The cache is optional because btrfs still has direct physical writes that do
 /// not all flow through this adapter. For ext4, this wrapper sits below MVCC:
 /// staged versions still win before base reads, and direct writes invalidate the
-/// affected base block(s) before touching the underlying device.
+/// affected base block(s) once they have touched the underlying device.
 struct CachedByteDeviceBlockAdapter<'a> {
     base: ByteDeviceBlockAdapter<'a>,
     cache: Option<&'a ShardedCache<BlockNumber, BlockBuf>>,
@@ -7586,23 +7624,26 @@ struct CachedByteDeviceBlockAdapter<'a> {
 
 impl CachedByteDeviceBlockAdapter<'_> {
     fn read_block_vec(&self, cx: &Cx, block: BlockNumber) -> Result<Vec<u8>, FfsError> {
-        if let Some(cache) = self.cache
-            && let Some(cached) = cache.get(&block)
-        {
-            return Ok(cached.as_slice().to_vec());
-        }
-
+        let Some(cache) = self.cache else {
+            return self.base.read_block_vec(cx, block);
+        };
+        let miss = match cache.lookup(&block) {
+            Ok(cached) => return Ok(cached.as_slice().to_vec()),
+            Err(miss) => miss,
+        };
         let bytes = self.base.read_block_vec(cx, block)?;
-        if let Some(cache) = self.cache {
-            cache.insert_within(
-                block,
-                BlockBuf::new(bytes.clone()),
-                EXT4_BASE_BLOCK_CACHE_LIMIT,
-            );
-        }
+        cache.fill(
+            block,
+            BlockBuf::new(bytes.clone()),
+            miss,
+            EXT4_BASE_BLOCK_CACHE_LIMIT,
+        );
         Ok(bytes)
     }
 
+    /// Drop a block that a write has changed, or may have changed if it
+    /// failed. This comes after the write: a reader could otherwise still find
+    /// the old bytes on the device and cache them again (bd-mensp).
     fn invalidate_block(&self, block: BlockNumber) {
         if let Some(cache) = self.cache {
             cache.remove(&block);
@@ -7633,16 +7674,15 @@ impl CachedByteDeviceBlockAdapter<'_> {
 
 impl BlockDevice for CachedByteDeviceBlockAdapter<'_> {
     fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<BlockBuf, FfsError> {
-        if let Some(cache) = self.cache
-            && let Some(cached) = cache.get(&block)
-        {
-            return Ok(cached);
-        }
-
+        let Some(cache) = self.cache else {
+            return self.base.read_block(cx, block);
+        };
+        let miss = match cache.lookup(&block) {
+            Ok(cached) => return Ok(cached),
+            Err(miss) => miss,
+        };
         let buf = self.base.read_block(cx, block)?;
-        if let Some(cache) = self.cache {
-            cache.insert_within(block, buf.clone_ref(), EXT4_BASE_BLOCK_CACHE_LIMIT);
-        }
+        cache.fill(block, buf.clone_ref(), miss, EXT4_BASE_BLOCK_CACHE_LIMIT);
         Ok(buf)
     }
 
@@ -7669,8 +7709,9 @@ impl BlockDevice for CachedByteDeviceBlockAdapter<'_> {
     }
 
     fn write_block(&self, cx: &Cx, block: BlockNumber, data: &[u8]) -> Result<(), FfsError> {
+        let written = self.base.write_block(cx, block, data);
         self.invalidate_block(block);
-        self.base.write_block(cx, block, data)
+        written
     }
 
     fn supports_contiguous_writes(&self) -> bool {
@@ -7690,8 +7731,9 @@ impl BlockDevice for CachedByteDeviceBlockAdapter<'_> {
                 "write_contiguous_blocks: data length must be a multiple of block size".to_owned(),
             ));
         }
+        let written = self.base.write_contiguous_blocks(cx, start, data);
         self.invalidate_range(start, data.len() / bs)?;
-        self.base.write_contiguous_blocks(cx, start, data)
+        written
     }
 
     /// Forward the gather list instead of letting the DEFAULT concatenate it.
@@ -7719,9 +7761,11 @@ impl BlockDevice for CachedByteDeviceBlockAdapter<'_> {
                 "write_contiguous_blocks: data length must be a multiple of block size".to_owned(),
             ));
         }
+        let written = self
+            .base
+            .write_contiguous_blocks_vectored(cx, start, chunks);
         self.invalidate_range(start, total / bs)?;
-        self.base
-            .write_contiguous_blocks_vectored(cx, start, chunks)
+        written
     }
 
     fn block_size(&self) -> u32 {
@@ -10678,6 +10722,9 @@ impl OpenFs {
                             // or a successfully opened, poisoned filesystem.
                             return Err(err);
                         }
+                        // It may have failed after its writes, and this mount
+                        // goes on reading.
+                        fs.invalidate_ext4_read_caches_after_recovery();
                         fs.ext4_orphan_recovery_error = Some(err.to_string());
                         fs.ext4_forced_read_only.store(true, Ordering::SeqCst);
                     }
@@ -16579,29 +16626,34 @@ impl OpenFs {
             }
         }
         let mut writes = capture.take_writes();
-        if let Some(journal_mutex) = self.jbd2_writer.as_ref() {
-            let mut journal = journal_mutex.lock();
-            let mut deferred = self.jbd2_deferred_checkpoint.lock();
-            if deferred.log_live || !deferred.pending_blocks.is_empty() {
-                self.ext4_checkpoint_pending_jbd2_locked(cx, &mut journal, &mut deferred)?;
+        let checkpointed = (|| -> ffs_error::Result<()> {
+            if let Some(journal_mutex) = self.jbd2_writer.as_ref() {
+                let mut journal = journal_mutex.lock();
+                let mut deferred = self.jbd2_deferred_checkpoint.lock();
+                if deferred.log_live || !deferred.pending_blocks.is_empty() {
+                    self.ext4_checkpoint_pending_jbd2_locked(cx, &mut journal, &mut deferred)?;
+                }
+                if !writes.is_empty() {
+                    self.ext4_journal_and_checkpoint(cx, &mut journal, &mut writes)?;
+                }
+                drop(deferred);
+                drop(journal);
+                self.jbd2_checkpointed_through_seq
+                    .fetch_max(durable_through.0, Ordering::AcqRel);
+            } else if !writes.is_empty() {
+                let direct = self.direct_block_device_adapter();
+                Self::write_sorted_blocks_vectored(&direct, cx, &writes).map_err(|(_, e)| e)?;
+                self.dev.sync(cx)?;
             }
-            if !writes.is_empty() {
-                self.ext4_journal_and_checkpoint(cx, &mut journal, &mut writes)?;
+            // Old WAL records must not replay over the newer durable home image.
+            // A failure retains versions and the cursor for an idempotent retry.
+            if let Some(log) = log.as_mut() {
+                log.checkpoint(durable_through)?;
             }
-            drop(deferred);
-            drop(journal);
-            self.jbd2_checkpointed_through_seq
-                .fetch_max(durable_through.0, Ordering::AcqRel);
-        } else if !writes.is_empty() {
-            let direct = self.direct_block_device_adapter();
-            Self::write_sorted_blocks_vectored(&direct, cx, &writes).map_err(|(_, e)| e)?;
-            self.dev.sync(cx)?;
-        }
-        // Old WAL records must not replay over the newer durable home image.
-        // A failure retains versions and the cursor for an idempotent retry.
-        if let Some(log) = log.as_mut() {
-            log.checkpoint(durable_through)?;
-        }
+            Ok(())
+        })();
+        self.forget_ext4_home_blocks();
+        checkpointed?;
         drop(durability_pin);
         *cursor = (*cursor).max(durable_through);
         self.mvcc_flushed_through_seq
@@ -16611,8 +16663,6 @@ impl OpenFs {
                 .lock()
                 .prune_through(durable_through, true);
         }
-        self.ext4_group_desc_cache.clear();
-        self.ext4_base_block_cache.clear();
         self.ext4_gdt_persisted_fingerprint
             .store(0, Ordering::Release);
         self.jbd2_block_writes_at_boundary
@@ -24410,6 +24460,16 @@ impl OpenFs {
         self.ext4_group_desc_cache.clear();
     }
 
+    /// Drop what the read caches have of blocks that were written to their
+    /// homes without them, or may have been: call this after the write, also
+    /// if it failed. The blocks go before the descriptors that are parsed from
+    /// them. The other way round, a reader could parse a new entry from an old
+    /// block in between, and that entry would stay (bd-mensp).
+    fn forget_ext4_home_blocks(&self) {
+        self.ext4_base_block_cache.clear();
+        self.ext4_group_desc_cache.clear();
+    }
+
     /// Fingerprint every field of the in-memory group state that a persisted
     /// group descriptor or the superblock free totals is derived from
     /// (bd-1bh8i).
@@ -24515,13 +24575,14 @@ impl OpenFs {
         })?;
         let desc_len = usize::from(desc_size);
 
-        let cacheable = self.can_cache_ext4_writable_group_desc(scope, block_num);
-        if cacheable {
-            let cached = self.ext4_group_desc_cache.get(&group);
-            if let Some(cached) = cached {
-                return Ok(cached);
+        let miss = if self.can_cache_ext4_writable_group_desc(scope, block_num) {
+            match self.ext4_group_desc_cache.lookup(&group) {
+                Ok(cached) => return Ok(cached),
+                Err(miss) => Some(miss),
             }
-        }
+        } else {
+            None
+        };
 
         // Borrow the descriptor bytes out of the (cache-hit Arc-backed) block
         // instead of copying the whole ~4 KiB GD-table block to read one ~64-byte
@@ -24555,8 +24616,9 @@ impl OpenFs {
 
             Ext4GroupDesc::parse_from_bytes(buf, desc_size).map_err(|e| parse_to_ffs_error(&e))
         })??;
-        if cacheable {
-            self.ext4_group_desc_cache.insert(group, desc.clone());
+        if let Some(miss) = miss {
+            self.ext4_group_desc_cache
+                .fill(group, desc.clone(), miss, usize::MAX);
         }
         Ok(desc)
     }
@@ -33968,7 +34030,9 @@ impl OpenFs {
             .is_some_and(Ext4Superblock::has_metadata_csum);
         let mut block_data = dev.read_block(cx, sb_block)?.into_inner();
         if Self::ext4_patch_needs_recovery(&mut block_data, sb_off, has_csum, set) {
-            dev.write_block(cx, sb_block, &block_data)?;
+            let written = dev.write_block(cx, sb_block, &block_data);
+            self.ext4_base_block_cache.remove(&sb_block);
+            written?;
         }
         Ok(())
     }
@@ -34194,7 +34258,7 @@ impl OpenFs {
             dev: self.dev.as_ref(),
             block_size: self.block_size(),
         };
-        Self::ext4_write_group_descriptors_to(cx, alloc, &direct)?;
+        let written = Self::ext4_write_group_descriptors_to(cx, alloc, &direct);
         // The descriptors were written straight to the byte device above, bypassing
         // the MVCC overlay, the base-block cache, AND the parsed-descriptor cache. The
         // documented contract on `read_group_desc_with_scope` is that any code mutating
@@ -34204,9 +34268,8 @@ impl OpenFs {
         // Drop both caches so the next read reflects the freshly-written base
         // (bd-cc-gdt-defer). Runs only at a durability boundary (or the rare e2compr
         // write), so re-warm cost is amortized.
-        self.ext4_group_desc_cache.clear();
-        self.ext4_base_block_cache.clear();
-        Ok(())
+        self.forget_ext4_home_blocks();
+        written
     }
 
     /// Write the authoritative group descriptors into a CAPTURE device (the
@@ -34465,7 +34528,7 @@ impl OpenFs {
             && !fault_armed
             && self.native_repair_device.is_none();
 
-        let checkpointed = {
+        let journaled = {
             let mut journal = jbd2_mutex.lock();
             let mut deferred = self.jbd2_deferred_checkpoint.lock();
             self.ext4_journal_with_ordered_inner(
@@ -34476,21 +34539,24 @@ impl OpenFs {
                 &mut writes,
                 durable_through,
                 defer_checkpoint,
-            )?
+            )
         };
+        // Home writes bypassed the MVCC overlay and read caches, so clear them
+        // when home blocks changed, which a failed checkpoint may have done
+        // too; under deferred checkpoint, ordered data blocks still wrote
+        // directly to home so drop the base-block cache. A deferred boundary
+        // also rewrites the journal superblock. That entry stays old until the
+        // next checkpoint: only attaching a journal writer reads it from here.
+        match &journaled {
+            Ok(true) | Err(_) => self.forget_ext4_home_blocks(),
+            Ok(false) if !ordered_data_writes.is_empty() => self.ext4_base_block_cache.clear(),
+            Ok(false) => {}
+        }
+        let checkpointed = journaled?;
         // JBD2 epoch is now durable on disk; release the INV-MVCC-5 GC pin
         // before optional durable chain eviction below.
         drop(durability_pin);
 
-        // Home writes bypassed the MVCC overlay and read caches, so clear them
-        // when home blocks changed; under deferred checkpoint, ordered data
-        // blocks still wrote directly to home so drop the base-block cache.
-        if checkpointed {
-            self.ext4_group_desc_cache.clear();
-            self.ext4_base_block_cache.clear();
-        } else if !ordered_data_writes.is_empty() {
-            self.ext4_base_block_cache.clear();
-        }
         if !summary_already_persisted {
             match (summary_fingerprint, self.ext4_group_desc_fingerprint()) {
                 (Some(before), Some(after)) if before == after => {
@@ -34574,7 +34640,7 @@ impl OpenFs {
         // Once home checkpointing starts, mask soft caller deadlines so
         // checkpoint -> sync -> mark_log_empty -> clear needs_recovery -> sync
         // completes atomically rather than stranding half-reclaimed log state.
-        cx.masked(|| -> Result<(), FfsError> {
+        let checkpointed = cx.masked(|| -> Result<(), FfsError> {
             if !deferred.pending_blocks.is_empty()
                 && let Err((start, e)) =
                     Self::write_sorted_blocks_vectored(&direct, cx, &deferred.pending_blocks)
@@ -34619,9 +34685,9 @@ impl OpenFs {
                 ))));
             }
             Ok(())
-        })?;
-        self.ext4_group_desc_cache.clear();
-        self.ext4_base_block_cache.clear();
+        });
+        self.forget_ext4_home_blocks();
+        checkpointed?;
         self.jbd2_checkpointed_through_seq
             .fetch_max(deferred.live_through.0, std::sync::atomic::Ordering::AcqRel);
         if self.ext4_data_mode == Ext4DataMode::Ordered {
@@ -125842,6 +125908,362 @@ pub(crate) mod scrub;\n";
             after_invalidated_read,
             after_write + 1,
             "direct write must evict the cached base block"
+        );
+    }
+
+    type Step = Box<dyn FnOnce() + Send>;
+
+    /// Runs one step of a test in the middle of a transfer: after a read has
+    /// its bytes and before it returns them, or before a write changes any.
+    #[derive(Clone)]
+    struct InterruptedDevice {
+        inner: TestDevice,
+        after_read: Arc<Mutex<Option<Step>>>,
+        before_write: Arc<Mutex<Option<Step>>>,
+    }
+
+    impl InterruptedDevice {
+        fn new(inner: &TestDevice) -> Self {
+            Self {
+                inner: inner.clone(),
+                after_read: Arc::default(),
+                before_write: Arc::default(),
+            }
+        }
+
+        fn run(step: &Mutex<Option<Step>>) {
+            let step = step.lock().unwrap().take();
+            if let Some(step) = step {
+                step();
+            }
+        }
+    }
+
+    impl ByteDevice for InterruptedDevice {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+
+        fn read_exact_at(
+            &self,
+            cx: &Cx,
+            offset: ByteOffset,
+            buf: &mut [u8],
+        ) -> ffs_error::Result<()> {
+            let read = self.inner.read_exact_at(cx, offset, buf);
+            Self::run(&self.after_read);
+            read
+        }
+
+        fn write_all_at(&self, cx: &Cx, offset: ByteOffset, buf: &[u8]) -> ffs_error::Result<()> {
+            Self::run(&self.before_write);
+            self.inner.write_all_at(cx, offset, buf)
+        }
+
+        fn sync(&self, cx: &Cx) -> ffs_error::Result<()> {
+            self.inner.sync(cx)
+        }
+    }
+
+    type BaseBlockCache = ShardedCache<BlockNumber, BlockBuf>;
+
+    fn cached_adapter<'a>(
+        dev: &'a dyn ByteDevice,
+        cache: &'a BaseBlockCache,
+    ) -> CachedByteDeviceBlockAdapter<'a> {
+        CachedByteDeviceBlockAdapter {
+            base: ByteDeviceBlockAdapter {
+                dev,
+                block_size: 4096,
+            },
+            cache: Some(cache),
+            extent_cache: None,
+        }
+    }
+
+    /// A reader has the old bytes from the device when a write goes past it.
+    /// They must not enter the cache, where every later reader would get them
+    /// once the version chain of the block is gone (bd-mensp).
+    #[test]
+    fn a_block_read_beside_a_write_does_not_stay_in_the_base_cache() {
+        const BLOCK: BlockNumber = BlockNumber(3);
+        type Write = fn(&Cx, &dyn ByteDevice, &BaseBlockCache);
+        type Read = fn(&Cx, &dyn ByteDevice, &BaseBlockCache) -> Vec<u8>;
+
+        let old = vec![0x11_u8; 4096];
+        let new = vec![0x22_u8; 4096];
+        let writes: [(&str, Write); 5] = [
+            ("one block", |cx, dev, cache| {
+                cached_adapter(dev, cache)
+                    .write_block(cx, BLOCK, &[0x22; 4096])
+                    .expect("write");
+            }),
+            ("a range", |cx, dev, cache| {
+                cached_adapter(dev, cache)
+                    .write_contiguous_blocks(cx, BlockNumber(2), &[0x22; 3 * 4096])
+                    .expect("write");
+            }),
+            ("a gather list", |cx, dev, cache| {
+                cached_adapter(dev, cache)
+                    .write_contiguous_blocks_vectored(
+                        cx,
+                        BlockNumber(2),
+                        &[[0x22; 4096].as_slice(); 3],
+                    )
+                    .expect("write");
+            }),
+            ("a checkpoint and an eviction", |cx, dev, cache| {
+                cached_adapter(dev, cache)
+                    .base
+                    .write_block(cx, BLOCK, &[0x22; 4096])
+                    .expect("write");
+                cache.remove(&BLOCK);
+            }),
+            ("a checkpoint that clears", |cx, dev, cache| {
+                cached_adapter(dev, cache)
+                    .base
+                    .write_block(cx, BLOCK, &[0x22; 4096])
+                    .expect("write");
+                cache.clear();
+            }),
+        ];
+        let reads: [(&str, Read); 2] = [
+            ("read_block", |cx, dev, cache| {
+                let block = cached_adapter(dev, cache).read_block(cx, BLOCK);
+                block.expect("read").as_slice().to_vec()
+            }),
+            ("read_block_vec", |cx, dev, cache| {
+                let block = cached_adapter(dev, cache).read_block_vec(cx, BLOCK);
+                block.expect("read")
+            }),
+        ];
+
+        let cx = Cx::for_testing();
+        for (write_name, write) in writes {
+            for (read_name, read) in reads {
+                let disk = TestDevice::from_vec(vec![0x11; 8 * 4096]);
+                let cache = Arc::new(BaseBlockCache::new());
+                let device = InterruptedDevice::new(&disk);
+                *device.after_read.lock().unwrap() = Some({
+                    let (disk, cache) = (disk.clone(), Arc::clone(&cache));
+                    Box::new(move || write(&Cx::for_testing(), &disk, &cache))
+                });
+                let case = format!("{read_name} around {write_name}");
+                assert!(read(&cx, &device, &cache) == old, "{case}: read too late");
+                assert!(device.after_read.lock().unwrap().is_none(), "{case}");
+                assert!(read(&cx, &disk, &cache) == new, "{case}: old bytes stay");
+
+                let disk = TestDevice::from_vec(vec![0x11; 8 * 4096]);
+                let cache = Arc::new(BaseBlockCache::new());
+                let device = InterruptedDevice::new(&disk);
+                *device.before_write.lock().unwrap() = Some({
+                    let (disk, cache) = (disk.clone(), Arc::clone(&cache));
+                    Box::new(move || {
+                        let early = read(&Cx::for_testing(), &disk, &cache);
+                        assert!(early == [0x11; 4096], "read too late");
+                    })
+                });
+                let case = format!("{read_name} within {write_name}");
+                write(&cx, &device, &cache);
+                assert!(device.before_write.lock().unwrap().is_none(), "{case}");
+                assert!(read(&cx, &disk, &cache) == new, "{case}: old bytes stay");
+            }
+        }
+    }
+
+    /// The same for a parsed group descriptor: a checkpoint writes the table
+    /// to its home and then clears both caches, while a reader still has the
+    /// old descriptor in its hands (bd-mensp).
+    #[test]
+    fn a_group_descriptor_read_beside_a_checkpoint_does_not_stay_cached() {
+        // The table is in block 1, and this is its first free-blocks count.
+        const FREE_BLOCKS: usize = 4096 + 0x0C;
+        let cx = Cx::for_testing();
+        let disk = TestDevice::from_vec(build_ext4_image_with_state(EXT4_VALID_FS));
+        let device = InterruptedDevice::new(&disk);
+        let after_read = Arc::clone(&device.after_read);
+        let fs = OpenFs::from_device(&cx, Box::new(device), &OpenOptions::default()).unwrap();
+        let fs = Arc::new(fs);
+        let free_blocks = || {
+            let descriptor = fs.read_group_desc(&cx, GroupNumber(0));
+            descriptor.expect("read descriptor").free_blocks_count
+        };
+        fs.ext4_group_desc_cache.clear();
+        fs.ext4_base_block_cache.clear();
+        let before = free_blocks();
+        assert!(
+            fs.ext4_group_desc_cache.contains_key(&GroupNumber(0)),
+            "an undisturbed descriptor is cached"
+        );
+
+        fs.ext4_group_desc_cache.clear();
+        fs.ext4_base_block_cache.clear();
+        let checkpoint = Arc::downgrade(&fs);
+        *after_read.lock().unwrap() = Some(Box::new(move || {
+            let fs = checkpoint.upgrade().expect("still mounted");
+            disk.data.lock().unwrap()[FREE_BLOCKS] ^= 1;
+            fs.ext4_group_desc_cache.clear();
+            fs.ext4_base_block_cache.clear();
+        }));
+        assert_eq!(free_blocks(), before, "the reader was before the write");
+        assert!(after_read.lock().unwrap().is_none());
+        assert_eq!(free_blocks(), before ^ 1, "the old descriptor stays");
+    }
+
+    /// A reader that comes while a checkpoint drops the two caches still finds
+    /// the old descriptor. If that one were gone before its block, the reader
+    /// would parse the old block again, and the result would outlive the
+    /// checkpoint (bd-mensp).
+    #[test]
+    fn a_group_descriptor_parsed_from_a_block_that_is_dropped_does_not_stay_cached() {
+        const TABLE: BlockNumber = BlockNumber(1);
+        const FREE_BLOCKS: usize = 4096 + 0x0C;
+        let cx = Cx::for_testing();
+        let disk = TestDevice::from_vec(build_ext4_image_with_state(EXT4_VALID_FS));
+        let fs = OpenFs::from_device(&cx, Box::new(disk.clone()), &OpenOptions::default()).unwrap();
+        let free_blocks = || {
+            let descriptor = fs.read_group_desc(&cx, GroupNumber(0));
+            descriptor.expect("read descriptor").free_blocks_count
+        };
+        fs.forget_ext4_home_blocks();
+        let before = free_blocks();
+        assert!(fs.ext4_base_block_cache.contains_key(&TABLE));
+        disk.data.lock().unwrap()[FREE_BLOCKS] ^= 1;
+
+        // The checkpoint drops the blocks shard by shard. It stops before the
+        // one that has the table, and the reader comes.
+        let shards = &fs.ext4_base_block_cache.shards;
+        let of_the_table = TABLE.cache_shard() % FFS_CACHE_SHARDS;
+        assert!(
+            of_the_table > 1,
+            "the first shard says that the checkpoint is there"
+        );
+        let started = shards[0].lock().epoch;
+        let limit = std::time::Instant::now() + std::time::Duration::from_mins(1);
+        std::thread::scope(|threads| {
+            let held = shards[of_the_table - 1].lock();
+            let checkpoint = threads.spawn(|| fs.forget_ext4_home_blocks());
+            while shards[0].lock().epoch == started {
+                assert!(std::time::Instant::now() < limit, "no checkpoint came");
+                std::thread::yield_now();
+            }
+            assert_eq!(free_blocks(), before, "nothing is dropped yet");
+            drop(held);
+            checkpoint.join().expect("checkpoint");
+        });
+        assert_eq!(free_blocks(), before ^ 1, "the old descriptor stays");
+    }
+
+    /// A checkpoint can fail after it wrote the homes: at the sync behind them
+    /// and at the one that publishes the empty log. Both functions that write
+    /// homes through the journal then drop what the caches had (bd-mensp).
+    #[test]
+    fn a_failed_checkpoint_leaves_no_old_block_in_the_read_caches() {
+        type Flush = fn(&OpenFs, &Cx) -> Result<(), FfsError>;
+        let boundary: Flush = |fs, cx| {
+            fs.ext4_flush_boundary_via_jbd2(cx, CommitSeq(0))
+                .map(|_| ())
+        };
+        let checkpoint: Flush = |fs, cx| fs.flush_ext4_checkpoint(cx, false).map(|_| ());
+        let cx = Cx::for_testing();
+        for (name, flush) in [("boundary", boundary), ("checkpoint", checkpoint)] {
+            for (sync, phase) in [(3, "checkpoint sync"), (4, "cleanup sync")] {
+                let (mut fs, dev, _tmp) = open_writable_ext4_mkfs_with_crash_device(64)
+                    .expect("mkfs.ext4 is required for this test");
+                assert!(fs.attach_ext4_internal_jbd2_writer(&cx).unwrap());
+                fs.create(&cx, InodeNumber(2), OsStr::new("new"), 0o600, 0, 0)
+                    .unwrap();
+
+                // The table on the disk does not have the new file yet.
+                let group = GroupNumber(0);
+                let superblock = fs.ext4_superblock().unwrap();
+                let table = superblock.group_desc_offset(group).unwrap();
+                let table_block = BlockNumber(table / u64::from(fs.block_size()));
+                let size = superblock.group_desc_size();
+                let before = fs.read_group_desc(&cx, group).unwrap();
+                assert!(fs.ext4_group_desc_cache.contains_key(&group));
+                assert!(fs.ext4_base_block_cache.contains_key(&table_block));
+
+                dev.arm_sync_failure(dev.sync_count() + sync);
+                let error = flush(&fs, &cx).expect_err("the armed sync must fail");
+                assert!(error.to_string().contains(phase), "{name}: {error}");
+
+                let disk = dev.volatile.lock().clone();
+                let table = usize::try_from(table).unwrap();
+                let table = &disk[table..table + usize::from(size)];
+                let written = Ext4GroupDesc::parse_from_bytes(table, size).unwrap();
+                assert_ne!(written, before, "{name}, {phase}: no home was written");
+                let after = fs.read_group_desc(&cx, group).unwrap();
+                assert_eq!(after, written, "{name}, {phase}: a cache is old");
+            }
+        }
+    }
+
+    /// Orphan recovery can fail after its writes as well, and the mount then
+    /// goes on reading. It must not serve what recovery had read before: the
+    /// group descriptors, which then count the blocks of the orphan as used.
+    #[test]
+    fn a_failed_orphan_recovery_leaves_no_old_descriptor_in_the_read_caches() {
+        let mut image = build_ext4_image_with_orphan_chain(&[12]);
+        set_test_ext4_state(&mut image, EXT4_VALID_FS | EXT4_ORPHAN_FS);
+        let inode = test_inode_offset(12);
+        image[inode + 0x04..inode + 0x08].fill(0); // size
+        let descriptor =
+            |disk: &[u8]| Ext4GroupDesc::parse_from_bytes(&disk[4096..4096 + 32], 32).unwrap();
+        let before = descriptor(&image);
+
+        let dev = CrashDevice::from_vec(image);
+        dev.arm_sync_failure(1);
+        let cx = Cx::for_testing();
+        let fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &OpenOptions::default())
+            .expect("the mount stays readable");
+        let error = fs.ext4_orphan_recovery_error.as_deref();
+        assert!(
+            error.is_some_and(|error| error.contains("injected sync failure")),
+            "{error:?}"
+        );
+        let written = descriptor(&dev.volatile.lock());
+        assert_ne!(written, before, "recovery did not write the descriptor");
+        let after = fs.read_group_desc(&cx, GroupNumber(0)).unwrap();
+        assert_eq!(after, written, "it is from before the recovery");
+    }
+
+    #[test]
+    fn a_sharded_cache_refuses_what_was_read_before_a_removal() {
+        let cache: ShardedCache<u64, u8> = ShardedCache::new();
+        let len = || cache.len.load(std::sync::atomic::Ordering::Relaxed);
+        let miss = |key: u64| cache.lookup(&key).expect_err("not cached");
+        let shard = |key: u64| key.cache_shard() % FFS_CACHE_SHARDS;
+        let elsewhere = (2..).find(|key| shard(*key) != shard(1)).unwrap();
+
+        cache.fill(1, 10, miss(1), 0);
+        assert_eq!((cache.get(&1), len()), (None, 0), "beyond the limit");
+        cache.fill(1, 10, miss(1), 1);
+        assert_eq!((cache.get(&1), len()), (Some(10), 1));
+
+        cache.remove(&1);
+        let (early, other) = (miss(1), miss(elsewhere));
+        // The key is not there, and this still counts.
+        cache.remove(&1);
+        cache.fill(1, 11, early, 8);
+        assert_eq!(cache.get(&1), None);
+        cache.fill(elsewhere, 12, other, 8);
+        assert_eq!(cache.get(&elsewhere), Some(12), "another shard goes on");
+        cache.fill(1, 13, miss(1), 8);
+        assert_eq!((cache.get(&1), len()), (Some(13), 2));
+
+        cache.clear();
+        assert_eq!(
+            (cache.get(&1), cache.get(&elsewhere), len()),
+            (None, None, 0)
+        );
+        let early = [miss(1), miss(elsewhere)];
+        cache.clear();
+        cache.fill(1, 14, early[0], 8);
+        cache.fill(elsewhere, 15, early[1], 8);
+        assert_eq!(
+            (cache.get(&1), cache.get(&elsewhere), len()),
+            (None, None, 0)
         );
     }
 
