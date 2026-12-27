@@ -3269,6 +3269,8 @@ fn build_ext4_fast_commit_test_image() -> Vec<u8> {
 
     // Replay a complete record for an existing inode, and prove its metadata
     // changes. An empty record for absent inode 42 only exercised the old skip.
+    // The inode exists only if its bit in the bitmap says so.
+    image[3 * 4096 + 10 / 8] |= 1 << (10 % 8);
     let ino11_off = 4 * 4096 + 10 * 256;
     let mut raw_inode = image[ino11_off..ino11_off + 256].to_vec();
     raw_inode[0x10..0x14].copy_from_slice(&1_700_000_123_u32.to_le_bytes());
@@ -3978,7 +3980,7 @@ fn ext4_fast_commit_truncated_stream_falls_back_to_jbd2_only() {
     assert_eq!(fc.replay.last_tid, 0);
     assert_eq!(fc.replay.operations.len(), 0);
     assert_eq!(fc.replay.incomplete_transactions, 1);
-    assert!(fc.replay.fallback_required);
+    assert!(!fc.replay.fallback_required);
     assert_eq!(fc.replay.blocks_scanned, 1);
 
     let target = fs

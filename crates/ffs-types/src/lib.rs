@@ -780,6 +780,21 @@ pub const EXT4_XATTR_INDEX_HURD: u8 = 10;
 /// Magic number for ext4 xattr blocks.
 pub const EXT4_XATTR_MAGIC: u32 = 0xEA02_0000;
 
+/// The blocks at the end of a JBD2 journal that belong to fast commits, if it
+/// has the feature. `num_fc_blocks` is `s_num_fc_blks` of its superblock.
+///
+/// A size of 0 means 256: `tune2fs -O fast_commit` leaves the field like that,
+/// and Linux as well, while it writes there. Asked from Linux 6.12: its fast
+/// commits then start 255 blocks before the end of the journal.
+#[must_use]
+pub const fn jbd2_fast_commit_blocks(num_fc_blocks: u32) -> u32 {
+    if num_fc_blocks == 0 {
+        256
+    } else {
+        num_fc_blocks
+    }
+}
+
 // ── Checked arithmetic helpers ──────────────────────────────────────────────
 
 impl BlockNumber {

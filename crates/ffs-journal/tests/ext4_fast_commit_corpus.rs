@@ -101,7 +101,7 @@ fn assert_expected_operation(actual: &FcOperation, expected: &ExpectedOperation)
 }
 
 #[test]
-fn fast_commit_historical_malformed_fixtures_are_rejected() {
+fn fast_commit_historical_malformed_fixtures_commit_nothing() {
     // Retain these historical payloads byte-for-byte: their old expected
     // success is evidence of the former parser defect, not a kernel oracle.
     for name in [
@@ -111,9 +111,12 @@ fn fast_commit_historical_malformed_fixtures_are_rejected() {
         let fixture = load_fixture(name);
         let bytes = decode_hex_string(&fixture.fast_commit_hex);
         assert_eq!(&bytes[..4], &[9, 0, 16, 0]);
-        let error = replay_fast_commit(&bytes, 4096, 256)
-            .expect_err("historical oversized HEAD must not be accepted");
-        assert!(matches!(error, ffs_error::FfsError::Corruption { .. }));
+        // No cycle ever wrote them: the HEAD has a wrong length, and no TAIL
+        // holds its number and its checksum.
+        let replay = replay_fast_commit(&bytes, 4096, 256).expect("an area without a cycle");
+        assert_eq!(replay.operations, [] as [FcOperation; 0], "{name}");
+        assert_eq!(replay.transactions_found, 0, "{name}");
+        assert!(!replay.fallback_required, "{name}");
     }
 }
 
@@ -180,7 +183,7 @@ fn fast_commit_length_valid_stream_preserves_operations() {
 }
 
 #[test]
-fn fast_commit_missing_tail_fixture_forces_fallback() {
+fn fast_commit_missing_tail_fixture_commits_nothing() {
     let fixture = load_fixture("ext4_fast_commit_fallback_missing_tail.json");
     let mut bytes = length_valid_stream();
     // Remove exactly the final TAIL TLV, leaving the same complete operations.
@@ -193,7 +196,7 @@ fn fast_commit_missing_tail_fixture_forces_fallback() {
     );
     assert!(
         fixture.description.contains("truncated"),
-        "fixture description should explain the fallback reason"
+        "fixture description should explain why nothing is committed"
     );
     assert_eq!(
         replay.transactions_found,

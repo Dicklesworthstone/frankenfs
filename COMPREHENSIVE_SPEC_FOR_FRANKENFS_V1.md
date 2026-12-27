@@ -5144,25 +5144,84 @@ refinement work, but casefold directories are no longer globally excluded.
 ### 15.15 Fast Commit
 
 **Implemented (bounded contract).** `COMPAT_FAST_COMMIT` (0x0400). FrankenFS
-parses ext4 fast-commit tag streams in `ffs-journal`, buffers ordered logical
-operations until a committed `TAIL`, and forces fallback when the FC stream is
-truncated or incomplete. `OpenFs` collects mount-time fast-commit evidence from
-JBD2 journals that advertise `s_num_fc_blocks` and processes committed FC
-operations during ext4 open/recovery after ordinary JBD2 replay.
+parses ext4 fast-commit tag streams in `ffs-journal` and buffers ordered logical
+operations until a committed `TAIL`. `OpenFs` collects mount-time fast-commit
+evidence from internal JBD2 journals with the fast-commit feature and processes
+committed FC operations during ext4 open/recovery after ordinary JBD2 replay.
+The fast-commit area is the last `s_num_fc_blocks` blocks of the journal. After
+`tune2fs -O fast_commit` that field is 0, and the area has 256 blocks (asked
+from Linux 6.12).
+
+Only a `TAIL` with the right transaction number and checksum commits. A power cut
+during a later fsync can leave anything behind the last one, so the stream ends
+there, whatever follows, and what was committed before is recovered. Linux 6.12
+was asked with a zero sector, a wrong checksum, foreign bytes and a tag beyond
+its block in a later commit, and with the first, a middle or the last block of
+one missing: it mounts, with the earlier commits. An area that does not start
+with a `HEAD` was never written.
 
 Recovery must complete every committed operation or reject the open. A readable
 target does not establish that its directory entry, inode bytes or extent
 mapping was recovered. Ordinary JBD2 replay is not evidence of an equivalent
-recovery for omitted committed FC operations. A stream requiring fallback that
-also contains committed operations must be rejected until such equivalence is
-established. An incomplete transaction without committed operations remains
-eligible for ordinary JBD2-only recovery.
+recovery for omitted committed FC operations. So a committed transaction with a
+tag or a feature that FrankenFS does not know, or with an impossible payload
+length, rejects the open. (Linux 6.12 drops an unknown one and mounts.) Fast
+commits in an external journal are not looked at.
 
-The current implementation applies directory updates, inode updates, inline
-range deletion and coordinated single-leaf external extent recovery. Unsupported
-directory insertion or extent-tree growth, unreadable targets and mismatched
-final mappings propagate errors from `OpenFs`. Later range records supersede
-earlier overlapping records when checking the final mapping. `SimulateOverlay`
+Recovery is one JBD2 transaction. Every mount replays the full log before the
+fast commits, which takes the blocks of that log back to an older state, so a
+recovery that wrote its blocks one by one could not be repeated after a power
+cut. All passes therefore write to memory. What they changed is then committed
+under the fast commits' own transaction number, after the replayed blocks and a
+journal superblock that starts the log anew have each been synced. A cut before
+the commit block leaves the fast commits to recover again. After it, a mount
+replays the transaction, and the fast commits carry an old number. Recovery that
+does not fit into one transaction is refused. The log region of a journal ends
+where its fast-commit area begins, for writers as well as for replay.
+
+The same two syncs come before the first transaction of every writer that takes
+over a live log, and a log that the mount did not replay is refused to it.
+
+Records are not repeated one by one, because a record can be about something
+that no longer has its place at the end of the log. Recovery compares the state
+on the disk with the one after the last record, and goes from the first to the
+second.
+
+The final mapping of each file is computed before anything is written, from its
+extent tree on the disk (of any depth) and all its range records in their order;
+a record with an inline root brings its mapping along. The files then get exactly
+those blocks. Each name is followed to the end of the log in the same way:
+
+- A file has the links of its last INODE record and of the names after that.
+  Without links it is freed, with or without a record of its end.
+- A record with another generation is about another file. The one that had the
+  number before is freed, also if it was an orphan, and leaves the list of
+  orphans.
+- A new directory gets its blocks from its record and its entries from the
+  names. Linux does not log the bytes of its blocks, and no later record tells
+  its size or its links. So every block is initialized, blocks are added as the
+  names need them, and the links are counted from the directories in it. The
+  same goes for the links and the size of an old directory, which Linux does not
+  log at all; range records of one are ignored. A new directory starts linear,
+  also if its record has the index flag. It gets an index when it outgrows its
+  blocks on a volume with `dir_index`.
+
+Recovery refuses, with no block of the fast commits written:
+
+- a block outside the volume, in the metadata of a group, in use on the disk
+  unless the log takes it from its file, or given to two files;
+- an ADD_RANGE without an INODE record of the same file;
+- a range of a file without an extent tree, a tree of which neither the disk nor
+  a range record has a part, and an attribute block that the disk does not have;
+- an inode number to which the log gives two files without the end of the first;
+- a name that has another inode than its record says, a name in something that
+  is no directory at the end, and a new directory with two names;
+- the release of an inode that is in the volume's orphan file;
+- anything that takes or frees blocks on a volume with clusters of several
+  blocks.
+
+Unsupported directory insertion, unreadable targets and mismatched final
+mappings propagate errors from `OpenFs` in the same way. `SimulateOverlay`
 applies recovery to its private device overlay and must preserve the base image;
 explicit `Skip` is diagnostic and provides no recovery guarantee. Failure must
 preserve committed FC records for retry and must not publish a ready filesystem.

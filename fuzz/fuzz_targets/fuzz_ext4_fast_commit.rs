@@ -1,7 +1,7 @@
 #![no_main]
 
 use ffs_error::FfsError;
-use ffs_journal::{replay_fast_commit, FcDelRange, FcDentry, FcExtentRange, FcOperation};
+use ffs_journal::{FcDelRange, FcDentry, FcExtentRange, FcOperation, replay_fast_commit};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_INPUT_BYTES: usize = 4096;
@@ -44,6 +44,19 @@ fn build_fc_tag(tag_type: u16, payload: &[u8]) -> Vec<u8> {
     tag.extend_from_slice(&payload_len.to_le_bytes());
     tag.extend_from_slice(payload);
     tag
+}
+
+/// Appends the TAIL that commits `tags`: the cycle's number, the raw crc32c
+/// from 0 over every tag before it and its own header and number, and then
+/// `padding` bytes that fill the block.
+fn seal(mut tags: Vec<u8>, tid: u32, padding: usize) -> Vec<u8> {
+    let mut payload = tid.to_le_bytes().to_vec();
+    payload.resize(8 + padding, 0xA5);
+    let tail = tags.len();
+    tags.extend(build_fc_tag(8, &payload));
+    let crc = !crc32c::crc32c_append(!0, &tags[..tail + 8]);
+    tags[tail + 8..tail + 12].copy_from_slice(&crc.to_le_bytes());
+    tags
 }
 
 fn build_dentry_payload(cursor: &mut ByteCursor<'_>, boundary: bool) -> (Vec<u8>, FcDentry) {
@@ -113,6 +126,7 @@ fn build_del_range_payload(cursor: &mut ByteCursor<'_>) -> (Vec<u8>, FcDelRange)
     (payload, range)
 }
 
+/// A HEAD and one operation, still without the TAIL that commits them.
 fn build_structured_commit(
     data: &[u8],
     operation_selector: u8,
@@ -167,11 +181,6 @@ fn build_structured_commit(
         }
     };
 
-    let mut tail = Vec::with_capacity(8);
-    tail.extend_from_slice(&tid.to_le_bytes());
-    tail.extend_from_slice(&cursor.next_u32().to_le_bytes());
-    stream.extend(build_fc_tag(8, &tail));
-
     (stream, expected, tid)
 }
 
@@ -192,47 +201,38 @@ fn assert_clean_structured_commit(
 }
 
 fn assert_structured_padding_oracles(
-    stream: &[u8],
+    tags: &[u8],
     expected: &FcOperation,
     tid: u32,
     inode_size: u16,
 ) {
-    let mut zero_padded = stream.to_vec();
-    zero_padded.extend_from_slice(&[0_u8; 32]);
-    assert_clean_structured_commit(&zero_padded, expected, tid, inode_size);
+    let stream = seal(tags.to_vec(), tid, 0);
+    // What follows the last TAIL is not committed, whatever it is: nothing, or
+    // what a cut write or an earlier cycle left there.
+    for follows in [&[0_u8; 32][..], &[0xAB, 0xCD, 0xEF], &[0xA5; 64]] {
+        let mut followed = stream.clone();
+        followed.extend_from_slice(follows);
+        assert_clean_structured_commit(&followed, expected, tid, inode_size);
+    }
 
     // Insert an actual PAD TLV after the 12-byte HEAD record. Its contents
     // must not change the operation or commit metadata.
-    let mut tag_padded = stream[..12].to_vec();
+    let mut tag_padded = tags[..12].to_vec();
     tag_padded.extend(build_fc_tag(7, &[0xA5; 17]));
-    tag_padded.extend_from_slice(&stream[12..]);
-    assert_clean_structured_commit(&tag_padded, expected, tid, inode_size);
+    tag_padded.extend_from_slice(&tags[12..]);
+    assert_clean_structured_commit(&seal(tag_padded, tid, 0), expected, tid, inode_size);
 
     // TAIL has an eight-byte minimum, unlike the fixed-size HEAD. Extra
     // bytes inside its declared payload are valid block-filling padding.
-    let tail_start = stream.len() - 12;
-    for padding_len in [1, 32, 255] {
-        let mut tail_payload = stream[tail_start + 4..].to_vec();
-        tail_payload.resize(8 + padding_len, 0xA5);
-        let mut padded_tail = stream[..tail_start].to_vec();
-        padded_tail.extend(build_fc_tag(8, &tail_payload));
+    for padding in [1, 32, 255] {
+        let padded_tail = seal(tags.to_vec(), tid, padding);
         assert_clean_structured_commit(&padded_tail, expected, tid, inode_size);
     }
-
-    let mut nonzero_tail = stream.to_vec();
-    nonzero_tail.extend_from_slice(&[0xAB, 0xCD, 0xEF]);
-    let result = replay_fast_commit(&nonzero_tail, MAX_INPUT_BYTES, inode_size)
-        .expect("nonzero tail returns fallback result");
-    assert_eq!(result.transactions_found, 1);
-    assert_eq!(result.last_tid, tid);
-    assert_eq!(result.incomplete_transactions, 0);
-    assert!(result.fallback_required);
-    assert_eq!(result.operations.as_slice(), std::slice::from_ref(expected));
 }
 
 fn assert_malformed_tlv_lengths(inode_size: u16) {
-    // Complete known records with bad lengths are corruption, not a successful
-    // transaction or the recoverable fallback reserved for truncated input.
+    // A known record with a bad length is corruption when a valid TAIL commits
+    // it, and the end of the stream when none does.
     for (tag, lengths) in [
         (9, vec![7, 9]),
         (8, vec![0, 7]),
@@ -246,10 +246,10 @@ fn assert_malformed_tlv_lengths(inode_size: u16) {
         for len in lengths {
             let mut stream = build_fc_tag(9, &[0; 8]);
             stream.extend(build_fc_tag(tag, &vec![0; len]));
-            stream.extend(build_fc_tag(8, &[0; 8]));
+            assert_commits_nothing(&stream, inode_size);
             assert!(
                 matches!(
-                    replay_fast_commit(&stream, MAX_INPUT_BYTES, inode_size),
+                    replay_fast_commit(&seal(stream, 0, 0), MAX_INPUT_BYTES, inode_size),
                     Err(FfsError::Corruption { .. })
                 ),
                 "complete tag {tag} with payload length {len} must be corruption"
@@ -258,16 +258,27 @@ fn assert_malformed_tlv_lengths(inode_size: u16) {
     }
 }
 
-fn assert_truncated_transaction_requires_fallback(stream: &[u8], inode_size: u16) {
-    // Remove part of TAIL's declared payload while leaving the complete HEAD
-    // and operation. No operation may escape the uncommitted transaction.
-    let truncated = &stream[..stream.len() - 1];
-    let result = replay_fast_commit(truncated, MAX_INPUT_BYTES, inode_size)
-        .expect("truncation returns fallback");
+/// One transaction that no TAIL commits: none of it is replayed, and the mount
+/// goes on without it.
+fn assert_commits_nothing(stream: &[u8], inode_size: u16) {
+    let result = replay_fast_commit(stream, MAX_INPUT_BYTES, inode_size)
+        .expect("a cut transaction ends the stream");
     assert!(result.operations.is_empty());
     assert_eq!(result.transactions_found, 0);
-    assert_eq!(result.incomplete_transactions, 1);
-    assert!(result.fallback_required);
+    assert!(!result.fallback_required);
+}
+
+fn assert_torn_transaction_commits_nothing(tags: &[u8], tid: u32, inode_size: u16) {
+    assert_commits_nothing(tags, inode_size);
+    // A part of the TAIL is missing, a bit has changed, or it belongs to
+    // another cycle.
+    let sealed = seal(tags.to_vec(), tid, 0);
+    assert_commits_nothing(&sealed[..sealed.len() - 1], inode_size);
+    let mut changed = sealed;
+    let last = changed.len() - 1;
+    changed[last] ^= 1;
+    assert_commits_nothing(&changed, inode_size);
+    assert_commits_nothing(&seal(tags.to_vec(), tid.wrapping_add(1), 0), inode_size);
 }
 
 fn assert_arbitrary_replay_determinism(data: &[u8], inode_size: u16) {
@@ -286,13 +297,15 @@ fn assert_arbitrary_replay_determinism(data: &[u8], inode_size: u16) {
                 "fast-commit replay should be deterministic for successful parses"
             );
 
+            // Only the first transaction of a cycle has a HEAD, and only that is
+            // counted as scanned.
             assert!(
-                first.transactions_found <= first.blocks_scanned,
-                "committed transactions cannot exceed scanned HEAD blocks"
+                first.transactions_found == 0 || first.blocks_scanned > 0,
+                "nothing is committed before the first HEAD"
             );
             assert!(
-                first.transactions_found + first.incomplete_transactions <= first.blocks_scanned,
-                "each scanned HEAD can contribute at most one committed or discarded transaction"
+                first.incomplete_transactions <= first.blocks_scanned,
+                "a transaction is discarded only at the next HEAD or at the end"
             );
             assert!(
                 first.operations.is_empty() || first.transactions_found > 0,
@@ -307,13 +320,6 @@ fn assert_arbitrary_replay_determinism(data: &[u8], inode_size: u16) {
                 assert!(
                     first.operations.is_empty(),
                     "operations should only be committed after a valid TAIL tag"
-                );
-            }
-
-            if !first.fallback_required {
-                assert_eq!(
-                    first.incomplete_transactions, 0,
-                    "clean replay should not discard incomplete transactions"
                 );
             }
         }
@@ -339,11 +345,10 @@ fuzz_target!(|data: &[u8]| {
     for inode_size in [128, 256] {
         for selector in 0..6 {
             for boundary in [false, true] {
-                let (stream, expected, tid) =
+                let (tags, expected, tid) =
                     build_structured_commit(data, selector, inode_size, boundary);
-                assert_clean_structured_commit(&stream, &expected, tid, inode_size);
-                assert_structured_padding_oracles(&stream, &expected, tid, inode_size);
-                assert_truncated_transaction_requires_fallback(&stream, inode_size);
+                assert_structured_padding_oracles(&tags, &expected, tid, inode_size);
+                assert_torn_transaction_commits_nothing(&tags, tid, inode_size);
             }
         }
         assert_malformed_tlv_lengths(inode_size);
@@ -353,9 +358,8 @@ fuzz_target!(|data: &[u8]| {
         for encoded_len in [32768_u16, 32769] {
             let mut extent_seed = [0xFF; 20];
             extent_seed[12..14].copy_from_slice(&encoded_len.to_le_bytes());
-            let (stream, expected, tid) =
-                build_structured_commit(&extent_seed, 1, inode_size, false);
-            assert_clean_structured_commit(&stream, &expected, tid, inode_size);
+            let (tags, expected, tid) = build_structured_commit(&extent_seed, 1, inode_size, false);
+            assert_clean_structured_commit(&seal(tags, tid, 0), &expected, tid, inode_size);
         }
     }
 });

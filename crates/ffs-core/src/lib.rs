@@ -6001,51 +6001,535 @@ enum FcDirGrowth {
     AppendLinear,
 }
 
-/// One fast-commit range record of an inode, kept in log order.
-enum FcRangeOp {
+/// A range record of a fast-commit log, without its inode number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FcRange {
     Add(Ext4Extent),
-    Del { logical_block: u32, len: u32 },
+    Cut { logical_block: u32, len: u32 },
 }
 
-/// A `ffs_btree::BlockAllocator` that refuses to allocate (bd-6nwjx). Used by
-/// fast-commit ADD_RANGE recovery so an extent insert succeeds only when it
-/// fits an existing leaf with no tree growth — growth needs the writable-path
-/// block allocator, which is not available during mount recovery.
-struct NoGrowBlockAllocator {
-    has_metadata_csum: bool,
-    csum_seed: u32,
-    ino: u32,
-    generation: u32,
-}
-
-impl ffs_btree::BlockAllocator for NoGrowBlockAllocator {
-    fn alloc_block(&mut self, _cx: &Cx) -> ffs_error::Result<BlockNumber> {
-        Err(FfsError::UnsupportedFeature(
-            "fast-commit ADD_RANGE apply: extent-tree growth (block allocation) is not \
-             supported at recovery"
-                .into(),
-        ))
+impl FcRange {
+    fn added(range: &ffs_journal::FcExtentRange) -> Result<Self, FfsError> {
+        const UNWRITTEN: u16 = ffs_ondisk::ext4::EXT_INIT_MAX_LEN;
+        let len = u16::try_from(range.len).map_err(|_| {
+            FfsError::Format("fast-commit ADD_RANGE length exceeds extent encoding".into())
+        })?;
+        if len == 0 || len > UNWRITTEN || (range.unwritten && len == UNWRITTEN) {
+            return Err(FfsError::Format(
+                "fast-commit ADD_RANGE has an invalid extent length".into(),
+            ));
+        }
+        if u64::from(range.logical_block) + u64::from(len) > u64::from(u32::MAX) + 1 {
+            return Err(FfsError::Format(
+                "fast-commit logical range overflow".into(),
+            ));
+        }
+        Ok(Self::Add(Ext4Extent {
+            logical_block: range.logical_block,
+            raw_len: if range.unwritten {
+                len + UNWRITTEN
+            } else {
+                len
+            },
+            physical_start: range.physical_block,
+        }))
     }
 
-    fn free_block(&mut self, _cx: &Cx, _block: BlockNumber) -> ffs_error::Result<()> {
-        Err(FfsError::UnsupportedFeature(
-            "fast-commit ADD_RANGE apply: extent-tree node free is not supported at recovery"
-                .into(),
-        ))
+    /// The mapping that `ranges`, one after another, make of `extents`.
+    fn apply(ranges: &[Self], extents: &[Ext4Extent]) -> Vec<Ext4Extent> {
+        let mut mapping: BTreeMap<u32, Ext4Extent> = extents
+            .iter()
+            .map(|extent| (extent.logical_block, *extent))
+            .collect();
+        for range in ranges {
+            match *range {
+                Self::Add(extent) => {
+                    if !Self::is_mapped(&mapping, extent) {
+                        Self::cut(
+                            &mut mapping,
+                            extent.logical_block,
+                            u32::from(extent.actual_len()),
+                        );
+                        mapping.insert(extent.logical_block, extent);
+                    }
+                }
+                Self::Cut { logical_block, len } => Self::cut(&mut mapping, logical_block, len),
+            }
+        }
+        mapping.into_values().collect()
+    }
+
+    /// Whether `mapping` has all of `extent` inside one of its own extents.
+    fn is_mapped(mapping: &BTreeMap<u32, Ext4Extent>, extent: Ext4Extent) -> bool {
+        mapping
+            .range(..=extent.logical_block)
+            .next_back()
+            .is_some_and(|(_, held)| {
+                let skipped = extent.logical_block - held.logical_block;
+                held.physical_start.checked_add(u64::from(skipped)) == Some(extent.physical_start)
+                    && held.is_unwritten() == extent.is_unwritten()
+                    && u64::from(skipped) + u64::from(extent.actual_len())
+                        <= u64::from(held.actual_len())
+            })
+    }
+
+    fn cut(mapping: &mut BTreeMap<u32, Ext4Extent>, logical_block: u32, len: u32) {
+        let logical = |extent: &Ext4Extent| {
+            let first = u64::from(extent.logical_block);
+            (first, first + u64::from(extent.actual_len()))
+        };
+        let start = u64::from(logical_block);
+        let end = start + u64::from(len);
+        let from = mapping
+            .range(..=logical_block)
+            .next_back()
+            .map_or(logical_block, |(&first, _)| first);
+        let touched: Vec<Ext4Extent> = mapping
+            .range(from..)
+            .map(|(_, extent)| *extent)
+            .take_while(|extent| logical(extent).0 < end)
+            .filter(|extent| logical(extent).1 > start)
+            .collect();
+        for extent in touched {
+            mapping.remove(&extent.logical_block);
+            let (first, last) = logical(&extent);
+            for (first_left, last_left) in [(first, start), (end, last)] {
+                if first_left < last_left {
+                    let left = Ext4Extent {
+                        logical_block: first_left as u32,
+                        raw_len: (last_left - first_left) as u16
+                            + if extent.is_unwritten() {
+                                ffs_ondisk::ext4::EXT_INIT_MAX_LEN
+                            } else {
+                                0
+                            },
+                        physical_start: extent.physical_start + (first_left - first),
+                    };
+                    mapping.insert(left.logical_block, left);
+                }
+            }
+        }
+    }
+}
+
+/// What a fast-commit log says about one inode number, as far as it is about
+/// the file that has the number in the end.
+///
+/// The number can have belonged to another file before, on the disk or earlier
+/// in the log. Two files with one number have different generations.
+#[derive(Debug, Default)]
+struct FcInodeLog<'a> {
+    /// The range records in the order of the log.
+    ranges: Vec<FcRange>,
+    /// The last INODE record. A file without a link is one that a program still
+    /// had open, or that was made without a name. It can get a name later.
+    record: Option<&'a [u8]>,
+    /// Whether the log had another file with this number.
+    reused: bool,
+    /// So many of `ranges` are about the file on the disk, if that is another
+    /// one than the file in `record`.
+    before: usize,
+    /// How many of `ranges` precede the last record that can have ended the
+    /// file: an inode without a link, or the UNLINK of a name.
+    ended: Option<usize>,
+}
+
+impl<'a> FcInodeLog<'a> {
+    /// The generation of the file in an inode's on-disk bytes.
+    fn generation(raw: &[u8]) -> &[u8] {
+        &raw[0x64..0x68]
+    }
+
+    fn collect(
+        operations: &'a [ffs_journal::FcOperation],
+    ) -> Result<BTreeMap<u32, Self>, FfsError> {
+        let mut logs: BTreeMap<u32, Self> = BTreeMap::new();
+        for operation in operations {
+            match operation {
+                ffs_journal::FcOperation::AddRange(range) => {
+                    let added = FcRange::added(range)?;
+                    logs.entry(range.ino).or_default().ranges.push(added);
+                }
+                ffs_journal::FcOperation::DelRange(range) => {
+                    if range.len > 0 {
+                        logs.entry(range.ino)
+                            .or_default()
+                            .ranges
+                            .push(FcRange::Cut {
+                                logical_block: range.logical_block,
+                                len: range.len,
+                            });
+                    }
+                }
+                ffs_journal::FcOperation::Unlink(dentry) => {
+                    if let Some(log) = logs.get_mut(&dentry.ino) {
+                        log.ended = Some(log.ranges.len());
+                    }
+                }
+                ffs_journal::FcOperation::InodeUpdate(ino, raw) if Self::is_inode(raw) => {
+                    logs.entry(*ino).or_default().add_record(*ino, raw)?;
+                }
+                ffs_journal::FcOperation::InodeUpdate(..)
+                | ffs_journal::FcOperation::Create(_)
+                | ffs_journal::FcOperation::Link(_) => {}
+            }
+        }
+        Ok(logs)
+    }
+
+    /// Whether the body of an INODE record is one. Bytes without a mode are not.
+    fn is_inode(raw: &[u8]) -> bool {
+        raw.len() >= usize::from(ffs_ondisk::ext4::EXT4_GOOD_OLD_INODE_SIZE) && raw[..2] != [0, 0]
+    }
+
+    /// Whether the file that the disk has in `raw` keeps the number.
+    fn is_about(&self, raw: &[u8]) -> bool {
+        !self.reused
+            && self
+                .record
+                .is_none_or(|record| Self::generation(record) == Self::generation(raw))
+    }
+
+    fn add_record(&mut self, ino: u32, raw: &'a [u8]) -> Result<(), FfsError> {
+        let ended = self.ended.take();
+        match self.record {
+            Some(last) if Self::generation(last) != Self::generation(raw) => {
+                let ended = ended.ok_or_else(|| {
+                    FfsError::UnsupportedFeature(format!(
+                        "fast-commit log gives inode {ino} to another file without the end of the \
+                         first"
+                    ))
+                })?;
+                self.ranges.drain(..ended);
+                self.before = 0;
+                self.reused = true;
+            }
+            Some(_) => {}
+            None => self.before = ended.unwrap_or(0),
+        }
+        if raw[0x1A..0x1C] == [0, 0] {
+            self.ended = Some(self.ranges.len());
+        }
+        self.record = Some(raw);
+        Ok(())
+    }
+}
+
+/// What a fast-commit log makes of one name in a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FcName {
+    /// The inode that has the name on the disk, and whether it is a directory.
+    before: Option<(u32, bool)>,
+    /// The inode that has the name at the end of the log.
+    after: Option<u32>,
+}
+
+/// The names in a fast-commit log, by directory and name.
+///
+/// Recovery brings each name from its state on the disk to the one at the end
+/// of the log. It does not repeat the records one by one: a directory in the
+/// middle of the log may be a file at its end, with the same number.
+///
+/// Names are the bytes of the records. In a directory that ignores case, one
+/// name can be there in two spellings. A log that takes one spelling away and
+/// adds another one is followed; where a second spelling hides an entry that
+/// the log changed, the trace finds another inode than the record and refuses.
+#[derive(Debug, Default)]
+struct FcNames {
+    names: BTreeMap<(u32, Vec<u8>), FcName>,
+    /// How many names an inode got since its last INODE record, or lost if the
+    /// number is negative. The count in the record does not have these. Linux
+    /// writes no record when an inode loses its last name.
+    since_record: BTreeMap<u32, i64>,
+}
+
+impl FcNames {
+    /// Follow each name through the log. `on_disk` looks a name up as it was
+    /// before the log.
+    fn trace(
+        operations: &[ffs_journal::FcOperation],
+        mut on_disk: impl FnMut(&ffs_journal::FcDentry) -> Result<Option<(u32, bool)>, FfsError>,
+    ) -> Result<Self, FfsError> {
+        let mut traced = Self::default();
+        for operation in operations {
+            // A new inode has its first name in the count of its own record,
+            // which stands before the CREAT.
+            let (dentry, stays, change) = match operation {
+                ffs_journal::FcOperation::Create(dentry) => (dentry, true, 0),
+                ffs_journal::FcOperation::Link(dentry) => (dentry, true, 1),
+                ffs_journal::FcOperation::Unlink(dentry) => (dentry, false, -1),
+                ffs_journal::FcOperation::InodeUpdate(ino, _) => {
+                    traced.since_record.remove(ino);
+                    continue;
+                }
+                ffs_journal::FcOperation::AddRange(_) | ffs_journal::FcOperation::DelRange(_) => {
+                    continue;
+                }
+            };
+            let key = (dentry.parent_ino, dentry.name.clone());
+            let name = match traced.names.entry(key) {
+                std::collections::btree_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::btree_map::Entry::Vacant(new) => {
+                    let before = on_disk(dentry)?;
+                    new.insert(FcName {
+                        before,
+                        after: before.map(|(ino, _)| ino),
+                    })
+                }
+            };
+            match name.after {
+                Some(found) if found != dentry.ino => {
+                    let record = if stays { "entry" } else { "UNLINK" };
+                    return Err(FfsError::Corruption {
+                        block: 0,
+                        detail: format!(
+                            "fast-commit {record} in parent {} found inode {found}, expected {}",
+                            dentry.parent_ino, dentry.ino
+                        ),
+                    });
+                }
+                // The disk had it already, or a name came and went between two
+                // commits and the log has only its end.
+                found if found.is_some() == stays => continue,
+                _ => {}
+            }
+            name.after = stays.then_some(dentry.ino);
+            *traced.since_record.entry(dentry.ino).or_default() += change;
+        }
+        Ok(traced)
+    }
+
+    /// How many links an inode has at the end of the log, from the inode of its
+    /// last record or, without one, from the disk. `None` if it is gone.
+    fn links(&self, ino: u32, raw: &[u8]) -> Option<u16> {
+        let change = self.since_record.get(&ino).copied().unwrap_or(0);
+        let is_dir = u16::from_le_bytes([raw[0], raw[1]]) & 0xF000 == 0x4000;
+        // A directory has one name. The rest of its count are its own "." and
+        // the ".." of each subdirectory.
+        if is_dir && change < 0 {
+            return None;
+        }
+        let links = i64::from(u16::from_le_bytes([raw[0x1A], raw[0x1B]])) + change;
+        (links > 0).then(|| u16::try_from(links).unwrap_or(u16::MAX))
+    }
+}
+
+/// An inode as it is on the disk before fast-commit recovery changes it.
+struct FcDiskInode {
+    raw: Vec<u8>,
+    inode: Ext4Inode,
+    /// Whether it has an extent tree, with these extents and tree blocks.
+    is_mapped: bool,
+    extents: Vec<Ext4Extent>,
+    nodes: Vec<u64>,
+}
+
+impl FcDiskInode {
+    /// Whether the inode is a directory that keeps its blocks whatever the log
+    /// says of them. A directory grows without a full commit, and the root in
+    /// its INODE record then names blocks that nobody wrote. Recovery puts the
+    /// names into the blocks on the disk and adds its own if they are full.
+    fn keeps_its_blocks(&self) -> bool {
+        self.is_mapped && self.inode.is_dir() && self.inode.links_count > 0
+    }
+
+    /// The bytes of a directory that keeps its blocks, with everything else
+    /// from its INODE record.
+    fn with_record(&self, record: &[u8]) -> Vec<u8> {
+        let mut raw = self.raw.clone();
+        raw[..record.len()].copy_from_slice(record);
+        // i_size_lo, i_links_count, i_blocks_lo, i_block, i_size_high and
+        // l_i_blocks_high. The links follow from the names.
+        for (at, len) in [
+            (0x04, 4),
+            (0x1A, 2),
+            (0x1C, 4),
+            (0x28, 60),
+            (0x6C, 4),
+            (0x74, 2),
+        ] {
+            raw[at..at + len].copy_from_slice(&self.raw[at..at + len]);
+        }
+        let flags = |raw: &[u8]| u32::from_le_bytes([raw[0x20], raw[0x21], raw[0x22], raw[0x23]]);
+        let indexed = flags(&self.raw) & ffs_types::EXT4_INDEX_FL;
+        let flags = flags(&raw) & !ffs_types::EXT4_INDEX_FL | indexed;
+        raw[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+        raw
+    }
+}
+
+/// Where the extent root of a recovered inode comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FcTree {
+    /// From the inode's own bytes, without tree blocks.
+    Inline,
+    /// From the disk, with its tree blocks.
+    Kept,
+    /// It is still to be built.
+    Rebuilt,
+}
+
+/// An inode as [`OpenFs::recover_fast_commit_inodes`] will leave it.
+struct FcInodePlan {
+    ino: u32,
+    /// The bytes for the inode table, but for the root of a tree that is still
+    /// to be built and the block count that goes with it.
+    raw: Vec<u8>,
+    mapping: Vec<Ext4Extent>,
+    tree: FcTree,
+    /// What the inode owns on the disk.
+    old_extents: Vec<Ext4Extent>,
+    old_nodes: Vec<u64>,
+}
+
+impl FcInodePlan {
+    /// Whether the inode owns in the end what it owns on the disk.
+    fn moves_no_block(&self) -> bool {
+        self.mapping == self.old_extents && (self.tree == FcTree::Kept || self.old_nodes.is_empty())
+    }
+
+    /// What the inode owns in the end, without the blocks of a tree that is
+    /// still to be built.
+    fn blocks(&self) -> impl Iterator<Item = FcBlocks> + '_ {
+        let nodes: &[u64] = if self.tree == FcTree::Kept {
+            &self.old_nodes
+        } else {
+            &[]
+        };
+        FcBlocks::of(self.ino, &self.mapping, nodes)
+    }
+
+    fn old_blocks(&self) -> impl Iterator<Item = FcBlocks> + '_ {
+        FcBlocks::of(self.ino, &self.old_extents, &self.old_nodes)
+    }
+}
+
+/// Blocks of the volume that belong to one inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FcBlocks {
+    start: u64,
+    end: u64,
+    ino: u32,
+}
+
+impl FcBlocks {
+    fn of<'a>(
+        ino: u32,
+        extents: &'a [Ext4Extent],
+        nodes: &'a [u64],
+    ) -> impl Iterator<Item = Self> + 'a {
+        let extents = extents
+            .iter()
+            .map(|extent| (extent.physical_start, u64::from(extent.actual_len())));
+        extents
+            .chain(nodes.iter().map(|&node| (node, 1)))
+            .map(move |(start, len)| Self {
+                start,
+                end: start.saturating_add(len),
+                ino,
+            })
+    }
+
+    /// `all` in the order of the volume, if no block is in it twice.
+    fn sorted(all: impl Iterator<Item = Self>) -> Result<Vec<Self>, FfsError> {
+        let mut sorted: Vec<Self> = all.collect();
+        sorted.sort_unstable();
+        for pair in sorted.windows(2) {
+            if pair[1].start < pair[0].end {
+                return Err(FfsError::Corruption {
+                    block: pair[1].start,
+                    detail: format!(
+                        "fast-commit recovery finds a block of inode {} in inode {} as well",
+                        pair[0].ino, pair[1].ino
+                    ),
+                });
+            }
+        }
+        Ok(sorted)
+    }
+
+    /// Those of `sorted` that share a block with `self`.
+    fn overlapping(self, sorted: &[Self]) -> impl Iterator<Item = &Self> {
+        let first = sorted.partition_point(|taken| taken.end <= self.start);
+        sorted[first..]
+            .iter()
+            .take_while(move |taken| taken.start < self.end)
+    }
+
+    /// The pieces of `self` outside `sorted`.
+    fn outside(self, sorted: &[Self]) -> Vec<Self> {
+        let mut outside = Vec::new();
+        let mut rest = self;
+        for taken in self.overlapping(sorted) {
+            if rest.start < taken.start {
+                outside.push(Self {
+                    end: taken.start,
+                    ..rest
+                });
+            }
+            rest.start = taken.end;
+        }
+        if rest.start < rest.end {
+            outside.push(rest);
+        }
+        outside
+    }
+
+    fn len(self) -> Result<u32, FfsError> {
+        u32::try_from(self.end - self.start).map_err(|_| FfsError::Corruption {
+            block: self.start,
+            detail: format!("inode {} has an extent of more than u32 blocks", self.ino),
+        })
+    }
+}
+
+/// What [`OpenFs::recover_fast_commit_inodes`] leaves to the steps after it.
+#[derive(Default)]
+struct FcInodes {
+    /// Numbers whose last file ends in the log.
+    gone: BTreeSet<u32>,
+    /// Numbers of which the file on the disk is freed. Another file from the
+    /// log can have one of them now.
+    released: BTreeSet<u32>,
+    /// Directories that the log makes. Their blocks are still to be written.
+    new_dirs: BTreeSet<u32>,
+    /// The range records that hold for the files that stay.
+    ranges: BTreeMap<u32, Vec<FcRange>>,
+}
+
+/// The volume's list of orphans without those that fast-commit recovery frees.
+#[derive(Default)]
+struct FcOrphans {
+    /// The head that the superblock has.
+    old_head: u32,
+    head: u32,
+    /// The inode after each one in the list, or 0. The field for its time of
+    /// deletion holds it.
+    links: BTreeMap<u32, u32>,
+}
+
+/// Gives a rebuilt extent tree the blocks of the old one before it takes new
+/// blocks from the volume.
+struct FcTreeAllocator<'a> {
+    own: Vec<u64>,
+    volume: ffs_extent::GroupBlockAllocator<'a>,
+}
+
+impl ffs_btree::BlockAllocator for FcTreeAllocator<'_> {
+    fn alloc_block(&mut self, cx: &Cx) -> ffs_error::Result<BlockNumber> {
+        match self.own.pop() {
+            Some(block) => Ok(BlockNumber(block)),
+            None => self.volume.alloc_block(cx),
+        }
+    }
+
+    fn free_block(&mut self, _cx: &Cx, block: BlockNumber) -> ffs_error::Result<()> {
+        self.own.push(block.0);
+        Ok(())
     }
 
     fn finalize_node(&self, block: &mut [u8]) {
-        // A no-grow insert rewrites an EXISTING leaf in place; on metadata_csum
-        // filesystems that leaf carries a CRC32C tail keyed on the csum seed +
-        // owning inode, so re-stamp it (mirrors GroupBlockAllocator).
-        if self.has_metadata_csum {
-            ffs_ondisk::ext4::stamp_extent_block_checksum(
-                block,
-                self.csum_seed,
-                self.ino,
-                self.generation,
-            );
-        }
+        self.volume.finalize_node(block);
     }
 }
 
@@ -9185,6 +9669,122 @@ impl ByteDevice for RecoveryWriteTrackerDevice {
     }
 }
 
+/// Keeps in memory what fast-commit recovery writes.
+///
+/// Reads see the kept blocks, so the recovery passes work as if they changed
+/// the volume. Their caller then commits the blocks as one journal
+/// transaction (bd-52sor).
+struct RecoveryCaptureDevice {
+    inner: Arc<dyn ByteDevice>,
+    block_size: usize,
+    blocks: RwLock<BTreeMap<BlockNumber, Vec<u8>>>,
+}
+
+/// The part of a byte range that lies in one block.
+struct BlockPiece {
+    block: BlockNumber,
+    in_block: std::ops::Range<usize>,
+    in_buffer: std::ops::Range<usize>,
+}
+
+impl RecoveryCaptureDevice {
+    fn new(inner: Arc<dyn ByteDevice>, block_size: usize) -> Self {
+        Self {
+            inner,
+            block_size: block_size.max(1),
+            blocks: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// Cut `len` bytes at `offset` at the block boundaries.
+    fn pieces(&self, offset: ByteOffset, len: usize) -> Result<Vec<BlockPiece>, FfsError> {
+        let end = offset
+            .0
+            .checked_add(len as u64)
+            .filter(|end| *end <= self.inner.len_bytes())
+            .ok_or_else(|| {
+                FfsError::Format(format!(
+                    "recovery touches {len} bytes at {}, behind the end of the volume",
+                    offset.0
+                ))
+            })?;
+        let block_size = self.block_size as u64;
+        let mut pieces = Vec::with_capacity(len / self.block_size + 2);
+        let mut at = offset.0;
+        let mut done = 0;
+        while at < end {
+            let start = (at % block_size) as usize;
+            let take = (self.block_size - start).min(len - done);
+            pieces.push(BlockPiece {
+                block: BlockNumber(at / block_size),
+                in_block: start..start + take,
+                in_buffer: done..done + take,
+            });
+            at += take as u64;
+            done += take;
+        }
+        Ok(pieces)
+    }
+
+    fn read_block(&self, cx: &Cx, block: BlockNumber) -> Result<Vec<u8>, FfsError> {
+        let mut bytes = vec![0_u8; self.block_size];
+        let offset = ByteOffset(block.0 * self.block_size as u64);
+        self.inner.read_exact_at(cx, offset, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// The kept blocks whose content is not the volume's own.
+    fn changed_blocks(&self, cx: &Cx) -> Result<BTreeMap<BlockNumber, Vec<u8>>, FfsError> {
+        let mut changed = std::mem::take(&mut *self.blocks.write());
+        let mut unchanged = Vec::new();
+        for (block, bytes) in &changed {
+            if self.read_block(cx, *block)? == *bytes {
+                unchanged.push(*block);
+            }
+        }
+        for block in unchanged {
+            changed.remove(&block);
+        }
+        Ok(changed)
+    }
+}
+
+impl ByteDevice for RecoveryCaptureDevice {
+    fn len_bytes(&self) -> u64 {
+        self.inner.len_bytes()
+    }
+
+    fn read_exact_at(&self, cx: &Cx, offset: ByteOffset, buf: &mut [u8]) -> Result<(), FfsError> {
+        let pieces = self.pieces(offset, buf.len())?;
+        self.inner.read_exact_at(cx, offset, buf)?;
+        let blocks = self.blocks.read();
+        for piece in pieces {
+            if let Some(bytes) = blocks.get(&piece.block) {
+                buf[piece.in_buffer].copy_from_slice(&bytes[piece.in_block]);
+            }
+        }
+        drop(blocks);
+        Ok(())
+    }
+
+    fn write_all_at(&self, cx: &Cx, offset: ByteOffset, buf: &[u8]) -> Result<(), FfsError> {
+        for piece in self.pieces(offset, buf.len())? {
+            let kept = self.blocks.write().remove(&piece.block);
+            let mut bytes = match kept {
+                Some(bytes) => bytes,
+                None => self.read_block(cx, piece.block)?,
+            };
+            bytes[piece.in_block].copy_from_slice(&buf[piece.in_buffer]);
+            self.blocks.write().insert(piece.block, bytes);
+        }
+        Ok(())
+    }
+
+    fn sync(&self, _cx: &Cx) -> Result<(), FfsError> {
+        Ok(())
+    }
+}
+
 impl OpenFs {
     /// Open a filesystem image read-only with validation enabled.
     ///
@@ -10012,32 +10612,32 @@ impl OpenFs {
             if options.ext4_journal_replay_mode != Ext4JournalReplayMode::Skip
                 && let Some(evidence) = fs.ext4_fast_commit_replay.as_ref()
                 && evidence.replay.fallback_required
-                && !evidence.replay.operations.is_empty()
             {
                 return Err(FfsError::UnsupportedFeature(
-                    "fast-commit stream requires fallback but contains committed operations; \
-                     equivalent full-journal recovery is not established"
+                    "the journal has a committed fast commit with a record or a feature that \
+                     FrankenFS does not know; a mount without it would lose what was synced, so \
+                     recover the volume with e2fsck first"
                         .into(),
                 ));
             }
 
-            // Apply fast-commit operations if we have committed FC transactions
-            // that don't require fallback to full JBD2 replay.
             let maybe_fc_ops = fs.ext4_fast_commit_replay.as_ref().and_then(|evidence| {
                 (!evidence.replay.fallback_required && !evidence.replay.operations.is_empty())
-                    .then(|| evidence.replay.operations.clone())
+                    .then(|| (evidence.replay.operations.clone(), evidence.replay.last_tid))
             });
-            if let Some(operations) = maybe_fc_ops {
+            if let Some((operations, tid)) = maybe_fc_ops {
                 // SimulateOverlay already wraps dev in OverlayByteDevice, so
                 // replay must apply there too to expose a recovered read view.
                 // Only Skip is observational; overlay writes never reach the
                 // underlying image.
-                let writes_allowed =
-                    options.ext4_journal_replay_mode != Ext4JournalReplayMode::Skip;
                 // A full JBD2 replay is not a substitute for a committed FC
                 // transaction. Do not expose a filesystem whose recovery
                 // failed after applying only part of that transaction.
-                let verified = fs.apply_fast_commit_operations(cx, &operations, writes_allowed)?;
+                let verified = if options.ext4_journal_replay_mode == Ext4JournalReplayMode::Skip {
+                    fs.apply_fast_commit_operations(cx, &operations, false)?
+                } else {
+                    fs.recover_ext4_fast_commits(cx, &operations, tid)?
+                };
                 if let Some(evidence) = fs.ext4_fast_commit_replay.as_mut() {
                     evidence.verified_operations = u64::try_from(verified).unwrap_or(u64::MAX);
                     info!(
@@ -11172,11 +11772,12 @@ impl OpenFs {
             let (free_blocks, free_inodes) = Self::ext4_fold_group_free_totals(&alloc);
             self.ext4_write_superblock_free_totals(cx, &block_dev, free_blocks, free_inodes)?;
             let (new_state, new_checksum) =
-                self.ext4_write_cleared_orphan_superblock(cx, &block_dev)?;
+                self.ext4_write_superblock_orphan_head(cx, &block_dev, 0)?;
             (new_state, new_checksum, block_dev.take_writes())
         };
 
         if let Some(mut journal) = self.open_ext4_internal_jbd2_writer(cx)? {
+            self.start_ext4_log_anew(cx, &journal)?;
             self.ext4_journal_and_checkpoint(cx, &mut journal, &mut writes)?;
             info!(
                 blocks = writes.len(),
@@ -11948,16 +12549,18 @@ impl OpenFs {
         }
     }
 
-    /// Write the superblock with the orphan list cleared (`s_last_orphan = 0`,
-    /// `EXT4_ORPHAN_FS` off, checksum restamped) through `dev`, returning the
-    /// new state and, on a metadata_csum filesystem, the new checksum, for the
-    /// caller to mirror into the in-memory superblock once the write is
-    /// durable (bd-xsu7s: `dev` is orphan recovery's capture, so this lands in
-    /// the same journaled transaction as the cleanup itself).
-    fn ext4_write_cleared_orphan_superblock(
+    /// Write the superblock with another head of the orphan list
+    /// (`s_last_orphan`; with 0 also `EXT4_ORPHAN_FS` off; checksum restamped)
+    /// through `dev`, returning the new state and, on a metadata_csum
+    /// filesystem, the new checksum, for the caller to mirror into the
+    /// in-memory superblock once the write is durable (bd-xsu7s: `dev` is a
+    /// recovery pass's capture, so this lands in the same journaled transaction
+    /// as the change of the list itself).
+    fn ext4_write_superblock_orphan_head(
         &self,
         cx: &Cx,
         dev: &dyn BlockDevice,
+        head: u32,
     ) -> Result<(u16, Option<u32>), FfsError> {
         // The superblock lives at byte 1024. For block sizes <= 1024 (e.g. a
         // 1024-byte-block fs) that is a *later* block, not block 0, and the
@@ -11967,9 +12570,13 @@ impl OpenFs {
         let mut block_data = dev.read_block(cx, sb_block)?.into_inner();
 
         let old_state = u16::from_le_bytes([block_data[sb_off + 0x3A], block_data[sb_off + 0x3B]]);
-        let new_state = old_state & !EXT4_ORPHAN_FS;
+        let new_state = if head == 0 {
+            old_state & !EXT4_ORPHAN_FS
+        } else {
+            old_state
+        };
         block_data[sb_off + 0x3A..sb_off + 0x3C].copy_from_slice(&new_state.to_le_bytes());
-        block_data[sb_off + 0xE8..sb_off + 0xEC].copy_from_slice(&0_u32.to_le_bytes());
+        block_data[sb_off + 0xE8..sb_off + 0xEC].copy_from_slice(&head.to_le_bytes());
 
         let checksum = self
             .ext4_superblock()
@@ -12337,7 +12944,7 @@ impl OpenFs {
             }
         }
         let evidence = Ext4FastCommitReplayEvidence {
-            reserved_fc_blocks: journal_sb.num_fc_blocks,
+            reserved_fc_blocks: journal_sb.fast_commit_blocks(),
             bytes_collected: u64::try_from(fc_bytes.len()).unwrap_or(u64::MAX),
             verified_operations: 0,
             replay,
@@ -12356,362 +12963,827 @@ impl OpenFs {
         Ok(Some(evidence))
     }
 
-    /// Apply fast-commit operations to the filesystem metadata.
+    /// Recover the committed fast commits `operations` of cycle `tid`, all or
+    /// nothing.
     ///
-    /// Apply supported directory, inode and extent recovery to the base device
-    /// or replay overlay. Unsupported mutations and unreadable targets must
-    /// stop recovery; preceding JBD2 replay cannot substitute for missing FC
-    /// operations. With writes disabled, only collect target-readability
-    /// evidence for an explicit Skip open.
+    /// Every mount replays the full log before it comes to the fast commits,
+    /// and that takes the blocks of the log back to an older state. Had a
+    /// recovery written its blocks one by one and been cut off, the next one
+    /// would start from old and new blocks side by side: a second DEL_RANGE
+    /// would free a block twice, or read a tree whose nodes are gone. So the
+    /// passes write to memory, and what they changed is committed as the
+    /// journal's transaction `tid`. A cut before its commit block leaves the
+    /// volume as no pass had touched it, with the fast commits still to
+    /// recover. After it the transaction is replayed instead, and the fast
+    /// commits are stale because the log has a full commit of their number
+    /// (bd-52sor).
     ///
-    /// The returned count describes verified targets, not a separate durability
-    /// boundary. External crash-image validation is still required.
+    /// A recovery that a pass refuses has written nothing.
+    fn recover_ext4_fast_commits(
+        &mut self,
+        cx: &Cx,
+        operations: &[ffs_journal::FcOperation],
+        tid: u32,
+    ) -> Result<usize, FfsError> {
+        let block_size = usize::try_from(self.block_size())
+            .map_err(|_| FfsError::Format("block size exceeds usize".into()))?;
+        let volume = Arc::clone(&self.dev);
+        let capture = Arc::new(RecoveryCaptureDevice::new(Arc::clone(&volume), block_size));
+        self.dev = Arc::clone(&capture) as Arc<dyn ByteDevice>;
+        let recovered = self
+            .apply_fast_commit_operations(cx, operations, true)
+            .and_then(|verified| {
+                self.sync_ext4_recovered_free_totals(cx)?;
+                Ok(verified)
+            });
+        self.dev = volume;
+        // They hold what the passes wrote, and the volume does not have it yet.
+        self.invalidate_ext4_read_caches_after_recovery();
+        let verified = recovered?;
+
+        let mut blocks = capture.changed_blocks(cx)?;
+        if !blocks.is_empty() {
+            info!(
+                tid,
+                blocks = blocks.len(),
+                overlay = self.ext4_replay_overlay,
+                "ext4 fast commits recovered in memory"
+            );
+            self.commit_ext4_recovered_blocks(cx, &mut blocks, tid)?;
+            let region = read_ext4_superblock_region(cx, self.dev.as_ref())?;
+            if let FsFlavor::Ext4(sb) = &mut self.flavor {
+                **sb = Ext4Superblock::parse_superblock_region(&region)
+                    .map_err(|e| parse_to_ffs_error(&e))?;
+            }
+            self.invalidate_ext4_read_caches_after_recovery();
+        }
+        Ok(verified)
+    }
+
+    /// Bring the superblock's free totals to the sums of the group descriptors
+    /// that a recovery pass wrote.
+    fn sync_ext4_recovered_free_totals(&self, cx: &Cx) -> Result<(), FfsError> {
+        self.ext4_group_desc_cache.clear();
+        let alloc = self.load_ext4_alloc_state(cx)?;
+        let (blocks, inodes) = Self::ext4_fold_group_free_totals(&alloc);
+        self.ext4_write_superblock_free_totals(
+            cx,
+            &self.direct_block_device_adapter(),
+            blocks,
+            inodes,
+        )
+    }
+
+    /// Write the blocks of a finished recovery as the journal's transaction
+    /// `tid` and check them in at their places.
+    ///
+    /// The replay overlay is private memory that no cut can hit, and its
+    /// journal belongs to the image, so there they go to their places at once.
+    fn commit_ext4_recovered_blocks(
+        &self,
+        cx: &Cx,
+        blocks: &mut BTreeMap<BlockNumber, Vec<u8>>,
+        tid: u32,
+    ) -> Result<(), FfsError> {
+        let direct = ByteDeviceBlockAdapter {
+            dev: self.dev.as_ref(),
+            block_size: self.block_size(),
+        };
+        if self.ext4_replay_overlay {
+            for (block, data) in blocks.iter() {
+                direct.write_block(cx, *block, data)?;
+            }
+            return Ok(());
+        }
+
+        let mut writer = self.open_ext4_internal_jbd2_writer(cx)?.ok_or_else(|| {
+            FfsError::Format("fast commits were read from a journal that is gone".into())
+        })?;
+        if writer.next_seq() != tid {
+            return Err(FfsError::Format(format!(
+                "the journal's next transaction is {}, but its fast commits belong to {tid}",
+                writer.next_seq()
+            )));
+        }
+        let mut transaction = writer.begin_transaction();
+        for (block, data) in blocks.iter() {
+            transaction.add_write(*block, data.clone());
+        }
+        match writer.preflight_transaction(&direct, &transaction) {
+            Err(FfsError::NoSpace) => {
+                return Err(FfsError::UnsupportedFeature(format!(
+                    "fast-commit recovery changes {} blocks, and the journal has room for {} in \
+                     one transaction; e2fsck can recover this volume",
+                    blocks.len(),
+                    writer.free_blocks()
+                )));
+            }
+            other => other?,
+        }
+        drop(transaction);
+
+        self.start_ext4_log_anew(cx, &writer)?;
+        self.ext4_journal_and_checkpoint(cx, &mut writer, blocks)
+    }
+
+    /// Bring the volume to its state at the end of a fast-commit log (bd-52sor).
+    ///
+    /// On a mount `self.dev` is a [`RecoveryCaptureDevice`], so that a refusal
+    /// leaves the volume as it was. What cannot be recovered must stop the
+    /// mount: the JBD2 replay before it does not have these operations.
+    ///
+    /// The log is not repeated record by record. A record in the middle can be
+    /// about something that no longer has its place at the end: a directory
+    /// whose number is now a file, a file that got its name back, a block that
+    /// went from one file to another. The passes compare the state on the disk
+    /// with the one after the last record, and go from the first to the second.
+    ///
+    /// With writes disabled, for an explicit Skip open, nothing is recovered.
+    /// The result is then the number of records whose target can be read.
     fn apply_fast_commit_operations(
         &self,
         cx: &Cx,
         operations: &[ffs_journal::FcOperation],
         writes_allowed: bool,
     ) -> Result<usize, FfsError> {
-        if writes_allowed {
-            for operation in operations {
-                if let ffs_journal::FcOperation::InodeUpdate(ino, raw) = operation
-                    && !raw.is_empty()
-                {
+        if !writes_allowed {
+            return Ok(operations
+                .iter()
+                .filter(|operation| self.fast_commit_target_is_readable(cx, operation))
+                .count());
+        }
+        if operations.is_empty() {
+            return Ok(0);
+        }
+        let mut usable = operations.len();
+        for operation in operations {
+            if let ffs_journal::FcOperation::InodeUpdate(ino, raw) = operation {
+                if !raw.is_empty() {
                     self.validate_recovery_inode_bytes(*ino, raw)?;
                 }
+                usable -= usize::from(!FcInodeLog::is_inode(raw));
             }
         }
-        // External-extent-tree inodes need their ADD_RANGE leaves AND their
-        // InodeUpdate applied together; do that coordinated pass first (bd-6nwjx
-        // incr 3b). The per-op loop skips only InodeUpdate records completed by
-        // that pass. Final range checks verify the resulting mappings.
-        // Taken before anything is replayed: which directories already exist
-        // decides which blocks the records name for real.
-        let excluded = if writes_allowed {
-            self.fast_commit_excluded_blocks(cx, operations)?
-        } else {
-            Vec::new()
-        };
-        let recovered_external_inodes = if writes_allowed {
-            let recovered =
-                self.apply_fast_commit_external_extent_recovery(cx, operations, &excluded)?;
-            // DEL_RANGE pre-pass (bd-w6fxn): punch the removed logical ranges and
-            // FREE their blocks BEFORE the per-op loop applies any InodeUpdate —
-            // the punch must read the pre-recovery (on-device) extent tree to know
-            // which physical blocks to release; once an InodeUpdate rewrites the
-            // inode to its post-truncate extent root, those blocks would leak.
-            // Inodes the external pass recovered already had theirs, in order.
-            self.apply_fast_commit_del_range_ops(cx, operations, &recovered)?;
-            recovered
-        } else {
-            BTreeSet::new()
-        };
-        let mut applied = 0_usize;
-        for (index, op) in operations.iter().enumerate() {
-            match op {
-                ffs_journal::FcOperation::Create(dentry) => {
-                    if self.verify_fast_commit_dentry_target(cx, dentry, "create") {
-                        let creates_a_dir = writes_allowed
-                            && self.fast_commit_init_new_dir(cx, dentry.ino, dentry.parent_ino)?;
-                        let adds_a_name =
-                            writes_allowed && !self.fast_commit_dentry_present(cx, dentry)?;
-                        // A readable target alone does not recover its name.
-                        if writes_allowed
-                            && !self.apply_fast_commit_add_dentry(cx, dentry, &excluded)?
-                        {
-                            return Err(FfsError::UnsupportedFeature(format!(
-                                "fast-commit CREATE recovery incomplete for inode {} in parent {}",
-                                dentry.ino, dentry.parent_ino
-                            )));
-                        }
-                        // A new subdirectory's ".." is a link to its parent. The
-                        // kernel writes no INODE record for the parent here and
-                        // its own replay leaves the parent one short (e2fsck:
-                        // "ref count is 2, should be 3"); raise it — once, and
-                        // only if this replay added the name — unless a later
-                        // record of the parent carries its count.
-                        let later_parent_record = operations[index + 1..].iter().any(|later| {
-                            matches!(
-                                later,
-                                ffs_journal::FcOperation::InodeUpdate(ino, _)
-                                    if *ino == dentry.parent_ino
-                            )
-                        });
-                        if creates_a_dir && adds_a_name && !later_parent_record {
-                            self.raise_fast_commit_link(cx, dentry.parent_ino)?;
-                        }
-                        applied += 1;
-                    }
-                }
-                ffs_journal::FcOperation::Link(dentry) => {
-                    if self.verify_fast_commit_dentry_target(cx, dentry, "link") {
-                        // A hard link is the same directory-entry insertion as a
-                        // create (the target inode already exists); reuse the
-                        // same recovery splice (bd-6nwjx/bd-w6fxn).
-                        if writes_allowed
-                            && !self.apply_fast_commit_add_dentry(cx, dentry, &excluded)?
-                        {
-                            return Err(FfsError::UnsupportedFeature(format!(
-                                "fast-commit LINK recovery incomplete for inode {} in parent {}",
-                                dentry.ino, dentry.parent_ino
-                            )));
-                        }
-                        applied += 1;
-                    }
-                }
-                ffs_journal::FcOperation::Unlink(dentry) => {
-                    if self.verify_fast_commit_parent_directory(cx, dentry, "unlink") {
-                        // Apply (bd-w6fxn): remove the dir entry so the unlinked
-                        // name does not survive the crash. Only mutate the base
-                        // device in Apply mode.
-                        let removes_a_name =
-                            writes_allowed && self.fast_commit_dentry_present(cx, dentry)?;
-                        if writes_allowed && !self.apply_fast_commit_remove_dentry(cx, dentry)? {
-                            return Err(FfsError::UnsupportedFeature(format!(
-                                "fast-commit UNLINK recovery incomplete for inode {} in parent {}",
-                                dentry.ino, dentry.parent_ino
-                            )));
-                        }
-                        // A later INODE record of the same inode carries its
-                        // link count. Without one (the name was its last link)
-                        // the drop is ours — once, and only if this replay
-                        // removed the name (bd-9m84h).
-                        let later_inode_record = operations[index + 1..].iter().any(|later| {
-                            matches!(
-                                later,
-                                ffs_journal::FcOperation::InodeUpdate(ino, _) if *ino == dentry.ino
-                            )
-                        });
-                        if removes_a_name && !later_inode_record {
-                            self.drop_fast_commit_unlinked_link(cx, dentry.ino)?;
-                        }
-                        applied += 1;
-                    }
-                }
-                ffs_journal::FcOperation::AddRange(range) => {
-                    if self.verify_fast_commit_range_inode(
-                        cx,
-                        range.ino,
-                        range.logical_block,
-                        range.len,
-                        Some(range.physical_block),
-                        "add_range",
-                    ) {
-                        applied += 1;
-                    }
-                }
-                ffs_journal::FcOperation::DelRange(range) => {
-                    if self.verify_fast_commit_range_inode(
-                        cx,
-                        range.ino,
-                        range.logical_block,
-                        range.len,
-                        None,
-                        "del_range",
-                    ) {
-                        applied += 1;
-                    }
-                }
-                ffs_journal::FcOperation::InodeUpdate(ino, raw_inode) => {
-                    // Apply (bd-6nwjx): write the fast-committed inode back to the
-                    // inode table so FC-only inode changes survive a crash, not
-                    // just verify the inode is readable. Apply writes to the
-                    // base; SimulateOverlay writes only to its private overlay.
-                    // Empty bodies are permitted only in diagnostic Skip mode.
-                    // A full body is the inode itself — for a file the fast
-                    // commit created, its only record — so, as in the kernel's
-                    // ext4_fc_replay_inode, it needs no readable predecessor.
-                    let creates = writes_allowed
-                        && raw_inode.len() >= 2
-                        && u16::from_le_bytes([raw_inode[0], raw_inode[1]]) != 0;
-                    if creates || self.verify_fast_commit_inode(cx, *ino) {
-                        if writes_allowed && !recovered_external_inodes.contains(ino) {
-                            self.apply_fast_commit_inode_update(cx, *ino, raw_inode)?;
-                        }
-                        applied += 1;
-                    }
-                }
-            }
-        }
-        if writes_allowed && applied != operations.len() {
+        if usable < operations.len() {
             return Err(FfsError::Corruption {
                 block: 0,
                 detail: format!(
-                    "fast-commit recovery verified {applied} of {} operation targets",
+                    "fast-commit recovery verified {usable} of {} operation targets",
                     operations.len()
                 ),
             });
         }
-        if writes_allowed {
-            self.claim_fast_commit_allocations(cx, operations)?;
-            self.verify_fast_commit_recovered_ranges(cx, operations)?;
-        }
-        Ok(applied)
+
+        let mut alloc = self.load_ext4_alloc_state(cx)?;
+        let names = FcNames::trace(operations, |dentry| {
+            self.fast_commit_name_on_disk(cx, &alloc, dentry)
+        })?;
+        // The inodes first, with everything that their mappings own. After it
+        // no block that the log gives to a file is free, so a directory that
+        // has to grow for a name cannot take one.
+        let inodes = self.recover_fast_commit_inodes(cx, &mut alloc, operations, &names)?;
+        self.recover_fast_commit_names(cx, &alloc, &names, &inodes)?;
+        self.verify_fast_commit_recovered_ranges(cx, &inodes.ranges)?;
+        Ok(operations.len())
     }
 
-    /// Collect physical block ranges from `AddRange` operations that survive in
-    /// the final state after applying later `AddRange`/`DelRange` operations in
-    /// log order (walked in reverse, mirroring `verify_fast_commit_recovered_ranges`).
-    fn fast_commit_surviving_add_ranges(
-        operations: &[ffs_journal::FcOperation],
-        live_inodes: &BTreeSet<u32>,
-    ) -> Result<Vec<(u64, u32)>, FfsError> {
-        let mut covered: BTreeMap<u32, BTreeMap<u64, u64>> = BTreeMap::new();
-        let mut surviving = Vec::new();
-        for op in operations.iter().rev() {
-            let (ino, logical, len, phys_opt) = match op {
-                ffs_journal::FcOperation::AddRange(r) => {
-                    (r.ino, r.logical_block, r.len, Some(r.physical_block))
-                }
-                ffs_journal::FcOperation::DelRange(r) => (r.ino, r.logical_block, r.len, None),
-                _ => continue,
-            };
-            if !live_inodes.contains(&ino) || len == 0 {
-                continue;
-            }
-            let start = u64::from(logical);
-            let end = start + u64::from(len);
-            if end > u64::from(u32::MAX) + 1 {
-                return Err(FfsError::Format(
-                    "fast-commit logical range overflow".into(),
-                ));
-            }
-            let intervals = covered.entry(ino).or_default();
-            let first = intervals
-                .range(..=start)
-                .next_back()
-                .filter(|(_, previous_end)| **previous_end > start)
-                .map_or(start, |(previous_start, _)| *previous_start);
-            let overlaps: Vec<(u64, u64)> = intervals
-                .range(first..end)
-                .map(|(&lo, &hi)| (lo, hi))
-                .collect();
-            if let Some(phys) = phys_opt {
-                let mut cursor = start;
-                for &(lo, hi) in &overlaps {
-                    if cursor < lo {
-                        let gap_len = u32::try_from(lo - cursor).map_err(|_| {
-                            FfsError::Format("fast-commit range length overflow".into())
-                        })?;
-                        surviving.push((phys + (cursor - start), gap_len));
-                    }
-                    cursor = cursor.max(hi);
-                }
-                if cursor < end {
-                    let gap_len = u32::try_from(end - cursor).map_err(|_| {
-                        FfsError::Format("fast-commit range length overflow".into())
-                    })?;
-                    surviving.push((phys + (cursor - start), gap_len));
-                }
-            }
-            let mut merged_start = start;
-            let mut merged_end = end;
-            for (lo, hi) in overlaps {
-                intervals.remove(&lo);
-                merged_start = merged_start.min(lo);
-                merged_end = merged_end.max(hi);
-            }
-            intervals.insert(merged_start, merged_end);
-        }
-        Ok(surviving)
-    }
-
-    /// Mark what the replayed fast commits actually own in the final recovered
-    /// state — each live inode and every data/extent-tree block mapped by its
-    /// recovered inode — in the bitmaps and group counters, as the kernel's
-    /// `ext4_fc_set_bitmaps_and_counters` does. Deriving block claims from the
-    /// final recovered extent trees rather than every historical `AddRange`
-    /// prevents superseded or `DelRange`-deleted blocks from leaking.
-    fn claim_fast_commit_allocations(
+    /// The inode that has a name of the log on the disk, and whether it is a
+    /// directory.
+    fn fast_commit_name_on_disk(
         &self,
         cx: &Cx,
+        alloc: &Ext4AllocState,
+        dentry: &ffs_journal::FcDentry,
+    ) -> Result<Option<(u32, bool)>, FfsError> {
+        let in_use = |ino| self.fast_commit_inode_in_use(cx, alloc, ino);
+        let Some((_, parent)) = in_use(dentry.parent_ino)?
+            .filter(|(_, parent)| parent.is_dir() && parent.links_count > 0)
+        else {
+            return Ok(None);
+        };
+        let Some(entry) = self.lookup_name(cx, &parent, &dentry.name)? else {
+            return Ok(None);
+        };
+        let is_dir = in_use(entry.inode)?.is_some_and(|(_, inode)| inode.is_dir());
+        Ok(Some((entry.inode, is_dir)))
+    }
+
+    /// Bring every inode that a fast-commit log is about to its final state,
+    /// and mark what it owns as used. Free the files that end in the log.
+    ///
+    /// The log says in order which ranges a file got and lost. It does not say
+    /// where the blocks of an extent tree are, because those are written with
+    /// the next full commit. One record after another would therefore have to
+    /// guess: a tree grown for one record could take blocks that a later record
+    /// gives to a file, and an INODE record would replace the root of a tree
+    /// that was just built. So all final mappings are first computed in memory,
+    /// from the trees on the disk and all range records. Nothing is written
+    /// before it is certain that no block has two owners.
+    ///
+    /// The pass takes trees of any depth, several cuts of one file, and a
+    /// number that belonged to another file before, on the disk or in the log.
+    /// It refuses what the log cannot answer: an ADD_RANGE without an INODE
+    /// record, a range of a file without an extent tree, a tree of which
+    /// neither the disk nor a range record has a part, and another attribute
+    /// block than the one on the disk.
+    ///
+    /// The mapping of a record with an inline root is that root. The ranges are
+    /// compared with it at the end.
+    fn recover_fast_commit_inodes(
+        &self,
+        cx: &Cx,
+        alloc: &mut Ext4AllocState,
         operations: &[ffs_journal::FcOperation],
-    ) -> Result<(), FfsError> {
-        // The last record per inode is its recovered state.
-        let mut live: BTreeMap<u32, bool> = BTreeMap::new();
-        for op in operations {
-            if let ffs_journal::FcOperation::InodeUpdate(ino, raw) = op
-                && raw.len() >= 0x1C
+        names: &FcNames,
+    ) -> Result<FcInodes, FfsError> {
+        let mut inodes = FcInodes::default();
+        let mut logs = FcInodeLog::collect(operations)?;
+        // Names alone can change an inode as well.
+        for (&ino, _) in names
+            .since_record
+            .iter()
+            .filter(|(_, change)| **change != 0)
+        {
+            logs.entry(ino).or_default();
+        }
+        if logs.is_empty() {
+            return Ok(inodes);
+        }
+
+        let mut plans = Vec::new();
+        let mut released = Vec::new();
+        for (ino, mut log) in logs {
+            let mut old = self.fast_commit_disk_inode(cx, alloc, ino)?;
+            let is_same = old.as_ref().is_some_and(|old| log.is_about(&old.raw));
+            let last = log
+                .record
+                .or_else(|| old.as_ref().map(|old| old.raw.as_slice()))
+                .ok_or_else(|| FfsError::NotFound(format!("inode {ino}")))?;
+            let is_dir = u16::from_le_bytes([last[0], last[1]]) & 0xF000 == 0x4000;
+            let links = names.links(ino, last);
+            if (!is_same || links.is_none())
+                && let Some(old) = old.take()
             {
-                let mode = u16::from_le_bytes([raw[0], raw[1]]);
-                let links = u16::from_le_bytes([raw[0x1A], raw[0x1B]]);
-                if mode != 0 && links != 0 {
-                    live.insert(*ino, mode & 0xF000 == 0x4000);
-                } else {
-                    live.remove(ino);
+                inodes.released.insert(ino);
+                released.push(old.inode);
+            }
+            let Some(links) = links else {
+                inodes.gone.insert(ino);
+                continue;
+            };
+            // The names in a directory decide its count, once they are there.
+            let links = match &old {
+                _ if !is_dir => links,
+                Some(old) => old.inode.links_count,
+                None => 2,
+            };
+            match &old {
+                Some(old) if old.keeps_its_blocks() => log.ranges.clear(),
+                Some(_) => {}
+                None => {
+                    log.ranges.drain(..log.before);
+                    if is_dir {
+                        inodes.new_dirs.insert(ino);
+                    }
+                }
+            }
+            plans.extend(self.plan_fast_commit_inode(ino, log.record, &log.ranges, old, links)?);
+            inodes.ranges.insert(ino, log.ranges);
+        }
+
+        let orphans = self.fast_commit_orphans(cx, &inodes.released)?;
+        for plan in &mut plans {
+            // An inode in use has a time of deletion only as a link in the list
+            // of orphans.
+            let next = orphans.links.get(&plan.ino).copied().unwrap_or(0);
+            plan.raw[0x14..0x18].copy_from_slice(&next.to_le_bytes());
+        }
+        self.apply_fast_commit_plans(cx, alloc, plans, released)?;
+        self.write_fast_commit_orphans(cx, &orphans)?;
+        Ok(inodes)
+    }
+
+    /// The volume's list of orphans without the inodes in `released`, whose
+    /// files are freed here and whose numbers can have a new file already.
+    /// Files that live on keep their places, and orphan recovery comes to them
+    /// after the fast commits.
+    ///
+    /// A volume can also have a file with the numbers of its orphans. Nothing
+    /// here can take a number out of that, so its inodes are not released.
+    fn fast_commit_orphans(
+        &self,
+        cx: &Cx,
+        released: &BTreeSet<u32>,
+    ) -> Result<FcOrphans, FfsError> {
+        let list = self.read_ext4_orphan_list(cx)?;
+        let has_orphan_file = self.ext4_superblock().is_some_and(|sb| {
+            sb.feature_ro_compat
+                .contains(ffs_ondisk::Ext4RoCompatFeatures::ORPHAN_PRESENT)
+        });
+        if has_orphan_file {
+            for &ino in released {
+                if !list.inodes.contains(&InodeNumber(u64::from(ino)))
+                    && self.recovery_read_inode(cx, ino)?.links_count == 0
+                {
+                    return Err(FfsError::UnsupportedFeature(format!(
+                        "fast-commit recovery cannot take inode {ino} out of the volume's orphan \
+                         file; e2fsck can recover this volume"
+                    )));
                 }
             }
         }
-        if live.is_empty() {
+        let mut orphans = FcOrphans {
+            old_head: list.head,
+            ..FcOrphans::default()
+        };
+        for ino in list.inodes.iter().rev() {
+            let ino = u32::try_from(ino.0)
+                .map_err(|_| FfsError::InvalidGeometry(format!("orphan inode {}", ino.0)))?;
+            if !released.contains(&ino) {
+                orphans.links.insert(ino, orphans.head);
+                orphans.head = ino;
+            }
+        }
+        Ok(orphans)
+    }
+
+    fn write_fast_commit_orphans(&self, cx: &Cx, orphans: &FcOrphans) -> Result<(), FfsError> {
+        for (&ino, next) in &orphans.links {
+            let mut raw = self.recovery_read_inode_raw(cx, ino)?;
+            if raw[0x14..0x18] != next.to_le_bytes() {
+                raw[0x14..0x18].copy_from_slice(&next.to_le_bytes());
+                self.restamp_recovery_inode(ino, &mut raw)?;
+                self.recovery_write_inode_raw(cx, ino, &raw)?;
+            }
+        }
+        if orphans.head != orphans.old_head {
+            let block_dev = self.direct_block_device_adapter();
+            self.ext4_write_superblock_orphan_head(cx, &block_dev, orphans.head)?;
+        }
+        Ok(())
+    }
+
+    /// The bytes and the inode that the number `ino` holds on the disk, if it is
+    /// in use. The slot of a free number can hold anything: an old inode, or no
+    /// inode at all where the table was never initialized.
+    fn fast_commit_inode_in_use(
+        &self,
+        cx: &Cx,
+        alloc: &Ext4AllocState,
+        ino: u32,
+    ) -> Result<Option<(Vec<u8>, Ext4Inode)>, FfsError> {
+        let sb = self
+            .ext4_superblock()
+            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
+        let loc = sb
+            .locate_inode(InodeNumber(u64::from(ino)))
+            .map_err(|error| parse_to_ffs_error(&error))?;
+        // The reserved inodes are always in use.
+        if ino >= sb.first_ino.max(ffs_ondisk::EXT4_GOOD_OLD_FIRST_INO) {
+            let group = alloc.groups.get(loc.group.0 as usize).ok_or_else(|| {
+                FfsError::InvalidGeometry(format!("inode {ino} is in no block group"))
+            })?;
+            let block_dev = self.direct_block_device_adapter();
+            if group.inode_bitmap_uninit()
+                || !bitmap_get(
+                    block_dev
+                        .read_block(cx, group.inode_bitmap_block)?
+                        .as_slice(),
+                    loc.index,
+                )
+            {
+                return Ok(None);
+            }
+        }
+        let raw = self.recovery_read_inode_raw(cx, ino)?;
+        let mut inode =
+            Ext4Inode::parse_from_bytes(&raw).map_err(|error| parse_to_ffs_error(&error))?;
+        inode.number = u64::from(ino);
+        Ok((inode.mode != 0).then_some((raw, inode)))
+    }
+
+    /// [`Self::fast_commit_inode_in_use`] with what the inode owns.
+    fn fast_commit_disk_inode(
+        &self,
+        cx: &Cx,
+        alloc: &Ext4AllocState,
+        ino: u32,
+    ) -> Result<Option<FcDiskInode>, FfsError> {
+        let Some((raw, inode)) = self.fast_commit_inode_in_use(cx, alloc, ino)? else {
+            return Ok(None);
+        };
+        let root = Self::extent_root(&inode);
+        let is_mapped = inode.flags & EXT4_EXTENTS_FL != 0 && root[..2] == 0xF30A_u16.to_le_bytes();
+        let (extents, nodes) = if is_mapped {
+            Self::fast_commit_extent_tree(cx, &self.direct_block_device_adapter(), &root)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(Some(FcDiskInode {
+            raw,
+            inode,
+            is_mapped,
+            extents,
+            nodes,
+        }))
+    }
+
+    /// The extents of a tree and the blocks that hold it.
+    fn fast_commit_extent_tree(
+        cx: &Cx,
+        block_dev: &dyn BlockDevice,
+        root: &[u8; 60],
+    ) -> Result<(Vec<Ext4Extent>, Vec<u64>), FfsError> {
+        let corrupt = |block: u64, detail: &str| FfsError::Corruption {
+            block,
+            detail: detail.into(),
+        };
+        let (header, tree) = parse_extent_tree(root).map_err(|error| parse_to_ffs_error(&error))?;
+        if header.depth > Self::MAX_EXTENT_DEPTH {
+            return Err(corrupt(0, "extent tree depth exceeds maximum"));
+        }
+        // The nodes first. A block that a broken tree names twice stops this
+        // before the walk over the extents can go in circles.
+        let mut nodes = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut level = vec![tree];
+        for depth in (0..header.depth).rev() {
+            let mut below = Vec::new();
+            for node in &level {
+                let ExtentTree::Index(children) = node else {
+                    return Err(corrupt(0, "extent tree has a leaf above its lowest level"));
+                };
+                for child in children {
+                    let block = child.leaf_block;
+                    if !seen.insert(block) {
+                        return Err(corrupt(block, "extent tree names a block twice"));
+                    }
+                    nodes.push(block);
+                    let bytes = block_dev.read_block(cx, BlockNumber(block))?;
+                    let (header, tree) = parse_extent_tree(bytes.as_slice())
+                        .map_err(|error| parse_to_ffs_error(&error))?;
+                    if header.depth != depth {
+                        return Err(corrupt(block, "extent tree node has the wrong depth"));
+                    }
+                    below.push(tree);
+                }
+            }
+            level = below;
+        }
+        let mut extents = Vec::new();
+        ffs_btree::walk(cx, block_dev, root, &mut |extent| {
+            extents.push(*extent);
+            Ok(())
+        })?;
+        Ok((extents, nodes))
+    }
+
+    /// The final inode and mapping of one file, from its last INODE record,
+    /// its range records and what it has on the disk. `None` if the records
+    /// leave the inode on the disk as it is.
+    fn plan_fast_commit_inode(
+        &self,
+        ino: u32,
+        record: Option<&[u8]>,
+        ranges: &[FcRange],
+        old: Option<FcDiskInode>,
+        links: u16,
+    ) -> Result<Option<FcInodePlan>, FfsError> {
+        // Nothing is written yet, and e2fsck reads such a log with its own eyes.
+        let refused = |reason: &str| {
+            Err(FfsError::UnsupportedFeature(format!(
+                "fast-commit inode {ino} {reason}; e2fsck can recover this volume"
+            )))
+        };
+        let mapping = FcRange::apply(
+            ranges,
+            old.as_ref()
+                .map_or::<&[Ext4Extent], _>(&[], |old| &old.extents),
+        );
+        let keeps_its_blocks = old.as_ref().is_some_and(FcDiskInode::keeps_its_blocks);
+        let mut raw = match (&old, record) {
+            (Some(old), Some(record)) if keeps_its_blocks => old.with_record(record),
+            (Some(old), None) => old.raw.clone(),
+            (None, None) => return Err(FfsError::NotFound(format!("inode {ino}"))),
+            (old, Some(record)) => {
+                let sb = self
+                    .ext4_superblock()
+                    .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
+                let mut raw = old.as_ref().map_or_else(
+                    || vec![0; usize::from(sb.inode_size)],
+                    |old| old.raw.clone(),
+                );
+                raw[..record.len()].copy_from_slice(record);
+                raw
+            }
+        };
+        raw[0x1A..0x1C].copy_from_slice(&links.to_le_bytes());
+        let inode =
+            Ext4Inode::parse_from_bytes(&raw).map_err(|error| parse_to_ffs_error(&error))?;
+        if inode.file_acl != old.as_ref().map_or(0, |old| old.inode.file_acl) {
+            return refused("names an attribute block that the disk does not have for it");
+        }
+
+        if let Some(old) = old
+            .as_ref()
+            .filter(|_| keeps_its_blocks || record.is_none())
+        {
+            if ranges.iter().any(|range| matches!(range, FcRange::Add(_))) {
+                return refused("gets a range that needs the block count and root of a new inode");
+            }
+            if !ranges.is_empty() && !old.is_mapped {
+                return refused("is cut and has no extent tree");
+            }
+            let tree = if mapping != old.extents {
+                FcTree::Rebuilt
+            } else if old.is_mapped {
+                FcTree::Kept
+            } else {
+                FcTree::Inline
+            };
+            return Ok(
+                (raw != old.raw || tree == FcTree::Rebuilt).then(|| FcInodePlan {
+                    ino,
+                    raw,
+                    mapping,
+                    tree,
+                    old_extents: old.extents.clone(),
+                    old_nodes: old.nodes.clone(),
+                }),
+            );
+        }
+        if old.is_none() && inode.is_dir() {
+            // Its blocks are written anew, and names go into them without an
+            // index.
+            let flags = inode.flags & !ffs_types::EXT4_INDEX_FL;
+            raw[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+        }
+
+        // The blocks of an indirect map are in no record.
+        let block_map = |inode: &Ext4Inode| {
+            if self.ext4_inode_block_map_is_indirect(inode) {
+                Self::extent_root(inode)
+            } else {
+                [0; 60]
+            }
+        };
+        let has_tree = inode.flags & EXT4_EXTENTS_FL != 0;
+        if block_map(&inode) != old.as_ref().map_or([0; 60], |old| block_map(&old.inode)) {
+            return refused("has another block map than on the disk");
+        }
+        if !has_tree && !ranges.is_empty() {
+            return refused("has a range and no extent tree");
+        }
+
+        let (mapping, tree) = if has_tree {
+            let (_, root) = parse_extent_tree(&Self::extent_root(&inode))
+                .map_err(|error| parse_to_ffs_error(&error))?;
+            let mapped = old.as_ref().filter(|old| old.is_mapped);
+            match (root, mapped) {
+                (ExtentTree::Leaf(extents), _) => (extents, FcTree::Inline),
+                (ExtentTree::Index(_), None) if ranges.is_empty() => {
+                    return refused(
+                        "has an extent tree that is neither in the log nor on the disk",
+                    );
+                }
+                (ExtentTree::Index(_), Some(old)) if mapping == old.extents => {
+                    // The tree on the disk, and the block count that has it:
+                    // i_blocks_lo, i_block and l_i_blocks_high.
+                    for (at, len) in [(0x1C, 4), (0x28, 60), (0x74, 2)] {
+                        raw[at..at + len].copy_from_slice(&old.raw[at..at + len]);
+                    }
+                    (mapping, FcTree::Kept)
+                }
+                (ExtentTree::Index(_), _) => (mapping, FcTree::Rebuilt),
+            }
+        } else {
+            (Vec::new(), FcTree::Inline)
+        };
+        let (old_extents, old_nodes) =
+            old.map_or_else(|| (Vec::new(), Vec::new()), |old| (old.extents, old.nodes));
+        Ok(Some(FcInodePlan {
+            ino,
+            raw,
+            mapping,
+            tree,
+            old_extents,
+            old_nodes,
+        }))
+    }
+
+    /// Release the files that are no more, then give each planned inode its
+    /// blocks, its tree and its place in the inode table.
+    fn apply_fast_commit_plans(
+        &self,
+        cx: &Cx,
+        alloc: &mut Ext4AllocState,
+        plans: Vec<FcInodePlan>,
+        released: Vec<Ext4Inode>,
+    ) -> Result<(), FfsError> {
+        if plans.is_empty() && released.is_empty() {
             return Ok(());
         }
-        let mut alloc = self.load_ext4_alloc_state(cx)?;
-        let counts_before = Self::ext4_snapshot_group_counts(&alloc);
+        if !released.is_empty() || !plans.iter().all(FcInodePlan::moves_no_block) {
+            Self::refuse_fast_commit_blocks_in_clusters(alloc)?;
+        }
+        let owned = FcBlocks::sorted(plans.iter().flat_map(FcInodePlan::blocks))?;
+        let held = FcBlocks::sorted(plans.iter().flat_map(FcInodePlan::old_blocks))?;
+        let fresh: Vec<FcBlocks> = owned
+            .iter()
+            .flat_map(|blocks| blocks.outside(&held))
+            .collect();
+        for blocks in &fresh {
+            Self::check_fast_commit_blocks(alloc, *blocks)?;
+        }
+
         let block_dev = self.direct_block_device_adapter();
-        let mut changed = false;
-        for (&ino, &is_dir) in &live {
-            changed |= ffs_alloc::claim_inode(
+        let counts_before = Self::ext4_snapshot_group_counts(alloc);
+        for inode in released {
+            self.delete_recovered_inode(cx, &block_dev, alloc, inode)?;
+        }
+        // The table blocks in the caches still have the released inodes.
+        self.invalidate_ext4_read_caches_after_recovery();
+
+        for blocks in &fresh {
+            let len = blocks.len()?;
+            let claimed = ffs_alloc::claim_blocks(
+                cx,
+                &block_dev,
+                &alloc.geo,
+                &mut alloc.groups,
+                BlockNumber(blocks.start),
+                len,
+            )?;
+            if claimed != len {
+                return Err(FfsError::Corruption {
+                    block: blocks.start,
+                    detail: format!(
+                        "fast-commit log gives blocks {}..{} to inode {}, and the volume has some \
+                         of them in use; e2fsck can recover it",
+                        blocks.start, blocks.end, blocks.ino
+                    ),
+                });
+            }
+        }
+        let free = |alloc: &mut Ext4AllocState, blocks: FcBlocks| {
+            ffs_alloc::free_blocks_persist(
+                cx,
+                &block_dev,
+                &alloc.geo,
+                &mut alloc.groups,
+                BlockNumber(blocks.start),
+                blocks.len()?,
+                &alloc.persist_ctx,
+            )
+        };
+        for plan in &plans {
+            for extent in FcBlocks::of(plan.ino, &plan.old_extents, &[]) {
+                for blocks in extent.outside(&owned) {
+                    free(alloc, blocks)?;
+                }
+            }
+        }
+
+        for mut plan in plans {
+            let ino = plan.ino;
+            let mut spare: Vec<u64> = FcBlocks::of(ino, &[], &plan.old_nodes)
+                .filter(|node| node.overlapping(&owned).next().is_none())
+                .map(|node| node.start)
+                .collect();
+            let inode =
+                Ext4Inode::parse_from_bytes(&plan.raw).map_err(|e| parse_to_ffs_error(&e))?;
+            if plan.tree == FcTree::Rebuilt {
+                let root;
+                (root, spare) = Self::build_fast_commit_tree(cx, &block_dev, alloc, &plan, spare)?;
+                plan.raw[0x28..0x64].copy_from_slice(&root);
+                let nodes =
+                    Self::ext4_count_extent_tree_meta_blocks_via_dev(cx, &block_dev, &root)?;
+                let data: u64 = plan
+                    .mapping
+                    .iter()
+                    .map(|extent| u64::from(extent.actual_len()))
+                    .sum();
+                // The count in the record can have blocks of a tree that the
+                // new one does not need.
+                let blocks = data + nodes + u64::from(inode.file_acl != 0);
+                let units = if inode.is_huge_file() {
+                    blocks
+                } else {
+                    blocks * u64::from(alloc.geo.block_size / EXT4_SECTOR_SIZE)
+                };
+                plan.raw[0x1C..0x20].copy_from_slice(&units.to_le_bytes()[..4]);
+                plan.raw[0x74..0x76].copy_from_slice(&units.to_le_bytes()[4..6]);
+            }
+            for node in FcBlocks::of(ino, &[], &spare) {
+                free(alloc, node)?;
+            }
+            ffs_alloc::claim_inode(
                 cx,
                 &block_dev,
                 &alloc.geo,
                 &mut alloc.groups,
                 InodeNumber(u64::from(ino)),
-                is_dir,
+                inode.is_dir(),
             )?;
-        }
-        // Claim only blocks mapped by each live inode's final recovered state
-        // (both data extents and external extent-tree nodes), bypassing any
-        // pre-recovery read cache.
-        let mut ranges: Vec<(u64, u32)> = Vec::new();
-        for &ino in live.keys() {
-            let inode = self.recovery_read_inode(cx, InodeNumber(u64::from(ino)))?;
-            if inode.flags & EXT4_EXTENTS_FL != 0 {
-                let root_bytes = Self::extent_root(&inode);
-                ffs_btree::walk(cx, &block_dev, &root_bytes, &mut |extent| {
-                    ranges.push((extent.physical_start, u32::from(extent.actual_len())));
-                    Ok(())
-                })?;
-                let mut pending: Vec<(u64, u16)> = Vec::new();
-                if let Ok((header, ffs_ondisk::ext4::ExtentTree::Index(indexes))) =
-                    ffs_ondisk::ext4::parse_extent_tree(&root_bytes)
-                {
-                    pending.extend(indexes.iter().map(|i| (i.leaf_block, header.depth - 1)));
-                }
-                while let Some((node, depth)) = pending.pop() {
-                    ranges.push((node, 1));
-                    if depth > 0 {
-                        let buf = block_dev.read_block(cx, BlockNumber(node))?;
-                        if let Ok((_, ffs_ondisk::ext4::ExtentTree::Index(indexes))) =
-                            ffs_ondisk::ext4::parse_extent_tree(buf.as_slice())
-                        {
-                            pending.extend(indexes.iter().map(|i| (i.leaf_block, depth - 1)));
-                        }
-                    }
-                }
-            }
-        }
-        for (start, len) in ranges {
-            changed |= ffs_alloc::claim_blocks(
-                cx,
-                &block_dev,
-                &alloc.geo,
-                &mut alloc.groups,
-                BlockNumber(start),
-                len,
-            )? > 0;
-        }
-        if changed {
-            // Same persistence as the DEL_RANGE / deleted-inode paths: the
-            // transient alloc holds the only up-to-date counts.
-            self.ext4_persist_group_descriptors_from(cx, &alloc)?;
-            self.ext4_merge_recovery_alloc_into_live(&counts_before, &alloc);
-            self.invalidate_ext4_read_caches_after_recovery();
+            self.restamp_recovery_inode(ino, &mut plan.raw)?;
+            self.recovery_write_inode_raw(cx, ino, &plan.raw)?;
             debug!(
-                inodes = live.len(),
-                "fc_apply: claimed recovered allocations"
+                ino,
+                extents = plan.mapping.len(),
+                tree = ?plan.tree,
+                "fc_apply: inode and mapping recovered"
             );
         }
+
+        // Descriptors are not written with each change (bd-cc-gdt-defer), and
+        // a live allocator does not know what this one did (bd-age6i).
+        self.ext4_persist_group_descriptors_from(cx, alloc)?;
+        self.ext4_merge_recovery_alloc_into_live(&counts_before, alloc);
+        self.invalidate_ext4_read_caches_after_recovery();
         Ok(())
+    }
+
+    /// A bit of a bigalloc bitmap is a cluster, and recovery counts in blocks.
+    fn refuse_fast_commit_blocks_in_clusters(alloc: &Ext4AllocState) -> Result<(), FfsError> {
+        if alloc.geo.cluster_ratio > 1 {
+            return Err(FfsError::UnsupportedFeature(
+                "fast-commit recovery that takes or frees blocks of a bigalloc volume; e2fsck can \
+                 recover it"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse blocks that no file can get: outside the volume, or with
+    /// metadata of a group in them.
+    fn check_fast_commit_blocks(alloc: &Ext4AllocState, blocks: FcBlocks) -> Result<(), FfsError> {
+        let geo = &alloc.geo;
+        let refused = |reason: &str| {
+            Err(FfsError::Corruption {
+                block: blocks.start,
+                detail: format!(
+                    "fast-commit log gives blocks {}..{} to inode {}, {reason}",
+                    blocks.start, blocks.end, blocks.ino
+                ),
+            })
+        };
+        if blocks.start < u64::from(geo.first_data_block) || blocks.end > geo.total_blocks {
+            return refused("and the volume does not have them");
+        }
+        let mut start = blocks.start;
+        while start < blocks.end {
+            let (group, first) = geo.absolute_to_group_block(BlockNumber(start));
+            let group_end = start + u64::from(geo.blocks_per_group - first);
+            let end = blocks.end.min(group_end);
+            let reserved = ffs_alloc::reserved_blocks_in_group(geo, &alloc.groups, group);
+            let next = reserved.partition_point(|&block| block < first);
+            if reserved
+                .get(next)
+                .is_some_and(|&block| u64::from(block - first) < end - start)
+            {
+                return refused("and metadata of the volume is in them");
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Build the extent tree of `plan` from nothing, in the blocks `spare` and
+    /// then in new ones. Returns its root and the blocks it did not need.
+    fn build_fast_commit_tree(
+        cx: &Cx,
+        block_dev: &dyn BlockDevice,
+        alloc: &mut Ext4AllocState,
+        plan: &FcInodePlan,
+        spare: Vec<u64>,
+    ) -> Result<([u8; 60], Vec<u64>), FfsError> {
+        const ROOT_ENTRIES: u16 = 4;
+        let mut root = [0_u8; 60];
+        root[..2].copy_from_slice(&0xF30A_u16.to_le_bytes());
+        root[4..6].copy_from_slice(&ROOT_ENTRIES.to_le_bytes());
+        let mut blocks = FcTreeAllocator {
+            own: spare,
+            volume: ffs_extent::GroupBlockAllocator {
+                cx,
+                dev: block_dev,
+                geo: &alloc.geo,
+                groups: &mut alloc.groups,
+                hint: ffs_alloc::AllocHint::default(),
+                pctx: &alloc.persist_ctx,
+                ino: plan.ino,
+                generation: u32::from_le_bytes([
+                    plan.raw[0x64],
+                    plan.raw[0x65],
+                    plan.raw[0x66],
+                    plan.raw[0x67],
+                ]),
+            },
+        };
+        for extent in &plan.mapping {
+            ffs_btree::insert(cx, block_dev, &mut root, *extent, &mut blocks)?;
+        }
+        Ok((root, blocks.own))
     }
 
     /// Check final mappings, rather than merely checking whether the inode is
@@ -12719,119 +13791,80 @@ impl OpenFs {
     fn verify_fast_commit_recovered_ranges(
         &self,
         cx: &Cx,
-        operations: &[ffs_journal::FcOperation],
+        ranges: &BTreeMap<u32, Vec<FcRange>>,
     ) -> Result<(), FfsError> {
-        let mut covered: BTreeMap<u32, BTreeMap<u64, u64>> = BTreeMap::new();
-        let mut final_inodes = BTreeSet::new();
-        let mut deleted_inodes = BTreeSet::new();
-        let mut extent_maps = BTreeMap::new();
-        for operation in operations.iter().rev() {
-            if let ffs_journal::FcOperation::InodeUpdate(ino, raw) = operation
-                && final_inodes.insert(*ino)
-                && raw.len() >= 0x1C
-                && raw[0x1A..0x1C] == [0, 0]
-            {
-                deleted_inodes.insert(*ino);
-            }
-        }
-        for operation in operations.iter().rev() {
-            let (ino, logical, len, expected) = match operation {
-                ffs_journal::FcOperation::AddRange(range) => (
-                    range.ino,
-                    range.logical_block,
-                    range.len,
-                    Some((range.physical_block, range.unwritten)),
-                ),
-                ffs_journal::FcOperation::DelRange(range) => {
-                    (range.ino, range.logical_block, range.len, None)
-                }
-                _ => continue,
-            };
-            if deleted_inodes.contains(&ino) || len == 0 {
+        for (&ino, ranges) in ranges {
+            if ranges.is_empty() {
                 continue;
             }
-            let start = u64::from(logical);
-            let end = start + u64::from(len);
-            if end > u64::from(u32::MAX) + 1 {
-                return Err(FfsError::Format(
-                    "fast-commit logical range overflow".into(),
-                ));
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) = extent_maps.entry(ino) {
-                let inode = self.recovery_read_inode(cx, InodeNumber(u64::from(ino)))?;
-                let mut extents = Vec::new();
-                ffs_btree::walk(
-                    cx,
-                    &self.direct_block_device_adapter(),
-                    &Self::extent_root(&inode),
-                    &mut |extent| {
-                        extents.push(*extent);
-                        Ok(())
-                    },
-                )?;
-                entry.insert(extents);
-            }
-            let extents = &extent_maps[&ino];
-            let intervals = covered.entry(ino).or_default();
-            let first = intervals
-                .range(..=start)
-                .next_back()
-                .filter(|(_, previous_end)| **previous_end > start)
-                .map_or(start, |(previous_start, _)| *previous_start);
-            let overlaps: Vec<(u64, u64)> = intervals
-                .range(first..end)
-                .map(|(&lo, &hi)| (lo, hi))
-                .collect();
-            let mut cursor = start;
-            for &(lo, hi) in &overlaps {
-                if cursor < lo {
+            let inode = self.recovery_read_inode(cx, ino)?;
+            let mut extents = Vec::new();
+            ffs_btree::walk(
+                cx,
+                &self.direct_block_device_adapter(),
+                &Self::extent_root(&inode),
+                &mut |extent| {
+                    extents.push(*extent);
+                    Ok(())
+                },
+            )?;
+            let mut intervals: BTreeMap<u64, u64> = BTreeMap::new();
+            for range in ranges.iter().rev() {
+                let (logical, len, expected) = match *range {
+                    FcRange::Add(extent) => (
+                        extent.logical_block,
+                        u32::from(extent.actual_len()),
+                        Some((extent.physical_start, extent.is_unwritten())),
+                    ),
+                    FcRange::Cut { logical_block, len } => (logical_block, len, None),
+                };
+                let start = u64::from(logical);
+                let end = start + u64::from(len);
+                let first = intervals
+                    .range(..=start)
+                    .next_back()
+                    .filter(|(_, previous_end)| **previous_end > start)
+                    .map_or(start, |(previous_start, _)| *previous_start);
+                let overlaps: Vec<(u64, u64)> = intervals
+                    .range(first..end)
+                    .map(|(&lo, &hi)| (lo, hi))
+                    .collect();
+                let mut cursor = start;
+                for &(lo, hi) in &overlaps {
+                    if cursor < lo {
+                        Self::verify_fast_commit_mapping_segment(
+                            ino, &extents, cursor, lo, start, expected,
+                        )?;
+                    }
+                    cursor = cursor.max(hi);
+                }
+                if cursor < end {
                     Self::verify_fast_commit_mapping_segment(
-                        ino, extents, cursor, lo, start, expected,
+                        ino, &extents, cursor, end, start, expected,
                     )?;
                 }
-                cursor = cursor.max(hi);
+                let mut merged_start = start;
+                let mut merged_end = end;
+                for (lo, hi) in overlaps {
+                    intervals.remove(&lo);
+                    merged_start = merged_start.min(lo);
+                    merged_end = merged_end.max(hi);
+                }
+                intervals.insert(merged_start, merged_end);
             }
-            if cursor < end {
-                Self::verify_fast_commit_mapping_segment(
-                    ino, extents, cursor, end, start, expected,
-                )?;
-            }
-            let mut merged_start = start;
-            let mut merged_end = end;
-            for (lo, hi) in overlaps {
-                intervals.remove(&lo);
-                merged_start = merged_start.min(lo);
-                merged_end = merged_end.max(hi);
-            }
-            intervals.insert(merged_start, merged_end);
         }
         Ok(())
     }
 
     /// Recovery writes establish the unversioned baseline. Validate that same
     /// baseline even when a caller still holds an older runtime MVCC version.
-    fn recovery_read_inode(&self, cx: &Cx, ino: InodeNumber) -> Result<Ext4Inode, FfsError> {
-        let sb = self
-            .ext4_superblock()
-            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
-        let loc = sb
-            .locate_inode(ino)
-            .map_err(|error| parse_to_ffs_error(&error))?;
-        let table = self.ext4_inode_table_location(cx, &RequestScope::empty(), loc.group)?;
-        let offset = table
-            .checked_mul(u64::from(sb.block_size))
-            .and_then(|base| base.checked_add(u64::from(loc.index) * u64::from(sb.inode_size)))
-            .ok_or_else(|| FfsError::Corruption {
-                block: table,
-                detail: "recovery inode offset overflow".into(),
-            })?;
-        let mut raw = vec![0; usize::from(sb.inode_size)];
-        self.dev.read_exact_at(cx, ByteOffset(offset), &mut raw)?;
+    fn recovery_read_inode(&self, cx: &Cx, ino: u32) -> Result<Ext4Inode, FfsError> {
+        let raw = self.recovery_read_inode_raw(cx, ino)?;
         let mut inode =
             Ext4Inode::parse_from_bytes(&raw).map_err(|error| parse_to_ffs_error(&error))?;
-        inode.number = ino.0;
+        inode.number = u64::from(ino);
         if inode.mode == 0 {
-            return Err(FfsError::NotFound(format!("inode {}", ino.0)));
+            return Err(FfsError::NotFound(format!("inode {ino}")));
         }
         Ok(inode)
     }
@@ -12887,160 +13920,214 @@ impl OpenFs {
         Ok(())
     }
 
-    /// Apply an `EXT4_FC_TAG_INODE` record (bd-6nwjx): write its raw on-disk
-    /// `ext4_inode` bytes back into the inode table, mirroring JBD2 replay's
-    /// direct-device writeback (no alloc_state required at mount). An empty body
-    /// cannot restore inode state and is rejected.
-    #[allow(clippy::items_after_statements)]
-    fn apply_fast_commit_inode_update(
+    /// Bring every name in a fast-commit log to its state after the last record,
+    /// and the link counts of directories with them.
+    ///
+    /// All names that go are removed before one is added, so an entry has the
+    /// room that the log made for it. The names of a directory that ended in
+    /// the log went with its blocks.
+    fn recover_fast_commit_names(
+        &self,
+        cx: &Cx,
+        alloc: &Ext4AllocState,
+        names: &FcNames,
+        inodes: &FcInodes,
+    ) -> Result<(), FfsError> {
+        self.write_fast_commit_directories(cx, names, inodes)?;
+
+        // How many subdirectories each directory got, or lost if the number is
+        // negative.
+        let mut subdirectories: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut added = Vec::new();
+        for ((parent_ino, name), state) in &names.names {
+            let entry = |ino| ffs_journal::FcDentry {
+                parent_ino: *parent_ino,
+                ino,
+                name: name.clone(),
+            };
+            let before = state
+                .before
+                .filter(|_| !inodes.released.contains(parent_ino));
+            if let Some((ino, is_dir)) = before {
+                if state.after == Some(ino) && !inodes.released.contains(&ino) {
+                    continue;
+                }
+                if !self.apply_fast_commit_remove_dentry(cx, &entry(ino))? {
+                    return Err(FfsError::UnsupportedFeature(format!(
+                        "fast-commit UNLINK recovery incomplete for inode {ino} in parent \
+                         {parent_ino}"
+                    )));
+                }
+                *subdirectories.entry(*parent_ino).or_default() -= i64::from(is_dir);
+            }
+            added.extend(state.after.map(entry));
+        }
+        for dentry in &added {
+            let is_dir = self.check_fast_commit_entry(cx, alloc, dentry, inodes)?;
+            // An inode that can be read does not have its name by that.
+            if !self.apply_fast_commit_add_dentry(cx, dentry)? {
+                return Err(FfsError::UnsupportedFeature(format!(
+                    "fast-commit CREATE recovery incomplete for inode {} in parent {}",
+                    dentry.ino, dentry.parent_ino
+                )));
+            }
+            *subdirectories.entry(dentry.parent_ino).or_default() += i64::from(is_dir);
+        }
+
+        for (ino, change) in subdirectories {
+            self.change_fast_commit_directory_links(cx, ino, change)?;
+        }
+        self.invalidate_ext4_read_caches_after_recovery();
+        Ok(())
+    }
+
+    /// Refuse a name that would lead to a file that is not there, or that a
+    /// directory cannot get. Returns whether the name is one of a directory.
+    fn check_fast_commit_entry(
+        &self,
+        cx: &Cx,
+        alloc: &Ext4AllocState,
+        dentry: &ffs_journal::FcDentry,
+        inodes: &FcInodes,
+    ) -> Result<bool, FfsError> {
+        let refused = |reason: &str| {
+            Err(FfsError::UnsupportedFeature(format!(
+                "fast-commit log gives inode {} a name in directory {}, {reason}",
+                dentry.ino, dentry.parent_ino
+            )))
+        };
+        if self
+            .fast_commit_inode_in_use(cx, alloc, dentry.parent_ino)?
+            .is_none_or(|(_, parent)| !parent.is_dir())
+        {
+            return refused("and that directory does not exist");
+        }
+        let Some((_, inode)) = self.fast_commit_inode_in_use(cx, alloc, dentry.ino)? else {
+            return refused("and that inode is not in use");
+        };
+        // Linux makes a full commit when a directory moves. Its ".." would have
+        // to change, and the link counts of both parents.
+        if inode.is_dir() && !inodes.new_dirs.contains(&dentry.ino) {
+            let parent = self.lookup_name(cx, &inode, b"..")?;
+            if parent.is_none_or(|parent| parent.inode != dentry.parent_ino) {
+                return refused("and the inode is a directory from elsewhere");
+            }
+        }
+        Ok(inode.is_dir())
+    }
+
+    /// Write the blocks of the directories that a fast-commit log makes. They
+    /// are written with the next full commit only, so the disk still has in
+    /// them what was there before. The first gets "." and "..", the others no
+    /// entry.
+    fn write_fast_commit_directories(
+        &self,
+        cx: &Cx,
+        names: &FcNames,
+        inodes: &FcInodes,
+    ) -> Result<(), FfsError> {
+        let mut parents: BTreeMap<u32, u32> = BTreeMap::new();
+        for ((parent, _), state) in &names.names {
+            if let Some(ino) = state.after.filter(|ino| inodes.new_dirs.contains(ino))
+                && let Some(other) = parents.insert(ino, *parent)
+            {
+                return Err(FfsError::Corruption {
+                    block: 0,
+                    detail: format!(
+                        "fast-commit log gives directory {ino} a name in {other} and in {parent}"
+                    ),
+                });
+            }
+        }
+        for &ino in &inodes.new_dirs {
+            let refused = |reason: &str| FfsError::Corruption {
+                block: 0,
+                detail: format!("fast-commit directory {ino} has no {reason}"),
+            };
+            let parent = parents.get(&ino).ok_or_else(|| refused("name"))?;
+            let inode = self.recovery_read_inode(cx, ino)?;
+            let extents = self.collect_extents(cx, &inode)?;
+            if extents.first().is_none_or(|first| first.logical_block > 0) {
+                return Err(refused("block at offset 0"));
+            }
+            for extent in extents {
+                if extent.is_unwritten() {
+                    return Err(refused("data in some of its blocks"));
+                }
+                for (logical, block) in
+                    (extent.logical_block..).zip(Self::extent_phys_blocks(&extent))
+                {
+                    let mut data = self.empty_ext4_dir_block()?;
+                    if logical == 0 {
+                        let reserved_tail = self.ext4_dir_reserved_tail();
+                        ffs_dir::init_dir_block(&mut data, ino, *parent, reserved_tail)?;
+                    }
+                    self.stamp_ext4_dir_block(&mut data, ino, inode.generation);
+                    self.direct_block_device_adapter()
+                        .write_block(cx, block, &data)?;
+                }
+            }
+            debug!(ino, parent, "fc_apply: new directory initialized");
+        }
+        self.invalidate_ext4_read_caches_after_recovery();
+        Ok(())
+    }
+
+    /// Bring the link count of directory `ino` to its new number of
+    /// subdirectories. No fast commit has this count: Linux writes no INODE
+    /// record for a directory that gets or loses a name.
+    fn change_fast_commit_directory_links(
         &self,
         cx: &Cx,
         ino: u32,
-        raw_inode: &[u8],
+        change: i64,
     ) -> Result<(), FfsError> {
-        if raw_inode.is_empty() {
-            return Err(FfsError::UnsupportedFeature(format!(
-                "fast-commit inode {ino} record has no recoverable inode bytes"
-            )));
-        }
-        self.validate_recovery_inode_bytes(ino, raw_inode)?;
-        // DELETION (bd-4tmpw): a fast-committed inode with links_count == 0 is a
-        // deleted inode (no valid file has zero links). Free it AND its blocks
-        // rather than writing the zero-link header back — otherwise the inode
-        // slot and its data blocks leak (an e2fsck "zero-link inode in use").
-        // Handled before the depth>0 guard below because delete_inode frees the
-        // whole extent tree at any depth. links_count is at on-disk offset 0x1A.
-        if raw_inode.len() >= 0x1C {
-            let fc_links = u16::from_le_bytes([raw_inode[0x1A], raw_inode[0x1B]]);
-            if fc_links == 0 {
-                return self.free_fast_commit_deleted_inode(cx, ino);
-            }
-        }
-        // An existing directory keeps its on-disk layout — i_block, size,
-        // blocks and the htree flag — and takes the rest from the record, as
-        // ext4_fc_replay_inode keeps i_block: the record's root names directory
-        // blocks the fast commit never wrote, while recovery replayed this
-        // directory's entries (splitting leaves as needed) into its own blocks.
-        let record_is_dir = raw_inode.len() >= 0x76
-            && u16::from_le_bytes([raw_inode[0], raw_inode[1]]) & 0xF000 == 0x4000;
-        if record_is_dir && self.fast_commit_existing_dir(cx, ino)? {
-            let disk = self.recovery_read_inode_raw(cx, ino)?;
-            if disk.len() < raw_inode.len() {
-                return Err(FfsError::Corruption {
-                    block: 0,
-                    detail: format!("fast-commit inode {ino} record exceeds the inode size"),
-                });
-            }
-            let mut raw = disk.clone();
-            raw[..raw_inode.len()].copy_from_slice(raw_inode);
-            // i_size_lo, i_blocks_lo, i_block, i_size_high, l_i_blocks_high.
-            for (at, len) in [(0x04, 4), (0x1C, 4), (0x28, 60), (0x6C, 4), (0x74, 2)] {
-                raw[at..at + len].copy_from_slice(&disk[at..at + len]);
-            }
-            let flag = |bytes: &[u8]| {
-                u32::from_le_bytes([bytes[0x20], bytes[0x21], bytes[0x22], bytes[0x23]])
-            };
-            let flags =
-                (flag(&raw) & !ffs_types::EXT4_INDEX_FL) | (flag(&disk) & ffs_types::EXT4_INDEX_FL);
-            raw[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
-            self.restamp_recovery_inode(ino, &mut raw)?;
-            return self.recovery_write_inode_raw(cx, ino, &raw);
-        }
-        // External extent roots must be applied with their recovered leaves.
-        // The dispatcher bypasses this helper for inodes already completed by
-        // the coordinated pass; any remaining external inode is unsupported.
-        const EXT4_EXTENT_HEADER_MAGIC: u16 = 0xF30A;
-        if raw_inode.len() >= 0x30 {
-            let flags = u32::from_le_bytes([
-                raw_inode[0x20],
-                raw_inode[0x21],
-                raw_inode[0x22],
-                raw_inode[0x23],
-            ]);
-            if flags & EXT4_EXTENTS_FL != 0 {
-                let eh_magic = u16::from_le_bytes([raw_inode[0x28], raw_inode[0x29]]);
-                let eh_depth = u16::from_le_bytes([raw_inode[0x2E], raw_inode[0x2F]]);
-                if eh_magic == EXT4_EXTENT_HEADER_MAGIC && eh_depth > 0 {
-                    return Err(FfsError::UnsupportedFeature(format!(
-                        "fast-commit inode {ino} requires coordinated external extent recovery (depth {eh_depth})"
-                    )));
-                }
-            }
-        }
-        self.recovery_write_inode_raw(cx, ino, raw_inode)
-    }
-
-    /// Free a fast-committed deleted inode (links_count reached 0) and all its
-    /// blocks at recovery (bd-4tmpw), so a single-link unlink that was
-    /// fast-committed but not checkpointed does not leak the inode + its data on
-    /// a crash. Reuses ext4 orphan recovery's deletion primitive
-    /// (`ffs_inode::delete_inode`) driven by a freshly loaded allocation state.
-    ///
-    /// Operates on the CURRENT on-device inode — which still carries the file's
-    /// real (pre-deletion) extent tree, i.e. the blocks to release — not on the
-    /// fast-commit record (whose extents may already be cleared). Idempotent: a
-    /// re-run sees the inode already at links_count == 0 and does nothing.
-    fn free_fast_commit_deleted_inode(&self, cx: &Cx, ino: u32) -> Result<(), FfsError> {
-        let ino_n = InodeNumber(u64::from(ino));
-        let mut inode = self.read_inode(cx, ino_n)?;
-        if inode.links_count == 0 {
-            // Already freed (or never linked) — nothing to do.
-            debug!(
-                ino,
-                "fc_apply: zero-link inode already freed — idempotent no-op"
-            );
+        let inode = self.recovery_read_inode(cx, ino)?;
+        let mut links = inode.links_count;
+        // A count of 1 stands for more subdirectories than the field can hold,
+        // and does not change.
+        if change == 0 || links == 1 {
             return Ok(());
         }
+        let number = InodeNumber(u64::from(ino));
+        for _ in 0..change.unsigned_abs() {
+            links = if change > 0 {
+                Self::ext4_dir_link_inc(links, number, inode.has_htree_index())?
+            } else {
+                Self::ext4_dir_link_dec(links, number)?
+            };
+        }
+        let mut raw = self.recovery_read_inode_raw(cx, ino)?;
+        raw[0x1A..0x1C].copy_from_slice(&links.to_le_bytes());
+        self.restamp_recovery_inode(ino, &mut raw)?;
+        self.recovery_write_inode_raw(cx, ino, &raw)
+    }
+
+    /// Free `inode`, as it is on the disk, with all its blocks.
+    fn delete_recovered_inode(
+        &self,
+        cx: &Cx,
+        block_dev: &dyn BlockDevice,
+        alloc: &mut Ext4AllocState,
+        mut inode: Ext4Inode,
+    ) -> Result<(), FfsError> {
         let csum_seed = self
             .ext4_superblock()
             .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?
             .csum_seed();
-        let mut alloc = self.load_ext4_alloc_state(cx)?;
-        // bd-age6i: snapshot before `delete_inode` frees the inode + its blocks in
-        // this TRANSIENT state, so the deltas can be folded into the live one.
-        let counts_before = Self::ext4_snapshot_group_counts(&alloc);
-        let block_dev = self.direct_block_device_adapter();
         let (now_secs, _) = Self::now_timestamp();
         inode.links_count = 0;
         ffs_inode::delete_inode(
             cx,
-            &block_dev,
+            block_dev,
             &alloc.geo,
             &mut alloc.groups,
-            ino_n,
+            InodeNumber(inode.number),
             &mut inode,
             csum_seed,
             now_secs,
             &alloc.persist_ctx,
-        )?;
-        // Under GDT-persistence deferral (bd-cc-gdt-defer) `delete_inode` skips
-        // the per-op group-descriptor write, so persist the transient recovery
-        // alloc's free counts / bitmap csums before it is dropped — else the
-        // recovered image reports a stale descriptor free count (e2fsck "Free
-        // inodes/blocks count wrong"). Unconditional of the mode (bd-hyysq):
-        // eager mode's per-op write covers the same numbers, so this is a
-        // redundant write there rather than a second source of truth — and a
-        // recovery path is exactly where "the other mode already did it" is the
-        // assumption that must not be load-bearing.
-        self.ext4_persist_group_descriptors_from(cx, &alloc)?;
-        // …and credit the LIVE alloc state with the same free, else the next
-        // durability boundary flushes the pre-delete counts back over it
-        // (bd-age6i).
-        self.ext4_merge_recovery_alloc_into_live(&counts_before, &alloc);
-        // The recovery writes bypassed the read-only caches; drop them so later
-        // reads observe the freed inode + bitmaps (mirrors orphan recovery).
-        self.extent_cache.invalidate_all();
-        self.invalidate_all_ext4_write_extent_snapshots();
-        self.ext4_inode_table_block_cache.clear();
-        self.ext4_group_desc_cache.clear();
-        self.ext4_file_data_block_cache.clear();
-        self.file_data_extent_cache.clear();
-        self.ext4_base_block_cache.clear();
-        debug!(
-            ino,
-            "fc_apply: freed zero-link inode + its blocks at recovery"
-        );
-        Ok(())
+        )
     }
 
     fn validate_recovery_inode_bytes(&self, ino: u32, raw_inode: &[u8]) -> Result<(), FfsError> {
@@ -13061,96 +14148,26 @@ impl OpenFs {
         Ok(())
     }
 
-    /// Splice raw inode bytes into the inode table at recovery time and write
-    /// the block back via the unversioned device adapter (the JBD2-replay write
-    /// path — no alloc_state needed at mount). Shared by the fast-commit
-    /// InodeUpdate and AddRange applies (bd-6nwjx). Writes only as many bytes as
-    /// `raw_inode` carries, preserving any trailing on-disk inode bytes.
-    /// The on-disk bytes of inode `ino`'s table slot.
+    /// The bytes that the inode table on the disk has for inode `ino`. They are
+    /// read past the caches and past the versions of a mount that is writing.
     fn recovery_read_inode_raw(&self, cx: &Cx, ino: u32) -> Result<Vec<u8>, FfsError> {
         let sb = self
             .ext4_superblock()
             .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
-        let scope = RequestScope::empty();
         let loc = sb
             .locate_inode(InodeNumber(u64::from(ino)))
             .map_err(|e| parse_to_ffs_error(&e))?;
-        let table = self.ext4_inode_table_location(cx, &scope, loc.group)?;
-        let bs = u64::from(sb.block_size);
-        let abs_offset = table
-            .checked_mul(bs)
+        let table = self.ext4_inode_table_location(cx, &RequestScope::empty(), loc.group)?;
+        let offset = table
+            .checked_mul(u64::from(sb.block_size))
             .and_then(|start| start.checked_add(u64::from(loc.index) * u64::from(sb.inode_size)))
             .ok_or_else(|| FfsError::Corruption {
                 block: table,
                 detail: "inode table offset overflow".into(),
             })?;
-        let offset = usize::try_from(abs_offset % bs).map_err(|_| {
-            FfsError::InvalidGeometry("inode offset within block exceeds addressable range".into())
-        })?;
-        let block =
-            self.read_ext4_inode_table_block_with_scope(cx, &scope, BlockNumber(abs_offset / bs))?;
-        block
-            .as_slice()
-            .get(offset..offset + usize::from(sb.inode_size))
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| FfsError::Corruption {
-                block: abs_offset / bs,
-                detail: "inode crosses block boundary or truncated block".into(),
-            })
-    }
-
-    /// A fast-committed CREATE of a directory: the kernel never wrote the new
-    /// directory's block (only a full commit journals it), so its replay
-    /// (`ext4_fc_replay_create` -> `ext4_init_new_dir`) writes a fresh first
-    /// block holding "." and ".." before later CREATEs add entries to it. Do
-    /// the same; without it the block is whatever the disk held and adding
-    /// the directory's first entry fails ("invalid directory entry rec_len").
-    /// Returns whether the target was a directory.
-    fn fast_commit_init_new_dir(&self, cx: &Cx, ino: u32, parent: u32) -> Result<bool, FfsError> {
-        let inode = self.read_inode(cx, InodeNumber(u64::from(ino)))?;
-        if !inode.is_dir() {
-            return Ok(false);
-        }
-        let first = self
-            .collect_extents(cx, &inode)?
-            .into_iter()
-            .find(|extent| extent.logical_block == 0)
-            .ok_or_else(|| FfsError::Corruption {
-                block: 0,
-                detail: format!("fast-commit directory {ino} has no block at offset 0"),
-            })?;
-        let block_size = usize::try_from(self.block_size())
-            .map_err(|_| FfsError::Format("block size exceeds usize".into()))?;
-        let mut block = vec![0_u8; block_size];
-        ffs_dir::init_dir_block(&mut block, ino, parent, self.ext4_dir_reserved_tail())?;
-        self.stamp_ext4_dir_block(&mut block, ino, inode.generation);
-        let target = BlockNumber(first.physical_start);
-        self.direct_block_device_adapter()
-            .write_block(cx, target, &block)?;
-        self.ext4_file_data_block_cache.remove(&target);
-        self.ext4_base_block_cache.remove(&target);
-        debug!(
-            ino,
-            parent,
-            block = target.0,
-            "fc_apply: new directory initialized"
-        );
-        Ok(true)
-    }
-
-    /// Raise inode `ino`'s link count by one (a recovered subdirectory's "..").
-    fn raise_fast_commit_link(&self, cx: &Cx, ino: u32) -> Result<(), FfsError> {
-        let mut raw = self.recovery_read_inode_raw(cx, ino)?;
-        if raw.len() < 0x1C {
-            return Err(FfsError::Corruption {
-                block: 0,
-                detail: format!("inode {ino} record too short to hold a link count"),
-            });
-        }
-        let links = u16::from_le_bytes([raw[0x1A], raw[0x1B]]);
-        raw[0x1A..0x1C].copy_from_slice(&links.saturating_add(1).to_le_bytes());
-        self.restamp_recovery_inode(ino, &mut raw)?;
-        self.recovery_write_inode_raw(cx, ino, &raw)
+        let mut raw = vec![0; usize::from(sb.inode_size)];
+        self.dev.read_exact_at(cx, ByteOffset(offset), &mut raw)?;
+        Ok(raw)
     }
 
     /// Re-stamp the checksum of a raw inode record recovery edited in place.
@@ -13167,41 +14184,11 @@ impl OpenFs {
         Ok(())
     }
 
-    /// Whether `dentry`'s name still names its inode in its parent.
-    fn fast_commit_dentry_present(
-        &self,
-        cx: &Cx,
-        dentry: &ffs_journal::FcDentry,
-    ) -> Result<bool, FfsError> {
-        let parent = self.read_inode(cx, InodeNumber(u64::from(dentry.parent_ino)))?;
-        Ok(parent.is_dir()
-            && self
-                .lookup_name(cx, &parent, &dentry.name)?
-                .is_some_and(|entry| entry.inode == dentry.ino))
-    }
-
-    /// A fast-committed DEL_ENTRY that no later INODE record of the same inode
-    /// follows: the kernel writes none when the name was the file's last link,
-    /// and its replay (ext4_fc_replay_unlink) drops the link and, at zero,
-    /// frees the inode and its blocks. Without this the inode stays allocated
-    /// with nothing referring to it (e2fsck: "Unattached inode").
-    fn drop_fast_commit_unlinked_link(&self, cx: &Cx, ino: u32) -> Result<(), FfsError> {
-        let mut raw = self.recovery_read_inode_raw(cx, ino)?;
-        if raw.len() < 0x1C {
-            return Err(FfsError::Corruption {
-                block: 0,
-                detail: format!("inode {ino} record too short to hold a link count"),
-            });
-        }
-        let links = u16::from_le_bytes([raw[0x1A], raw[0x1B]]);
-        if links <= 1 {
-            return self.free_fast_commit_deleted_inode(cx, ino);
-        }
-        raw[0x1A..0x1C].copy_from_slice(&(links - 1).to_le_bytes());
-        self.restamp_recovery_inode(ino, &mut raw)?;
-        self.recovery_write_inode_raw(cx, ino, &raw)
-    }
-
+    /// Splice raw inode bytes into the inode table at recovery time and write
+    /// the block back via the unversioned device adapter (the JBD2-replay write
+    /// path — no alloc_state needed at mount). Shared by all fast-commit passes
+    /// (bd-6nwjx). Writes only as many bytes as `raw_inode` carries, preserving
+    /// any trailing on-disk inode bytes.
     fn recovery_write_inode_raw(
         &self,
         cx: &Cx,
@@ -13272,7 +14259,8 @@ impl OpenFs {
     /// whose hash range covers `name` ([`ffs_ondisk::htree_target_leaf_block`])
     /// and adds there — the same leaf [`ffs_ondisk::htree_find_entry`] would
     /// navigate to. A full leaf is split (or the index rebuilt) with the write
-    /// path's helpers, allocating only blocks no recovered inode names.
+    /// path's helpers. The blocks that the log gives to files are already marked
+    /// as used, so a new directory block is never one of them.
     ///
     /// Conservative — returns `Ok(false)` (leaving the record verify-only) when:
     /// - the parent is not a directory;
@@ -13294,9 +14282,8 @@ impl OpenFs {
         &self,
         cx: &Cx,
         dentry: &ffs_journal::FcDentry,
-        excluded: &[(u64, u32)],
     ) -> Result<bool, FfsError> {
-        let result = self.apply_fast_commit_add_dentry_inner(cx, dentry, excluded);
+        let result = self.apply_fast_commit_add_dentry_inner(cx, dentry);
         // bd-f8rd8: a fast-commit add splices an entry into block slack WITHOUT
         // bumping the parent's ctime/mtime/size (replay preserves timestamps), so
         // the negative-lookup name index's validation key cannot detect it — and
@@ -13314,7 +14301,6 @@ impl OpenFs {
         &self,
         cx: &Cx,
         dentry: &ffs_journal::FcDentry,
-        excluded: &[(u64, u32)],
     ) -> Result<bool, FfsError> {
         let parent_ino = dentry.parent_ino;
         let parent = self.read_inode(cx, InodeNumber(u64::from(parent_ino)))?;
@@ -13351,9 +14337,7 @@ impl OpenFs {
 
         // htree (hash-indexed) directory: add into the hash-correct leaf only.
         if parent.has_htree_index() {
-            return self.apply_fast_commit_add_dentry_htree(
-                cx, &scope, &parent, dentry, file_type, excluded,
-            );
+            return self.apply_fast_commit_add_dentry_htree(cx, &scope, &parent, dentry, file_type);
         }
 
         // Linear directory: splice into the first block with room.
@@ -13388,13 +14372,13 @@ impl OpenFs {
         } else {
             FcDirGrowth::AppendLinear
         };
-        self.fast_commit_grow_directory(cx, &parent, dentry, file_type, excluded, growth)?;
+        self.fast_commit_grow_directory(cx, &parent, dentry, file_type, growth)?;
         Ok(true)
     }
 
     /// htree branch of [`Self::apply_fast_commit_add_dentry`]: descend the DX
     /// index to the leaf whose hash range covers `name` and splice the entry
-    /// there; a full leaf is split (bd-9m84h), allocating outside `excluded`.
+    /// there; a full leaf is split (bd-9m84h).
     fn apply_fast_commit_add_dentry_htree(
         &self,
         cx: &Cx,
@@ -13402,7 +14386,6 @@ impl OpenFs {
         parent: &Ext4Inode,
         dentry: &ffs_journal::FcDentry,
         file_type: Ext4FileType,
-        excluded: &[(u64, u32)],
     ) -> Result<bool, FfsError> {
         let casefold = parent.flags & ffs_types::EXT4_CASEFOLD_FL != 0;
 
@@ -13469,21 +14452,21 @@ impl OpenFs {
                 phys,
             }
         };
-        self.fast_commit_grow_directory(cx, parent, dentry, file_type, excluded, growth)?;
+        self.fast_commit_grow_directory(cx, parent, dentry, file_type, growth)?;
         Ok(true)
     }
 
     /// Add `dentry` to a directory with no room for it, with the write path's
     /// own growth helpers (see [`FcDirGrowth`]). Blocks come from a transient
-    /// recovery allocator that first claims every block a live recovered
-    /// inode names (`excluded`), and its counts are persisted.
+    /// recovery allocator, and its counts are persisted. By now the bitmaps
+    /// have every block that the log gives to a file
+    /// ([`Self::recover_fast_commit_inodes`]).
     fn fast_commit_grow_directory(
         &self,
         cx: &Cx,
         parent: &Ext4Inode,
         dentry: &ffs_journal::FcDentry,
         file_type: Ext4FileType,
-        excluded: &[(u64, u32)],
         growth: FcDirGrowth,
     ) -> Result<(), FfsError> {
         let csum_seed = self
@@ -13493,17 +14476,8 @@ impl OpenFs {
         let extents = self.collect_extents(cx, parent)?;
         let block_dev = self.direct_block_device_adapter();
         let mut alloc = self.load_ext4_alloc_state(cx)?;
+        Self::refuse_fast_commit_blocks_in_clusters(&alloc)?;
         let counts_before = Self::ext4_snapshot_group_counts(&alloc);
-        for &(start, len) in excluded {
-            ffs_alloc::claim_blocks(
-                cx,
-                &block_dev,
-                &alloc.geo,
-                &mut alloc.groups,
-                BlockNumber(start),
-                len,
-            )?;
-        }
         let (secs, nanos) = Self::now_timestamp();
         let parent_n = InodeNumber(u64::from(dentry.parent_ino));
         {
@@ -13635,16 +14609,13 @@ impl OpenFs {
         }
     }
 
-    /// Apply a fast-commit `UNLINK` record (bd-w6fxn): remove the directory entry
-    /// `name` from its parent so an unlink/rename that was fast-committed (but not
-    /// checkpointed into the main JBD2 transaction) does not leave the stale name
-    /// behind after a crash. The inverse of [`Self::apply_fast_commit_add_dentry`].
+    /// Remove the directory entry `name` from its parent, for a name that a
+    /// fast-commit log took away (bd-w6fxn). The inverse of
+    /// [`Self::apply_fast_commit_add_dentry`].
     ///
-    /// The target inode's link count (and, when it reaches zero, freeing the
-    /// inode + its blocks) is left to the accompanying `InodeUpdate` record —
-    /// matching how the kernel records the modified inode separately, and
-    /// avoiding a wrong link-count delta for rename's UNLINK half. Freeing a
-    /// now-zero-link inode at recovery is the remaining piece tracked in bd-w6fxn.
+    /// Neither the inode behind the name nor the parent changes here.
+    /// [`Self::recover_fast_commit_inodes`] frees an inode without names, and
+    /// [`Self::recover_fast_commit_names`] sets the links of directories.
     ///
     /// Works uniformly for linear and htree directories: it scans every directory
     /// block and removes from whichever leaf holds the name (the dx index maps
@@ -13727,611 +14698,43 @@ impl OpenFs {
         Ok(false)
     }
 
-    /// Apply the fast-commit `DEL_RANGE` records (bd-w6fxn): punch each removed
-    /// logical range out of its inode's extent tree and FREE the backing blocks,
-    /// so a punch-hole / truncate that was fast-committed (but not checkpointed
-    /// into the main JBD2 transaction) does not leak its blocks across a crash.
-    ///
-    /// Reuses the same recovery machinery as ext4 orphan truncation
-    /// ([`Self::maybe_recover_ext4_orphans`]): a freshly loaded allocation state
-    /// (geometry + group stats + persist context) drives
-    /// [`ffs_extent::punch_hole`], which removes the overlapping extents and
-    /// releases their blocks via `free_blocks_persist`. The updated inode (extent
-    /// root + reduced `i_blocks`) is written back with checksums; file size is
-    /// left to the accompanying `InodeUpdate` (punch-hole keeps size; a truncate
-    /// carries its new size in the INODE tag), matching the kernel's
-    /// `ext4_fc_replay_del_range`.
-    ///
-    /// Scoped to inline-root (depth-0) extent inodes — the common case. Legacy
-    /// indirect-mapped inodes and external (depth>0) extent trees are rejected;
-    /// widening to those is tracked in bd-w6fxn. The
-    /// punch reads the current on-device extents, so it is idempotent under a
-    /// re-run (a range already punched frees nothing).
-    #[allow(clippy::too_many_lines)]
-    fn apply_fast_commit_del_range_ops(
+    /// Whether what a record of a fast-commit log is about can be read on this
+    /// volume. A Skip open reports it and recovers nothing.
+    fn fast_commit_target_is_readable(
         &self,
         cx: &Cx,
-        operations: &[ffs_journal::FcOperation],
-        already_recovered: &BTreeSet<u32>,
-    ) -> Result<(), FfsError> {
-        let del_ranges: Vec<&ffs_journal::FcDelRange> = operations
-            .iter()
-            .filter_map(|op| match op {
-                ffs_journal::FcOperation::DelRange(r) if !already_recovered.contains(&r.ino) => {
-                    Some(r)
-                }
-                _ => None,
-            })
-            .collect();
-        if del_ranges.is_empty() {
-            return Ok(());
-        }
-
-        let csum_seed = self
-            .ext4_superblock()
-            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?
-            .csum_seed();
-        let mut alloc = self.load_ext4_alloc_state(cx)?;
-        // bd-age6i: the punch below frees blocks in this TRANSIENT state; snapshot
-        // the pre-punch counts so the deltas can be folded back into the live
-        // alloc state (see ext4_merge_recovery_alloc_into_live).
-        let counts_before = Self::ext4_snapshot_group_counts(&alloc);
-        let block_dev = self.direct_block_device_adapter();
-
-        let mut any_freed = false;
-        for range in del_ranges {
-            if range.len == 0 {
-                continue;
+        operation: &ffs_journal::FcOperation,
+    ) -> bool {
+        match operation {
+            ffs_journal::FcOperation::Create(dentry) => {
+                self.verify_fast_commit_dentry_target(cx, dentry, "create")
             }
-            let ino = InodeNumber(u64::from(range.ino));
-            let mut inode = self.read_inode(cx, ino)?;
-            // Only inline-root extent inodes (depth 0): depth>0 leaves and legacy
-            // indirect maps need the coordinated / indirect paths (bd-w6fxn).
-            if inode.flags & EXT4_EXTENTS_FL == 0 || inode.extent_bytes.len() < 60 {
-                return Err(FfsError::UnsupportedFeature(format!(
-                    "fast-commit DEL_RANGE inode {} is not extent-mapped",
-                    range.ino
-                )));
+            ffs_journal::FcOperation::Link(dentry) => {
+                self.verify_fast_commit_dentry_target(cx, dentry, "link")
             }
-            let eh_depth = u16::from_le_bytes([inode.extent_bytes[6], inode.extent_bytes[7]]);
-            if eh_depth > 0 {
-                return Err(FfsError::UnsupportedFeature(format!(
-                    "fast-commit DEL_RANGE inode {} requires external extent recovery (depth {eh_depth})",
-                    range.ino
-                )));
+            ffs_journal::FcOperation::Unlink(dentry) => {
+                self.verify_fast_commit_parent_directory(cx, dentry, "unlink")
             }
-
-            let mut root_bytes = Self::extent_root(&inode);
-            let owner = ffs_extent::ExtentOwner {
-                ino: range.ino,
-                generation: inode.generation,
-            };
-            let freed = ffs_extent::punch_hole(
+            ffs_journal::FcOperation::AddRange(range) => self.verify_fast_commit_range_inode(
                 cx,
-                &block_dev,
-                &mut root_bytes,
-                &alloc.geo,
-                &mut alloc.groups,
+                range.ino,
                 range.logical_block,
-                u64::from(range.len),
-                &alloc.persist_ctx,
-                owner,
-            )?;
-            self.invalidate_ext4_write_extent_snapshot(&inode);
-            Self::set_extent_root(&mut inode, &root_bytes);
-            if freed > 0 {
-                let freed_sectors = if inode.is_huge_file() {
-                    freed
-                } else {
-                    freed
-                        .checked_mul(u64::from(alloc.geo.block_size / EXT4_SECTOR_SIZE))
-                        .ok_or_else(|| FfsError::Corruption {
-                            block: 0,
-                            detail: format!("inode {} DEL_RANGE freed sectors overflow", range.ino),
-                        })?
-                };
-                inode.blocks = Self::ext4_checked_inode_blocks_delta(
-                    inode.blocks,
-                    ino,
-                    -(i128::from(freed_sectors)),
-                )?;
-                // A cut inside an extent of a full root gives it a tree block.
-                let meta_after =
-                    Self::ext4_count_extent_tree_meta_blocks_via_dev(cx, &block_dev, &root_bytes)?;
-                Self::ext4_apply_extent_meta_delta(
-                    &mut inode,
-                    ino,
-                    0,
-                    meta_after,
-                    u64::from(alloc.geo.block_size / EXT4_SECTOR_SIZE),
-                )?;
-                any_freed = true;
-            }
-            ffs_inode::write_inode(
+                range.len,
+                Some(range.physical_block),
+                "add_range",
+            ),
+            ffs_journal::FcOperation::DelRange(range) => self.verify_fast_commit_range_inode(
                 cx,
-                &block_dev,
-                &alloc.geo,
-                &alloc.groups,
-                ino,
-                &inode,
-                csum_seed,
-            )?;
-            debug!(
-                ino = range.ino,
-                logical_block = range.logical_block,
-                len = range.len,
-                freed,
-                "fc_apply: DEL_RANGE punched and freed blocks at recovery"
-            );
-        }
-
-        if any_freed {
-            // Under GDT-persistence deferral (bd-cc-gdt-defer) `punch_hole` skips
-            // the per-op group-descriptor write, so this transient recovery alloc
-            // holds the only up-to-date free counts / bitmap csums — persist them
-            // to the device before it is dropped, or the recovered image reports
-            // a stale descriptor free count (e2fsck "Free blocks count wrong").
-            // Unconditional of the mode (bd-hyysq), for the same reason as the
-            // DEL_RANGE path above: eager mode writes the same numbers per-op, so
-            // this is redundant there, never contradictory.
-            self.ext4_persist_group_descriptors_from(cx, &alloc)?;
-            // …and credit the LIVE alloc state with the same free, or the next
-            // durability boundary rewrites the pre-punch counts over what was just
-            // persisted and e2fsck sees a group/superblock free count short by
-            // exactly the punched blocks (bd-age6i).
-            self.ext4_merge_recovery_alloc_into_live(&counts_before, &alloc);
-            // The recovery writes bypassed the read-only caches (group_desc /
-            // inode_table / file_data); drop them so later reads see the freed
-            // bitmaps and rewritten inodes, mirroring orphan recovery.
-            self.extent_cache.invalidate_all();
-            self.invalidate_all_ext4_write_extent_snapshots();
-            self.ext4_inode_table_block_cache.clear();
-            self.ext4_group_desc_cache.clear();
-            self.ext4_file_data_block_cache.clear();
-            self.file_data_extent_cache.clear();
-            self.ext4_base_block_cache.clear();
-        }
-        Ok(())
-    }
-
-    /// Apply a fast-commit ADD_RANGE record (bd-6nwjx) by inserting the extent
-    /// into the inode's extent tree, reusing the validated `ffs_btree::insert`
-    /// with a NO-GROW allocator: the insert succeeds when the target leaf has
-    /// room (no block allocation) and fails when the tree would need to grow —
-    /// growth needs the writable-path allocator, which is unavailable at mount
-    /// recovery. Returns Ok(true) when the extent was inserted, Ok(false) when
-    /// it was skipped (needs tree growth, or the inode is not extent-mapped).
-    /// NOTE: unwired pending the per-inode InodeUpdate coordination + the
-    /// metadata_csum leaf-tail finalize; see bd-6nwjx.
-    #[allow(dead_code)]
-    fn apply_fast_commit_add_range(
-        &self,
-        cx: &Cx,
-        ino: u32,
-        extent: Ext4Extent,
-    ) -> Result<bool, FfsError> {
-        let mut inode = self.read_inode(cx, InodeNumber(u64::from(ino)))?;
-        if inode.flags & EXT4_EXTENTS_FL == 0 {
-            // Legacy indirect-mapped inode: ADD_RANGE replay does not apply.
-            return Ok(false);
-        }
-        let mut root_bytes = Self::extent_root(&inode);
-        let sb = self
-            .ext4_superblock()
-            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
-        let block_dev = self.direct_block_device_adapter();
-        let mut no_grow = NoGrowBlockAllocator {
-            has_metadata_csum: sb.has_metadata_csum(),
-            csum_seed: sb.csum_seed(),
-            ino,
-            generation: inode.generation,
-        };
-        match ffs_btree::insert(cx, &block_dev, &mut root_bytes, extent, &mut no_grow) {
-            Ok(()) => {
-                // The leaf/root mutation is in root_bytes (+ any existing leaf
-                // block the insert rewrote via the device). Persist the updated
-                // extent root back into the inode.
-                self.invalidate_ext4_write_extent_snapshot(&inode);
-                Self::set_extent_root(&mut inode, &root_bytes);
-                let inode_size = usize::from(
-                    self.ext4_superblock()
-                        .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?
-                        .inode_size,
-                );
-                let raw = ffs_inode::serialize_inode(&inode, inode_size);
-                self.recovery_write_inode_raw(cx, ino, &raw)?;
-                Ok(true)
-            }
-            Err(error) => {
-                warn!(
-                    ino,
-                    error = %error,
-                    "fc_apply: ADD_RANGE skipped — extent-tree growth not supported at recovery"
-                );
-                Ok(false)
+                range.ino,
+                range.logical_block,
+                range.len,
+                None,
+                "del_range",
+            ),
+            ffs_journal::FcOperation::InodeUpdate(ino, _) => {
+                self.verify_fast_commit_inode(cx, *ino)
             }
         }
-    }
-
-    /// bd-6nwjx incr 3b: coordinated recovery of EXTERNAL extent-tree inodes.
-    /// Groups the fast-commit ops by inode; for each inode that has both
-    /// ADD_RANGE records and an InodeUpdate, attempts a single-leaf recovery
-    /// (see `try_recover_single_leaf_inode`). Inline-extent inodes (no ADD_RANGE)
-    /// are left to the main loop, which applies their InodeUpdate directly.
-    /// ext4_fc_replay_check_excluded: the blocks a live recovered inode names
-    /// — its ADD_RANGE records, and the inline extents of its INODE record —
-    /// which recovery must never hand out to grow a tree or a directory. An
-    /// existing directory's record is left out: recovery keeps that
-    /// directory's on-disk layout (see `fast_commit_existing_dir`), so the
-    /// blocks its record names are not used and must not be claimed.
-    fn fast_commit_excluded_blocks(
-        &self,
-        cx: &Cx,
-        operations: &[ffs_journal::FcOperation],
-    ) -> Result<Vec<(u64, u32)>, FfsError> {
-        let mut live: BTreeMap<u32, &[u8]> = BTreeMap::new();
-        for op in operations {
-            if let ffs_journal::FcOperation::InodeUpdate(ino, raw) = op
-                && raw.len() >= 0x1C
-            {
-                if raw[0..2] != [0, 0] && raw[0x1A..0x1C] != [0, 0] {
-                    live.insert(*ino, raw);
-                } else {
-                    live.remove(ino);
-                }
-            }
-        }
-        let live_set: BTreeSet<u32> = live.keys().copied().collect();
-        let mut excluded = Self::fast_commit_surviving_add_ranges(operations, &live_set)?;
-        for (&ino, raw) in &live {
-            let is_dir = u16::from_le_bytes([raw[0], raw[1]]) & 0xF000 == 0x4000;
-            if is_dir && self.fast_commit_existing_dir(cx, ino)? {
-                continue;
-            }
-            if raw.len() >= 0x28 + 60
-                && let Ok((header, ffs_ondisk::ext4::ExtentTree::Leaf(leaf))) =
-                    ffs_ondisk::ext4::parse_extent_tree(&raw[0x28..0x28 + 60])
-                && header.depth == 0
-            {
-                excluded.extend(
-                    leaf.iter()
-                        .map(|e| (e.physical_start, u32::from(e.actual_len()))),
-                );
-            }
-        }
-        Ok(excluded)
-    }
-
-    /// Whether `ino` is, on disk, a live extent-mapped directory. Recovery
-    /// keeps such a directory's layout (i_block, size, blocks, htree flag)
-    /// when its INODE record arrives, as ext4_fc_replay_inode keeps i_block:
-    /// the record's root names directory blocks a fast commit never wrote.
-    fn fast_commit_existing_dir(&self, cx: &Cx, ino: u32) -> Result<bool, FfsError> {
-        match self.read_inode(cx, InodeNumber(u64::from(ino))) {
-            Ok(inode) => Ok(inode.is_dir()
-                && inode.links_count > 0
-                && inode.flags & EXT4_EXTENTS_FL != 0
-                && inode.extent_bytes.len() >= 2
-                && u16::from_le_bytes([inode.extent_bytes[0], inode.extent_bytes[1]]) == 0xF30A),
-            Err(FfsError::NotFound(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn apply_fast_commit_external_extent_recovery(
-        &self,
-        cx: &Cx,
-        operations: &[ffs_journal::FcOperation],
-        excluded: &[(u64, u32)],
-    ) -> Result<BTreeSet<u32>, FfsError> {
-        let mut by_inode: BTreeMap<u32, (Vec<FcRangeOp>, Option<Vec<u8>>)> = BTreeMap::new();
-        for op in operations {
-            match op {
-                ffs_journal::FcOperation::AddRange(r) => {
-                    let len16 = u16::try_from(r.len).map_err(|_| {
-                        FfsError::Format(
-                            "fast-commit ADD_RANGE length exceeds extent encoding".into(),
-                        )
-                    })?;
-                    if len16 == 0 || len16 > 0x8000 || (r.unwritten && len16 == 0x8000) {
-                        return Err(FfsError::Format(
-                            "fast-commit ADD_RANGE has an invalid extent length".into(),
-                        ));
-                    }
-                    // ee_len > 32768 encodes an unwritten extent (actual = ee_len - 32768).
-                    let raw_len = if r.unwritten { len16 + 0x8000 } else { len16 };
-                    by_inode
-                        .entry(r.ino)
-                        .or_default()
-                        .0
-                        .push(FcRangeOp::Add(Ext4Extent {
-                            logical_block: r.logical_block,
-                            raw_len,
-                            physical_start: r.physical_block,
-                        }));
-                }
-                ffs_journal::FcOperation::DelRange(r) => {
-                    by_inode.entry(r.ino).or_default().0.push(FcRangeOp::Del {
-                        logical_block: r.logical_block,
-                        len: r.len,
-                    });
-                }
-                ffs_journal::FcOperation::InodeUpdate(ino, raw) if !raw.is_empty() => {
-                    by_inode.entry(*ino).or_default().1 = Some(raw.clone());
-                }
-                _ => {}
-            }
-        }
-        let mut recovered = BTreeSet::new();
-        for (ino, (ranges, maybe_inode)) in by_inode {
-            if ranges.is_empty() {
-                continue; // pure InodeUpdate → the main loop's guard handles it
-            }
-            let Some(inode_raw) = maybe_inode else {
-                if ranges.iter().all(|r| matches!(r, FcRangeOp::Del { .. })) {
-                    continue; // the DEL_RANGE pass punches it in place
-                }
-                return Err(FfsError::UnsupportedFeature(format!(
-                    "fast-commit ADD_RANGE inode {ino} lacks its inode update"
-                )));
-            };
-            if inode_raw.len() >= 0x1C && inode_raw[0x1A..0x1C] == [0, 0] {
-                // The main pass frees a deleted inode and its original tree.
-                // Publishing a recovered root first could strand those blocks.
-                continue;
-            }
-            if self.recover_fast_commit_extent_tree(cx, ino, &ranges, &inode_raw, excluded)? {
-                recovered.insert(ino);
-            }
-        }
-        Ok(recovered)
-    }
-
-    /// Recover an inode whose fast-commit INODE record has an external
-    /// (depth > 0) extent root, as ext4_fc_replay_inode + ext4_fc_replay_add_
-    /// range do. The record's root names tree blocks whose contents never
-    /// reached the disk (a fast commit logs ranges, not tree blocks), so:
-    /// keep the on-disk root (a fresh empty one when the slot has none),
-    /// insert every ADD_RANGE into it, growing the tree with blocks no
-    /// recovered inode names (`excluded`), then write the record's other
-    /// fields with that root and i_blocks recounted from the result
-    /// (ext4_ext_replay_set_iblocks). Records with an inline root carry their
-    /// whole mapping and are left to the main pass (`Ok(false)`).
-    fn recover_fast_commit_extent_tree(
-        &self,
-        cx: &Cx,
-        ino: u32,
-        ranges: &[FcRangeOp],
-        inode_raw: &[u8],
-        excluded: &[(u64, u32)],
-    ) -> Result<bool, FfsError> {
-        const I_BLOCK: usize = 0x28;
-        const EXT4_HUGE_FILE_FL: u32 = 0x0004_0000;
-        if inode_raw.len() < 0x76 {
-            return Ok(false);
-        }
-        let flags = u32::from_le_bytes([
-            inode_raw[0x20],
-            inode_raw[0x21],
-            inode_raw[0x22],
-            inode_raw[0x23],
-        ]);
-        let record_depth = u16::from_le_bytes([inode_raw[I_BLOCK + 6], inode_raw[I_BLOCK + 7]]);
-        let record_magic = u16::from_le_bytes([inode_raw[I_BLOCK], inode_raw[I_BLOCK + 1]]);
-        if flags & EXT4_EXTENTS_FL == 0 || record_magic != 0xF30A || record_depth == 0 {
-            return Ok(false);
-        }
-
-        // The on-disk root, when the slot holds one (the kernel keeps
-        // i_block whenever it carries the extent magic).
-        let mut root_bytes = [0_u8; 60];
-        match self.read_inode(cx, InodeNumber(u64::from(ino))) {
-            Ok(inode) => root_bytes = Self::extent_root(&inode),
-            Err(FfsError::NotFound(_)) => {}
-            Err(error) => return Err(error),
-        }
-        if u16::from_le_bytes([root_bytes[0], root_bytes[1]]) != 0xF30A {
-            root_bytes = [0_u8; 60];
-            root_bytes[0..2].copy_from_slice(&0xF30A_u16.to_le_bytes());
-            root_bytes[4..6].copy_from_slice(&4_u16.to_le_bytes()); // eh_max
-        }
-
-        let sb = self
-            .ext4_superblock()
-            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
-        let block_dev = self.direct_block_device_adapter();
-        let mut alloc = self.load_ext4_alloc_state(cx)?;
-        let counts_before = Self::ext4_snapshot_group_counts(&alloc);
-        for &(start, len) in excluded {
-            ffs_alloc::claim_blocks(
-                cx,
-                &block_dev,
-                &alloc.geo,
-                &mut alloc.groups,
-                BlockNumber(start),
-                len,
-            )?;
-        }
-        // Temporarily reserve any AddRange blocks of this inode not already
-        // claimed so extent-tree growth cannot allocate them before replay and
-        // a later DelRange punching them won't double-free.
-        let mut temp_reserved: Vec<(u64, u32)> = Vec::new();
-        for range in ranges {
-            if let FcRangeOp::Add(ext) = range {
-                let len = u32::from(ext.actual_len());
-                if ffs_alloc::claim_blocks(
-                    cx,
-                    &block_dev,
-                    &alloc.geo,
-                    &mut alloc.groups,
-                    BlockNumber(ext.physical_start),
-                    len,
-                )? > 0
-                {
-                    temp_reserved.push((ext.physical_start, len));
-                }
-            }
-        }
-        let generation = u32::from_le_bytes([
-            inode_raw[0x64],
-            inode_raw[0x65],
-            inode_raw[0x66],
-            inode_raw[0x67],
-        ]);
-        // In log order, as the kernel replays them: a later DEL_RANGE may
-        // punch what an earlier ADD_RANGE mapped, and the reverse.
-        for range in ranges {
-            let ext = match range {
-                FcRangeOp::Add(ext) => ext,
-                &FcRangeOp::Del { logical_block, len } => {
-                    if len > 0 {
-                        ffs_extent::punch_hole(
-                            cx,
-                            &block_dev,
-                            &mut root_bytes,
-                            &alloc.geo,
-                            &mut alloc.groups,
-                            logical_block,
-                            u64::from(len),
-                            &alloc.persist_ctx,
-                            ffs_extent::ExtentOwner { ino, generation },
-                        )?;
-                    }
-                    continue;
-                }
-            };
-            let mut tree_alloc = ffs_extent::GroupBlockAllocator {
-                cx,
-                dev: &block_dev,
-                geo: &alloc.geo,
-                groups: &mut alloc.groups,
-                hint: ffs_alloc::AllocHint::default(),
-                pctx: &alloc.persist_ctx,
-                ino,
-                generation,
-            };
-            {
-                match ffs_btree::search(cx, &block_dev, &root_bytes, ext.logical_block)? {
-                    // Already recovered (JBD2 replay, or an earlier apply).
-                    ffs_btree::SearchResult::Found {
-                        extent,
-                        offset_in_extent,
-                    } if extent.physical_start + u64::from(offset_in_extent)
-                        == ext.physical_start
-                        && extent.is_unwritten() == ext.is_unwritten()
-                        && u32::from(extent.actual_len()) - offset_in_extent
-                            >= u32::from(ext.actual_len()) => {}
-                    ffs_btree::SearchResult::Found { .. } => {
-                        return Err(FfsError::UnsupportedFeature(format!(
-                            "fast-commit ADD_RANGE remaps inode {ino} block {} (needs \
-                             branch replacement)",
-                            ext.logical_block
-                        )));
-                    }
-                    ffs_btree::SearchResult::Hole { hole_len }
-                        if hole_len >= u64::from(ext.actual_len()) =>
-                    {
-                        ffs_btree::insert(cx, &block_dev, &mut root_bytes, *ext, &mut tree_alloc)?;
-                    }
-                    ffs_btree::SearchResult::Hole { .. } => {
-                        return Err(FfsError::UnsupportedFeature(format!(
-                            "fast-commit ADD_RANGE partly overlaps inode {ino}'s mapping at \
-                             block {}",
-                            ext.logical_block
-                        )));
-                    }
-                }
-            }
-        }
-
-        // i_blocks: every mapped block plus every external tree node.
-        let mut blocks = 0_u64;
-        let mut final_mapped: BTreeSet<u64> = BTreeSet::new();
-        ffs_btree::walk(cx, &block_dev, &root_bytes, &mut |e: &Ext4Extent| {
-            let len = u64::from(e.actual_len());
-            blocks += len;
-            for offset in 0..len {
-                final_mapped.insert(e.physical_start + offset);
-            }
-            Ok(())
-        })?;
-        // Release any temporarily reserved AddRange block that did not survive
-        // in the final extent tree and wasn't already freed by a DelRange punch.
-        for (start, len) in temp_reserved {
-            for offset in 0..u64::from(len) {
-                let blk = start + offset;
-                if final_mapped.contains(&blk) {
-                    continue;
-                }
-                let (group, rel) = alloc.geo.absolute_to_group_block(BlockNumber(blk));
-                let gidx = group.0 as usize;
-                let Some(group_desc) = alloc.groups.get(gidx) else {
-                    continue;
-                };
-                let bm_buf = block_dev.read_block(cx, group_desc.block_bitmap_block)?;
-                if bitmap_get(bm_buf.as_slice(), rel) {
-                    ffs_alloc::free_blocks_persist(
-                        cx,
-                        &block_dev,
-                        &alloc.geo,
-                        &mut alloc.groups,
-                        BlockNumber(blk),
-                        1,
-                        &alloc.persist_ctx,
-                    )?;
-                }
-            }
-        }
-        let mut pending: Vec<(u64, u16)> = Vec::new();
-        if let (header, ffs_ondisk::ext4::ExtentTree::Index(indexes)) =
-            ffs_ondisk::ext4::parse_extent_tree(&root_bytes).map_err(|e| parse_to_ffs_error(&e))?
-        {
-            pending.extend(indexes.iter().map(|i| (i.leaf_block, header.depth - 1)));
-        }
-        while let Some((node, depth)) = pending.pop() {
-            blocks += 1;
-            if depth > 0 {
-                let buf = block_dev.read_block(cx, BlockNumber(node))?;
-                if let (_, ffs_ondisk::ext4::ExtentTree::Index(indexes)) =
-                    ffs_ondisk::ext4::parse_extent_tree(buf.as_slice())
-                        .map_err(|e| parse_to_ffs_error(&e))?
-                {
-                    pending.extend(indexes.iter().map(|i| (i.leaf_block, depth - 1)));
-                }
-            }
-        }
-        let units = if flags & EXT4_HUGE_FILE_FL != 0 {
-            blocks
-        } else {
-            blocks * u64::from(sb.block_size / 512)
-        };
-
-        // A kernel record carries 128 + i_extra_isize bytes; like
-        // ext4_fc_replay_inode, lay it over the slot's own bytes, so the
-        // checksum is stamped over the whole on-disk inode.
-        let mut raw = self.recovery_read_inode_raw(cx, ino)?;
-        if raw.len() < inode_raw.len() {
-            return Err(FfsError::Corruption {
-                block: 0,
-                detail: format!("fast-commit inode {ino} record exceeds the inode size"),
-            });
-        }
-        raw[..inode_raw.len()].copy_from_slice(inode_raw);
-        raw[I_BLOCK..I_BLOCK + 60].copy_from_slice(&root_bytes);
-        raw[0x1C..0x20].copy_from_slice(&((units & 0xFFFF_FFFF) as u32).to_le_bytes());
-        raw[0x74..0x76].copy_from_slice(&(((units >> 32) & 0xFFFF) as u16).to_le_bytes());
-        self.restamp_recovery_inode(ino, &mut raw)?;
-        self.recovery_write_inode_raw(cx, ino, &raw)?;
-        self.ext4_persist_group_descriptors_from(cx, &alloc)?;
-        self.ext4_merge_recovery_alloc_into_live(&counts_before, &alloc);
-        self.invalidate_ext4_read_caches_after_recovery();
-        info!(
-            ino,
-            ranges = ranges.len(),
-            blocks,
-            "fc_apply: recovered external extent-tree inode"
-        );
-        Ok(true)
     }
 
     fn verify_fast_commit_dentry_target(
@@ -14572,7 +14975,8 @@ impl OpenFs {
             return Ok(Vec::new());
         }
 
-        let fc_blocks = u64::from(journal_sb.num_fc_blocks).min(journal_blocks - first_log_block);
+        let fc_blocks =
+            u64::from(journal_sb.fast_commit_blocks()).min(journal_blocks - first_log_block);
         if fc_blocks == 0 {
             return Ok(Vec::new());
         }
@@ -15507,8 +15911,52 @@ impl OpenFs {
         let Some(writer) = self.open_ext4_internal_jbd2_writer(cx)? else {
             return Ok(false);
         };
+        self.start_ext4_log_anew(cx, &writer)?;
         self.attach_jbd2_writer(writer);
         Ok(true)
+    }
+
+    /// Make the journal's log an empty one that begins with the next
+    /// transaction of `writer`, unless the log is marked as empty already.
+    ///
+    /// A mount leaves the log that it replayed as it found it, and the first
+    /// transaction of a new writer goes over the start of that log. No sync
+    /// comes before that transaction's body. A cut there could leave a half
+    /// overwritten log that the journal superblock still names, on a volume
+    /// that lacks some of what the replay wrote: a committed transaction would
+    /// be lost. So this makes the replayed blocks durable, and then a journal
+    /// superblock that no longer names the old transactions (bd-ax72k).
+    ///
+    /// The log stays marked as live, because fast commits count only beside a
+    /// live log.
+    fn start_ext4_log_anew(&self, cx: &Cx, writer: &Jbd2Writer) -> Result<(), FfsError> {
+        let old = self.read_ext4_journal_superblock(cx, self.block_size(), writer.segments())?;
+        if old.is_none_or(|old| old.start_block == 0) {
+            return Ok(());
+        }
+        let is_replayed = self
+            .ext4_journal_replay
+            .as_ref()
+            .is_some_and(|replay| replay.stats.scanned_blocks > 0);
+        if !is_replayed {
+            return Err(FfsError::Format(
+                "the ext4 journal has a live log that this mount did not replay; writing would \
+                 destroy what it holds"
+                    .into(),
+            ));
+        }
+        let hinted: Vec<BlockNumber> = writer.segments().iter().take(1).map(|s| s.start).collect();
+        let mut durability_guard = self.begin_durability_commit(
+            cx,
+            u64::from(writer.next_seq().saturating_sub(1)),
+            &hinted,
+        )?;
+        self.dev.sync(cx)?;
+        writer.mark_log_live(cx, &self.direct_block_device_adapter())?;
+        durability_guard.arm_final_seal(cx)?;
+        self.dev.sync(cx)?;
+        drop(durability_guard);
+        Ok(())
     }
 
     /// Open a JBD2 writer over the image's own internal journal, or `None`
@@ -37658,33 +38106,7 @@ impl OpenFs {
         );
         let new_alloc = backend.dir_alloc_blocks(cx, dev, 1, &hint)?;
 
-        let block_size = usize::try_from(geo.block_size)
-            .map_err(|_| FfsError::Format("block size does not fit usize".into()))?;
-        let mut new_block = vec![0u8; block_size];
-        // Write a single empty dir entry spanning the whole block (minus tail), then add our entry.
-        // Initialize with a single unused entry spanning the usable area.
-        {
-            // rec_len covers the usable area
-            let rec_len =
-                u16::try_from(block_size.saturating_sub(reserved_tail)).map_err(|_| {
-                    FfsError::Format("directory block size exceeds 16-bit rec_len field".into())
-                })?;
-            new_block[4..6].copy_from_slice(&rec_len.to_le_bytes());
-            // inode=0, name_len=0, file_type=0 ⇒ unused entry
-        }
-        // Initialize the checksum tail (if present) so that
-        // parse_dir_block does not misinterpret the trailing zeros
-        // as an entry with rec_len = block_size (rec_len_from_disk
-        // treats raw=0 as block_size).
-        if reserved_tail >= 12 {
-            let tail_off = block_size - reserved_tail;
-            // inode=0 (already zero)
-            // rec_len=12
-            new_block[tail_off + 4..tail_off + 6].copy_from_slice(&12_u16.to_le_bytes());
-            // name_len=0 (already zero)
-            // file_type = 0xDE (EXT4_FT_DIR_CSUM)
-            new_block[tail_off + 7] = 0xDE;
-        }
+        let mut new_block = self.empty_ext4_dir_block()?;
         ffs_dir::add_entry(
             &mut new_block,
             child_ino_u32,
@@ -38705,23 +39127,7 @@ impl OpenFs {
             }
         }
 
-        let sb = self
-            .ext4_superblock()
-            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?;
-        let block_size = usize::try_from(sb.block_size)
-            .map_err(|_| FfsError::Format("block size does not fit usize".into()))?;
-        let mut empty_block = vec![0u8; block_size];
-        let rec_len = u16::try_from(block_size.saturating_sub(reserved_tail)).map_err(|_| {
-            FfsError::Format("directory block size exceeds 16-bit rec_len field".into())
-        })?;
-        empty_block[4..6].copy_from_slice(&rec_len.to_le_bytes());
-        // Initialise checksum tail so parse_dir_block does not
-        // misinterpret trailing zeros as an oversized entry.
-        if reserved_tail >= 12 {
-            let tail_off = block_size - reserved_tail;
-            empty_block[tail_off + 4..tail_off + 6].copy_from_slice(&12_u16.to_le_bytes());
-            empty_block[tail_off + 7] = 0xDE;
-        }
+        let mut empty_block = self.empty_ext4_dir_block()?;
         match ffs_dir::add_entry(&mut empty_block, 1, name, file_type, reserved_tail) {
             Ok(_) | Err(FfsError::NoSpace) => Ok(probe),
             Err(err) => Err(err),
@@ -57661,6 +58067,29 @@ impl OpenFs {
         0
     }
 
+    /// A block of a linear directory without a name in it: one unused entry
+    /// over the usable area, and the checksum tail if the volume has one. The
+    /// checksum is still to be stamped.
+    fn empty_ext4_dir_block(&self) -> ffs_error::Result<Vec<u8>> {
+        let block_size = usize::try_from(self.block_size())
+            .map_err(|_| FfsError::Format("block size does not fit usize".into()))?;
+        let reserved_tail = self.ext4_dir_reserved_tail();
+        let mut block = vec![0_u8; block_size];
+        let rec_len = u16::try_from(block_size.saturating_sub(reserved_tail)).map_err(|_| {
+            FfsError::Format("directory block size exceeds 16-bit rec_len field".into())
+        })?;
+        block[4..6].copy_from_slice(&rec_len.to_le_bytes());
+        // Without the tail, parse_dir_block would take the zeros at the end for
+        // an entry with rec_len = block_size (rec_len_from_disk treats raw=0 as
+        // block_size).
+        if reserved_tail >= 12 {
+            let tail = block_size - reserved_tail;
+            block[tail + 4..tail + 6].copy_from_slice(&12_u16.to_le_bytes());
+            block[tail + 7] = 0xDE;
+        }
+        Ok(block)
+    }
+
     /// The latest MVCC snapshot, served lock-free on a read-only mount. A RO
     /// mount never commits, so `current_snapshot()` is invariant: resolve it
     /// once under the store `RwLock`, then cache it in `ro_snapshot` and return
@@ -65889,7 +66318,8 @@ mod tests {
         fc_inode.mtime = new_mtime;
         let raw_inode = ffs_inode::serialize_inode(&fc_inode, inode_size);
 
-        fs.apply_fast_commit_inode_update(&cx, 2, &raw_inode)
+        let update = ffs_journal::FcOperation::InodeUpdate(2, raw_inode);
+        fs.apply_fast_commit_operations(&cx, &[update], true)
             .expect("apply fast-commit inode update");
 
         let after = fs.read_inode(&cx, root).expect("re-read root inode");
@@ -65926,7 +66356,8 @@ mod tests {
         raw[0x28..0x2A].copy_from_slice(&0xF30A_u16.to_le_bytes()); // eh_magic
         raw[0x2E..0x30].copy_from_slice(&1_u16.to_le_bytes()); // eh_depth = 1 (external)
 
-        fs.apply_fast_commit_inode_update(&cx, 2, &raw)
+        let update = ffs_journal::FcOperation::InodeUpdate(2, raw);
+        fs.apply_fast_commit_operations(&cx, &[update], true)
             .expect_err("an unrecovered external inode must stop recovery");
 
         let after = fs.read_inode(&cx, root).expect("re-read root inode");
@@ -65936,82 +66367,11 @@ mod tests {
         );
     }
 
-    /// bd-6nwjx (AddRange apply primitive): apply_fast_commit_add_range inserts
-    /// an extent into the inode's extent tree when the target leaf has room
-    /// (no block allocation) and reports a skip when growth would be required —
-    /// reusing the validated ffs_btree::insert with a no-grow allocator.
-    #[test]
-    fn fast_commit_add_range_apply_inserts_into_leaf_with_room_bd_6nwjx() {
-        let dev = TestDevice::from_vec(build_ext4_image_with_extents());
-        let cx = Cx::for_testing();
-        let fs = OpenFs::from_device(&cx, Box::new(dev), &OpenOptions::default())
-            .expect("open ext4 image");
-        // Inode #11: a regular file with a single depth-0 (inline) leaf extent
-        // (logical 0). A 60-byte root holds up to 4 extents, so there is room.
-        let ino = InodeNumber(11);
-        let before = fs.read_inode(&cx, ino).expect("read inode 11");
-
-        // Insert a second extent (logical 5 -> physical 50): fits inline.
-        let extent = Ext4Extent {
-            logical_block: 5,
-            raw_len: 1,
-            physical_start: 50,
-        };
-        let applied = fs
-            .apply_fast_commit_add_range(&cx, 11, extent)
-            .expect("apply add_range");
-        assert!(applied, "no-growth insert must apply");
-
-        // The new mapping is now resolvable in the inode's extent tree.
-        let after = fs.read_inode(&cx, ino).expect("re-read inode 11");
-        let extents = fs
-            .collect_extents_with_scope(&cx, &RequestScope::empty(), &after)
-            .expect("collect extents");
-        assert!(
-            extents
-                .iter()
-                .any(|e| e.logical_block == 5 && e.physical_start == 50),
-            "inserted extent (logical 5 -> physical 50) must be present, got {extents:?}"
-        );
-        // The original extent is preserved.
-        assert!(
-            extents.iter().any(|e| e.logical_block == 0),
-            "original extent must remain"
-        );
-        let _ = before;
-
-        // Fill the inline root to capacity, then a further insert needs tree
-        // growth → skipped (Ok(false)), not corrupting.
-        for logical in [10_u32, 15] {
-            assert!(
-                fs.apply_fast_commit_add_range(
-                    &cx,
-                    11,
-                    Ext4Extent {
-                        logical_block: logical,
-                        raw_len: 1,
-                        physical_start: u64::from(logical) + 100,
-                    },
-                )
-                .expect("apply"),
-                "inserts up to root capacity must apply"
-            );
-        }
-        let grow = fs
-            .apply_fast_commit_add_range(
-                &cx,
-                11,
-                Ext4Extent {
-                    logical_block: 20,
-                    raw_len: 1,
-                    physical_start: 200,
-                },
-            )
-            .expect("apply (skip) must not error");
-        assert!(
-            !grow,
-            "an insert needing tree growth must be skipped at recovery"
-        );
+    /// Set the bit of inode `ino` in the inode bitmap of a small image. Its
+    /// builders leave the bitmap empty, and recovery takes the inode on the disk
+    /// for a file only if the bit is set.
+    fn mark_small_image_inode_used(image: &mut [u8], ino: usize) {
+        image[3 * 4096 + (ino - 1) / 8] |= 1 << ((ino - 1) % 8);
     }
 
     /// bd-6nwjx incr 3b: coordinated recovery of an EXTERNAL single-leaf
@@ -66020,7 +66380,9 @@ mod tests {
     /// guard; the coordinated pass recovers the leaf first, then the inode.
     #[test]
     fn fast_commit_external_single_leaf_recovery_bd_6nwjx() {
-        let dev = TestDevice::from_vec(build_ext4_image_with_extents());
+        let mut image = build_ext4_image_with_extents();
+        mark_small_image_inode_used(&mut image, 12);
+        let dev = TestDevice::from_vec(image);
         let cx = Cx::for_testing();
         let fs = OpenFs::from_device(&cx, Box::new(dev), &OpenOptions::default())
             .expect("open ext4 image");
@@ -66060,6 +66422,12 @@ mod tests {
                 .any(|e| e.logical_block == 5 && e.physical_start == 60),
             "ADD_RANGE extent must be recovered into the leaf, got {extents:?}"
         );
+        assert!(
+            extents
+                .iter()
+                .any(|e| e.logical_block == 0 && e.physical_start == 15),
+            "the file keeps the block that it had on the disk, got {extents:?}"
+        );
         // The InodeUpdate is applied too (size reflects the recovered file).
         assert_eq!(
             after.size, updated.size,
@@ -66069,7 +66437,9 @@ mod tests {
 
     #[test]
     fn fast_commit_external_unwritten_extent_recovery() {
-        let dev = TestDevice::from_vec(build_ext4_image_with_extents());
+        let mut image = build_ext4_image_with_extents();
+        mark_small_image_inode_used(&mut image, 12);
+        let dev = TestDevice::from_vec(image);
         let cx = Cx::for_testing();
         let fs = OpenFs::from_device(&cx, Box::new(dev), &OpenOptions::default())
             .expect("open ext4 image");
@@ -66109,6 +66479,12 @@ mod tests {
         assert!(
             recovered.is_unwritten(),
             "recovered preallocated extent must stay unwritten, got {recovered:?}"
+        );
+        assert!(
+            extents
+                .iter()
+                .any(|e| e.logical_block == 0 && e.physical_start == 15 && !e.is_unwritten()),
+            "the file keeps the block that it had on the disk, got {extents:?}"
         );
     }
 
@@ -66310,9 +66686,11 @@ mod tests {
     #[test]
     fn fast_commit_apply_rejects_inline_range_missing_from_inode_record() {
         let cx = Cx::for_testing();
+        let mut image = build_ext4_image_with_extents();
+        mark_small_image_inode_used(&mut image, 11);
         let fs = OpenFs::from_device(
             &cx,
-            Box::new(TestDevice::from_vec(build_ext4_image_with_extents())),
+            Box::new(TestDevice::from_vec(image)),
             &OpenOptions::default(),
         )
         .expect("open image");
@@ -66339,6 +66717,496 @@ mod tests {
                 .to_string()
                 .contains("recovered mapping does not match")
         );
+    }
+
+    /// Numbers for the models below, the same in each run.
+    fn fc_numbers(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        move |below| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        }
+    }
+
+    /// Each block of a mapping with its place and state. The extents must be in
+    /// order, not empty and apart.
+    fn fc_blocks_of_mapping(mapping: &[Ext4Extent]) -> BTreeMap<u64, (u64, bool)> {
+        let mut blocks = BTreeMap::new();
+        let mut end = 0;
+        for extent in mapping {
+            let first = u64::from(extent.logical_block);
+            assert!(first >= end, "extents overlap: {mapping:?}");
+            end = first + u64::from(extent.actual_len());
+            assert!(end > first, "empty extent: {mapping:?}");
+            for block in first..end {
+                blocks.insert(
+                    block,
+                    (extent.physical_start + block - first, extent.is_unwritten()),
+                );
+            }
+        }
+        blocks
+    }
+
+    fn fc_added(logical_block: u32, len: u32, physical_block: u64, unwritten: bool) -> FcRange {
+        FcRange::added(&ffs_journal::FcExtentRange {
+            ino: 12,
+            logical_block,
+            len,
+            physical_block,
+            unwritten,
+        })
+        .expect("a valid range")
+    }
+
+    /// The mapping after any row of range records is that of a map in which
+    /// each record sets or removes its blocks.
+    #[test]
+    fn fast_commit_ranges_change_a_mapping_like_a_map_of_blocks() {
+        for seed in 0..400 {
+            let mut number = fc_numbers(seed);
+            let mut model: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
+            let mut mapping = Vec::new();
+            let mut ranges = Vec::new();
+            for step in 0..24_u64 {
+                let logical = number(60);
+                let again = number(4) == 0 && !ranges.is_empty();
+                let range = if again {
+                    ranges[number(ranges.len() as u64) as usize]
+                } else if number(5) < 3 {
+                    // Places close together, so that pieces of two extents can
+                    // look like one.
+                    let physical = 1000 + logical + 100 * number(3);
+                    fc_added(
+                        logical as u32,
+                        1 + number(9) as u32,
+                        physical,
+                        number(3) == 0,
+                    )
+                } else {
+                    FcRange::Cut {
+                        logical_block: logical as u32,
+                        len: 1 + number(15) as u32,
+                    }
+                };
+                match range {
+                    FcRange::Add(extent) => model.extend(fc_blocks_of_mapping(&[extent])),
+                    FcRange::Cut { logical_block, len } => {
+                        let start = u64::from(logical_block);
+                        model.retain(|&block, _| block < start || block >= start + u64::from(len));
+                    }
+                }
+                ranges.push(range);
+                mapping = FcRange::apply(&[range], &mapping);
+                assert_eq!(
+                    fc_blocks_of_mapping(&mapping),
+                    model,
+                    "seed {seed}, step {step}: {range:?}"
+                );
+            }
+            assert_eq!(FcRange::apply(&ranges, &[]), mapping, "seed {seed}");
+        }
+    }
+
+    /// Extents of the greatest length, at the end of the largest file, and the
+    /// lengths that no extent can have.
+    #[test]
+    fn fast_commit_ranges_take_extents_of_full_length() {
+        const LONGEST: u32 = 1 << 15;
+        let last = u32::MAX - (LONGEST - 1);
+        let written = fc_added(last, LONGEST, 500, false);
+        let cut = FcRange::Cut {
+            logical_block: last + 1,
+            len: LONGEST - 2,
+        };
+        let ends = FcRange::apply(&[written, cut], &[]);
+        assert_eq!(
+            fc_blocks_of_mapping(&ends),
+            BTreeMap::from([
+                (u64::from(last), (500, false)),
+                (u64::from(u32::MAX), (500 + u64::from(LONGEST - 1), false)),
+            ])
+        );
+        let unwritten = fc_added(0, LONGEST - 1, 500, true);
+        let head = FcRange::Cut {
+            logical_block: 0,
+            len: 1,
+        };
+        let rest = FcRange::apply(&[unwritten, head], &[]);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(
+            (
+                rest[0].logical_block,
+                rest[0].actual_len(),
+                rest[0].physical_start
+            ),
+            (1, (LONGEST - 2) as u16, 501)
+        );
+        assert!(rest[0].is_unwritten());
+
+        for (logical_block, len, is_unwritten) in [
+            (0, 0, false),
+            (0, LONGEST + 1, false),
+            (0, LONGEST, true),
+            (last + 1, LONGEST, false),
+        ] {
+            FcRange::added(&ffs_journal::FcExtentRange {
+                ino: 12,
+                logical_block,
+                len,
+                physical_block: 500,
+                unwritten: is_unwritten,
+            })
+            .expect_err("a range that no extent can have");
+        }
+    }
+
+    /// Pieces of blocks against sets of blocks.
+    #[test]
+    fn fast_commit_blocks_outside_others_are_those_of_a_set() {
+        let set = |all: &[FcBlocks]| -> BTreeSet<u64> {
+            all.iter()
+                .flat_map(|blocks| blocks.start..blocks.end)
+                .collect()
+        };
+        let mut shared = 0;
+        for seed in 0..400 {
+            let mut number = fc_numbers(seed);
+            let all: Vec<FcBlocks> = (0..6)
+                .map(|ino| {
+                    let start = number(80);
+                    FcBlocks {
+                        start,
+                        end: start + 1 + number(9),
+                        ino,
+                    }
+                })
+                .collect();
+            let count: u64 = all.iter().map(|blocks| blocks.end - blocks.start).sum();
+            let sorted = FcBlocks::sorted(all.iter().copied());
+            if set(&all).len() as u64 != count {
+                shared += 1;
+                sorted.expect_err("a block of two inodes");
+                continue;
+            }
+            let sorted = sorted.expect("no block is in it twice");
+            assert!(sorted.is_sorted());
+            let start = number(70);
+            let blocks = FcBlocks {
+                start,
+                end: start + 1 + number(30),
+                ino: 9,
+            };
+            let outside = blocks.outside(&sorted);
+            assert!(
+                outside
+                    .iter()
+                    .all(|piece| piece.ino == 9 && piece.start < piece.end)
+            );
+            assert_eq!(
+                set(&outside),
+                &set(&[blocks]) - &set(&sorted),
+                "seed {seed}: {blocks:?} outside {sorted:?}"
+            );
+            let touched: Vec<FcBlocks> = sorted
+                .iter()
+                .copied()
+                .filter(|taken| taken.start < blocks.end && blocks.start < taken.end)
+                .collect();
+            assert_eq!(
+                blocks.overlapping(&sorted).copied().collect::<Vec<_>>(),
+                touched
+            );
+        }
+        assert!((50..350).contains(&shared), "{shared} of 400 share a block");
+    }
+
+    /// Which records of a log are about the file that has the inode number in
+    /// the end.
+    #[test]
+    fn fast_commit_log_tells_the_files_with_one_number_apart() {
+        let inode = |generation: u32, links: u16| {
+            let mut raw = vec![0_u8; 256];
+            raw[..2].copy_from_slice(&0x81A4_u16.to_le_bytes());
+            raw[0x1A..0x1C].copy_from_slice(&links.to_le_bytes());
+            raw[0x64..0x68].copy_from_slice(&generation.to_le_bytes());
+            raw
+        };
+        let record =
+            |generation, links| ffs_journal::FcOperation::InodeUpdate(12, inode(generation, links));
+        let add = |logical_block| {
+            ffs_journal::FcOperation::AddRange(ffs_journal::FcExtentRange {
+                ino: 12,
+                logical_block,
+                len: 1,
+                physical_block: 100 + u64::from(logical_block),
+                unwritten: false,
+            })
+        };
+        let unlink = || {
+            ffs_journal::FcOperation::Unlink(ffs_journal::FcDentry {
+                parent_ino: 2,
+                ino: 12,
+                name: b"name".to_vec(),
+            })
+        };
+        // The logical blocks of the ranges that are left, how many of them are
+        // about an older file on the disk, the generation and the links of the
+        // last record, whether the log had another file, and the generations of
+        // which the file on the disk keeps the number.
+        let told = |operations: &[ffs_journal::FcOperation]| {
+            let mut logs = FcInodeLog::collect(operations).expect("collect");
+            let log = logs.remove(&12).expect("inode 12 is in the log");
+            assert_eq!(logs.len(), 0);
+            let ranges: Vec<u32> = log
+                .ranges
+                .iter()
+                .map(|range| match range {
+                    FcRange::Add(extent) => extent.logical_block,
+                    FcRange::Cut { logical_block, .. } => *logical_block,
+                })
+                .collect();
+            let last = log.record.map(|raw| (raw[0x64], raw[0x1A]));
+            let keeps: Vec<u32> = (1..=2)
+                .filter(|&generation| log.is_about(&inode(generation, 1)))
+                .collect();
+            (ranges, log.before, last, log.reused, keeps)
+        };
+
+        // One file, also when it loses one of two names.
+        assert_eq!(
+            told(&[add(1), record(1, 1), add(2)]),
+            (vec![1, 2], 0, Some((1, 1)), false, vec![1])
+        );
+        assert_eq!(
+            told(&[add(1), record(1, 2), unlink(), add(2), record(1, 1)]),
+            (vec![1, 2], 0, Some((1, 1)), false, vec![1])
+        );
+        // One file without a name, that a program has open. Linux logs its
+        // ranges and its record without a link, and a LINK when it gets a name.
+        assert_eq!(
+            told(&[add(1), record(1, 0), add(2), record(1, 0)]),
+            (vec![1, 2], 0, Some((1, 0)), false, vec![1])
+        );
+        assert_eq!(
+            told(&[add(1), record(1, 0), add(2), record(1, 1)]),
+            (vec![1, 2], 0, Some((1, 1)), false, vec![1])
+        );
+        // Without a record the file on the disk is meant.
+        assert_eq!(
+            told(&[add(1), unlink()]),
+            (vec![1], 0, None, false, vec![1, 2])
+        );
+        // The first record comes after the end of a name: the ranges before it
+        // hold only if the disk has the file of that record.
+        assert_eq!(
+            told(&[add(1), unlink(), add(2), record(2, 1)]),
+            (vec![1, 2], 1, Some((2, 1)), false, vec![2])
+        );
+        // A file that ends in the log, with a record or by its last name, and
+        // another one with its number.
+        assert_eq!(
+            told(&[record(1, 1), add(1), record(1, 0), add(2), record(2, 1)]),
+            (vec![2], 0, Some((2, 1)), true, vec![])
+        );
+        assert_eq!(
+            told(&[record(1, 1), add(1), unlink(), add(2), record(2, 1), add(3)]),
+            (vec![2, 3], 0, Some((2, 1)), true, vec![])
+        );
+        // Two files, and nothing between them that ended the first: no record at
+        // all, or the end of a name that the first file outlived.
+        for operations in [
+            vec![record(1, 1), record(2, 1)],
+            vec![record(1, 2), unlink(), record(1, 1), record(2, 1)],
+        ] {
+            let error = FcInodeLog::collect(&operations).expect_err("the first file has no end");
+            assert!(
+                matches!(error, FfsError::UnsupportedFeature(_)),
+                "{error:?}"
+            );
+        }
+        // Bytes that are no inode are refused before.
+        let mut without_mode = inode(1, 0);
+        without_mode[..2].fill(0);
+        for raw in [Vec::new(), vec![1; 127], without_mode] {
+            let operations = [ffs_journal::FcOperation::InodeUpdate(12, raw)];
+            assert_eq!(FcInodeLog::collect(&operations).expect("collect").len(), 0);
+        }
+    }
+
+    fn fc_entry(parent_ino: u32, ino: u32, name: &str) -> ffs_journal::FcDentry {
+        ffs_journal::FcDentry {
+            parent_ino,
+            ino,
+            name: name.into(),
+        }
+    }
+
+    /// Every row is the records of a log about names, the state it gives them,
+    /// and the links that inodes got or lost after their last record. The disk
+    /// has file 12 with the names `a` and `b`, and directory 13 with the name
+    /// `d`, all in the root.
+    #[test]
+    fn fast_commit_names_follow_the_log_to_its_end() {
+        use ffs_journal::FcOperation::{Create, InodeUpdate, Link, Unlink};
+        let on_disk = |entry: &ffs_journal::FcDentry| {
+            Ok(match (entry.parent_ino, entry.name.as_slice()) {
+                (2, b"a" | b"b") => Some((12, false)),
+                (2, b"d") => Some((13, true)),
+                _ => None,
+            })
+        };
+        let create = |parent, ino, name| Create(fc_entry(parent, ino, name));
+        let link = |parent, ino, name| Link(fc_entry(parent, ino, name));
+        let unlink = |parent, ino, name| Unlink(fc_entry(parent, ino, name));
+        let record = |ino| InodeUpdate(ino, Vec::new());
+        type Names<'a> = &'a [(u32, &'a str, Option<u32>, Option<u32>)];
+        type Row<'a> = (
+            &'a str,
+            Vec<ffs_journal::FcOperation>,
+            Names<'a>,
+            &'a [(u32, i64)],
+        );
+        let rows: [Row; 12] = [
+            (
+                "a new file",
+                vec![record(20), create(2, 20, "n"), record(20)],
+                &[(2, "n", None, Some(20))],
+                &[],
+            ),
+            (
+                "the last name goes, and Linux writes no record",
+                vec![unlink(2, 12, "a"), unlink(2, 12, "b")],
+                &[(2, "a", Some(12), None), (2, "b", Some(12), None)],
+                &[(12, -2)],
+            ),
+            (
+                "the record after the name has its link",
+                vec![unlink(2, 12, "a"), record(12)],
+                &[(2, "a", Some(12), None)],
+                &[],
+            ),
+            (
+                "a hard link, its record, and one more",
+                vec![link(2, 12, "c"), record(12), link(2, 12, "e")],
+                &[(2, "c", None, Some(12)), (2, "e", None, Some(12))],
+                &[(12, 1)],
+            ),
+            (
+                "a file came and went between two commits",
+                vec![unlink(2, 30, "x")],
+                &[(2, "x", None, None)],
+                &[],
+            ),
+            (
+                "the full commit had the change already",
+                vec![link(2, 12, "a")],
+                &[(2, "a", Some(12), Some(12))],
+                &[],
+            ),
+            (
+                "a name goes and comes back",
+                vec![unlink(2, 12, "a"), link(2, 12, "a")],
+                &[(2, "a", Some(12), Some(12))],
+                &[(12, 0)],
+            ),
+            (
+                "a name changes hands",
+                vec![unlink(2, 12, "a"), link(2, 14, "a"), unlink(2, 14, "f")],
+                &[(2, "a", Some(12), Some(14)), (2, "f", None, None)],
+                &[(12, -1), (14, 1)],
+            ),
+            (
+                "a file gets the number and the name of a directory",
+                vec![
+                    unlink(2, 13, "d"),
+                    record(13),
+                    create(2, 13, "d"),
+                    record(13),
+                ],
+                &[(2, "d", Some(13), Some(13))],
+                &[],
+            ),
+            (
+                "the same name in two directories",
+                vec![link(13, 12, "a"), unlink(2, 12, "a")],
+                &[(2, "a", Some(12), None), (13, "a", None, Some(12))],
+                &[(12, 0)],
+            ),
+            (
+                "a new directory comes and goes with a file in it",
+                vec![
+                    create(2, 20, "n"),
+                    create(20, 21, "f"),
+                    unlink(20, 21, "f"),
+                    unlink(2, 20, "n"),
+                ],
+                &[(2, "n", None, None), (20, "f", None, None)],
+                &[(20, -1), (21, -1)],
+            ),
+            ("nothing about names", vec![record(12)], &[], &[]),
+        ];
+        for (what, operations, names, since_record) in rows {
+            let traced = FcNames::trace(&operations, on_disk).expect(what);
+            let found: Vec<_> = traced
+                .names
+                .iter()
+                .map(|((parent, name), state)| {
+                    let name = std::str::from_utf8(name).expect("a name");
+                    (*parent, name, state.before.map(|(ino, _)| ino), state.after)
+                })
+                .collect();
+            assert_eq!(found, names, "{what}");
+            let changes: Vec<_> = traced.since_record.into_iter().collect();
+            let changes: Vec<_> = changes
+                .into_iter()
+                .filter(|(ino, change)| *change != 0 || since_record.contains(&(*ino, 0)))
+                .collect();
+            assert_eq!(changes, since_record, "{what}");
+        }
+
+        // A name of another inode than the record says is no state that a log
+        // can start from.
+        for operation in [create(2, 20, "a"), link(2, 13, "a"), unlink(2, 13, "a")] {
+            let error = FcNames::trace(&[operation], on_disk).expect_err("a wrong inode");
+            assert!(
+                matches!(&error, FfsError::Corruption { detail, .. }
+                    if detail.contains("found inode 12")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_commit_links_come_from_the_record_and_the_names_after_it() {
+        let inode = |mode: u16, links: u16| {
+            let mut raw = vec![0_u8; 128];
+            raw[..2].copy_from_slice(&mode.to_le_bytes());
+            raw[0x1A..0x1C].copy_from_slice(&links.to_le_bytes());
+            raw
+        };
+        let links = |change, mode, links| {
+            let names = FcNames {
+                since_record: [(12, change)].into(),
+                ..FcNames::default()
+            };
+            names.links(12, &inode(mode, links))
+        };
+        const FILE: u16 = 0o100_644;
+        const DIRECTORY: u16 = 0o040_755;
+        assert_eq!(links(0, FILE, 1), Some(1));
+        assert_eq!(links(1, FILE, 0), Some(1), "a nameless file gets a name");
+        assert_eq!(links(-1, FILE, 2), Some(1));
+        assert_eq!(links(0, FILE, 0), None, "a nameless file is gone");
+        assert_eq!(links(-1, FILE, 1), None);
+        assert_eq!(links(-2, FILE, 1), None);
+        assert_eq!(links(1, FILE, u16::MAX), Some(u16::MAX), "never gone");
+        assert_eq!(links(0, DIRECTORY, 2), Some(2));
+        assert_eq!(links(-1, DIRECTORY, 2), None, "a directory has one name");
+        assert_eq!(links(-1, DIRECTORY, 5), None);
+        assert_eq!(FcNames::default().links(12, &inode(FILE, 3)), Some(3));
     }
 
     #[test]
@@ -66369,10 +67237,17 @@ mod tests {
                 len: 2,
             }),
         ];
-        fs.verify_fast_commit_recovered_ranges(&cx, &operations)
+        let ranges = |operations: &[ffs_journal::FcOperation]| {
+            FcInodeLog::collect(operations)
+                .expect("collect")
+                .into_iter()
+                .map(|(ino, log)| (ino, log.ranges))
+                .collect()
+        };
+        fs.verify_fast_commit_recovered_ranges(&cx, &ranges(&operations))
             .expect("later deletions supersede the entire addition");
         assert!(
-            fs.verify_fast_commit_recovered_ranges(&cx, &operations[..2])
+            fs.verify_fast_commit_recovered_ranges(&cx, &ranges(&operations[..2]))
                 .is_err(),
             "the uncovered suffix must still match the earlier addition"
         );
@@ -66506,6 +67381,37 @@ mod tests {
         }
     }
 
+    /// A bit of the block bitmap is a cluster there, and the directory would
+    /// grow into a block that is not free.
+    #[test]
+    fn fast_commit_apply_grows_no_directory_on_a_volume_with_clusters() {
+        let mut image = build_full_directory_fast_commit_image();
+        let sb = EXT4_SUPERBLOCK_OFFSET;
+        image[sb + 0x1C..sb + 0x20].copy_from_slice(&3_u32.to_le_bytes());
+        image[sb + 0x24..sb + 0x28].copy_from_slice(&32_u32.to_le_bytes());
+        image[sb + 0x64..sb + 0x68]
+            .copy_from_slice(&ffs_ondisk::Ext4RoCompatFeatures::BIGALLOC.0.to_le_bytes());
+        let cx = Cx::for_testing();
+        let dev = TestDevice::from_vec(image.clone());
+        let options = OpenOptions {
+            ext4_journal_replay_mode: Ext4JournalReplayMode::Skip,
+            ..OpenOptions::default()
+        };
+        let mut fs = OpenFs::from_device(&cx, Box::new(dev.clone()), &options)
+            .expect("open diagnostic image");
+        let op = ffs_journal::FcOperation::Create(ffs_journal::FcDentry {
+            parent_ino: 2,
+            ino: 11,
+            name: b"recovered-name.txt".to_vec(),
+        });
+        let error = fs
+            .recover_ext4_fast_commits(&cx, &[op], TEST_FC_TID)
+            .expect_err("recovery cannot allocate clusters");
+        assert!(matches!(error, FfsError::UnsupportedFeature(_)));
+        assert!(error.to_string().contains("bigalloc"), "{error}");
+        assert!(dev.snapshot_bytes() == image, "a refusal writes nothing");
+    }
+
     #[test]
     fn fast_commit_apply_rejects_an_unplaceable_entry_without_mutation() {
         for create in [true, false] {
@@ -66519,7 +67425,7 @@ mod tests {
                 ext4_journal_replay_mode: Ext4JournalReplayMode::Skip,
                 ..OpenOptions::default()
             };
-            let fs =
+            let mut fs =
                 OpenFs::from_device(&cx, Box::new(dev), &options).expect("open diagnostic image");
             let before = data.lock().unwrap().clone();
             let dentry = ffs_journal::FcDentry {
@@ -66532,8 +67438,10 @@ mod tests {
             } else {
                 ffs_journal::FcOperation::Link(dentry)
             };
+            // As a mount does it. The LINK raises the link count of its inode
+            // before the name is refused, and that must not reach the disk.
             let error = fs
-                .apply_fast_commit_operations(&cx, &[op], true)
+                .recover_ext4_fast_commits(&cx, &[op], TEST_FC_TID)
                 .expect_err("a skipped insertion must not be reported as recovery");
             assert!(
                 matches!(error, FfsError::UnsupportedFeature(_)),
@@ -66544,77 +67452,134 @@ mod tests {
         }
     }
 
+    /// The small image with file 11, and `stream` in its fast-commit area.
+    fn image_with_fast_commit_stream(stream: &[u8]) -> Vec<u8> {
+        let mut image = build_ext4_image_with_fast_commit_create_evidence();
+        let area = &mut image[TEST_FC_AREA_OFFSET..TEST_FC_AREA_OFFSET + 2 * 4096];
+        area.fill(0);
+        area[..stream.len()].copy_from_slice(stream);
+        image
+    }
+
+    /// Mounts `image` twice, which must fail both times and leave everything
+    /// for the next try, except for block 15: the JBD2 log before the fast
+    /// commits is replayed by then, and only an overlay keeps that off the disk.
+    fn errors_of_refused_mounts(
+        cx: &Cx,
+        image: &[u8],
+        ext4_journal_replay_mode: Ext4JournalReplayMode,
+    ) -> [FfsError; 2] {
+        let device = TestDevice::from_vec(image.to_vec());
+        let options = OpenOptions {
+            ext4_journal_replay_mode,
+            ..OpenOptions::default()
+        };
+        [(), ()].map(|()| {
+            let error = OpenFs::from_device(cx, Box::new(device.clone()), &options)
+                .expect_err("the mount must be refused");
+            let mut after = device.snapshot_bytes();
+            if ext4_journal_replay_mode == Ext4JournalReplayMode::Apply {
+                let block = |number: usize| number * 4096..(number + 1) * 4096;
+                assert!(
+                    after[block(15)] == image[block(22)],
+                    "the replayed block is not the one in the log"
+                );
+                after[block(15)].copy_from_slice(&image[block(15)]);
+            }
+            let changed: Vec<usize> = after
+                .chunks(4096)
+                .zip(image.chunks(4096))
+                .enumerate()
+                .filter(|(_, (after, before))| after != before)
+                .map(|(block, _)| block)
+                .collect();
+            assert_eq!(changed, [] as [usize; 0], "blocks of a refused mount");
+            error
+        })
+    }
+
     #[test]
     fn fast_commit_open_rejects_invalid_tlv_lengths_preserving_recovery_records() {
         let cx = Cx::for_testing();
         for raw_len in [0, 1, 127, 257] {
             for committed_prefix in [false, true] {
-                let mut image = build_ext4_image_with_fast_commit_create_evidence();
                 // With a committed prefix the malformed commit follows it in
                 // the same cycle, so without a HEAD (the kernel layout).
-                let mut stream = if committed_prefix {
-                    build_fc_create_transaction(2, 11, b"hello.txt", TEST_FC_TID)
+                let (mut stream, mut malformed) = if committed_prefix {
+                    let prefix = build_fc_create_transaction(2, 11, b"hello.txt", TEST_FC_TID);
+                    (prefix, Vec::new())
                 } else {
-                    build_fc_head(TEST_FC_TID)
+                    (Vec::new(), build_fc_head(TEST_FC_TID))
                 };
                 let mut inode = 11_u32.to_le_bytes().to_vec();
                 inode.resize(4 + raw_len, 0);
-                stream.extend(build_fc_tag(6, &inode));
-                stream.extend(build_fc_tag(8, &[1, 0, 0, 0, 0, 0, 0, 0]));
-                image[TEST_FC_AREA_OFFSET..TEST_FC_AREA_OFFSET + 2 * 4096].fill(0);
-                image[TEST_FC_AREA_OFFSET..TEST_FC_AREA_OFFSET + stream.len()]
-                    .copy_from_slice(&stream);
+                malformed.extend(build_fc_tag(6, &inode));
+                seal_fc_transaction(&mut malformed, TEST_FC_TID);
+                stream.extend(malformed);
+                let image = image_with_fast_commit_stream(&stream);
+                // Without a valid TAIL nothing commits the malformed record.
+                *stream.last_mut().expect("the TAIL's checksum") ^= 1;
+                let uncommitted = image_with_fast_commit_stream(&stream);
+
                 for mode in [
                     Ext4JournalReplayMode::Apply,
                     Ext4JournalReplayMode::SimulateOverlay,
                 ] {
-                    let device = TestDevice::from_vec(image.clone());
-                    let view = device.clone();
+                    for error in errors_of_refused_mounts(&cx, &image, mode) {
+                        assert!(matches!(error, FfsError::Corruption { .. }), "{error}");
+                    }
                     let options = OpenOptions {
                         ext4_journal_replay_mode: mode,
                         ..OpenOptions::default()
                     };
-                    for _ in 0..2 {
-                        let error = OpenFs::from_device(&cx, Box::new(device.clone()), &options)
-                            .expect_err("a complete malformed inode TLV must stop recovery");
-                        assert!(matches!(error, FfsError::Corruption { .. }));
-                        let after = view.snapshot_bytes();
-                        let fc_area = TEST_FC_AREA_OFFSET..TEST_FC_AREA_OFFSET + 2 * 4096;
-                        assert_eq!(&after[fc_area.clone()], &image[fc_area]);
-                        assert_eq!(&after[4 * 4096..5 * 4096], &image[4 * 4096..5 * 4096]);
-                        if mode == Ext4JournalReplayMode::SimulateOverlay {
-                            assert_eq!(after, image);
-                        }
-                    }
+                    let device = TestDevice::from_vec(uncommitted.clone());
+                    let fs = OpenFs::from_device(&cx, Box::new(device), &options)
+                        .expect("a torn fast commit does not stop the mount");
+                    let evidence = fs.ext4_fast_commit_replay().expect("evidence");
+                    assert_eq!(
+                        evidence.replay.transactions_found,
+                        u64::from(committed_prefix)
+                    );
                 }
             }
         }
     }
 
     #[test]
-    fn fast_commit_apply_rejects_fallback_that_would_discard_committed_prefix() {
-        let mut image = build_ext4_image_with_fast_commit_create_evidence();
-        let payload = build_fc_create_transaction(2, 11, b"hello.txt", TEST_FC_TID);
-        let tail = &mut image[TEST_FC_AREA_OFFSET..TEST_FC_AREA_OFFSET + 4096];
-        tail.fill(0);
-        tail[..payload.len()].copy_from_slice(&payload);
-        // An unsupported tag after a valid TAIL must not erase the recovery
-        // obligation for the already committed prefix.
-        tail[payload.len()..payload.len() + 4].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
+    fn fast_commit_apply_rejects_a_committed_record_that_it_does_not_know() {
         let cx = Cx::for_testing();
+        let known = build_fc_create_transaction(2, 11, b"hello.txt", TEST_FC_TID);
+        let unknown = build_fc_tag(0x7F, &[1, 2, 3, 4]);
+        let mut only = build_fc_head(TEST_FC_TID);
+        only.extend(&unknown);
+        seal_fc_transaction(&mut only, TEST_FC_TID);
+        let mut later = unknown.clone();
+        seal_fc_transaction(&mut later, TEST_FC_TID);
+        // The same record without the TAIL that commits it: the machine died.
+        let torn = [known.clone(), unknown].concat();
+        let after_a_known_one = [known, later].concat();
+
         for mode in [
             Ext4JournalReplayMode::Apply,
             Ext4JournalReplayMode::SimulateOverlay,
         ] {
+            for log in [&only, &after_a_known_one] {
+                let image = image_with_fast_commit_stream(log);
+                for error in errors_of_refused_mounts(&cx, &image, mode) {
+                    assert!(matches!(error, FfsError::UnsupportedFeature(_)));
+                    assert!(error.to_string().contains("e2fsck"), "{error}");
+                }
+            }
             let options = OpenOptions {
                 ext4_journal_replay_mode: mode,
                 ..OpenOptions::default()
             };
-            let error =
-                OpenFs::from_device(&cx, Box::new(TestDevice::from_vec(image.clone())), &options)
-                    .expect_err("fallback cannot silently discard committed operations");
-            assert!(matches!(error, FfsError::UnsupportedFeature(_)));
-            assert!(error.to_string().contains("contains committed operations"));
+            let dev = TestDevice::from_vec(image_with_fast_commit_stream(&torn));
+            let fs = OpenFs::from_device(&cx, Box::new(dev), &options)
+                .expect("a torn fast commit does not hide the one before it");
+            let evidence = fs.ext4_fast_commit_replay().expect("evidence");
+            assert_eq!(evidence.replay.transactions_found, 1);
+            assert_eq!(evidence.verified_operations, 1);
         }
     }
 
@@ -66990,6 +67955,7 @@ mod tests {
         // apply must splice the entry back so the name is recovered rather than
         // the inode landing in lost+found.
         let mut image = build_ext4_image_with_dir();
+        mark_small_image_inode_used(&mut image, 11);
 
         // Surgically delete "hello.txt" from the root dir block (phys 10) to
         // simulate the fast-commit-only create being lost. The inode stays.
@@ -67066,7 +68032,7 @@ mod tests {
             name: b"hello.txt".to_vec(),
         };
         let applied = fs
-            .apply_fast_commit_add_dentry(&cx, &dentry, &[])
+            .apply_fast_commit_add_dentry(&cx, &dentry)
             .expect("apply create");
         assert!(applied, "already-present entry is an idempotent success");
 
@@ -67078,7 +68044,7 @@ mod tests {
     }
 
     #[test]
-    fn open_fs_collects_fast_commit_fallback_evidence_for_truncated_stream() {
+    fn open_fs_ignores_a_fast_commit_without_its_tail() {
         let image = build_ext4_image_with_truncated_fast_commit_evidence();
         let dev = TestDevice::from_vec(image);
         let cx = Cx::for_testing();
@@ -67094,7 +68060,7 @@ mod tests {
         assert_eq!(fc.replay.last_tid, 0);
         assert_eq!(fc.replay.operations.len(), 0);
         assert_eq!(fc.replay.incomplete_transactions, 1);
-        assert!(fc.replay.fallback_required);
+        assert!(!fc.replay.fallback_required);
         assert_eq!(fc.replay.blocks_scanned, 1);
     }
 
@@ -69940,7 +70906,7 @@ mod tests {
     }
 
     /// Byte offset of the fast-commit area in the fast-commit fixtures: fs
-    /// block 25, i.e. journal block `maxlen (7) - num_fc_blocks (3) + 1`.
+    /// block 25, i.e. journal block `maxlen (23) - num_fc_blocks (3) + 1`.
     const TEST_FC_AREA_OFFSET: usize = 25 * 4096;
 
     /// The fast-commit cycle of those fixtures: the transaction after the one
@@ -69965,31 +70931,38 @@ mod tests {
             .copy_from_slice(&(compat | 0x0004 | EXT4_COMPAT_FAST_COMMIT).to_le_bytes());
         image[sb_off + 0xE0..sb_off + 0xE4].copy_from_slice(&8_u32.to_le_bytes());
 
-        // Inode #8 -> journal extent [20..=26]: JBD2 superblock at 20, log
-        // blocks 21..=23, block 24 unused, fast-commit area 25..=26 (the
-        // kernel layout; see `TEST_FC_AREA_OFFSET`).
+        // Inode #8 -> journal of 23 blocks: JBD2 superblock at 20, log blocks
+        // 21..=24 and 40..=54, block 55 unused, fast-commit area 25..=26 (the
+        // kernel layout; see `TEST_FC_AREA_OFFSET`). The log has room for the
+        // transaction that recovery makes of the fast commits.
         let ino8_off: usize = 4 * 4096 + 7 * 256;
         image[ino8_off..ino8_off + 2].copy_from_slice(&0o100_600_u16.to_le_bytes());
-        image[ino8_off + 4..ino8_off + 8].copy_from_slice(&(7_u32 * 4096).to_le_bytes());
+        image[ino8_off + 4..ino8_off + 8].copy_from_slice(&(23_u32 * 4096).to_le_bytes());
         image[ino8_off + 0x1A..ino8_off + 0x1C].copy_from_slice(&1_u16.to_le_bytes());
         image[ino8_off + 0x20..ino8_off + 0x24].copy_from_slice(&0x0008_0000_u32.to_le_bytes());
         image[ino8_off + 0x80..ino8_off + 0x82].copy_from_slice(&32_u16.to_le_bytes());
 
         let e = ino8_off + 0x28;
         image[e..e + 2].copy_from_slice(&0xF30A_u16.to_le_bytes());
-        image[e + 2..e + 4].copy_from_slice(&1_u16.to_le_bytes());
+        image[e + 2..e + 4].copy_from_slice(&3_u16.to_le_bytes());
         image[e + 4..e + 6].copy_from_slice(&4_u16.to_le_bytes());
         image[e + 6..e + 8].copy_from_slice(&0_u16.to_le_bytes());
-        image[e + 12..e + 16].copy_from_slice(&0_u32.to_le_bytes());
-        image[e + 16..e + 18].copy_from_slice(&7_u16.to_le_bytes());
-        image[e + 18..e + 20].copy_from_slice(&0_u16.to_le_bytes());
-        image[e + 20..e + 24].copy_from_slice(&20_u32.to_le_bytes());
+        for (index, (logical, len, physical)) in [(0_u32, 5_u16, 20_u32), (5, 16, 40), (21, 2, 25)]
+            .into_iter()
+            .enumerate()
+        {
+            let extent = e + 12 + 12 * index;
+            image[extent..extent + 4].copy_from_slice(&logical.to_le_bytes());
+            image[extent + 4..extent + 6].copy_from_slice(&len.to_le_bytes());
+            image[extent + 6..extent + 8].copy_from_slice(&0_u16.to_le_bytes());
+            image[extent + 8..extent + 12].copy_from_slice(&physical.to_le_bytes());
+        }
 
         let journal_sb = 20 * 4096;
         write_jbd2_superblock_v2(
             &mut image[journal_sb..journal_sb + 4096],
             4096,
-            7,
+            23,
             1,
             1,
             1,
@@ -70049,6 +71022,7 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)]
     fn build_ext4_image_with_fast_commit_create_evidence() -> Vec<u8> {
         let mut image = build_ext4_image_with_fast_commit_evidence();
+        mark_small_image_inode_used(&mut image, 11);
 
         let root_ino = 4 * 4096 + 256;
         image[root_ino..root_ino + 2].copy_from_slice(&0o040_755_u16.to_le_bytes());
@@ -85675,7 +86649,7 @@ mod tests {
             name: b"zzz_recovered.bin".to_vec(),
         };
         let applied = fs2
-            .apply_fast_commit_add_dentry(&cx, &dentry, &[])
+            .apply_fast_commit_add_dentry(&cx, &dentry)
             .expect("apply htree create");
         assert!(applied, "entry should splice into the hash-correct leaf");
 
@@ -101204,7 +102178,8 @@ mod tests {
 
     /// bd-y2t0r audit: the ORDERING that makes recovery-time inode frees safe.
     ///
-    /// `maybe_recover_ext4_orphans` and `free_fast_commit_deleted_inode` both
+    /// `maybe_recover_ext4_orphans` and fast-commit recovery (through
+    /// `delete_recovered_inode`) both
     /// free inodes through `delete_inode` against the single-lock `groups` array
     /// — the same shape that leaked in unlink and in rename. They are NOT
     /// defects, and the reason is purely ordering: both run inside
@@ -131692,8 +132667,8 @@ pub(crate) mod scrub;\n";
     /// superblock free count all consistent). This is the corruption-sensitive
     /// `ext4_fc_replay_del_range` analog and had no dedicated test — the existing
     /// bd-6nwjx coverage exercises InodeUpdate / ADD_RANGE / Create but never the
-    /// punch-and-free pre-pass (lib.rs apply_fast_commit_del_range_ops, run from
-    /// apply_fast_commit_operations before the per-op loop). Punches the MIDDLE of
+    /// cut of a file without an INODE record (lib.rs recover_fast_commit_inodes,
+    /// run from apply_fast_commit_operations). Punches the MIDDLE of
     /// a contiguous extent so the inline (depth-0) root is split into two extents,
     /// exercising the split path, not just a tail truncate. No metadata_csum so
     /// the assertion isolates the punch/free/accounting from the csum tail.
@@ -132110,6 +133085,2051 @@ pub(crate) mod scrub;\n";
             return;
         };
         assert!(clean, "e2fsck after extent-tree growth recovery:\n{output}");
+    }
+
+    /// Which writes since the last sync a disk still has after a power cut. It
+    /// may write them in any order, and block by block.
+    #[derive(Debug, Clone, Copy)]
+    enum Kept {
+        All,
+        None,
+        Last,
+        /// Each block of each write by the toss of a coin. The number stands
+        /// for one row of tosses.
+        Tossed(u64),
+    }
+
+    /// Lets the first writes and syncs through and refuses all later ones, as a
+    /// machine that loses its power there.
+    #[derive(Debug, Clone)]
+    struct PowerCutDevice {
+        inner: TestDevice,
+        steps_left: Arc<AtomicUsize>,
+        cut: Arc<AtomicBool>,
+        /// The writes since the last sync.
+        unsynced: Arc<Mutex<Vec<DeviceWrite>>>,
+    }
+
+    #[derive(Debug)]
+    struct DeviceWrite {
+        at: usize,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    }
+
+    impl PowerCutDevice {
+        /// The unit in which the disk keeps or loses a write.
+        const PIECE: usize = 1024;
+
+        fn new(bytes: Vec<u8>, steps: usize) -> Self {
+            Self {
+                inner: TestDevice::from_vec(bytes),
+                steps_left: Arc::new(AtomicUsize::new(steps)),
+                cut: Arc::new(AtomicBool::new(false)),
+                unsynced: Arc::default(),
+            }
+        }
+
+        fn is_cut(&self) -> bool {
+            self.cut.load(AtomicOrdering::SeqCst)
+        }
+
+        /// What the disk has when the machine starts again.
+        fn left(&self, kept: Kept) -> Vec<u8> {
+            let mut bytes = self.inner.snapshot_bytes();
+            let unsynced = self.unsynced.lock().unwrap();
+            for write in unsynced.iter().rev() {
+                bytes[write.at..write.at + write.before.len()].copy_from_slice(&write.before);
+            }
+            let mut toss = fc_numbers(match kept {
+                Kept::Tossed(row) => row,
+                _ => 0,
+            });
+            for (n, write) in unsynced.iter().enumerate() {
+                for (piece, after) in write.after.chunks(Self::PIECE).enumerate() {
+                    let is_kept = match kept {
+                        Kept::All => true,
+                        Kept::None => false,
+                        Kept::Last => n + 1 == unsynced.len(),
+                        Kept::Tossed(_) => toss(2) == 0,
+                    };
+                    if is_kept {
+                        let at = write.at + piece * Self::PIECE;
+                        bytes[at..at + after.len()].copy_from_slice(after);
+                    }
+                }
+            }
+            bytes
+        }
+
+        /// Takes one step, unless the power is gone.
+        fn step(&self) -> ffs_error::Result<()> {
+            self.steps_left
+                .try_update(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .map(drop)
+                .map_err(|_| {
+                    self.cut.store(true, AtomicOrdering::SeqCst);
+                    FfsError::Io(std::io::Error::other("the power is gone"))
+                })
+        }
+    }
+
+    impl ByteDevice for PowerCutDevice {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+
+        fn read_exact_at(
+            &self,
+            cx: &Cx,
+            offset: ByteOffset,
+            buf: &mut [u8],
+        ) -> ffs_error::Result<()> {
+            self.inner.read_exact_at(cx, offset, buf)
+        }
+
+        fn write_all_at(&self, cx: &Cx, offset: ByteOffset, buf: &[u8]) -> ffs_error::Result<()> {
+            self.step()?;
+            let mut before = vec![0; buf.len()];
+            self.inner.read_exact_at(cx, offset, &mut before)?;
+            self.unsynced.lock().unwrap().push(DeviceWrite {
+                at: usize::try_from(offset.0).unwrap(),
+                before,
+                after: buf.to_vec(),
+            });
+            self.inner.write_all_at(cx, offset, buf)
+        }
+
+        fn sync(&self, cx: &Cx) -> ffs_error::Result<()> {
+            self.step()?;
+            self.inner.sync(cx)?;
+            self.unsynced.lock().unwrap().clear();
+            Ok(())
+        }
+    }
+
+    /// The physical block behind each logical one of a file, and whether it is
+    /// unwritten.
+    type BlockMap = BTreeMap<u32, (u64, bool)>;
+
+    /// A volume that a machine left with fast commits in its journal, and a
+    /// simple model of what recovery must make of it: the names in each
+    /// directory, and the blocks of each file.
+    struct FastCommitCrash {
+        cx: Cx,
+        /// The volume without the log.
+        disk: TestDevice,
+        before: OpenFs,
+        files: Vec<u32>,
+        maps: BTreeMap<u32, BlockMap>,
+        /// Each directory with the one that has it. The root has itself.
+        dirs: BTreeMap<u32, u32>,
+        /// The inode behind each name in a directory. `None` is a name that
+        /// must be gone.
+        names: BTreeMap<(u32, String), Option<u32>>,
+        /// The numbers of files and directories that must be gone.
+        gone: BTreeSet<u32>,
+        /// The last record of each file that has one in the log.
+        recorded: BTreeMap<u32, Vec<u8>>,
+        /// The inode of the first file, from which the log makes others.
+        first_file: Vec<u8>,
+        /// The inodes of files that the log makes, still empty, and of those
+        /// that it cuts, with their new size.
+        made: BTreeMap<u32, Vec<u8>>,
+        /// How many files and directories the log made.
+        generations: u32,
+        /// Blocks in a full commit that precedes the fast commits.
+        full_commit: Vec<u64>,
+        block_size: usize,
+        journal_block: u64,
+        log_blocks: Vec<u64>,
+        tid: u32,
+        image: std::path::PathBuf,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl FastCommitCrash {
+        /// The time of every inode record in the log.
+        const RECORD_TIME: u32 = 0x5EAD_BEEF;
+        /// What is in a block that the machine gave to a file but never wrote.
+        const NEVER_WRITTEN: u8 = 0xEE;
+
+        /// A volume with one file for each list of `(logical block, count)`
+        /// islands. `None` without e2fsprogs.
+        fn new(islands: &[&[(u32, u32)]], more: impl FnOnce(&Cx, &OpenFs, &[u32])) -> Option<Self> {
+            Self::with_size(8, islands, more)
+        }
+
+        fn with_size(
+            megabytes: u64,
+            islands: &[&[(u32, u32)]],
+            more: impl FnOnce(&Cx, &OpenFs, &[u32]),
+        ) -> Option<Self> {
+            let (fs, dev, tmp, image) = open_ext4_mke2fs(megabytes, true)?;
+            let cx = Cx::for_testing();
+            let block_size = usize::try_from(fs.ext4_superblock().expect("sb").block_size).unwrap();
+            let mut files = Vec::new();
+            for (n, islands) in islands.iter().enumerate() {
+                let ino = fs
+                    .create(&cx, InodeNumber(2), OsStr::new(&Self::name(n)), 0o644, 0, 0)
+                    .expect("create")
+                    .ino;
+                files.push(u32::try_from(ino.0).expect("ino fits u32"));
+                for logical in islands.iter().flat_map(|&(at, count)| at..at + count) {
+                    let data = vec![Self::fill(files[n], logical); block_size];
+                    fs.write(&cx, ino, u64::from(logical) * block_size as u64, &data)
+                        .expect("write");
+                }
+            }
+            more(&cx, &fs, &files);
+            fs.flush_mvcc_to_device(&cx).expect("flush");
+
+            let disk = TestDevice::from_vec(dev.snapshot_bytes());
+            let before = Self::without_recovery(&cx, &disk);
+            let (journal_block, log_blocks, tid) = Self::journal(&cx, &before);
+
+            let mut names = BTreeMap::new();
+            let mut dirs = BTreeMap::from([(2, 2)]);
+            let mut unread = vec![2];
+            while let Some(dir) = unread.pop() {
+                for (name, (ino, is_dir)) in Self::entries(&cx, &before, dir) {
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    if is_dir {
+                        dirs.insert(ino, dir);
+                        unread.push(ino);
+                    } else if !files.contains(&ino) {
+                        files.push(ino);
+                    }
+                    names.insert((dir, name), Some(ino));
+                }
+            }
+            let orphans = before.read_ext4_orphan_list(&cx).expect("orphans");
+            let maps = files
+                .iter()
+                .map(|&ino| (ino, Self::mapping(&cx, &before, ino)))
+                .collect();
+            Some(Self {
+                first_file: before
+                    .recovery_read_inode_raw(&cx, files[0])
+                    .expect("raw inode"),
+                cx,
+                disk,
+                before,
+                files,
+                maps,
+                dirs,
+                names,
+                gone: orphans
+                    .inodes
+                    .iter()
+                    .map(|ino| u32::try_from(ino.0).expect("ino fits u32"))
+                    .collect(),
+                recorded: BTreeMap::new(),
+                made: BTreeMap::new(),
+                generations: 0,
+                full_commit: Vec::new(),
+                block_size,
+                journal_block,
+                log_blocks,
+                tid,
+                image,
+                _tmp: tmp,
+            })
+        }
+
+        /// The block of the journal's superblock, the blocks in which Linux
+        /// writes fast commits, and the number of the next transaction.
+        fn journal(cx: &Cx, fs: &OpenFs) -> (u64, Vec<u64>, u32) {
+            let sb = fs.ext4_superblock().expect("sb");
+            let journal = fs
+                .read_inode(cx, InodeNumber(u64::from(sb.journal_inum)))
+                .expect("journal inode");
+            let segments = fs
+                .collect_ext4_journal_segments(cx, &journal)
+                .expect("journal blocks");
+            let journal_sb = fs
+                .read_ext4_journal_superblock(cx, sb.block_size, &segments)
+                .expect("read the journal superblock")
+                .expect("journal superblock");
+            assert_eq!(journal_sb.start_block, 0, "a clean journal");
+            let area = match journal_sb.num_fc_blocks {
+                0 => 256, // asked from Linux 6.12
+                blocks => u64::from(blocks),
+            };
+            assert!(area > 8, "room for fast commits");
+            let block = |at: u64| {
+                resolve_segment_block_number(&segments, at)
+                    .expect("block")
+                    .0
+            };
+            let end = segments
+                .iter()
+                .map(|segment| segment.blocks)
+                .sum::<u64>()
+                .min(u64::from(journal_sb.max_len));
+            let log = (end - area + 1..end).map(block).collect();
+            (block(0), log, journal_sb.start_sequence)
+        }
+
+        /// The volume as `tune2fs -O fast_commit` leaves it: the journal does
+        /// not say how many of its blocks are for fast commits.
+        fn without_the_size_of_the_area(mut self) -> Self {
+            let at = usize::try_from(self.journal_block).unwrap() * self.block_size + 84;
+            self.disk.data.lock().unwrap()[at..at + 4].fill(0);
+            self.before = Self::without_recovery(&self.cx, &self.disk);
+            (_, self.log_blocks, _) = Self::journal(&self.cx, &self.before);
+            assert_eq!(self.log_blocks.len(), 255);
+            self
+        }
+
+        fn name(n: usize) -> String {
+            format!("file-{n}")
+        }
+
+        /// The volume as it is, also with orphans on it or a log.
+        fn without_recovery(cx: &Cx, disk: &TestDevice) -> OpenFs {
+            let options = OpenOptions {
+                ext4_journal_replay_mode: Ext4JournalReplayMode::Skip,
+                ..OpenOptions::default()
+            };
+            OpenFs::from_device(cx, Box::new(disk.clone()), &options).expect("the volume as it is")
+        }
+
+        /// The names in a directory, but for the root's lost+found, each with
+        /// its inode and whether that is a directory.
+        fn entries(cx: &Cx, fs: &OpenFs, dir: u32) -> BTreeMap<String, (u32, bool)> {
+            let mut entries = BTreeMap::new();
+            let mut offset = 0;
+            loop {
+                let page = fs
+                    .readdir(cx, InodeNumber(u64::from(dir)), offset)
+                    .expect("read the directory");
+                let Some(last) = page.last() else {
+                    return entries;
+                };
+                offset = last.offset;
+                for entry in page.iter().filter(|entry| entry.name != b"lost+found") {
+                    let name = String::from_utf8(entry.name.clone()).expect("a name of a test");
+                    // `readdir` shows the root under the number that FUSE gives it.
+                    let ino = OpenFs::ext4_canonical_inode(entry.ino).0;
+                    let ino = u32::try_from(ino).expect("ino fits u32");
+                    let is_dir = entry.kind == FileType::Directory;
+                    assert_eq!(entries.insert(name, (ino, is_dir)), None, "one name twice");
+                }
+            }
+        }
+
+        /// The group has an inode bitmap that nobody ever wrote. Its block may
+        /// have any bytes.
+        fn first_number_of_the_second_group(&self) -> u32 {
+            let alloc = self.before.load_ext4_alloc_state(&self.cx).expect("groups");
+            assert!(alloc.groups[1].inode_bitmap_uninit());
+            self.fill_block(alloc.groups[1].inode_bitmap_block.0, Self::NEVER_WRITTEN);
+            1 + self.before.ext4_superblock().expect("sb").inodes_per_group
+        }
+
+        /// The number of a name.
+        fn ino(&self, dir: u32, name: &str) -> u32 {
+            self.names[&(dir, name.to_owned())].expect("the name has an inode")
+        }
+
+        /// The links that an inode must have. A directory has one for its name,
+        /// its "." and the ".." of each directory in it.
+        fn links(&self, ino: u32) -> u16 {
+            let links = if self.dirs.contains_key(&ino) {
+                let has = |(&dir, &parent): (&u32, &u32)| parent == ino && dir != ino;
+                let lost_and_found = usize::from(ino == 2);
+                2 + lost_and_found + self.dirs.iter().filter(|&pair| has(pair)).count()
+            } else {
+                let names = self.names.values();
+                names.filter(|&&found| found == Some(ino)).count()
+            };
+            u16::try_from(links).unwrap()
+        }
+
+        /// The group of an inode, its index there, and its block of the table.
+        fn place(&self, alloc: &Ext4AllocState, ino: u32) -> (usize, u32, u64) {
+            let sb = self.before.ext4_superblock().expect("sb");
+            let group = usize::try_from((ino - 1) / sb.inodes_per_group).unwrap();
+            let index = (ino - 1) % sb.inodes_per_group;
+            let at = u64::from(index) * u64::from(sb.inode_size) / self.block_size as u64;
+            (group, index, alloc.groups[group].inode_table_block.0 + at)
+        }
+
+        /// Whether the inode bitmap has the number as used.
+        fn is_used(&self, fs: &OpenFs, ino: u32) -> bool {
+            let alloc = fs.load_ext4_alloc_state(&self.cx).expect("groups");
+            let (group, index, _) = self.place(&alloc, ino);
+            let group = &alloc.groups[group];
+            let bitmap = fs
+                .direct_block_device_adapter()
+                .read_block(&self.cx, group.inode_bitmap_block)
+                .expect("inode bitmap");
+            !group.inode_bitmap_uninit() && bitmap_get(bitmap.as_slice(), index)
+        }
+
+        /// Puts the bitmaps, the inodes, the tree blocks and the directory
+        /// blocks, as they are before the fast commits, into a full commit in
+        /// front of them. Every mount replays it, so it takes these blocks back.
+        /// Only the journal has them: the machine lost its power before it
+        /// wrote them to their places.
+        fn after_a_full_commit(mut self) -> Self {
+            let alloc = self.before.load_ext4_alloc_state(&self.cx).expect("groups");
+            let mut blocks = BTreeSet::new();
+            let numbers = self.files.iter().chain(self.dirs.keys()).chain(&self.gone);
+            for &ino in numbers {
+                let (group, _, table) = self.place(&alloc, ino);
+                blocks.extend([
+                    alloc.groups[group].block_bitmap_block.0,
+                    alloc.groups[group].inode_bitmap_block.0,
+                    table,
+                ]);
+                let inode = self
+                    .before
+                    .read_inode(&self.cx, InodeNumber(u64::from(ino)))
+                    .expect("inode");
+                if inode.extent_bytes[6] == 1 {
+                    let leaf: [u8; 4] = inode.extent_bytes[16..20].try_into().unwrap();
+                    blocks.insert(u64::from(u32::from_le_bytes(leaf)));
+                }
+            }
+            for &dir in self.dirs.keys() {
+                let map = Self::mapping(&self.cx, &self.before, dir);
+                blocks.extend(map.values().map(|&(physical, _)| physical));
+            }
+            self.full_commit = blocks.into_iter().collect();
+            self
+        }
+
+        /// What each byte of a file's block holds.
+        fn fill(ino: u32, logical: u32) -> u8 {
+            u8::try_from(1 + ino % 3 * 80 + logical % 80).unwrap()
+        }
+
+        fn mapping(cx: &Cx, fs: &OpenFs, ino: u32) -> BlockMap {
+            let inode = fs
+                .read_inode(cx, InodeNumber(u64::from(ino)))
+                .expect("read the inode");
+            let mut map = BTreeMap::new();
+            ffs_btree::walk(
+                cx,
+                &fs.direct_block_device_adapter(),
+                &OpenFs::extent_root(&inode),
+                &mut |extent: &Ext4Extent| {
+                    for at in 0..u32::from(extent.actual_len()) {
+                        let physical = extent.physical_start + u64::from(at);
+                        let old = map
+                            .insert(extent.logical_block + at, (physical, extent.is_unwritten()));
+                        assert_eq!(old, None, "one block of inode {ino} is mapped twice");
+                    }
+                    Ok(())
+                },
+            )
+            .expect("walk the extent tree");
+            map
+        }
+
+        /// The first logical block of each extent, its length as the disk has
+        /// it, and its first physical block.
+        fn extents(map: &BlockMap) -> Vec<(u32, u16, u64)> {
+            let mut extents: Vec<(u32, u16, u64)> = Vec::new();
+            for (&logical, &(physical, is_unwritten)) in map {
+                let mark = u16::from(is_unwritten) << 15;
+                match extents.last_mut() {
+                    Some((start, len, first))
+                        if *len & 0x8000 == mark
+                            && *start + u32::from(*len & 0x7FFF) == logical
+                            && *first + u64::from(*len & 0x7FFF) == physical =>
+                    {
+                        *len += 1;
+                    }
+                    _ => extents.push((logical, mark + 1, physical)),
+                }
+            }
+            extents
+        }
+
+        fn inline_root(extents: &[(u32, u16, u64)]) -> [u8; 60] {
+            let mut root = [0_u8; 60];
+            root[0..2].copy_from_slice(&0xF30A_u16.to_le_bytes());
+            root[2..4].copy_from_slice(&u16::try_from(extents.len()).unwrap().to_le_bytes());
+            root[4..6].copy_from_slice(&4_u16.to_le_bytes());
+            for (entry, &(logical, len, physical)) in root[12..].chunks_mut(12).zip(extents) {
+                entry[0..4].copy_from_slice(&logical.to_le_bytes());
+                entry[4..6].copy_from_slice(&len.to_le_bytes());
+                entry[8..12].copy_from_slice(&u32::try_from(physical).unwrap().to_le_bytes());
+            }
+            root
+        }
+
+        /// Block `n` of those at the end of the volume that nothing uses.
+        fn free_block(&self, n: u64) -> u64 {
+            self.before.ext4_superblock().expect("sb").blocks_count - 64 + 2 * n
+        }
+
+        fn cut(&mut self, ino: u32, start: u32, len: u32) -> ffs_journal::FcOperation {
+            self.maps
+                .get_mut(&ino)
+                .expect("file")
+                .retain(|&logical, _| logical < start || logical >= start + len);
+            ffs_journal::FcOperation::DelRange(ffs_journal::FcDelRange {
+                ino,
+                logical_block: start,
+                len,
+            })
+        }
+
+        fn fill_block(&self, physical: u64, byte: u8) {
+            let at = usize::try_from(physical).unwrap() * self.block_size;
+            self.disk.data.lock().unwrap()[at..at + self.block_size].fill(byte);
+        }
+
+        /// Maps one block. Its data reached the disk before the log did.
+        fn add(&mut self, ino: u32, logical: u32, physical: u64) -> ffs_journal::FcOperation {
+            self.fill_block(physical, Self::fill(ino, logical));
+            self.map(ino, logical, physical, false)
+        }
+
+        /// Maps one block that the file has not written.
+        fn reserve(&mut self, ino: u32, logical: u32, physical: u64) -> ffs_journal::FcOperation {
+            self.fill_block(physical, Self::NEVER_WRITTEN);
+            self.map(ino, logical, physical, true)
+        }
+
+        fn map(
+            &mut self,
+            ino: u32,
+            logical_block: u32,
+            physical_block: u64,
+            unwritten: bool,
+        ) -> ffs_journal::FcOperation {
+            self.maps
+                .get_mut(&ino)
+                .expect("file")
+                .insert(logical_block, (physical_block, unwritten));
+            ffs_journal::FcOperation::AddRange(ffs_journal::FcExtentRange {
+                ino,
+                logical_block,
+                len: 1,
+                physical_block,
+                unwritten,
+            })
+        }
+
+        /// The bytes of an inode before its next record.
+        fn inode(&self, ino: u32) -> Vec<u8> {
+            self.made.get(&ino).cloned().unwrap_or_else(|| {
+                self.before
+                    .recovery_read_inode_raw(&self.cx, ino)
+                    .expect("raw inode")
+            })
+        }
+
+        /// The next record of the file has this size, unless the file has a
+        /// block behind it.
+        fn truncate(&mut self, ino: u32, size: u32) {
+            let mut raw = self.inode(ino);
+            raw[0x04..0x08].copy_from_slice(&size.to_le_bytes());
+            self.made.insert(ino, raw);
+        }
+
+        /// A new, empty file without a name. `ino` may have been the number of
+        /// another one.
+        fn make(&mut self, ino: u32) {
+            let mut raw = self.first_file.clone();
+            self.generations += 1;
+            let generation = 0x4000_0000 + self.generations;
+            raw[0x04..0x08].fill(0);
+            raw[0x1A..0x1C].copy_from_slice(&1_u16.to_le_bytes());
+            raw[0x1C..0x20].fill(0);
+            raw[0x28..0x28 + 60].copy_from_slice(&Self::inline_root(&[]));
+            raw[0x64..0x68].copy_from_slice(&generation.to_le_bytes());
+            raw[0x68..0x6C].fill(0);
+            self.made.insert(ino, raw);
+            self.files.push(ino);
+            self.maps.insert(ino, BlockMap::new());
+            self.gone.remove(&ino);
+        }
+
+        /// A file or a directory ends, and what is still in it.
+        fn end(&mut self, ino: u32) {
+            self.files.retain(|&file| file != ino);
+            self.maps.remove(&ino);
+            self.recorded.remove(&ino);
+            self.dirs.remove(&ino);
+            self.names.retain(|(dir, _), _| *dir != ino);
+            self.gone.insert(ino);
+        }
+
+        fn give_name(&mut self, dir: u32, name: &str, ino: u32) -> ffs_journal::FcDentry {
+            let old = self.names.insert((dir, name.to_owned()), Some(ino));
+            assert_eq!(old.flatten(), None, "{name} is free");
+            ffs_journal::FcDentry {
+                parent_ino: dir,
+                ino,
+                name: name.as_bytes().to_vec(),
+            }
+        }
+
+        /// A new, empty file in the root.
+        fn create(&mut self, name: &str, ino: u32) -> ffs_journal::FcOperation {
+            self.make(ino);
+            ffs_journal::FcOperation::Create(self.give_name(2, name, ino))
+        }
+
+        /// A new, empty file as Linux logs it: the inode before its name.
+        fn new_file(&mut self, dir: u32, name: &str, ino: u32) -> Vec<ffs_journal::FcOperation> {
+            self.make(ino);
+            let dentry = self.give_name(dir, name, ino);
+            vec![self.record(ino), ffs_journal::FcOperation::Create(dentry)]
+        }
+
+        /// A new directory as Linux logs it. Its blocks are in the inode, but
+        /// what is in them is not, and the disk does not have it either.
+        fn new_dir(
+            &mut self,
+            dir: u32,
+            name: &str,
+            ino: u32,
+            blocks: &[u64],
+        ) -> Vec<ffs_journal::FcOperation> {
+            self.make(ino);
+            self.files.retain(|&file| file != ino);
+            self.maps.remove(&ino);
+            self.dirs.insert(ino, dir);
+            for &block in blocks {
+                self.fill_block(block, Self::NEVER_WRITTEN);
+            }
+            let map: BlockMap = (0..)
+                .zip(blocks.iter().map(|&block| (block, false)))
+                .collect();
+            let size = u32::try_from(blocks.len() * self.block_size).unwrap();
+            let mut raw = self.inode(ino);
+            raw[0x00..0x02].copy_from_slice(&0o040_755_u16.to_le_bytes());
+            raw[0x04..0x08].copy_from_slice(&size.to_le_bytes());
+            raw[0x1A..0x1C].copy_from_slice(&2_u16.to_le_bytes());
+            raw[0x1C..0x20].copy_from_slice(&(size / 512).to_le_bytes());
+            raw[0x28..0x28 + 60].copy_from_slice(&Self::inline_root(&Self::extents(&map)));
+            let mut record = ffs_journal::FcOperation::InodeUpdate(ino, raw);
+            self.amend(&mut record, |_| {});
+            let dentry = self.give_name(dir, name, ino);
+            vec![record, ffs_journal::FcOperation::Create(dentry)]
+        }
+
+        /// Changes the bytes of an INODE record.
+        fn amend(&self, record: &mut ffs_journal::FcOperation, change: impl FnOnce(&mut [u8])) {
+            let ffs_journal::FcOperation::InodeUpdate(ino, raw) = record else {
+                panic!("not an INODE record: {record:?}");
+            };
+            change(raw);
+            self.before
+                .restamp_recovery_inode(*ino, raw)
+                .expect("checksum");
+        }
+
+        fn link(&mut self, dir: u32, name: &str, ino: u32) -> ffs_journal::FcOperation {
+            ffs_journal::FcOperation::Link(self.give_name(dir, name, ino))
+        }
+
+        /// Takes a name in the root.
+        fn unlink(&mut self, name: &str) -> ffs_journal::FcOperation {
+            self.unlink_in(2, name)
+        }
+
+        /// Takes a name, and with the last one the file or the directory.
+        fn unlink_in(&mut self, dir: u32, name: &str) -> ffs_journal::FcOperation {
+            let ino = self
+                .names
+                .insert((dir, name.to_owned()), None)
+                .flatten()
+                .expect("a name to remove");
+            if self.dirs.contains_key(&ino) || self.links(ino) == 0 {
+                self.end(ino);
+            }
+            ffs_journal::FcOperation::Unlink(ffs_journal::FcDentry {
+                parent_ino: dir,
+                ino,
+                name: name.as_bytes().to_vec(),
+            })
+        }
+
+        /// The record of an inode that has no name any more.
+        fn deletion(&self, ino: u32) -> ffs_journal::FcOperation {
+            let mut raw = self.inode(ino);
+            raw[0x1A..0x1C].fill(0);
+            self.before
+                .restamp_recovery_inode(ino, &mut raw)
+                .expect("checksum");
+            ffs_journal::FcOperation::InodeUpdate(ino, raw)
+        }
+
+        /// The first number that no file has or had in the log.
+        fn free_number(&self) -> u32 {
+            (11..)
+                .find(|ino| !self.made.contains_key(ino) && !self.is_used(&self.before, *ino))
+                .expect("a free inode")
+        }
+
+        /// The inode as the machine had it in memory: with the whole mapping
+        /// if the inode has room for it, else with a root that names a tree
+        /// block that never reached the disk.
+        fn record(&mut self, ino: u32) -> ffs_journal::FcOperation {
+            let map = &self.maps[&ino];
+            let extents = Self::extents(map);
+            let mut raw = self.inode(ino);
+            let mut blocks = map.len();
+            let root = if extents.len() <= 4 {
+                Self::inline_root(&extents)
+            } else {
+                blocks += 1;
+                let mut root = Self::inline_root(&[(extents[0].0, 0, 0)]);
+                root[6..8].copy_from_slice(&1_u16.to_le_bytes());
+                let unwritten = u32::try_from(self.free_block(30)).unwrap();
+                root[16..20].copy_from_slice(&unwritten.to_le_bytes());
+                root
+            };
+            blocks += usize::from(raw[0x68..0x6C] != [0; 4]);
+            let sectors = u32::try_from(blocks * self.block_size / 512).unwrap();
+            let end = map.keys().last().map_or(0, |last| last + 1);
+            let size = u32::from_le_bytes(raw[0x04..0x08].try_into().unwrap())
+                .max(end * u32::try_from(self.block_size).unwrap());
+            raw[0x04..0x08].copy_from_slice(&size.to_le_bytes());
+            raw[0x10..0x14].copy_from_slice(&Self::RECORD_TIME.to_le_bytes());
+            raw[0x1A..0x1C].copy_from_slice(&self.links(ino).to_le_bytes());
+            raw[0x1C..0x20].copy_from_slice(&sectors.to_le_bytes());
+            raw[0x28..0x28 + 60].copy_from_slice(&root);
+            self.before
+                .restamp_recovery_inode(ino, &mut raw)
+                .expect("checksum");
+            self.recorded.insert(ino, raw.clone());
+            ffs_journal::FcOperation::InodeUpdate(ino, raw)
+        }
+
+        fn tag(operation: &ffs_journal::FcOperation) -> Vec<u8> {
+            let words = |words: &[u32]| -> Vec<u8> {
+                words.iter().flat_map(|word| word.to_le_bytes()).collect()
+            };
+            match operation {
+                ffs_journal::FcOperation::AddRange(range) => {
+                    let mut payload = words(&[range.ino, range.logical_block]);
+                    let len = u16::try_from(range.len).unwrap() | u16::from(range.unwritten) << 15;
+                    payload.extend(len.to_le_bytes());
+                    payload.extend([0; 2]);
+                    payload.extend(u32::try_from(range.physical_block).unwrap().to_le_bytes());
+                    build_fc_tag(0x01, &payload)
+                }
+                ffs_journal::FcOperation::DelRange(range) => {
+                    build_fc_tag(0x02, &words(&[range.ino, range.logical_block, range.len]))
+                }
+                ffs_journal::FcOperation::InodeUpdate(ino, raw) => {
+                    let mut payload = words(&[*ino]);
+                    payload.extend(raw);
+                    build_fc_tag(0x06, &payload)
+                }
+                ffs_journal::FcOperation::Create(dentry) => {
+                    build_fc_tag(0x03, &Self::dentry_payload(dentry))
+                }
+                ffs_journal::FcOperation::Link(dentry) => {
+                    build_fc_tag(0x04, &Self::dentry_payload(dentry))
+                }
+                ffs_journal::FcOperation::Unlink(dentry) => {
+                    build_fc_tag(0x05, &Self::dentry_payload(dentry))
+                }
+            }
+        }
+
+        fn dentry_payload(dentry: &ffs_journal::FcDentry) -> Vec<u8> {
+            let mut payload = dentry.parent_ino.to_le_bytes().to_vec();
+            payload.extend(dentry.ino.to_le_bytes());
+            payload.extend(&dentry.name);
+            payload
+        }
+
+        /// The volume with the full commit in its journal, and with other bytes
+        /// in the places of its blocks.
+        fn with_the_full_commit(&self) -> Vec<u8> {
+            let dev = TestDevice::from_vec(self.disk.snapshot_bytes());
+            let fs = Self::without_recovery(&self.cx, &dev);
+            let direct = ByteDeviceBlockAdapter {
+                dev: fs.dev.as_ref(),
+                block_size: fs.block_size(),
+            };
+            let mut writer = fs
+                .open_ext4_internal_jbd2_writer(&self.cx)
+                .expect("open the journal")
+                .expect("a journal");
+            let mut transaction = writer.begin_transaction();
+            for &block in &self.full_commit {
+                let bytes = direct
+                    .read_block(&self.cx, BlockNumber(block))
+                    .expect("read");
+                transaction.add_write(BlockNumber(block), bytes.as_slice().to_vec());
+            }
+            writer
+                .mark_log_live(&self.cx, &direct)
+                .expect("start the log");
+            let (tid, _) = writer
+                .commit_transaction(&self.cx, &direct, &transaction)
+                .expect("commit");
+            assert_eq!(tid, self.tid);
+            let mut bytes = dev.snapshot_bytes();
+            for &block in &self.full_commit {
+                let at = usize::try_from(block).unwrap() * self.block_size;
+                bytes[at..at + self.block_size].fill(Self::NEVER_WRITTEN);
+            }
+            bytes
+        }
+
+        /// The volume with one fast commit in the log for each list.
+        fn logged(&self, commits: &[Vec<ffs_journal::FcOperation>]) -> Vec<u8> {
+            let (mut bytes, tid) = if self.full_commit.is_empty() {
+                (self.disk.snapshot_bytes(), self.tid)
+            } else {
+                (self.with_the_full_commit(), self.tid + 1)
+            };
+            let mut blocks = self.log_blocks.iter();
+            for (n, commit) in commits.iter().enumerate() {
+                let mut log = if n == 0 {
+                    build_fc_head(tid)
+                } else {
+                    Vec::new()
+                };
+                for tag in commit.iter().map(Self::tag) {
+                    // A tag ends in its block, and the TAIL has to follow the
+                    // last one.
+                    let room = self.block_size - log.len() % self.block_size;
+                    if tag.len() + 12 > room {
+                        log.extend(build_fc_tag(0x07, &vec![0; room - 4]));
+                    }
+                    log.extend(tag);
+                }
+                let end = (log.len() + 12).next_multiple_of(self.block_size);
+                seal_fc_transaction_to(&mut log, tid, end);
+                for part in log.chunks(self.block_size) {
+                    let &block = blocks.next().expect("the log has room");
+                    let at = usize::try_from(block).unwrap() * self.block_size;
+                    bytes[at..at + self.block_size].copy_from_slice(part);
+                }
+            }
+            let at = usize::try_from(self.journal_block).unwrap() * self.block_size;
+            let first_log_block: [u8; 4] = bytes[at + 20..at + 24].try_into().unwrap();
+            bytes[at + 28..at + 32].copy_from_slice(&first_log_block);
+            bytes[at + 43] |= 0x20; // the journal has fast commits
+            bytes
+        }
+
+        fn mount(&self, bytes: Vec<u8>) -> Result<(OpenFs, TestDevice), FfsError> {
+            let dev = TestDevice::from_vec(bytes);
+            let fs = OpenFs::from_device(&self.cx, Box::new(dev.clone()), &OpenOptions::default())?;
+            Ok((fs, dev))
+        }
+
+        /// Compares each name, each directory and each file with the model.
+        fn assert_files(&self, what: &str, fs: &OpenFs) {
+            for ((dir, name), ino) in &self.names {
+                let parent = InodeNumber(u64::from(*dir));
+                let found = match fs.lookup(&self.cx, parent, OsStr::new(name)) {
+                    Ok(attr) => Some(attr.ino.0),
+                    Err(FfsError::NotFound(_)) => None,
+                    Err(error) => panic!("{what}: look up {name} in {dir}: {error:?}"),
+                };
+                assert_eq!(
+                    found,
+                    ino.map(u64::from),
+                    "{what}: inode of {name} in {dir}"
+                );
+            }
+            for (&dir, &parent) in &self.dirs {
+                let mut expected = BTreeMap::from([
+                    (".".to_owned(), (dir, true)),
+                    ("..".to_owned(), (parent, true)),
+                ]);
+                for ((at, name), ino) in &self.names {
+                    if let (true, Some(ino)) = (*at == dir, *ino) {
+                        expected.insert(name.clone(), (ino, self.dirs.contains_key(&ino)));
+                    }
+                }
+                assert_eq!(
+                    Self::entries(&self.cx, fs, dir),
+                    expected,
+                    "{what}: names in directory {dir}"
+                );
+            }
+            for &ino in &self.gone {
+                assert!(!self.is_used(fs, ino), "{what}: inode {ino} is still used");
+            }
+            let size = u32::try_from(self.block_size).unwrap();
+            for &ino in &self.files {
+                let map = &self.maps[&ino];
+                assert_eq!(
+                    &Self::mapping(&self.cx, fs, ino),
+                    map,
+                    "{what}: blocks of inode {ino}"
+                );
+                let number = InodeNumber(u64::from(ino));
+                for (&logical, &(_, is_unwritten)) in map {
+                    let data = fs
+                        .read(&self.cx, number, u64::from(logical * size), size)
+                        .expect("read");
+                    let byte = if is_unwritten {
+                        0
+                    } else {
+                        Self::fill(ino, logical)
+                    };
+                    assert_eq!(
+                        data,
+                        vec![byte; self.block_size],
+                        "{what}: block {logical} of inode {ino}"
+                    );
+                }
+            }
+            for &ino in self.files.iter().chain(self.dirs.keys()) {
+                assert!(self.is_used(fs, ino), "{what}: inode {ino} is not in use");
+                let map = Self::mapping(&self.cx, fs, ino);
+                let number = InodeNumber(u64::from(ino));
+                let inode = fs.read_inode(&self.cx, number).expect("inode");
+                assert_eq!(
+                    inode.links_count,
+                    self.links(ino),
+                    "{what}: links of inode {ino}"
+                );
+                let tree = OpenFs::ext4_count_extent_tree_meta_blocks_via_dev(
+                    &self.cx,
+                    &fs.direct_block_device_adapter(),
+                    &OpenFs::extent_root(&inode),
+                )
+                .expect("count the tree blocks");
+                let owned = map.len() as u64 + tree + u64::from(inode.file_acl != 0);
+                assert_eq!(
+                    inode.blocks,
+                    owned * u64::from(size / 512),
+                    "{what}: i_blocks of inode {ino} with {tree} tree blocks"
+                );
+                if let Some(record) = self.recorded.get(&ino) {
+                    let size = u32::from_le_bytes(record[0x04..0x08].try_into().unwrap());
+                    assert_eq!(
+                        (inode.mtime, inode.size),
+                        (Self::RECORD_TIME, u64::from(size)),
+                        "{what}: time and size of inode {ino}"
+                    );
+                }
+            }
+        }
+
+        /// Whether the journal says that a mount has to replay its log.
+        fn has_a_live_log(&self, bytes: &[u8]) -> bool {
+            let start = usize::try_from(self.journal_block).unwrap() * self.block_size + 28;
+            bytes[start..start + 4] != [0; 4]
+        }
+
+        /// Asks e2fsck about a recovered volume.
+        fn assert_sound(&self, what: &str, fs: &OpenFs, dev: &TestDevice) {
+            fs.flush_mvcc_to_device(&self.cx).expect("flush");
+            let mut bytes = dev.snapshot_bytes();
+            if self.has_a_live_log(&bytes) {
+                // e2fsck is not to recover the volume itself.
+                let clean = self.disk.snapshot_bytes();
+                for &block in self.log_blocks.iter().chain([&self.journal_block]) {
+                    let at = usize::try_from(block).unwrap() * self.block_size;
+                    let place = at..at + self.block_size;
+                    bytes[place.clone()].copy_from_slice(&clean[place]);
+                }
+            }
+            std::fs::write(&self.image, bytes).expect("write the image");
+            if let Some((clean, output)) = run_e2fsck(&self.image) {
+                assert!(clean, "{what}: {output}");
+            }
+        }
+
+        fn assert_recovers(&self, what: &str, commits: &[Vec<ffs_journal::FcOperation>]) {
+            self.assert_recovers_from(what, commits, &self.logged(commits));
+        }
+
+        /// The volume has these commits in its log, and maybe more behind them.
+        fn assert_recovers_from(
+            &self,
+            what: &str,
+            commits: &[Vec<ffs_journal::FcOperation>],
+            volume: &[u8],
+        ) {
+            let (fs, dev) = self
+                .mount(volume.to_vec())
+                .unwrap_or_else(|error| panic!("{what}: the volume does not open: {error:?}"));
+            let evidence = fs.ext4_fast_commit_replay.as_ref().expect("a log");
+            assert_eq!(
+                evidence.replay.operations.len(),
+                commits.iter().map(Vec::len).sum::<usize>(),
+                "{what}: records found in the log"
+            );
+            assert_eq!(
+                fs.ext4_journal_replay
+                    .as_ref()
+                    .map_or(0, |replay| replay.committed_sequences.len()),
+                usize::from(!self.full_commit.is_empty()),
+                "{what}: full commits found in the log"
+            );
+            self.assert_files(what, &fs);
+            let recovered = dev.snapshot_bytes();
+            if self.has_a_live_log(&recovered) {
+                // The next mount does it all again, so this one may have
+                // written nothing but the blocks of the full commit.
+                let mut replayed = volume.to_vec();
+                for &block in &self.full_commit {
+                    let at = usize::try_from(block).unwrap() * self.block_size;
+                    let place = at..at + self.block_size;
+                    replayed[place.clone()].copy_from_slice(&recovered[place]);
+                }
+                assert!(
+                    replayed == recovered,
+                    "{what}: recovery wrote something and left the log live"
+                );
+            }
+            self.assert_sound(what, &fs, &dev);
+            drop(fs);
+            let (fs, _) = self
+                .mount(dev.snapshot_bytes())
+                .unwrap_or_else(|error| panic!("{what}: the second mount fails: {error:?}"));
+            self.assert_files(&format!("{what}, mounted again"), &fs);
+        }
+
+        /// Mounts the volume and does `more` with it, on a machine that loses
+        /// its power at each write and each sync in turn. The next mount loses
+        /// its power as well, somewhere. The one after that must end where an
+        /// undisturbed one does, whatever the disk kept of what it was not told
+        /// to sync.
+        fn assert_survives_cuts(
+            &self,
+            what: &str,
+            volume: &[u8],
+            more: impl Fn(&Cx, &mut OpenFs) -> Result<(), FfsError>,
+        ) {
+            let open = |dev: &PowerCutDevice| {
+                OpenFs::from_device(&self.cx, Box::new(dev.clone()), &OpenOptions::default())
+            };
+            let mut numbers = fc_numbers(0xC47);
+            for steps in 0.. {
+                let dev = PowerCutDevice::new(volume.to_vec(), steps);
+                let first = open(&dev).and_then(|mut fs| more(&self.cx, &mut fs));
+                let is_cut = dev.is_cut();
+                assert!(
+                    is_cut || first.is_ok(),
+                    "{what}: nothing disturbed {first:?}"
+                );
+                let rows = [numbers(u64::MAX), numbers(u64::MAX)];
+                let mut seen: Vec<Vec<u8>> = Vec::new();
+                for kept in [
+                    Kept::All,
+                    Kept::None,
+                    Kept::Last,
+                    Kept::Tossed(rows[0]),
+                    Kept::Tossed(rows[1]),
+                ] {
+                    let bytes = dev.left(kept);
+                    if seen.contains(&bytes) {
+                        continue;
+                    }
+                    seen.push(bytes.clone());
+                    let what = format!("{what}: power lost after {steps} steps, kept {kept:?}");
+                    let later = numbers(40);
+                    let next = PowerCutDevice::new(bytes.clone(), usize::try_from(later).unwrap());
+                    drop(open(&next));
+                    let row = Kept::Tossed(numbers(u64::MAX));
+                    for (what, bytes) in [
+                        (
+                            format!("{what}, then after {later}, {row:?}"),
+                            next.left(row),
+                        ),
+                        (what, bytes),
+                    ] {
+                        let (fs, dev) = self
+                            .mount(bytes)
+                            .unwrap_or_else(|error| panic!("{what}: no mount: {error:?}"));
+                        self.assert_files(&what, &fs);
+                        self.assert_sound(&what, &fs, &dev);
+                    }
+                }
+                if !is_cut {
+                    assert!(steps > 8, "{what}: only {steps} steps");
+                    break;
+                }
+            }
+        }
+    }
+
+    type FcLog = Vec<Vec<ffs_journal::FcOperation>>;
+    /// Writes a log, and what it means into the model.
+    type FcStory = fn(&mut FastCommitCrash) -> FcLog;
+
+    /// Recovers a new volume for each story, alone and behind a full commit,
+    /// and names all the stories that end badly.
+    fn assert_fc_stories(
+        volume: impl Fn() -> Option<FastCommitCrash>,
+        stories: &[(&str, FcStory)],
+    ) {
+        let mut bad = Vec::new();
+        for (what, story) in stories {
+            for full_commit in [false, true] {
+                let Some(mut volume) = volume() else {
+                    return; // e2fsprogs unavailable
+                };
+                let what = format!("{what}, full_commit={full_commit}");
+                let run = std::panic::AssertUnwindSafe(|| {
+                    if full_commit {
+                        volume = volume.after_a_full_commit();
+                    }
+                    let log = story(&mut volume);
+                    volume.assert_recovers(&what, &log);
+                });
+                if std::panic::catch_unwind(run).is_err() {
+                    bad.push(what);
+                }
+            }
+        }
+        assert_eq!(bad, [] as [String; 0], "stories that end badly");
+    }
+
+    /// Four extents, the most that an inode holds without a tree block.
+    const FULL_ROOT: &[(u32, u32)] = &[(0, 3), (10, 1), (20, 1), (30, 1)];
+    /// Six extents behind one tree block.
+    const SMALL_TREE: &[(u32, u32)] = &[(0, 2), (10, 1), (20, 1), (30, 1), (40, 1), (50, 2)];
+
+    /// The first cut gives the file a tree block, the second one meets it.
+    #[test]
+    fn fast_commit_two_cuts_of_a_file_with_a_full_root_recover() {
+        for recorded in [false, true] {
+            let Some(mut volume) = FastCommitCrash::new(&[FULL_ROOT], |_, _, _| {}) else {
+                return; // e2fsprogs unavailable
+            };
+            let ino = volume.files[0];
+            let mut log = vec![vec![volume.cut(ino, 1, 1)], vec![volume.cut(ino, 10, 1)]];
+            if recorded {
+                log[1].push(volume.record(ino));
+            }
+            volume.assert_recovers(&format!("recorded={recorded}"), &log);
+        }
+    }
+
+    /// A tree block that recovery needs must not be one that the same log
+    /// gives to another file.
+    #[test]
+    fn fast_commit_cut_takes_no_block_that_the_log_gives_to_another_file() {
+        let Some(mut volume) = FastCommitCrash::new(&[FULL_ROOT, &[(0, 1)]], |_, _, _| {}) else {
+            return; // e2fsprogs unavailable
+        };
+        let (cut, other) = (volume.files[0], volume.files[1]);
+        let first = vec![volume.cut(cut, 1, 1)];
+        // Which block does the cut take if nothing stands in its way?
+        let (fs, _) = volume
+            .mount(volume.logged(std::slice::from_ref(&first)))
+            .expect("the cut alone");
+        let inode = fs
+            .read_inode(&volume.cx, InodeNumber(u64::from(cut)))
+            .expect("inode");
+        assert_eq!(inode.extent_bytes[6], 1, "the cut needs a tree block");
+        let taken = u32::from_le_bytes(inode.extent_bytes[16..20].try_into().unwrap());
+        drop(fs);
+
+        let second = vec![volume.add(other, 5, u64::from(taken)), volume.record(other)];
+        volume.assert_recovers("two files", &[first, second]);
+    }
+
+    /// The record's mapping fits into the inode although the cut, done to the
+    /// mapping on the disk, needs a tree block. That block must not leak.
+    #[test]
+    fn fast_commit_inline_record_after_a_growing_cut_leaks_no_tree_block() {
+        let islands: &[(u32, u32)] = &[(0, 3), (10, 1), (20, 2)];
+        let Some(mut volume) = FastCommitCrash::new(&[islands], |_, _, _| {}) else {
+            return; // e2fsprogs unavailable
+        };
+        let ino = volume.files[0];
+        let mut extents = FastCommitCrash::extents(&volume.maps[&ino]);
+        assert_eq!(extents.len(), 3, "{extents:?}");
+        let (logical, len, physical) = extents.pop().expect("extent");
+        assert_eq!((logical, len), (20, 2));
+        extents.extend([(20, 1, physical), (21, 1, physical + 1)]);
+        let cx = volume.cx.clone();
+        let mut raw = volume.before.recovery_read_inode_raw(&cx, ino).unwrap();
+        raw[0x28..0x28 + 60].copy_from_slice(&FastCommitCrash::inline_root(&extents));
+        volume.before.restamp_recovery_inode(ino, &mut raw).unwrap();
+        volume
+            .before
+            .recovery_write_inode_raw(&cx, ino, &raw)
+            .unwrap();
+
+        let log = [vec![volume.cut(ino, 1, 1), volume.record(ino)]];
+        volume.assert_recovers("one cut", &log);
+    }
+
+    /// The second cut of a file must start from what the first one left, also
+    /// on a mount that keeps inode table blocks because nothing may write.
+    #[test]
+    fn fast_commit_second_cut_of_a_file_sees_the_first() {
+        for (first, second) in [((1, 1), (2, 1)), ((1, 1), (0, 3))] {
+            let Some(mut volume) = FastCommitCrash::new(&[&[(0, 4)]], |_, _, _| {}) else {
+                return; // e2fsprogs unavailable
+            };
+            let ino = volume.files[0];
+            let log = [
+                vec![volume.cut(ino, first.0, first.1)],
+                vec![volume.cut(ino, second.0, second.1)],
+            ];
+            let what = format!("cuts {first:?} and {second:?}");
+            let bytes = volume.logged(&log);
+            std::fs::write(&volume.image, &bytes).expect("write the image");
+            let fs = OpenFs::open(&volume.cx, &volume.image)
+                .unwrap_or_else(|error| panic!("{what}: does not open for reading: {error:?}"));
+            assert!(!fs.is_writable());
+            volume.assert_files(&what, &fs);
+            drop(fs);
+            assert_eq!(
+                std::fs::read(&volume.image).expect("read the image"),
+                bytes,
+                "{what}: a mount for reading changed the image"
+            );
+            volume.assert_recovers(&what, &log);
+        }
+    }
+
+    /// `i_blocks` of a recovered file with a tree counts its attribute block.
+    #[test]
+    fn fast_commit_recovered_tree_counts_the_attribute_block() {
+        const NAME: &str = "user.external";
+        let Some(mut volume) = FastCommitCrash::new(&[FULL_ROOT], |cx, fs, files| {
+            fs.setxattr(
+                cx,
+                InodeNumber(u64::from(files[0])),
+                NAME,
+                &[0xA5; 512],
+                XattrSetMode::Set,
+            )
+            .expect("set the attribute");
+        }) else {
+            return; // e2fsprogs unavailable
+        };
+        let ino = volume.files[0];
+        let number = InodeNumber(u64::from(ino));
+        let before = volume.before.read_inode(&volume.cx, number).expect("inode");
+        assert_ne!(before.file_acl, 0, "the attribute has a block of its own");
+        let physical = volume.free_block(1);
+        let log = [vec![volume.add(ino, 40, physical), volume.record(ino)]];
+        volume.assert_recovers("with the attribute", &log);
+
+        let (mut fs, dev) = volume.mount(volume.logged(&log)).expect("mount");
+        fs.enable_writes(&volume.cx).expect("enable writes");
+        assert!(
+            fs.removexattr(&volume.cx, number, NAME)
+                .expect("remove the attribute")
+        );
+        fs.flush_mvcc_to_device(&volume.cx).expect("flush");
+        volume.assert_files("without the attribute", &fs);
+        volume.assert_sound("without the attribute", &fs, &dev);
+    }
+
+    /// The record of a file with a tree names tree blocks that may never have
+    /// reached the disk. Its mapping is the one on the disk with the ranges of
+    /// the log done to it, and there may be none.
+    #[test]
+    fn fast_commit_record_of_a_file_with_a_tree_recovers() {
+        for cut in [None, Some((50, 1)), Some((10, 35))] {
+            let Some(mut volume) = FastCommitCrash::new(&[SMALL_TREE], |_, _, _| {}) else {
+                return; // e2fsprogs unavailable
+            };
+            let ino = volume.files[0];
+            let mut log = Vec::new();
+            if let Some((start, len)) = cut {
+                log.push(volume.cut(ino, start, len));
+            }
+            log.push(volume.record(ino));
+            volume.assert_recovers(&format!("cut={cut:?}"), &[log]);
+        }
+    }
+
+    /// Files that lose their last name in the log, with a record of the end and
+    /// without one, and numbers that another file has before or after. Nothing
+    /// of the old file stays, and the new one loses nothing.
+    #[test]
+    fn fast_commit_files_that_end_in_the_log_leave_nothing() {
+        const STORIES: &[(&str, FcStory)] = &[
+            ("a cut tree, by its last name", |volume| {
+                let ino = volume.files[1];
+                let changed = vec![volume.cut(ino, 10, 1), volume.record(ino)];
+                vec![changed, vec![volume.unlink("file-1")]]
+            }),
+            ("a grown tree, by its last name", |volume| {
+                let ino = volume.files[1];
+                let place = volume.free_block(1);
+                let changed = vec![volume.add(ino, 60, place), volume.record(ino)];
+                vec![changed, vec![volume.unlink("file-1")]]
+            }),
+            ("a tree, by a record", |volume| {
+                let ino = volume.files[1];
+                let changed = vec![volume.cut(ino, 10, 1), volume.record(ino)];
+                vec![changed, vec![volume.unlink("file-1"), volume.deletion(ino)]]
+            }),
+            ("a new file, by its last name", |volume| {
+                let ino = volume.free_number();
+                let place = volume.free_block(1);
+                let made = vec![
+                    volume.create("new", ino),
+                    volume.add(ino, 0, place),
+                    volume.record(ino),
+                ];
+                vec![made, vec![volume.unlink("new")]]
+            }),
+            ("a new file, by a record", |volume| {
+                let ino = volume.free_number();
+                let place = volume.free_block(1);
+                let made = vec![
+                    volume.create("new", ino),
+                    volume.add(ino, 0, place),
+                    volume.record(ino),
+                ];
+                vec![made, vec![volume.unlink("new"), volume.deletion(ino)]]
+            }),
+            ("a new file of which only the end is recorded", |volume| {
+                let ino = volume.free_number();
+                let made = vec![volume.create("new", ino)];
+                vec![made, vec![volume.unlink("new"), volume.deletion(ino)]]
+            }),
+            ("a new file with the number of an old one", |volume| {
+                let ino = volume.files[1];
+                let place = volume.free_block(1);
+                let ended = vec![volume.cut(ino, 10, 1), volume.unlink("file-1")];
+                let made = vec![
+                    volume.create("new", ino),
+                    volume.add(ino, 7, place),
+                    volume.record(ino),
+                ];
+                vec![ended, made]
+            }),
+            ("two new files with one number", |volume| {
+                let ino = volume.free_number();
+                let places = [volume.free_block(1), volume.free_block(2)];
+                let first = vec![
+                    volume.create("first", ino),
+                    volume.add(ino, 0, places[0]),
+                    volume.record(ino),
+                ];
+                let ended = vec![volume.unlink("first"), volume.create("second", ino)];
+                let second = vec![volume.add(ino, 3, places[1]), volume.record(ino)];
+                vec![first, ended, second]
+            }),
+        ];
+        assert_fc_stories(
+            || FastCommitCrash::new(&[&[(0, 2)], SMALL_TREE], |_, _, _| {}),
+            STORIES,
+        );
+    }
+
+    /// A volume with two files, a directory with a file in it, and an empty
+    /// directory.
+    fn volume_with_directories() -> Option<FastCommitCrash> {
+        FastCommitCrash::new(&[&[(0, 2)], SMALL_TREE], |cx, fs, _| {
+            let root = InodeNumber(2);
+            let dir = fs
+                .mkdir(cx, root, OsStr::new("dir"), 0o755, 0, 0)
+                .expect("mkdir");
+            fs.create(cx, dir.ino, OsStr::new("inner"), 0o644, 0, 0)
+                .expect("create");
+            fs.mkdir(cx, root, OsStr::new("empty"), 0o755, 0, 0)
+                .expect("mkdir");
+        })
+    }
+
+    /// Four such names fill a directory block of this volume.
+    fn long_name(n: usize) -> String {
+        format!("{n:0200}")
+    }
+
+    /// What Linux 6.12 logs for files without a name, for further names and for
+    /// numbers that change hands, as its own log had it when it was asked.
+    #[test]
+    fn fast_commit_names_of_files_end_where_the_log_leaves_them() {
+        const STORIES: &[(&str, FcStory)] = &[
+            ("a nameless file gets a name", |volume| {
+                let ino = volume.free_number();
+                let place = volume.free_block(1);
+                volume.make(ino);
+                let nameless = vec![volume.add(ino, 0, place), volume.record(ino)];
+                let named = vec![volume.link(2, "named", ino), volume.record(ino)];
+                vec![nameless, named]
+            }),
+            ("a nameless file with a tree gets a name", |volume| {
+                let ino = volume.free_number();
+                volume.make(ino);
+                let mut nameless = Vec::new();
+                for n in 0..5 {
+                    let place = volume.free_block(u64::from(n));
+                    nameless.push(volume.add(ino, 3 * n, place));
+                }
+                nameless.push(volume.record(ino));
+                let more = volume.free_block(5);
+                let named = vec![
+                    volume.link(2, "named", ino),
+                    volume.add(ino, 20, more),
+                    volume.record(ino),
+                ];
+                vec![nameless, named]
+            }),
+            (
+                "a file is made without a name and named at once",
+                |volume| {
+                    let ino = volume.free_number();
+                    let place = volume.free_block(1);
+                    volume.make(ino);
+                    vec![vec![
+                        volume.link(2, "named", ino),
+                        volume.add(ino, 0, place),
+                        volume.record(ino),
+                    ]]
+                },
+            ),
+            ("a nameless file never gets a name", |volume| {
+                let ino = volume.free_number();
+                let place = volume.free_block(1);
+                volume.make(ino);
+                let log = vec![vec![volume.add(ino, 0, place), volume.record(ino)]];
+                volume.end(ino);
+                log
+            }),
+            ("a nameless file with the number of an old one", |volume| {
+                let ino = volume.files[1];
+                let place = volume.free_block(1);
+                let mut nameless = vec![volume.unlink("file-1")];
+                volume.make(ino);
+                nameless.extend([volume.add(ino, 1, place), volume.record(ino)]);
+                let named = vec![volume.link(2, "named", ino), volume.record(ino)];
+                vec![nameless, named]
+            }),
+            ("a file gets a second name", |volume| {
+                let ino = volume.files[1];
+                vec![vec![volume.link(2, "second", ino), volume.record(ino)]]
+            }),
+            ("a file loses one of two names", |volume| {
+                let ino = volume.files[1];
+                let two = vec![volume.link(2, "second", ino), volume.record(ino)];
+                vec![two, vec![volume.unlink("file-1"), volume.record(ino)]]
+            }),
+            ("a new file gets a second name", |volume| {
+                let ino = volume.free_number();
+                let place = volume.free_block(1);
+                volume.make(ino);
+                let names = [volume.give_name(2, "a", ino), volume.give_name(2, "b", ino)];
+                let [first, second] = names;
+                vec![vec![
+                    volume.record(ino),
+                    volume.add(ino, 0, place),
+                    ffs_journal::FcOperation::Create(first),
+                    ffs_journal::FcOperation::Link(second),
+                    volume.record(ino),
+                ]]
+            }),
+            ("a file takes the name of another one", |volume| {
+                let ino = volume.files[1];
+                vec![vec![
+                    volume.unlink("file-0"),
+                    volume.link(2, "file-0", ino),
+                    volume.unlink("file-1"),
+                    volume.record(ino),
+                ]]
+            }),
+            ("a name goes and comes back", |volume| {
+                let ino = volume.files[1];
+                vec![
+                    vec![
+                        volume.link(2, "second", ino),
+                        volume.unlink("file-1"),
+                        volume.record(ino),
+                    ],
+                    vec![
+                        volume.link(2, "file-1", ino),
+                        volume.unlink("second"),
+                        volume.record(ino),
+                    ],
+                ]
+            }),
+            ("a file moves to another directory", |volume| {
+                let [dir, empty] = [volume.ino(2, "dir"), volume.ino(2, "empty")];
+                let ino = volume.ino(dir, "inner");
+                vec![vec![
+                    volume.link(empty, "moved", ino),
+                    volume.unlink_in(dir, "inner"),
+                    volume.record(ino),
+                ]]
+            }),
+        ];
+        assert_fc_stories(volume_with_directories, STORIES);
+    }
+
+    /// What Linux 6.12 logs for directories. The record of a new one is from
+    /// before its first name, and nothing later says how big it is or how many
+    /// links it has. An old one has no record at all.
+    #[test]
+    fn fast_commit_directories_follow_from_the_names_in_the_log() {
+        const STORIES: &[(&str, FcStory)] = &[
+            ("a directory becomes a file", |volume| {
+                let ino = volume.ino(2, "empty");
+                let place = volume.free_block(1);
+                let mut log = vec![volume.unlink("empty")];
+                log.extend(volume.new_file(2, "empty", ino));
+                log.extend([volume.add(ino, 0, place), volume.record(ino)]);
+                vec![log]
+            }),
+            ("a file becomes a directory", |volume| {
+                let ino = volume.files[1];
+                let place = volume.free_block(1);
+                let mut log = vec![volume.unlink("file-1")];
+                log.extend(volume.new_dir(2, "file-1", ino, &[place]));
+                vec![log]
+            }),
+            ("a directory becomes another one", |volume| {
+                let dir = volume.ino(2, "dir");
+                let inner = volume.ino(dir, "inner");
+                let place = volume.free_block(1);
+                let mut log = vec![volume.unlink_in(dir, "inner"), volume.unlink("dir")];
+                log.extend(volume.new_dir(2, "other", dir, &[place]));
+                log.extend(volume.new_file(dir, "within", inner));
+                vec![log]
+            }),
+            ("a new directory goes again", |volume| {
+                let ino = volume.free_number();
+                let place = volume.free_block(1);
+                let made = volume.new_dir(2, "new", ino, &[place]);
+                vec![made, vec![volume.unlink("new")]]
+            }),
+            ("a new directory is another one of the same log", |volume| {
+                let ino = volume.free_number();
+                let places = [volume.free_block(1), volume.free_block(2)];
+                let made = volume.new_dir(2, "first", ino, &places[..1]);
+                let mut later = vec![volume.unlink("first")];
+                later.extend(volume.new_dir(2, "second", ino, &places[1..]));
+                vec![made, later]
+            }),
+            ("new directories in a new one, in one commit", |volume| {
+                let mut log = Vec::new();
+                let parent = volume.free_number();
+                log.extend(volume.new_dir(2, "parent", parent, &[volume.free_block(1)]));
+                for (name, at) in [("a", 2), ("b", 3)] {
+                    let ino = volume.free_number();
+                    log.extend(volume.new_dir(parent, name, ino, &[volume.free_block(at)]));
+                }
+                // The record is made when the commit starts, and counts both.
+                volume.amend(&mut log[0], |raw| {
+                    raw[0x1A..0x1C].copy_from_slice(&4_u16.to_le_bytes());
+                });
+                vec![log]
+            }),
+            ("new directories in a new one, one by one", |volume| {
+                let parent = volume.free_number();
+                let place = volume.free_block(1);
+                let mut log = vec![volume.new_dir(2, "parent", parent, &[place])];
+                for (name, at) in [("a", 2), ("b", 3)] {
+                    let ino = volume.free_number();
+                    log.push(volume.new_dir(parent, name, ino, &[volume.free_block(at)]));
+                }
+                log.push(vec![volume.unlink_in(parent, "a")]);
+                log
+            }),
+            ("a new directory of three blocks", |volume| {
+                let dir = volume.free_number();
+                let places: Vec<u64> = (1..4).map(|n| volume.free_block(n)).collect();
+                let mut log = vec![volume.new_dir(2, "big", dir, &places)];
+                for n in 0..9 {
+                    let ino = volume.free_number();
+                    log.push(volume.new_file(dir, &long_name(n), ino));
+                }
+                log
+            }),
+            ("a new directory with an index", |volume| {
+                let dir = volume.free_number();
+                let places: Vec<u64> = (1..4).map(|n| volume.free_block(n)).collect();
+                let mut log = vec![volume.new_dir(2, "indexed", dir, &places)];
+                volume.amend(&mut log[0][0], |raw| {
+                    raw[0x20..0x24].copy_from_slice(&0x81000_u32.to_le_bytes());
+                });
+                for n in 0..6 {
+                    let ino = volume.free_number();
+                    log.push(volume.new_file(dir, &long_name(n), ino));
+                }
+                log
+            }),
+            ("a new directory grows after its record", |volume| {
+                let dir = volume.free_number();
+                let place = volume.free_block(1);
+                let mut log = vec![volume.new_dir(2, "small", dir, &[place])];
+                for n in 0..6 {
+                    let ino = volume.free_number();
+                    log.push(volume.new_file(dir, &long_name(n), ino));
+                }
+                log
+            }),
+            ("an old directory grows", |volume| {
+                let dir = volume.ino(2, "empty");
+                let mut log = Vec::new();
+                for n in 0..6 {
+                    let ino = volume.free_number();
+                    log.push(volume.new_file(dir, &long_name(n), ino));
+                }
+                let ino = volume.free_number();
+                log.push(volume.new_dir(dir, "sub", ino, &[volume.free_block(1)]));
+                log
+            }),
+            ("an old directory goes", |volume| {
+                vec![vec![volume.unlink("empty")]]
+            }),
+            ("an old directory goes with its file", |volume| {
+                let dir = volume.ino(2, "dir");
+                vec![vec![volume.unlink_in(dir, "inner"), volume.unlink("dir")]]
+            }),
+            ("a file moves into a new directory", |volume| {
+                let dir = volume.free_number();
+                let ino = volume.files[1];
+                let place = volume.free_block(1);
+                let mut log = volume.new_dir(2, "new", dir, &[place]);
+                log.extend([
+                    volume.link(dir, "moved", ino),
+                    volume.unlink("file-1"),
+                    volume.record(ino),
+                ]);
+                vec![log]
+            }),
+        ];
+        assert_fc_stories(volume_with_directories, STORIES);
+    }
+
+    /// Blocks that a file has and never wrote, and the two ranges that Linux
+    /// logs for all blocks behind the end of a file.
+    #[test]
+    fn fast_commit_unwritten_blocks_and_truncated_files_recover() {
+        const STORIES: &[(&str, FcStory)] = &[
+            ("a file gets blocks ahead of its data", |volume| {
+                let ino = volume.files[0];
+                let first = volume.free_block(1);
+                let mut log: Vec<_> = (0..3)
+                    .map(|n| volume.reserve(ino, 10 + n, first + u64::from(n)))
+                    .collect();
+                log.push(volume.record(ino));
+                vec![log]
+            }),
+            ("a file writes one of its unwritten blocks", |volume| {
+                let ino = volume.files[0];
+                let first = volume.free_block(1);
+                let mut log: Vec<_> = (0..3)
+                    .map(|n| volume.reserve(ino, 10 + n, first + u64::from(n)))
+                    .collect();
+                log.push(volume.record(ino));
+                let written = vec![volume.add(ino, 11, first + 1), volume.record(ino)];
+                vec![log, written]
+            }),
+            ("a file is cut to its first block", |volume| {
+                let ino = volume.files[1];
+                let (first, _) = volume.maps[&ino][&0];
+                volume.truncate(ino, 700);
+                vec![vec![
+                    volume.add(ino, 0, first),
+                    volume.cut(ino, 1, 0x7FFF_FFFF),
+                    volume.cut(ino, 0x8000_0000, 0x7FFF_FFFF),
+                    volume.record(ino),
+                ]]
+            }),
+        ];
+        assert_fc_stories(
+            || FastCommitCrash::new(&[&[(0, 2)], SMALL_TREE], |_, _, _| {}),
+            STORIES,
+        );
+    }
+
+    /// The machine lost its power in a later fsync, which takes several blocks
+    /// of the log, and one of them never arrived. What was synced before that
+    /// must be there, and nothing of the later one.
+    #[test]
+    fn fast_commits_before_a_torn_one_recover() {
+        let volume = || {
+            let islands: [&[(u32, u32)]; 3] = [&[(0, 2)], SMALL_TREE, &[(0, 4)]];
+            FastCommitCrash::new(&islands, |_, _, _| {})
+        };
+        for full_commit in [false, true] {
+            for (what, byte) in [("zeros", 0), ("bytes of an old log", 0xC0)] {
+                let mut lost = 0;
+                loop {
+                    let Some(mut volume) = volume() else {
+                        return; // e2fsprogs unavailable
+                    };
+                    if full_commit {
+                        volume = volume.after_a_full_commit();
+                    }
+                    let ino = volume.files[0];
+                    let place = volume.free_block(1);
+                    let synced = vec![volume.add(ino, 5, place), volume.record(ino)];
+                    let name = ffs_journal::FcOperation::Unlink(ffs_journal::FcDentry {
+                        parent_ino: 2,
+                        ino: volume.files[1],
+                        name: b"file-1".to_vec(),
+                    });
+                    let mut torn = vec![name];
+                    for n in 0..9 {
+                        let ino = volume.files[1 + n % 2];
+                        let raw = volume.inode(ino);
+                        torn.push(ffs_journal::FcOperation::InodeUpdate(ino, raw));
+                    }
+
+                    let one = volume.logged(std::slice::from_ref(&synced));
+                    let mut bytes = volume.logged(&[synced.clone(), torn]);
+                    let at = |block: u64| {
+                        let at = usize::try_from(block).unwrap() * volume.block_size;
+                        at..at + volume.block_size
+                    };
+                    let later: Vec<_> = volume.log_blocks[1..]
+                        .iter()
+                        .map(|&block| at(block))
+                        .take_while(|place| bytes[place.clone()] != one[place.clone()])
+                        .collect();
+                    assert!(later.len() > 2, "the later one has {} blocks", later.len());
+                    let Some(place) = later.get(lost) else {
+                        break;
+                    };
+                    bytes[place.clone()].fill(byte);
+                    let what = format!("full_commit={full_commit}, {what} in block {lost}");
+                    volume.assert_recovers_from(&what, &[synced], &bytes);
+                    lost += 1;
+                }
+            }
+        }
+    }
+
+    /// `tune2fs` gives an old volume fast commits, and its journal then does
+    /// not say how many blocks they have.
+    #[test]
+    fn fast_commits_in_an_area_of_unknown_size_recover() {
+        const STORIES: &[(&str, FcStory)] = &[("a file changes, and one is new", |volume| {
+            let old = volume.files[1];
+            let new = volume.free_number();
+            let place = volume.free_block(1);
+            let changed = vec![volume.cut(old, 10, 1), volume.record(old)];
+            let mut made = volume.new_file(2, "new", new);
+            made.extend([volume.add(new, 0, place), volume.record(new)]);
+            vec![changed, made]
+        })];
+        // Linux and e2fsck want 1024 blocks beside those for fast commits. A
+        // smaller volume gets a journal in which 256 of them leave too few.
+        assert_fc_stories(
+            || {
+                FastCommitCrash::with_size(32, &[&[(0, 2)], SMALL_TREE], |_, _, _| {})
+                    .map(FastCommitCrash::without_the_size_of_the_area)
+            },
+            STORIES,
+        );
+    }
+
+    /// A volume with a file, and with a second one that was still open without
+    /// a name when the machine stopped.
+    fn volume_with_an_orphan() -> Option<FastCommitCrash> {
+        let volume = FastCommitCrash::new(&[&[(0, 2)]], |cx, fs, _| {
+            let root = InodeNumber(2);
+            let name = OsStr::new("open");
+            let ino = fs.create(cx, root, name, 0o644, 0, 0).expect("create").ino;
+            fs.write(cx, ino, 0, &[0x3C; 3000]).expect("write");
+            fs.install_open_handle_oracle(Arc::new(move |queried| u64::from(queried == ino)));
+            fs.unlink(cx, root, name).expect("unlink while open");
+        })?;
+        assert_eq!(volume.gone.len(), 1, "the volume has an orphan");
+        Some(volume)
+    }
+
+    /// Linux gives the number of an orphan to a new file at once.
+    #[test]
+    fn fast_commit_logs_beside_an_orphan_recover() {
+        const STORIES: &[(&str, FcStory)] = &[
+            ("the log is about another file", |volume| {
+                let ino = volume.files[0];
+                let place = volume.free_block(1);
+                vec![vec![volume.add(ino, 5, place), volume.record(ino)]]
+            }),
+            ("a new file has the number of the orphan", |volume| {
+                let ino = *volume.gone.first().expect("an orphan");
+                let place = volume.free_block(1);
+                let mut log = volume.new_file(2, "new", ino);
+                log.extend([volume.add(ino, 0, place), volume.record(ino)]);
+                vec![log]
+            }),
+            ("a new directory has the number of the orphan", |volume| {
+                let ino = *volume.gone.first().expect("an orphan");
+                let place = volume.free_block(1);
+                vec![volume.new_dir(2, "new", ino, &[place])]
+            }),
+        ];
+        assert_fc_stories(volume_with_an_orphan, STORIES);
+    }
+
+    /// An orphan can also be in the volume's orphan file, from which recovery
+    /// cannot take it. A log that gives its number away is refused, and another
+    /// one is not.
+    #[test]
+    fn fast_commit_release_of_an_inode_in_the_orphan_file_is_refused() {
+        for reuses_the_number in [false, true] {
+            let Some(mut volume) = volume_with_an_orphan() else {
+                return; // e2fsprogs unavailable
+            };
+            let ino = *volume.gone.first().expect("an orphan");
+            {
+                let mut bytes = volume.disk.data.lock().unwrap();
+                let sb = &mut bytes[1024..2048];
+                assert_eq!(sb[0xE8..0xEC], ino.to_le_bytes(), "the list has the orphan");
+                sb[0xE8..0xEC].fill(0);
+                sb[0x66] |= 1; // ORPHAN_PRESENT
+                let checksum = ffs_ondisk::ext4::ext4_chksum_skip_zero_tail(
+                    !0,
+                    &sb[..EXT4_SB_CHECKSUM_OFFSET],
+                );
+                sb[EXT4_SB_CHECKSUM_OFFSET..EXT4_SB_CHECKSUM_OFFSET + 4]
+                    .copy_from_slice(&checksum.to_le_bytes());
+            }
+            let number = if reuses_the_number {
+                ino
+            } else {
+                volume.free_number()
+            };
+            let log = [volume.new_file(2, "new", number)];
+            let bytes = volume.logged(&log);
+            let dev = TestDevice::from_vec(bytes.clone());
+            let mounted =
+                OpenFs::from_device(&volume.cx, Box::new(dev.clone()), &OpenOptions::default());
+            match mounted {
+                Ok(_) => assert!(!reuses_the_number, "the volume opens"),
+                Err(error) => {
+                    assert!(reuses_the_number, "{error}");
+                    assert!(error.to_string().contains("orphan file"), "{error}");
+                    assert!(dev.snapshot_bytes() == bytes, "the volume changed");
+                }
+            }
+        }
+    }
+
+    /// The first inode of a group whose inode bitmap nobody ever wrote, with a
+    /// block of another group.
+    #[test]
+    fn fast_commit_inodes_and_blocks_of_other_groups_recover() {
+        const STORIES: &[(&str, FcStory)] = &[
+            ("a new file", |volume| {
+                let ino = volume.first_number_of_the_second_group();
+                let place = volume.free_block(1);
+                let mut log = volume.new_file(2, "new", ino);
+                log.extend([volume.add(ino, 0, place), volume.record(ino)]);
+                vec![log]
+            }),
+            ("a new directory", |volume| {
+                let ino = volume.first_number_of_the_second_group();
+                let place = volume.free_block(1);
+                let mut log = volume.new_dir(2, "new", ino, &[place]);
+                let within = volume.free_number();
+                log.extend(volume.new_file(ino, "within", within));
+                vec![log]
+            }),
+        ];
+        assert_fc_stories(
+            || FastCommitCrash::with_size(24, &[&[(0, 2)]], |_, _, _| {}),
+            STORIES,
+        );
+    }
+
+    /// Blocks that no file can get. The mount is refused, and the volume is as
+    /// it was, so that e2fsck can still recover it.
+    #[test]
+    fn fast_commit_blocks_that_a_file_cannot_get_are_refused_unwritten() {
+        type Log = Vec<ffs_journal::FcOperation>;
+        type Story = fn(&mut FastCommitCrash) -> Log;
+        const STORIES: &[(&str, &str, Story)] = &[
+            ("a block of another file", "in use", |volume| {
+                let [ino, other] = [volume.files[0], volume.files[1]];
+                let (taken, _) = volume.maps[&other][&0];
+                vec![volume.add(ino, 5, taken), volume.record(ino)]
+            }),
+            ("one block for two files", "as well", |volume| {
+                let [ino, other] = [volume.files[0], volume.files[1]];
+                let place = volume.free_block(1);
+                vec![
+                    volume.add(ino, 5, place),
+                    volume.record(ino),
+                    volume.add(other, 5, place),
+                    volume.record(other),
+                ]
+            }),
+            ("a block of the inode table", "metadata", |volume| {
+                let ino = volume.files[0];
+                let alloc = volume.before.load_ext4_alloc_state(&volume.cx).unwrap();
+                let table = alloc.groups[0].inode_table_block.0;
+                let mut range = volume.add(ino, 5, volume.free_block(1));
+                if let ffs_journal::FcOperation::AddRange(range) = &mut range {
+                    range.physical_block = table + 3;
+                }
+                vec![range, volume.record(ino)]
+            }),
+            ("a block behind the end", "does not have", |volume| {
+                let ino = volume.files[0];
+                let end = volume.before.ext4_superblock().unwrap().blocks_count;
+                let mut range = volume.add(ino, 5, volume.free_block(1));
+                if let ffs_journal::FcOperation::AddRange(range) = &mut range {
+                    range.physical_block = end;
+                }
+                vec![range, volume.record(ino)]
+            }),
+            (
+                "a range without the inode",
+                "root of a new inode",
+                |volume| {
+                    let ino = volume.files[0];
+                    let place = volume.free_block(1);
+                    vec![volume.add(ino, 5, place)]
+                },
+            ),
+        ];
+        for (what, reason, story) in STORIES {
+            let Some(mut volume) = FastCommitCrash::new(&[&[(0, 2)], &[(0, 1)]], |_, _, _| {})
+            else {
+                return; // e2fsprogs unavailable
+            };
+            let mut log = story(&mut volume);
+            // The record of the first file has an inline root, which is its
+            // mapping. It must have the block of the range as well.
+            if let Some(ffs_journal::FcOperation::AddRange(range)) = log.first() {
+                let place = u32::try_from(range.physical_block).unwrap().to_le_bytes();
+                if let Some(ffs_journal::FcOperation::InodeUpdate(_, raw)) = log.get_mut(1) {
+                    let last = 0x28 + 12 + 12 * (usize::from(raw[0x2A]) - 1);
+                    assert_eq!(raw[last], 5, "{what}: the last extent is the new one");
+                    raw[last + 8..last + 12].copy_from_slice(&place);
+                    let ino = volume.files[0];
+                    volume.before.restamp_recovery_inode(ino, raw).unwrap();
+                }
+            }
+            let bytes = volume.logged(&[log]);
+            let dev = TestDevice::from_vec(bytes.clone());
+            let error =
+                OpenFs::from_device(&volume.cx, Box::new(dev.clone()), &OpenOptions::default())
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: the volume opens"));
+            assert!(error.to_string().contains(reason), "{what}: {error}");
+            assert!(dev.snapshot_bytes() == bytes, "{what}: the volume changed");
+        }
+    }
+
+    /// A machine can lose its power during recovery as well, and its disk any
+    /// write that it did not sync. Wherever that is, a later mount must end
+    /// where an undisturbed one does.
+    #[test]
+    fn fast_commit_recovery_can_be_cut_off_at_every_step_and_repeated() {
+        for full_commit in [false, true] {
+            let Some(mut volume) =
+                FastCommitCrash::new(&[FULL_ROOT, &[(0, 1)], SMALL_TREE, &[(0, 4)]], |_, _, _| {})
+            else {
+                return; // e2fsprogs unavailable
+            };
+            if full_commit {
+                volume = volume.after_a_full_commit();
+            }
+            let [full, small, tree, plain] = volume.files[..] else {
+                panic!("four files");
+            };
+            let new: Vec<u64> = (1..=3).map(|n| volume.free_block(n)).collect();
+            let log = [
+                vec![volume.cut(full, 1, 1), volume.record(full)],
+                vec![volume.add(small, 5, new[0]), volume.record(small)],
+                vec![
+                    volume.cut(tree, 50, 1),
+                    volume.add(tree, 60, new[1]),
+                    volume.record(tree),
+                ],
+                vec![volume.cut(plain, 1, 2), volume.record(plain)],
+                vec![volume.add(full, 40, new[2]), volume.record(full)],
+            ];
+            let what = format!("full_commit={full_commit}");
+            volume.assert_recovers(&what, &log);
+            volume.assert_survives_cuts(&what, &volume.logged(&log), |_, _| Ok(()));
+        }
+    }
+
+    /// The same with names and directories, one of which has the number of an
+    /// orphan that the disk still has on its list.
+    #[test]
+    fn fast_commit_recovery_of_names_beside_an_orphan_can_be_cut_off() {
+        for full_commit in [false, true] {
+            let Some(mut volume) = volume_with_an_orphan() else {
+                return; // e2fsprogs unavailable
+            };
+            if full_commit {
+                volume = volume.after_a_full_commit();
+            }
+            let old = volume.files[0];
+            // The directory gets the number of the orphan, as Linux gives it.
+            let dir = *volume.gone.first().expect("an orphan");
+            let places: Vec<u64> = (1..4).map(|n| volume.free_block(n)).collect();
+            let mut first = volume.new_dir(2, "dir", dir, &places[..2]);
+            first.extend([volume.link(dir, "moved", old), volume.unlink("file-0")]);
+            first.push(volume.record(old));
+            let inner = volume.free_number();
+            let mut second = volume.new_file(dir, "inner", inner);
+            second.extend([volume.add(inner, 3, places[2]), volume.record(inner)]);
+            let log = [first, second];
+
+            let what = format!("full_commit={full_commit}");
+            volume.assert_recovers(&what, &log);
+            volume.assert_survives_cuts(&what, &volume.logged(&log), |_, _| Ok(()));
+        }
+    }
+
+    /// The first transaction after a mount goes over the log that the mount
+    /// replayed. What the old log says must be on the disk by then, whether it
+    /// is an ordinary log or has fast commits, with and without an orphan.
+    #[test]
+    fn first_transaction_after_a_replay_can_be_cut_off_at_every_step() {
+        let change_a_mode = |ino: InodeNumber| {
+            move |cx: &Cx, fs: &mut OpenFs| {
+                fs.enable_writes(cx)?;
+                assert!(fs.attach_ext4_internal_jbd2_writer(cx)?);
+                let mode = SetAttrRequest {
+                    mode: Some(0o600),
+                    ..Default::default()
+                };
+                fs.setattr(cx, ino, &mode)?;
+                fs.flush_mvcc_to_device(cx).map(drop)
+            }
+        };
+        let without_an_orphan = || FastCommitCrash::new(&[&[(0, 2)], SMALL_TREE], |_, _, _| {});
+        for has_orphan in [false, true] {
+            for has_fast_commits in [false, true] {
+                let volume = if has_orphan {
+                    volume_with_an_orphan()
+                } else {
+                    without_an_orphan()
+                };
+                let Some(volume) = volume else {
+                    return; // e2fsprogs unavailable
+                };
+                let mut volume = volume.after_a_full_commit();
+                let ino = volume.files[0];
+                let mut log = Vec::new();
+                if has_fast_commits {
+                    let place = volume.free_block(1);
+                    log.push(vec![volume.add(ino, 5, place), volume.record(ino)]);
+                }
+                let what = format!("orphan={has_orphan}, fast commits={has_fast_commits}");
+                let number = InodeNumber(u64::from(ino));
+                let more = change_a_mode(number);
+
+                let (mut fs, dev) = volume.mount(volume.logged(&log)).expect("mount");
+                more(&volume.cx, &mut fs).expect("the first transaction");
+                drop(fs);
+                let (fs, _) = volume.mount(dev.snapshot_bytes()).expect("mount again");
+                let mode = fs.read_inode(&volume.cx, number).expect("inode").mode;
+                assert_eq!(mode & 0o7777, 0o600, "{what}: the transaction is lost");
+                drop(fs);
+
+                volume.assert_survives_cuts(&what, &volume.logged(&log), more);
+            }
+        }
     }
 
     /// bd-w6fxn: a fast-committed UNLINK must, on recovery, remove the directory
@@ -167812,11 +170832,11 @@ pub(crate) mod scrub;\n";
         let bm = 2 * 4096;
         image[bm] = 0xFF;
         image[bm + 1] = 0xFF;
-        for b in 20_usize..27 {
+        for b in (20_usize..27).chain(40..56) {
             image[bm + (b / 8)] |= 1_u8 << (b % 8);
         }
         let gd_off = 4096;
-        let expected_free = 41_u16;
+        let expected_free = 25_u16;
         image[gd_off + 0x0C..gd_off + 0x0E].copy_from_slice(&expected_free.to_le_bytes());
 
         let ino11_off: usize = 4 * 4096 + 10 * 256;

@@ -11,7 +11,7 @@ pub mod wal_buffer;
 use asupersync::Cx;
 use ffs_block::BlockDevice;
 use ffs_error::{FfsError, Result};
-use ffs_types::{BlockNumber, CommitSeq};
+use ffs_types::{BlockNumber, CommitSeq, jbd2_fast_commit_blocks};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -189,7 +189,28 @@ impl Jbd2Superblock {
 
     #[must_use]
     pub fn has_fast_commit(self) -> bool {
-        (self.feature_incompat & JBD2_FEATURE_INCOMPAT_FAST_COMMIT) != 0 && self.num_fc_blocks > 0
+        (self.feature_incompat & JBD2_FEATURE_INCOMPAT_FAST_COMMIT) != 0
+    }
+
+    /// The blocks at the end of the journal that belong to fast commits: none
+    /// without the feature.
+    #[must_use]
+    pub fn fast_commit_blocks(self) -> u32 {
+        if self.has_fast_commit() {
+            jbd2_fast_commit_blocks(self.num_fc_blocks)
+        } else {
+            0
+        }
+    }
+
+    /// The journal indexes `[first, end)` that hold ordinary transactions in a
+    /// journal of `total_blocks`: from `s_first` up to `s_maxlen`, less the
+    /// fast-commit area when there is one. `None` if that leaves nothing.
+    fn log_range(self, total_blocks: u64) -> Option<(u64, u64)> {
+        let first = u64::from(self.first_log_block);
+        let end = u64::from(self.max_len).min(total_blocks);
+        let end = end.saturating_sub(u64::from(self.fast_commit_blocks()));
+        (first < end).then_some((first, end))
     }
 
     /// Compute the journal segment for an external journal device.
@@ -673,18 +694,9 @@ fn replay_jbd2_inner(
     // every transaction the kernel wrote after the log wrapped was silently
     // dropped (and a descriptor's data blocks past the end resolved to the
     // wrong blocks). A journal without a superblock keeps [0, total_blocks).
-    let (log_first, log_last) = journal_sb.map_or((0, total_blocks), |sb| {
-        let first = u64::from(sb.first_log_block);
-        let mut last = u64::from(sb.max_len).min(total_blocks);
-        if sb.has_fast_commit() {
-            last = last.saturating_sub(u64::from(sb.num_fc_blocks));
-        }
-        if first < last {
-            (first, last)
-        } else {
-            (0, total_blocks)
-        }
-    });
+    let (log_first, log_last) = journal_sb
+        .and_then(|sb| sb.log_range(total_blocks))
+        .unwrap_or((0, total_blocks));
     let wrap_idx = |raw: u64| -> u64 {
         if raw < log_last {
             raw
@@ -1152,8 +1164,10 @@ pub struct Jbd2Writer {
     /// reader understood the real on-disk shape and the writer assumed an
     /// idealised one.
     segments: Vec<JournalSegment>,
-    /// Sum of `segments[..].blocks`, i.e. the journal's capacity.
-    total_blocks: u64,
+    /// Index behind the last block that a transaction may occupy: where the
+    /// fast-commit area begins, else the end of the journal. Replay reads no
+    /// transaction behind it, so one written there would be lost (bd-t0q65).
+    log_end: u64,
     /// Next free index, journal-relative (walks across segments in order).
     head: u64,
     /// Lowest index a transaction may occupy: 0 for a bare region, 1 when the
@@ -1204,10 +1218,10 @@ impl Jbd2Writer {
     /// contiguous run (bd-4zjkz).
     #[must_use]
     pub fn new_segmented(segments: Vec<JournalSegment>, start_seq: u32) -> Self {
-        let total_blocks = segments.iter().map(|s| s.blocks).sum();
+        let log_end = segments.iter().map(|s| s.blocks).sum();
         Self {
             segments,
-            total_blocks,
+            log_end,
             head: 0,
             base_head: 0,
             next_seq: start_seq,
@@ -1228,7 +1242,7 @@ impl Jbd2Writer {
                 start: region.start,
                 blocks: region.blocks,
             }],
-            total_blocks: region.blocks,
+            log_end: region.blocks,
             head: 0,
             base_head: 0,
             next_seq: start_seq,
@@ -1253,7 +1267,7 @@ impl Jbd2Writer {
                 start: region.start,
                 blocks: region.blocks,
             }],
-            total_blocks: region.blocks,
+            log_end: region.blocks,
             head: 0,
             base_head: 0,
             next_seq: start_seq,
@@ -1295,8 +1309,9 @@ impl Jbd2Writer {
         let mut tag_format = Jbd2TagFormat::Legacy;
         let mut has_checksum = false;
         let mut csum_seed = 0_u32;
+        let mut log_end = region.blocks;
 
-        while head < region.blocks {
+        while head < log_end {
             let block = resolve_region_block(region, head)?;
             let raw = dev.read_block(cx, block)?;
 
@@ -1307,8 +1322,8 @@ impl Jbd2Writer {
                 tag_format = sb.tag_format();
                 has_checksum = sb.has_checksum();
                 csum_seed = sb.csum_seed();
-                head = head.saturating_add(1);
-                base_head = head;
+                (base_head, log_end) = Self::writable_range(sb, region.blocks)?;
+                head = base_head;
                 continue;
             }
 
@@ -1328,7 +1343,7 @@ impl Jbd2Writer {
                 start: region.start,
                 blocks: region.blocks,
             }],
-            total_blocks: region.blocks,
+            log_end,
             head,
             base_head,
             next_seq: max_seq,
@@ -1373,17 +1388,19 @@ impl Jbd2Writer {
         let mut tag_format = Jbd2TagFormat::Legacy;
         let mut has_checksum = false;
         let mut csum_seed = 0_u32;
-        let base_head = Jbd2Superblock::parse(raw.as_slice()).map_or(0_u64, |sb| {
+        let mut base_head = 0_u64;
+        let mut log_end = total_blocks;
+        if let Some(sb) = Jbd2Superblock::parse(raw.as_slice()) {
             is_64bit = sb.is_64bit();
             tag_format = sb.tag_format();
             has_checksum = sb.has_checksum();
             csum_seed = sb.csum_seed();
-            1 // never write over the superblock
-        });
+            (base_head, log_end) = Self::writable_range(sb, total_blocks)?;
+        }
 
         Ok(Self {
             segments,
-            total_blocks,
+            log_end,
             head: base_head,
             base_head,
             next_seq: start_seq,
@@ -1393,6 +1410,22 @@ impl Jbd2Writer {
             has_checksum,
             csum_seed,
         })
+    }
+
+    /// Where transactions may stand in a journal that opens with `sb`: never on
+    /// the superblock itself, and nowhere that replay would not read them.
+    fn writable_range(sb: Jbd2Superblock, total_blocks: u64) -> Result<(u64, u64)> {
+        match sb.log_range(total_blocks) {
+            Some((first, end)) if first.max(1) < end => Ok((first.max(1), end)),
+            None if !sb.has_fast_commit() => Ok((1, total_blocks)),
+            _ => Err(FfsError::Format(format!(
+                "journal of {total_blocks} blocks has no room for a transaction: s_first={}, \
+                 s_maxlen={}, fast-commit blocks={}",
+                sb.first_log_block,
+                sb.max_len,
+                sb.fast_commit_blocks()
+            ))),
+        }
     }
 
     /// The journal's extents, in order.
@@ -1439,8 +1472,13 @@ impl Jbd2Writer {
     /// is non-zero; with `s_start == 0` the journal is empty to them. The
     /// writer used to leave `s_start` at 0 forever, so a crash between the
     /// commit record and the checkpoint left torn home blocks that no kernel
-    /// tool would repair. Call this before writing a transaction; it must be
-    /// durable no later than the commit block (the caller's commit sync).
+    /// tool would repair. Call this before writing a transaction.
+    ///
+    /// Over an empty log it must be durable no later than the commit block (the
+    /// caller's commit sync). Over a log that the journal superblock still names
+    /// as live it must be durable before the first block of the new transaction
+    /// is written, and so must be everything that a replay of the old log
+    /// brought: a cut in between leaves neither the old log nor the new one.
     ///
     /// # Errors
     /// Device I/O failure, or a journal without a superblock region.
@@ -1476,7 +1514,7 @@ impl Jbd2Writer {
                 "journal has no superblock region to record the log tail in".to_owned(),
             ));
         }
-        let sb_block = resolve_segment_block(&self.segments, 0, self.total_blocks)?;
+        let sb_block = resolve_segment_block(&self.segments, 0, self.log_end)?;
         let mut raw = dev.read_block(cx, sb_block)?.as_slice().to_vec();
         let sb = Jbd2Superblock::parse(&raw).ok_or_else(|| {
             FfsError::Format("journal superblock no longer parses; refusing to patch it".to_owned())
@@ -1529,7 +1567,7 @@ impl Jbd2Writer {
     /// Number of free blocks remaining in the journal region.
     #[must_use]
     pub fn free_blocks(&self) -> u64 {
-        self.total_blocks.saturating_sub(self.head)
+        self.log_end.saturating_sub(self.head)
     }
 
     /// Compute how many journal blocks a transaction with `writes` data blocks
@@ -1955,12 +1993,12 @@ impl Jbd2Writer {
 
     /// Allocate the next journal block, advancing head.
     fn alloc_block(&self, head: &mut u64) -> Result<BlockNumber> {
-        if *head >= self.total_blocks {
+        if *head >= self.log_end {
             return Err(FfsError::NoSpace);
         }
         // Walks the extent list, so a fragmented journal allocates correctly
         // rather than running off the end of its first run (bd-4zjkz).
-        let block = resolve_segment_block(&self.segments, *head, self.total_blocks)?;
+        let block = resolve_segment_block(&self.segments, *head, self.log_end)?;
         *head = head.saturating_add(1);
         Ok(block)
     }
@@ -2175,7 +2213,9 @@ pub struct FcReplayResult {
     pub transactions_found: u64,
     /// Number of incomplete FC transactions discarded during replay.
     pub incomplete_transactions: u64,
-    /// Whether the caller should fall back to full journal replay.
+    /// Whether the stream goes on, after `operations`, with a committed
+    /// transaction that this reader does not understand. The caller must then
+    /// refuse the volume: `operations` is not all that was committed.
     pub fallback_required: bool,
 }
 
@@ -2197,6 +2237,10 @@ impl FcReplayResult {
 struct PendingFcTransaction {
     active: bool,
     operations: Vec<FcOperation>,
+    /// The first known tag with an impossible length.
+    malformed: Option<String>,
+    /// It has a tag or a feature that this reader does not know.
+    is_unknown: bool,
 }
 
 impl PendingFcTransaction {
@@ -2206,11 +2250,8 @@ impl PendingFcTransaction {
 }
 
 fn discard_pending_fc_transaction(result: &mut FcReplayResult, pending: &mut PendingFcTransaction) {
-    if pending.has_pending_work() {
+    if std::mem::take(pending).has_pending_work() {
         result.record_incomplete_transaction();
-        result.fallback_required = true;
-        pending.active = false;
-        pending.operations.clear();
     }
 }
 
@@ -2296,14 +2337,19 @@ fn parse_fc_operation(tag: FcTag, payload: &[u8]) -> Option<FcOperation> {
 /// and returns them in order. The caller is responsible for applying the
 /// operations to the filesystem state.
 ///
-/// `inode_size` is the data filesystem's configured on-disk inode size.
-/// Complete known tags with invalid payload lengths return corruption, rather
-/// than fallback: callers must not downgrade malformed committed recovery to
-/// an apparently harmless incomplete transaction. The corruption detail gives
-/// the stream byte offset; no physical block address is available here.
+/// Only a valid TAIL commits. When the machine dies in the middle of a later
+/// fsync, anything can stand behind the last one: a block without its first
+/// sectors, a transaction without its last block or without one in between, or
+/// what an earlier cycle left there. So the stream ends at the last valid
+/// TAIL, whatever follows, and what it committed stays committed.
 ///
-/// Returns `Ok(FcReplayResult)` with the extracted operations, or `Err` if
-/// the fast commit region is corrupted beyond recovery.
+/// If a valid TAIL commits a tag or a feature that this reader does not know,
+/// the stream ends in front of that transaction with `fallback_required`.
+///
+/// `inode_size` is the data filesystem's configured on-disk inode size. A known
+/// tag with an impossible payload length that a valid TAIL commits is an error.
+/// Its detail gives the stream byte offset; no physical block address is
+/// available here.
 pub fn replay_fast_commit(
     data: &[u8],
     block_size: usize,
@@ -2311,14 +2357,11 @@ pub fn replay_fast_commit(
 ) -> Result<FcReplayResult> {
     let mut result = FcReplayResult::default();
     let mut pending = PendingFcTransaction::default();
-    // Mirrors ext4_fc_replay_scan. Only the first fast commit after a full
-    // commit carries a HEAD (with the cycle's tid); later ones follow the
-    // previous TAIL directly. A TAIL commits its transaction only if its tid
-    // is the HEAD's and its crc — raw crc32c from 0 over every tag since the
-    // previous TAIL, plus this TAIL's header and tid — matches. The first TAIL
-    // that fails either, or a HEAD with another tid, ends the stream: what
-    // follows is a torn block or a stale one from an earlier cycle, not a
-    // reason to fall back.
+    // Only the first fast commit after a full commit carries a HEAD (with the
+    // cycle's tid); later ones follow the previous TAIL directly. A TAIL
+    // commits its transaction only if its tid is the HEAD's and its crc (raw
+    // crc32c from 0 over every tag since the previous TAIL, plus this TAIL's
+    // header and tid) matches.
     let mut head_tid: Option<u32> = None;
     let mut crc = 0_u32;
     let crc_update = |crc: u32, bytes: &[u8]| !crc32c::crc32c_append(!crc, bytes);
@@ -2333,60 +2376,28 @@ pub fn replay_fast_commit(
         let mut pos = block_start;
         while pos + 4 <= end {
             let tag_offset = pos;
-            // Parse tag header: tag_type (u16 LE), tag_len (u16 LE).
+            // Tag header: tag_type (u16 LE), tag_len (u16 LE).
             let tag_type = u16::from_le_bytes([data[pos], data[pos + 1]]);
-            let tag_len = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
-            if tag_type == 0 && tag_len == 0 {
-                // The end of the written area: anything after it is garbage.
-                if data[pos..].iter().any(|&byte| byte != 0) {
-                    discard_pending_fc_transaction(&mut result, &mut pending);
-                    result.fallback_required = true;
-                }
+            let tag_len = usize::from(u16::from_le_bytes([data[pos + 2], data[pos + 3]]));
+            pos += 4 + tag_len;
+            if (tag_type == 0 && tag_len == 0) || pos > end {
+                // The end of the written area, or bytes that are no tag.
                 break 'blocks;
             }
-            pos += 4;
-
-            if pos + tag_len > end {
-                discard_pending_fc_transaction(&mut result, &mut pending);
-                result.fallback_required = true;
-                break 'blocks; // Truncated tag — stop scanning and force fallback.
-            }
-
-            let payload = &data[pos..pos + tag_len];
-            pos += tag_len;
-
-            let Some(tag) = FcTag::from_u16(tag_type) else {
-                // Unknown tags mean we cannot safely replay this stream without
-                // understanding the omitted semantics. Force the caller to fall
-                // back to full recovery instead of applying a partial transaction.
-                discard_pending_fc_transaction(&mut result, &mut pending);
-                result.fallback_required = true;
+            let payload = &data[tag_offset + 4..pos];
+            let known = FcTag::from_u16(tag_type);
+            let valid = known.filter(|tag| tag.valid_payload_len(tag_len, inode_size));
+            if head_tid.is_none() && (known != Some(FcTag::Head) || tag_len < 8) {
+                // Every cycle starts with a HEAD. Before the first cycle the
+                // area can hold anything, such as blocks of the full log on a
+                // volume that got the feature later.
                 break 'blocks;
-            };
-
-            if !tag.valid_payload_len(tag_len, inode_size) {
-                return Err(FfsError::Corruption {
-                    block: 0,
-                    detail: format!(
-                        "fast-commit tag {tag:?} ({tag_type:#06x}) has invalid payload length \
-                     {tag_len} at stream byte offset {tag_offset}; configured inode size {inode_size}"
-                    ),
-                });
             }
 
-            match tag {
-                FcTag::Head => {
-                    // Mirror ext4_fc_replay_scan: an FC stream advertising any
-                    // feature bit outside EXT4_FC_SUPPORTED_FEATURES cannot be
-                    // safely interpreted, so fall back to full JBD2 recovery
-                    // rather than misreading feature-gated semantics.
+            match valid {
+                Some(FcTag::Head) => {
                     let fc_features =
                         u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                    if fc_features & !EXT4_FC_SUPPORTED_FEATURES != 0 {
-                        discard_pending_fc_transaction(&mut result, &mut pending);
-                        result.fallback_required = true;
-                        continue;
-                    }
                     let tid = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
                     if head_tid.is_some_and(|head| head != tid) {
                         // A stale block from an earlier cycle.
@@ -2397,21 +2408,27 @@ pub fn replay_fast_commit(
                     result.head_tid = Some(tid);
                     crc = crc_update(0, &data[tag_offset..pos]);
                     pending.active = true;
+                    // A feature that this reader does not know can change what
+                    // the tags mean.
+                    pending.is_unknown = fc_features & !EXT4_FC_SUPPORTED_FEATURES != 0;
                     result.record_block_scanned();
                 }
-                FcTag::Tail => {
-                    let Some(head) = head_tid else {
-                        result.fallback_required = true;
-                        continue;
-                    };
+                Some(FcTag::Tail) => {
                     // Header plus tid: the crc field itself is not covered.
                     crc = crc_update(crc, &data[tag_offset..tag_offset + 8]);
                     let tid = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                     let stored =
                         u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                    if tid != head || stored != crc {
+                    if head_tid != Some(tid) || stored != crc {
                         // Torn or stale: the stream ends at the last valid TAIL.
                         return Ok(result);
+                    }
+                    if let Some(detail) = pending.malformed.take() {
+                        return Err(FfsError::Corruption { block: 0, detail });
+                    }
+                    if pending.is_unknown {
+                        result.fallback_required = true;
+                        break 'blocks;
                     }
                     result.last_tid = tid;
                     result.record_transaction_found();
@@ -2419,21 +2436,36 @@ pub fn replay_fast_commit(
                     pending.active = false;
                     crc = 0;
                 }
-                FcTag::Pad => {
+                Some(FcTag::Pad) => {
                     crc = crc_update(crc, &data[tag_offset..pos]);
                 }
-                _ => {
-                    if head_tid.is_none() {
-                        result.fallback_required = true;
-                        continue;
-                    }
+                Some(tag) => {
                     crc = crc_update(crc, &data[tag_offset..pos]);
                     pending.active = true;
-                    if let Some(operation) = parse_fc_operation(tag, payload) {
-                        pending.operations.push(operation);
+                    pending.operations.extend(parse_fc_operation(tag, payload));
+                }
+                None => {
+                    crc = crc_update(crc, &data[tag_offset..pos]);
+                    pending.active = true;
+                    if head_tid.is_none() {
+                        // A HEAD that is too long still names its cycle, so a
+                        // TAIL can commit what follows it.
+                        head_tid = Some(u32::from_le_bytes([
+                            payload[4], payload[5], payload[6], payload[7],
+                        ]));
+                        result.head_tid = head_tid;
+                        result.record_block_scanned();
+                    }
+                    if let Some(tag) = known {
+                        pending.malformed.get_or_insert_with(|| {
+                            format!(
+                                "fast-commit tag {tag:?} ({tag_type:#06x}) has invalid payload \
+                                 length {tag_len} at stream byte offset {tag_offset}; configured \
+                                 inode size {inode_size}"
+                            )
+                        });
                     } else {
-                        discard_pending_fc_transaction(&mut result, &mut pending);
-                        result.fallback_required = true;
+                        pending.is_unknown = true;
                     }
                 }
             }
@@ -2520,16 +2552,22 @@ mod fc_tests {
             (0x04, 264),
             (0x05, 8),
             (0x05, 264),
-            (0x08, 7),
         ] {
-            let mut stream = build_fc_tag(0x09, &[0; 8]);
-            stream.extend(build_fc_tag(tag, &vec![0; length]));
-            stream.extend(build_fc_tag(0x08, &[0; 8]));
+            let mut open = build_fc_tag(0x09, &[0; 8]);
+            open.extend(build_fc_tag(tag, &vec![0; length]));
+            let mut stream = open.clone();
+            stream.extend(fc_tail(&open, 0, 8));
             let result = replay_fast_commit(&stream, 4096, 256);
             assert!(
                 matches!(result, Err(FfsError::Corruption { .. })),
                 "complete tag {tag:#x} with payload length {length} must reject recovery: {result:?}"
             );
+            // Nothing says that these bytes were ever committed.
+            open.extend(build_fc_tag(0x08, &[0; 8]));
+            let result = replay_fast_commit(&open, 4096, 256).expect("a torn transaction");
+            assert_eq!(result.transactions_found, 0);
+            assert_eq!(result.operations, [] as [FcOperation; 0]);
+            assert!(!result.fallback_required);
         }
     }
 
@@ -2541,13 +2579,23 @@ mod fc_tests {
         stream.extend(build_fc_tag(0x06, &inode));
         stream.extend(fc_tail(&stream, 0, 8));
         stream.extend(build_fc_tag(0x06, &42_u32.to_le_bytes()));
-        stream.extend(build_fc_tag(0x08, &[0; 8]));
+        let mut torn = stream.clone();
+        torn.extend(build_fc_tag(0x08, &[0; 8]));
+        stream.extend(fc_tail(&stream, 0, 8));
 
         let result = replay_fast_commit(&stream, 4096, 256);
         assert!(
             matches!(result, Err(FfsError::Corruption { .. })),
             "committed prefix must not hide a malformed complete inode: {result:?}"
         );
+        // Without a valid TAIL it must not hide the committed prefix.
+        let result = replay_fast_commit(&torn, 4096, 256).expect("a torn transaction");
+        assert_eq!(result.transactions_found, 1);
+        assert_eq!(
+            result.operations,
+            [FcOperation::InodeUpdate(42, vec![0; 128])]
+        );
+        assert!(!result.fallback_required);
     }
 
     #[test]
@@ -2579,7 +2627,7 @@ mod fc_tests {
                 payload.extend(vec![0; raw_len]);
                 let mut stream = build_fc_tag(0x09, &[0; 8]);
                 stream.extend(build_fc_tag(0x06, &payload));
-                stream.extend(build_fc_tag(0x08, &[0; 8]));
+                stream.extend(fc_tail(&stream, 0, 8));
 
                 let err = replay_fast_commit(&stream, 4096, inode_size)
                     .expect_err("invalid inode body must be corruption");
@@ -2652,13 +2700,13 @@ mod fc_tests {
     }
 
     #[test]
-    fn g10_truncated_known_tag_retains_incomplete_fallback() {
+    fn g10_truncated_known_tag_is_an_incomplete_transaction() {
         let mut stream = build_fc_tag(0x09, &[0; 8]);
         stream.extend_from_slice(&0x06_u16.to_le_bytes());
         stream.extend_from_slice(&132_u16.to_le_bytes());
         stream.extend_from_slice(&42_u32.to_le_bytes());
         let result = replay_fast_commit(&stream, 4096, 128).unwrap();
-        assert!(result.fallback_required);
+        assert!(!result.fallback_required);
         assert_eq!(result.transactions_found, 0);
         assert_eq!(result.incomplete_transactions, 1);
         assert_eq!(result.operations, [] as [FcOperation; 0]);
@@ -2700,10 +2748,7 @@ mod fc_tests {
         head[0..4].copy_from_slice(&1_u32.to_le_bytes()); // fc_features = 1 (unknown)
         data.extend(build_fc_tag(0x09, &head)); // HEAD
         data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
-        let mut tail = Vec::new();
-        tail.extend_from_slice(&1_u32.to_le_bytes());
-        tail.extend_from_slice(&0_u32.to_le_bytes());
-        data.extend(build_fc_tag(0x08, &tail)); // TAIL
+        data.extend(fc_tail(&data, 0, 8)); // TAIL
 
         let result = replay_fast_commit(&data, 4096, 256).unwrap();
         assert!(
@@ -2775,13 +2820,13 @@ mod fc_tests {
         let mut pending = PendingFcTransaction {
             active: true,
             operations: vec![FcOperation::InodeUpdate(42, Vec::new())],
+            ..PendingFcTransaction::default()
         };
         discard_pending_fc_transaction(&mut result, &mut pending);
 
         assert_eq!(result.blocks_scanned, u64::MAX);
         assert_eq!(result.transactions_found, u64::MAX);
         assert_eq!(result.incomplete_transactions, u64::MAX);
-        assert!(result.fallback_required);
         assert!(!pending.active);
         assert_eq!(pending.operations, [] as [FcOperation; 0]);
     }
@@ -2926,46 +2971,79 @@ mod fc_tests {
         data.extend(build_fc_tag(0x09, &[0; 8])); // HEAD
         data.extend(build_fc_tag(0xFF, &[1, 2, 3])); // unknown tag
         data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
-        let mut tail = Vec::new();
-        tail.extend_from_slice(&3_u32.to_le_bytes()); // tid
-        tail.extend_from_slice(&0_u32.to_le_bytes()); // crc (ignored in replay)
-        data.extend(build_fc_tag(0x08, &tail)); // TAIL
+        let mut torn = data.clone();
+        data.extend(fc_tail(&data, 0, 8)); // TAIL
 
         let result = replay_fast_commit(&data, 4096, 256).unwrap();
         assert_eq!(result.operations, [] as [FcOperation; 0]);
         assert_eq!(result.transactions_found, 0);
         assert_eq!(result.incomplete_transactions, 1);
         assert!(result.fallback_required);
+
+        // Nothing says that these bytes were ever committed.
+        torn.extend(build_fc_tag(0x08, &[0; 8]));
+        let result = replay_fast_commit(&torn, 4096, 256).unwrap();
+        assert_eq!(result.operations, [] as [FcOperation; 0]);
+        assert_eq!(result.transactions_found, 0);
+        assert!(!result.fallback_required);
     }
 
     #[test]
-    fn replay_operation_without_head_requires_fallback() {
+    fn replay_operation_without_head_is_no_stream() {
         let mut data = Vec::new();
         data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE without HEAD
+        data.extend(fc_tail(&data, 0, 8)); // TAIL
 
         let result = replay_fast_commit(&data, 4096, 256).unwrap();
-        assert_eq!(result.operations, [] as [FcOperation; 0]);
-        assert!(result.fallback_required);
+        assert_eq!(result, FcReplayResult::default());
     }
 
+    /// A HEAD that is too short names no cycle, so nothing can commit what
+    /// follows it.
     #[test]
-    fn replay_short_head_is_corruption() {
-        let mut data = Vec::new();
-        data.extend(build_fc_tag(0x09, &[0; 4])); // HEAD too short (ext4_fc_head is 8 bytes)
-        data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
-        let mut tail = Vec::new();
-        tail.extend_from_slice(&3_u32.to_le_bytes()); // tid
-        tail.extend_from_slice(&0_u32.to_le_bytes()); // crc (ignored in replay)
-        data.extend(build_fc_tag(0x08, &tail)); // TAIL
+    fn replay_stream_behind_a_short_head_is_empty() {
+        for length in [0, 4, 7] {
+            let mut data = build_fc_tag(0x09, &vec![0; length]);
+            data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
+            data.extend(fc_tail(&data, 0, 8)); // TAIL
 
-        let result = replay_fast_commit(&data, 4096, 256);
-        assert!(matches!(result, Err(FfsError::Corruption { .. })));
+            let result = replay_fast_commit(&data, 4096, 256).unwrap();
+            assert_eq!(result, FcReplayResult::default(), "HEAD of {length} bytes");
+        }
+    }
+
+    /// Before the first cycle the area holds what was there before. A block of
+    /// a directory starts with its inode number, here 0x000C_0009. Such a block
+    /// is no cycle, but one that a TAIL commits is not dropped in silence.
+    #[test]
+    fn replay_long_head_is_corruption_only_when_committed() {
+        for length in [9, 12, 16] {
+            let mut data = build_fc_tag(0x09, &[&[0; 4][..], &5_u32.to_le_bytes()].concat());
+            data[2] = length;
+            data.resize(4 + usize::from(length), 0);
+            data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
+
+            let torn = replay_fast_commit(&data, 4096, 256).unwrap();
+            assert_eq!(torn.head_tid, Some(5), "HEAD of {length} bytes");
+            assert_eq!(torn.operations, [] as [FcOperation; 0]);
+            assert_eq!(torn.transactions_found, 0);
+            assert!(!torn.fallback_required);
+
+            data.extend(fc_tail(&data, 5, 8)); // TAIL
+            let committed = replay_fast_commit(&data, 4096, 256);
+            assert!(
+                matches!(committed, Err(FfsError::Corruption { .. })),
+                "HEAD of {length} bytes: {committed:?}"
+            );
+        }
     }
 
     #[test]
     fn replay_complete_short_add_range_is_corruption() {
         let mut data = Vec::new();
+        data.extend(build_fc_tag(0x09, &[0; 8])); // HEAD
         data.extend(build_fc_tag(0x01, &[1, 2, 3])); // ADD_RANGE with payload too short
+        data.extend(fc_tail(&data, 0, 8)); // TAIL
         let result = replay_fast_commit(&data, 4096, 256);
         assert!(matches!(result, Err(FfsError::Corruption { .. })));
     }
@@ -2975,24 +3053,27 @@ mod fc_tests {
         let mut data = Vec::new();
         data.extend(build_fc_tag(0x09, &[0; 8])); // HEAD
         data.extend(build_fc_tag(0x06, &[1, 2, 3])); // INODE payload too short
-        let mut tail = Vec::new();
-        tail.extend_from_slice(&3_u32.to_le_bytes()); // tid
-        tail.extend_from_slice(&0_u32.to_le_bytes()); // crc (ignored in replay)
-        data.extend(build_fc_tag(0x08, &tail)); // TAIL
+        data.extend(fc_tail(&data, 0, 8)); // TAIL
 
         let result = replay_fast_commit(&data, 4096, 256);
         assert!(matches!(result, Err(FfsError::Corruption { .. })));
     }
 
+    /// A TAIL that has no room for its tid and its crc commits nothing.
     #[test]
-    fn replay_short_tail_is_corruption() {
-        let mut data = Vec::new();
-        data.extend(build_fc_tag(0x09, &[0; 8])); // HEAD
-        data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
-        data.extend(build_fc_tag(0x08, &[1, 2, 3])); // TAIL too short for tid
+    fn replay_short_tail_commits_nothing() {
+        for tail in [&[1, 2, 3][..], &3_u32.to_le_bytes(), &[0; 7]] {
+            let mut data = Vec::new();
+            data.extend(build_fc_tag(0x09, &[0; 8])); // HEAD
+            data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
+            data.extend(build_fc_tag(0x08, tail));
 
-        let result = replay_fast_commit(&data, 4096, 256);
-        assert!(matches!(result, Err(FfsError::Corruption { .. })));
+            let result = replay_fast_commit(&data, 4096, 256).unwrap();
+            assert_eq!(result.operations, [] as [FcOperation; 0]);
+            assert_eq!(result.transactions_found, 0);
+            assert_eq!(result.incomplete_transactions, 1);
+            assert!(!result.fallback_required);
+        }
     }
 
     #[test]
@@ -3003,10 +3084,7 @@ mod fc_tests {
             let mut data = Vec::new();
             data.extend(build_fc_tag(0x09, &[0_u8; 8])); // HEAD
             data.extend(build_fc_tag(tag, &[1, 2, 3])); // short payload for the tag under test
-            let mut tail = Vec::new();
-            tail.extend_from_slice(&3_u32.to_le_bytes()); // tid
-            tail.extend_from_slice(&0_u32.to_le_bytes()); // crc (ignored in replay)
-            data.extend(build_fc_tag(0x08, &tail)); // TAIL
+            data.extend(fc_tail(&data, 0, 8)); // TAIL
 
             let result = replay_fast_commit(&data, 4096, 256);
             assert!(
@@ -3017,18 +3095,7 @@ mod fc_tests {
     }
 
     #[test]
-    fn replay_tail_without_crc_is_corruption() {
-        let mut data = Vec::new();
-        data.extend(build_fc_tag(0x09, &[0; 8])); // HEAD
-        data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
-        data.extend(build_fc_tag(0x08, &3_u32.to_le_bytes())); // TAIL missing crc
-
-        let result = replay_fast_commit(&data, 4096, 256);
-        assert!(matches!(result, Err(FfsError::Corruption { .. })));
-    }
-
-    #[test]
-    fn replay_incomplete_transaction_requires_fallback() {
+    fn replay_incomplete_transaction_is_discarded() {
         let mut data = Vec::new();
         data.extend(build_fc_tag(0x09, &[0; 8])); // HEAD
         data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
@@ -3037,11 +3104,74 @@ mod fc_tests {
         assert_eq!(result.operations, [] as [FcOperation; 0]);
         assert_eq!(result.transactions_found, 0);
         assert_eq!(result.incomplete_transactions, 1);
-        assert!(result.fallback_required);
+        assert!(!result.fallback_required);
+    }
+
+    /// A power cut in the middle of an fsync leaves any part of its sectors,
+    /// and in the others what stood there before. The fsyncs that returned
+    /// earlier must not get lost with it.
+    #[test]
+    fn a_torn_fast_commit_never_hides_the_ones_before_it() {
+        const BLOCK: usize = 1024;
+        const SECTOR: usize = 512;
+        // One commit in block 0, and one that fills blocks 1 to 3.
+        let area = |tid: u32, first_ino: u32| {
+            let mut area = fc_head(tid);
+            area.extend(build_fc_tag(0x06, &build_fc_inode_payload(first_ino)));
+            area.extend(fc_tail(&area, tid, BLOCK - area.len() - 4));
+            for ino in 1..=17 {
+                if area.len() % BLOCK + 140 > BLOCK {
+                    let rest = BLOCK - area.len() % BLOCK;
+                    area.extend(build_fc_tag(0x07, &vec![0; rest - 4]));
+                }
+                area.extend(build_fc_tag(0x06, &build_fc_inode_payload(first_ino + ino)));
+            }
+            let rest = BLOCK - area.len() % BLOCK;
+            area.extend(fc_tail(&area, tid, rest - 4));
+            assert_eq!(area.len(), 4 * BLOCK);
+            area
+        };
+        let new = area(7, 100);
+        let whole = replay_fast_commit(&new, BLOCK, 256).unwrap();
+        assert_eq!(whole.transactions_found, 2);
+        assert_eq!(whole.operations.len(), 18);
+
+        let before = [
+            ("nothing", vec![0; new.len()]),
+            ("an earlier cycle", area(6, 200)),
+            ("blocks of an old log", vec![0xC0; new.len()]),
+            ("tags that nobody knows", [0x20, 0, 0, 0].repeat(BLOCK)),
+            ("tags of a wrong length", [0x02, 0, 0, 0].repeat(BLOCK)),
+        ];
+        for (what, old) in before {
+            for arrived in 0..1_u32 << 6 {
+                let mut data = new[..BLOCK].to_vec();
+                for sector in 0..6 {
+                    let source = if arrived >> sector & 1 == 1 {
+                        &new
+                    } else {
+                        &old
+                    };
+                    let at = BLOCK + sector * SECTOR;
+                    data.extend_from_slice(&source[at..at + SECTOR]);
+                }
+                // The last sector is the rest of the TAIL, which no sum covers.
+                let is_whole = arrived & 0x1F == 0x1F;
+                let result = replay_fast_commit(&data, BLOCK, 256)
+                    .unwrap_or_else(|error| panic!("{what}, sectors {arrived:#b}: {error}"));
+                let count = if is_whole { 18 } else { 1 };
+                assert_eq!(
+                    result.operations,
+                    whole.operations[..count],
+                    "{what}, sectors {arrived:#b}"
+                );
+                assert!(!result.fallback_required, "{what}, sectors {arrived:#b}");
+            }
+        }
     }
 
     #[test]
-    fn replay_truncated_tag_after_committed_transaction_requires_fallback() {
+    fn replay_truncated_tag_after_committed_transaction_ends_the_stream() {
         let mut data = Vec::new();
         data.extend(fc_head(3)); // HEAD
         data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
@@ -3058,11 +3188,11 @@ mod fc_tests {
             vec![FcOperation::InodeUpdate(42, vec![0; 128])]
         );
         assert_eq!(result.incomplete_transactions, 0);
-        assert!(result.fallback_required);
+        assert!(!result.fallback_required);
     }
 
     #[test]
-    fn replay_trailing_nonzero_bytes_require_fallback() {
+    fn replay_trailing_nonzero_bytes_end_the_stream() {
         let mut data = Vec::new();
         data.extend(fc_head(3)); // HEAD
         data.extend(build_fc_tag(0x06, &build_fc_inode_payload(42))); // INODE
@@ -3075,7 +3205,7 @@ mod fc_tests {
         let result = replay_fast_commit(&short, 4096, 256).unwrap();
         assert_eq!(result.transactions_found, 1);
         assert!(!result.fallback_required);
-        // A whole garbage tag after the TAIL is not understood: fall back.
+        // A whole garbage tag after the TAIL is no part of a commit either.
         data.extend_from_slice(&[0xAB, 0xCD, 0xEF, 0x01]);
 
         let result = replay_fast_commit(&data, 4096, 256).unwrap();
@@ -3086,7 +3216,7 @@ mod fc_tests {
             vec![FcOperation::InodeUpdate(42, vec![0; 128])]
         );
         assert_eq!(result.incomplete_transactions, 0);
-        assert!(result.fallback_required);
+        assert!(!result.fallback_required);
     }
 
     #[test]
@@ -9462,6 +9592,141 @@ mod tests {
             &JBD2_MAGIC.to_be_bytes(),
             "the journal superblock was overwritten by a reclaimed transaction"
         );
+    }
+
+    /// bd-t0q65: replay reads transactions only in front of the fast-commit
+    /// area. One written into that area is lost at the next crash, and it takes
+    /// the fast commits that stood there with it.
+    #[test]
+    fn a_writer_keeps_its_transactions_out_of_the_fast_commit_area() {
+        let cx = test_cx();
+        // Journal indexes 0..10 at blocks 8..18 and 10..16 at blocks 40..46:
+        // the superblock, eleven log blocks, and four fast-commit blocks.
+        let segments = vec![
+            JournalSegment {
+                start: BlockNumber(8),
+                blocks: 10,
+            },
+            JournalSegment {
+                start: BlockNumber(40),
+                blocks: 6,
+            },
+        ];
+        let dev = MemBlockDevice::new(512, 128);
+        let mut sb =
+            jbd2_superblock_block(512, 1, 0, 0, JBD2_FEATURE_INCOMPAT_FAST_COMMIT, [0; 16]);
+        sb[16..20].copy_from_slice(&16_u32.to_be_bytes()); // s_maxlen
+        sb[20..24].copy_from_slice(&1_u32.to_be_bytes()); // s_first
+        sb[84..88].copy_from_slice(&4_u32.to_be_bytes()); // s_num_fc_blks
+        dev.raw_write(BlockNumber(8), sb);
+        let fast_commits = 42..46_u64;
+        for block in fast_commits.clone() {
+            dev.raw_write(BlockNumber(block), vec![0xFC; 512]);
+        }
+
+        let mut writer =
+            Jbd2Writer::open_segmented(&cx, &dev, segments.clone(), 1).expect("open the journal");
+        writer.mark_log_live(&cx, &dev).expect("start the log");
+
+        // Descriptor, two blocks, commit: two transactions fit, a third not.
+        let mut committed = Vec::new();
+        for round in 0..4_u8 {
+            let mut txn = writer.begin_transaction();
+            for home in 0..2_u64 {
+                let target = 60 + 2 * u64::from(round) + home;
+                txn.add_write(BlockNumber(target), vec![0xA0 + round; 512]);
+            }
+            match writer.commit_transaction(&cx, &dev, &txn) {
+                Ok((sequence, _)) => committed.push(sequence),
+                Err(FfsError::NoSpace) => break,
+                Err(other) => panic!("unexpected commit error: {other:?}"),
+            }
+        }
+
+        let replayed = replay_jbd2_segments(&cx, &dev, &segments).expect("replay");
+        assert_eq!(
+            replayed.committed_sequences, committed,
+            "every transaction that was reported committed must be replayed"
+        );
+        for block in fast_commits {
+            assert_eq!(
+                dev.read_block(&cx, BlockNumber(block)).unwrap().as_slice(),
+                [0xFC; 512],
+                "a transaction was written over fast-commit block {block}"
+            );
+        }
+        assert_eq!(committed, [1, 2], "eleven blocks have room for two");
+        assert_eq!(writer.free_blocks(), 3);
+    }
+
+    /// The same journal with no block left in front of its fast-commit area.
+    #[test]
+    fn a_writer_refuses_a_journal_that_is_all_fast_commit_area() {
+        let cx = test_cx();
+        for (first, fast_commits) in [(1_u32, 7_u32), (0, 7), (1, 8), (1, 200)] {
+            let dev = MemBlockDevice::new(512, 32);
+            let mut sb =
+                jbd2_superblock_block(512, 1, 0, 0, JBD2_FEATURE_INCOMPAT_FAST_COMMIT, [0; 16]);
+            sb[16..20].copy_from_slice(&8_u32.to_be_bytes()); // s_maxlen
+            sb[20..24].copy_from_slice(&first.to_be_bytes()); // s_first
+            sb[84..88].copy_from_slice(&fast_commits.to_be_bytes()); // s_num_fc_blks
+            dev.raw_write(BlockNumber(4), sb);
+            let region = JournalRegion {
+                start: BlockNumber(4),
+                blocks: 8,
+            };
+            let segments = vec![JournalSegment {
+                start: region.start,
+                blocks: region.blocks,
+            }];
+            for opened in [
+                Jbd2Writer::open_segmented(&cx, &dev, segments, 1),
+                Jbd2Writer::open(&cx, &dev, region, 1),
+            ] {
+                let error = opened.expect_err("no block can hold a transaction");
+                assert!(
+                    error.to_string().contains("no room for a transaction"),
+                    "s_first {first}, {fast_commits} fast-commit blocks: {error}"
+                );
+            }
+        }
+    }
+
+    /// `tune2fs -O fast_commit` leaves the size of the area at 0. That means
+    /// 256 blocks at the end of the journal, for replay and for the writer.
+    #[test]
+    fn a_fast_commit_area_of_unknown_size_has_256_blocks() {
+        let cx = test_cx();
+        for (blocks, log) in [
+            (268_u32, Some((1, 12))),
+            (258, Some((1, 2))),
+            (257, None),
+            (64, None),
+        ] {
+            let mut sb =
+                jbd2_superblock_block(512, 1, 0, 0, JBD2_FEATURE_INCOMPAT_FAST_COMMIT, [0; 16]);
+            sb[16..20].copy_from_slice(&blocks.to_be_bytes()); // s_maxlen
+            sb[20..24].copy_from_slice(&1_u32.to_be_bytes()); // s_first
+            let parsed = Jbd2Superblock::parse(&sb).expect("a journal superblock");
+            assert_eq!(
+                parsed.log_range(u64::from(blocks)),
+                log,
+                "a journal of {blocks} blocks"
+            );
+
+            let dev = MemBlockDevice::new(512, 300);
+            dev.raw_write(BlockNumber(4), sb);
+            let region = JournalRegion {
+                start: BlockNumber(4),
+                blocks: u64::from(blocks),
+            };
+            let free = Jbd2Writer::open(&cx, &dev, region, 1).map(|writer| writer.free_blocks());
+            assert_eq!(
+                free.ok(),
+                log.map(|(first, end)| end - first),
+                "a journal of {blocks} blocks"
+            );
+        }
     }
 
     #[test]
