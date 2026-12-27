@@ -4259,6 +4259,10 @@ pub fn claim_inode(
         .read_block(cx, groups[gidx].inode_bitmap_block)?
         .as_slice()
         .to_vec();
+    if groups[gidx].inode_bitmap_uninit() {
+        // Nobody wrote this block. It has what the device had there before.
+        bitmap.fill(0);
+    }
     for r in 0..reserved_inode_count_in_group(geo, group) {
         bitmap_set(&mut bitmap, r);
     }
@@ -5463,6 +5467,29 @@ mod tests {
         // The claimed inode is allocated as far as the allocator is concerned.
         free_inode(&cx, &dev, &geo, &mut groups, ino).unwrap();
         assert_eq!(groups[1].free_inodes, 2048);
+    }
+
+    /// The bitmap block of a group that never had an inode is not written, not
+    /// even by the formatter. What the device has there says nothing.
+    #[test]
+    fn claim_inode_ignores_the_bytes_of_an_uninitialized_bitmap() {
+        let cx = test_cx();
+        let dev = MemBlockDevice::new(4096);
+        let geo = make_geometry();
+        let mut groups = make_groups(&geo);
+        groups[1].flags |= GD_FLAG_INODE_UNINIT;
+        let bitmap_block = groups[1].inode_bitmap_block;
+        dev.write_block(&cx, bitmap_block, &[0xFF; 4096]).unwrap();
+        let ino = InodeNumber(u64::from(geo.inodes_per_group) + 5);
+
+        assert!(claim_inode(&cx, &dev, &geo, &mut groups, ino, false).unwrap());
+        assert_eq!(groups[1].free_inodes, 2047);
+        assert!(!groups[1].inode_bitmap_uninit());
+        let bitmap = dev.read_block(&cx, bitmap_block).unwrap();
+        let used: Vec<u32> = (0..geo.inodes_per_group)
+            .filter(|&bit| bitmap_get(bitmap.as_slice(), bit))
+            .collect();
+        assert_eq!(used, [4]);
     }
 
     /// Only bits not yet set count, so overlapping or repeated claims keep the
