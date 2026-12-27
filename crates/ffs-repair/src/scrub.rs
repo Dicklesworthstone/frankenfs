@@ -1205,8 +1205,9 @@ impl Ext4MetadataValidator {
         let csum_v2 = !csum_v3 && (feat_incompat & JBD2_INCOMPAT_CSUM_V2) != 0;
         let log_first = u64::from(first_log);
         let mut log_last = u64::from(max_len).min(logical_limit);
-        if (feat_incompat & JBD2_INCOMPAT_FAST_COMMIT) != 0 && num_fc_blocks > 0 {
-            log_last = log_last.saturating_sub(u64::from(num_fc_blocks));
+        if (feat_incompat & JBD2_INCOMPAT_FAST_COMMIT) != 0 {
+            log_last = log_last
+                .saturating_sub(u64::from(ffs_types::jbd2_fast_commit_blocks(num_fc_blocks)));
         }
         if log_first >= log_last || u64::from(start_block) < log_first {
             return Ok(());
@@ -5057,6 +5058,139 @@ mod tests {
             inactive_owned[0],
             (20, Ext4OwnedBlock::Jbd2Superblock)
         ));
+    }
+
+    /// The blocks of one JBD2 transaction with checksums v3 and 64-bit tags:
+    /// its descriptor, a data block filled with each of `data`, its commit.
+    fn jbd2_transaction(uuid: [u8; 16], sequence: u32, data: &[u8]) -> Vec<Vec<u8>> {
+        let seed = !crc32c::crc32c_append(0, &uuid);
+        let block = |kind: u32| {
+            let mut block = vec![0_u8; 4096];
+            block[0..4].copy_from_slice(&0xC03B_3998_u32.to_be_bytes());
+            block[4..8].copy_from_slice(&kind.to_be_bytes());
+            block[8..12].copy_from_slice(&sequence.to_be_bytes());
+            block
+        };
+        let seal = |mut block: Vec<u8>, at: usize| {
+            let crc = !crc32c::crc32c_append(!seed, &block);
+            block[at..at + 4].copy_from_slice(&crc.to_be_bytes());
+            block
+        };
+        let mut descriptor = block(1);
+        let mut blocks = Vec::new();
+        for (nth, &fill) in data.iter().enumerate() {
+            let content = vec![fill; 4096];
+            let crc = crc32c::crc32c_append(!seed, &sequence.to_be_bytes());
+            let crc = !crc32c::crc32c_append(crc, &content);
+            // Every tag says SAME_UUID, the last one LAST_TAG as well.
+            let flags = if nth + 1 == data.len() {
+                0x0A
+            } else {
+                0x02_u32
+            };
+            let tag = &mut descriptor[12 + nth * 16..][..16];
+            tag[0..4].copy_from_slice(&u32::from(fill).to_be_bytes());
+            tag[4..8].copy_from_slice(&flags.to_be_bytes());
+            tag[12..16].copy_from_slice(&crc.to_be_bytes());
+            blocks.push(content);
+        }
+        blocks.insert(0, seal(descriptor, 4092));
+        blocks.push(seal(block(2), 16));
+        blocks
+    }
+
+    /// `tune2fs -O fast_commit` leaves the size of the fast-commit area at 0,
+    /// which means 256 blocks. The log ends in front of them, wherever it wraps.
+    #[test]
+    fn ext4_jbd2_log_wraps_before_a_fast_commit_area_without_a_size_bd_ntlt0() {
+        const JOURNAL: u64 = 20;
+        // Two transactions fill the log, blocks 1 to 7 of the journal.
+        const LOG: u32 = 7;
+        const JOURNAL_BLOCKS: u32 = 1 + LOG + 256;
+        let cx = test_cx();
+        let sb = Ext4Superblock::parse_superblock_region(&make_valid_ext4_superblock_region())
+            .expect("superblock");
+        let mut inode = ffs_ondisk::Ext4Inode::parse_from_bytes(&[0; 256]).expect("inode");
+        inode.mode = 0o100_600;
+        inode.flags = ffs_types::EXT4_EXTENTS_FL;
+        inode.size = u64::from(JOURNAL_BLOCKS) * 4096;
+        inode.extent_bytes[0..2].copy_from_slice(&0xF30A_u16.to_le_bytes());
+        inode.extent_bytes[2..4].copy_from_slice(&1_u16.to_le_bytes());
+        inode.extent_bytes[4..6].copy_from_slice(&4_u16.to_le_bytes());
+        inode.extent_bytes[16..18].copy_from_slice(&264_u16.to_le_bytes());
+        inode.extent_bytes[20..24].copy_from_slice(&20_u32.to_le_bytes());
+        let uuid = [0xAB_u8; 16];
+
+        for (size, start) in [256_u32, 0]
+            .into_iter()
+            .flat_map(|size| (1..=LOG).map(move |start| (size, start)))
+        {
+            let dev = MemBlockDevice::new(4096, 300);
+            let mut journal_sb = vec![0_u8; 4096];
+            for (at, value) in [
+                (0, 0xC03B_3998),
+                (4, 4), // SUPERBLOCK_V2
+                (12, 4096),
+                (16, JOURNAL_BLOCKS),
+                (20, 1),
+                (24, 42),
+                (28, start),
+                (40, 0x32), // FAST_COMMIT | CSUM_V3 | 64BIT
+                (84, size),
+            ] {
+                journal_sb[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
+            }
+            journal_sb[48..64].copy_from_slice(&uuid);
+            journal_sb[0x50] = 4; // CRC32C
+            let csum = ffs_ondisk::ext4::ext4_chksum(!0, &journal_sb[..1024]);
+            journal_sb[0xFC..0x100].copy_from_slice(&csum.to_be_bytes());
+            dev.write(BlockNumber(JOURNAL), journal_sb);
+            let mut log = jbd2_transaction(uuid, 42, &[0x33, 0x44]);
+            log.extend(jbd2_transaction(uuid, 43, &[0x55]));
+            assert_eq!(log.len(), LOG as usize);
+            for (block, index) in log.into_iter().zip((start..=LOG).chain(1..start)) {
+                dev.write(BlockNumber(JOURNAL + u64::from(index)), block);
+            }
+
+            let mut owned = Vec::new();
+            Ext4MetadataValidator::collect_ext4_journal_owned(
+                &cx,
+                &dev,
+                &sb,
+                &inode,
+                &mut std::collections::HashSet::new(),
+                &mut owned,
+            )
+            .expect("collect journal owned");
+            let mut blocks = owned.iter().map(|&(block, _)| block).collect::<Vec<_>>();
+            blocks.sort_unstable();
+            let log_blocks = JOURNAL..=JOURNAL + u64::from(LOG);
+            assert_eq!(
+                blocks,
+                log_blocks.clone().collect::<Vec<_>>(),
+                "size {size}, start {start}: the superblock and the log, nothing of the area"
+            );
+
+            let mut validator = Ext4MetadataValidator::new(&sb, &[]);
+            validator.add_owned_blocks(owned);
+            for block in log_blocks {
+                let clean = dev.read_block(&cx, BlockNumber(block)).expect("read");
+                let verdict = validator.validate(BlockNumber(block), &clean);
+                assert!(
+                    matches!(verdict, BlockVerdict::Clean),
+                    "size {size}, start {start}: healthy block {block}: {verdict:?}"
+                );
+                let mut damaged = clean.into_inner();
+                damaged[32] ^= 0x01;
+                assert!(
+                    matches!(
+                        validator.validate(BlockNumber(block), &BlockBuf::new(damaged)),
+                        BlockVerdict::Corrupt(_)
+                    ),
+                    "size {size}, start {start}: damage in block {block} must be found"
+                );
+            }
+        }
     }
 
     #[test]
