@@ -3738,6 +3738,11 @@ pub struct OpenFs {
     /// its outcome. Written under the allocation lock; see
     /// [`Self::ext4_orphan_head_for_update`].
     ext4_orphan_head_held: AtomicBool,
+    /// Those of [`Self::ext4_pending_orphans`] whose last close may have
+    /// passed without reclaiming them. A verdict on a publication looks again,
+    /// at these only: any other may belong to a nameless file whose opener is
+    /// not counted yet. Changed under the allocation lock.
+    ext4_reclaims_due: Mutex<BTreeSet<u64>>,
     /// An extended attribute was stored since the mount, so the superblock has
     /// to declare `ext_attr` (bd-qtlyr). `mke2fs` can leave the feature out;
     /// Linux adds it with the first attribute, and without it `e2fsck` takes
@@ -9782,6 +9787,7 @@ impl OpenFs {
             btrfs_pending_orphans: Mutex::new(rustc_hash::FxHashSet::default()),
             ext4_orphan_head: std::sync::atomic::AtomicU64::new(u64::MAX),
             ext4_orphan_head_held: AtomicBool::new(false),
+            ext4_reclaims_due: Mutex::new(BTreeSet::new()),
             ext4_xattr_stored: AtomicBool::new(false),
             publications: Mutex::new(None),
             publication_inode: AtomicU64::new(0),
@@ -11285,8 +11291,8 @@ impl OpenFs {
 
     /// The runtime orphan-list head (`s_last_orphan`, bd-90aey): the in-memory
     /// value once a push/splice set it, else the mount-time superblock copy
-    /// (which orphan recovery has already cleared). Callers hold the
-    /// allocation lock, which serializes pushes and splices.
+    /// (which orphan recovery has already cleared). Callers that go on to move
+    /// the list hold the allocation lock, which serializes pushes and splices.
     fn ext4_read_orphan_head(&self) -> u32 {
         let head = self
             .ext4_orphan_head
@@ -11332,6 +11338,7 @@ impl OpenFs {
     }
 
     fn ext4_pending_orphans_remove(&self, ino: u64) {
+        self.ext4_reclaims_due.lock().remove(&ino);
         if self.ext4_pending_orphans.lock().remove(&ino) {
             self.ext4_orphan_activity
                 .fetch_sub(1, std::sync::atomic::Ordering::Release);
@@ -24885,16 +24892,14 @@ impl OpenFs {
         Ok(attr)
     }
 
-    /// Traverse the ext4 orphan inode list (`s_last_orphan` + inode `dtime` links).
+    /// Traverse the ext4 orphan inode list (`s_last_orphan` + inode `dtime` links)
+    /// as this mount sees it now, not as it was when the volume was opened.
     ///
     /// This is read-only diagnostic behavior: traversal validates bounds and
-    /// detects cycles but does not mutate image state.
+    /// detects cycles but does not mutate image state. It holds no lock, so a
+    /// request that moves the list meanwhile can make it fail.
     pub fn read_ext4_orphan_list(&self, cx: &Cx) -> Result<Ext4OrphanList, FfsError> {
-        let head = self
-            .ext4_superblock()
-            .ok_or_else(|| FfsError::Format("not an ext4 filesystem".into()))?
-            .last_orphan;
-        self.read_ext4_orphan_chain(cx, head)
+        self.read_ext4_orphan_chain(cx, self.ext4_read_orphan_head())
     }
 
     /// [`Self::read_ext4_orphan_list`] from a given head, over the current view.
@@ -31251,6 +31256,7 @@ impl OpenFs {
                 let mut added = 0_usize;
                 let mut removed = 0_usize;
                 for &ino in &scope.ext4_staged.pending_orphans_remove {
+                    self.ext4_reclaims_due.lock().remove(&ino);
                     if pending.remove(&ino) {
                         removed += 1;
                     }
@@ -39222,11 +39228,22 @@ impl OpenFs {
     /// `ino` is not on the orphan list (still linked, never orphaned, or
     /// already final). The allocation lock serializes the walk/splice against
     /// unlink's push, and the superblock head patch against other finalizes.
-    #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
     fn ext4_finalize_unlinked_inode_impl(
         &self,
         cx: &Cx,
         ino: InodeNumber,
+    ) -> ffs_error::Result<bool> {
+        self.ext4_reclaim_orphan(cx, ino, false)
+    }
+
+    /// See [`Self::ext4_finalize_unlinked_inode_impl`]. With `only_if_due`, an
+    /// inode that is not in [`Self::ext4_reclaims_due`] is left alone.
+    #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
+    fn ext4_reclaim_orphan(
+        &self,
+        cx: &Cx,
+        ino: InodeNumber,
+        only_if_due: bool,
     ) -> ffs_error::Result<bool> {
         const MAX_ATTEMPTS: u32 = 16;
 
@@ -39262,10 +39279,14 @@ impl OpenFs {
         // allocation guard BEFORE checking the pending set, or the notification
         // could miss an orphan that is about to be published. Keep that pending
         // entry until reclamation commits so failures remain retryable.
-        if !self.ext4_pending_orphans.lock().contains(&ino.0) {
+        let due = self.ext4_reclaims_due.lock().contains(&ino.0);
+        if (only_if_due && !due) || !self.ext4_pending_orphans.lock().contains(&ino.0) {
             gate.skip_epoch_bump();
             return Ok(false);
         }
+        // This notification comes once. Until the inode is reclaimed, whoever
+        // gives a verdict on a publication tries again.
+        self.ext4_reclaims_due.lock().insert(ino.0);
         // A forced read-only transition must still prevent actual reclamation,
         // without turning unrelated FORGET notifications into write errors.
         self.require_alloc_state()?;
@@ -42388,8 +42409,12 @@ impl OpenFs {
             }
 
             // Preserve compressed writes' eager descriptor contract, but keep the
-            // descriptor and bitmap in the same transaction as the inode.
+            // descriptor and bitmap in the same transaction as the inode. A
+            // publication leaves descriptors to the durability boundary, which
+            // rewrites them beside MVCC: a record that names their content
+            // could not be replayed.
             if write_result.is_ok()
+                && !scope.decided_outside
                 && let Some(tx) = &mut scope.tx
             {
                 let snapshot_dev = RegisteredSnapshotBlockAdapter::new(

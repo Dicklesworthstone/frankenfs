@@ -723,6 +723,11 @@ pub struct RequestScope {
     /// multi-operation transactions).
     #[serde(skip)]
     pub(crate) composite: bool,
+    /// Someone else decides the outcome of this scope (`crate::publication`).
+    /// Nothing in it may take effect before that, so whatever cannot be staged
+    /// refuses through [`Self::refuse_in_publication`].
+    #[serde(skip)]
+    pub(crate) decided_outside: bool,
     /// Read-set tracker populated when `isolation_mode == Serializable`.
     #[serde(skip)]
     pub(crate) ssi_reads: Option<SsiReadTracker>,
@@ -788,6 +793,17 @@ impl RequestScope {
     /// single atomic `commit_request_scope` publication.
     pub fn mark_composite(&mut self) {
         self.composite = true;
+    }
+
+    /// For an operation that takes effect at once, or not through this scope:
+    /// it has no place in a publication that may still be aborted.
+    pub(crate) fn refuse_in_publication(&self, operation: &str) -> Result<(), FfsError> {
+        if self.decided_outside {
+            return Err(FfsError::UnsupportedFeature(format!(
+                "{operation} cannot be staged for a publication"
+            )));
+        }
+        Ok(())
     }
 
     /// Whether an ext4 namespace/inode mutation should stage into `self.tx`
@@ -879,9 +895,15 @@ impl RequestScope {
             // Probing for a pending write must not erase those dependencies.
             return Ok(CommitSeq(0));
         }
-        let use_ssi =
-            self.isolation_mode == MvccIsolationMode::Serializable || mvcc_store.is_ssi_enabled();
+        let use_ssi = self.validates_reads(mvcc_store);
         Self::commit_tracked_transaction(mvcc_store, self.tx.take(), self.ssi_reads.take(), use_ssi)
+    }
+
+    /// Whether the outcome of this scope rests on what it read. That is so if
+    /// it was begun under serializable isolation, and also if the filesystem
+    /// has switched to it since: from then on the store records its reads.
+    pub(crate) fn validates_reads(&self, mvcc_store: &FsMvccStore) -> bool {
+        self.isolation_mode == MvccIsolationMode::Serializable || mvcc_store.is_ssi_enabled()
     }
 
     pub(crate) fn commit_read_only(

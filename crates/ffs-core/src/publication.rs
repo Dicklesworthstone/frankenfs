@@ -6,8 +6,10 @@
 //! even if its file server dies cannot use that: it would learn the outcome
 //! only from a reply that may never come. Here the three steps are apart:
 //!
-//! 1. [`OpenFs::begin_publication_scope`] opens a request scope in which every
-//!    operation is staged.
+//! 1. [`OpenFs::begin_publication_scope`] opens a request scope, and
+//!    [`PublicationScope::stage`] runs operations in it. An operation that
+//!    cannot be staged refuses. After one that failed, the scope can only be
+//!    abandoned, because part of that operation may be in it.
 //! 2. [`OpenFs::prepare_publication`] validates the whole scope, fixes its
 //!    block images and exports them as one frozen, self-checking record. The
 //!    scope is over: no lock, snapshot or mutation gate is kept, nothing is
@@ -17,7 +19,8 @@
 //!    verdict. It has no call that makes one.
 //! 4. [`OpenFs::apply_publication`] makes a committed preparation visible in a
 //!    single MVCC commit, in LSN order. [`OpenFs::discard_publication`] drops
-//!    an aborted one without a trace.
+//!    an aborted one without a trace. A request has one outcome, so an abort
+//!    is refused once a commit of the same preparation was offered.
 //!
 //! The same MVCC commit advances a watermark: `(lineage, LSN, decision
 //! digest)`, sealed with the mount's key, in an extended attribute whose block
@@ -35,6 +38,22 @@
 //! operations on one block group wait for each other's verdicts. Readers never
 //! wait.
 //!
+//! # What cannot be staged
+//!
+//! These operations take effect outside a transaction, so no verdict could
+//! hold them back: a nameless file, a sync, a trim, reclaiming an unlinked
+//! inode, and a commit of the scope itself. A new filesystem label is refused
+//! for another reason. It lives in the superblock, which every journal
+//! boundary rewrites beside the transactions, so a record that names the old
+//! superblock could not be replayed. Group descriptors are rewritten in the
+//! same way, and no staged operation writes them. The record carries the
+//! changes of their counters instead.
+//!
+//! Only the scope that [`PublicationScope::stage`] hands to an operation is
+//! private. What the operation does with another scope, directly on the
+//! filesystem, or with a transaction that it takes out of the scope, is no
+//! part of the request.
+//!
 //! # Changes outside this protocol
 //!
 //! Other mutations may run beside publications. Each is visible at once and can
@@ -50,9 +69,20 @@
 //! # Files that lose their last name
 //!
 //! If somebody has the file open, a preparation puts its inode on the orphan
-//! list, and it is reclaimed after the last close. If nobody has, the
-//! preparation frees it, and [`FrozenPreparation::reclaims`] names it: a kernel
-//! that lets someone open it before the verdict has to abort.
+//! list, and it is reclaimed after the last close. That close happens once. It
+//! may come before the verdict, or while another preparation holds a block
+//! that reclaiming has to change. Then a later verdict on this mount makes up
+//! for it, a commit as well as an abort: the first one after which nothing is
+//! in the way and whose caller is not cancelled.
+//!
+//! If nobody has the file open, the preparation frees it, and
+//! [`FrozenPreparation::reclaims`] names it: a kernel that lets someone open
+//! it before the verdict has to abort. If it commits all the same,
+//! [`OpenFs::apply_publication`] answers [`PublicationError::OpenedSince`] and
+//! changes nothing. The preparation stays, and so do all later ones, until the
+//! file is closed and the verdict is offered again. A client that keeps the
+//! file open therefore stops every later publication. From its decision until
+//! that is applied, the kernel has to keep opens of these files out.
 //!
 //! Opening an image normally reclaims what a crash left on that list. That
 //! rewrites blocks which records may stand on, so recovery goes in this order:
@@ -61,9 +91,7 @@
 //! [`OpenFs::reclaim_deferred_ext4_orphans`].
 
 use crate::vfs::{Ext4StagedGroupDelta, Ext4StagedScopeState};
-use crate::{
-    FsOps, MvccIsolationMode, OpenFs, RequestOp, RequestScope, XattrSetMode, clear_readdir_snapshot,
-};
+use crate::{FsOps, OpenFs, RequestOp, RequestScope, XattrSetMode, clear_readdir_snapshot};
 use asupersync::Cx;
 use ffs_error::FfsError;
 use ffs_mvcc::sharded::PreparedCommit;
@@ -75,7 +103,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::sync::atomic::Ordering;
 use thiserror::Error;
-use tracing::error;
+use tracing::{debug, error};
 
 /// Name, in the root directory, of the immutable file whose attribute carries
 /// the watermark.
@@ -202,6 +230,8 @@ pub enum PublicationError {
     Unknown(PublicationKey),
     #[error("the decision names other staged bytes than those prepared for {0:?}")]
     DigestMismatch(PublicationKey),
+    #[error("publication {0:?} is committed and cannot be aborted")]
+    Committed(PublicationKey),
     #[error("publication LSN {lsn} does not follow {applied}")]
     OutOfOrder { applied: u64, lsn: u64 },
     #[error("LSN {lsn} is recorded with a different decision")]
@@ -214,8 +244,10 @@ pub enum PublicationError {
     BaseChanged { lsn: u64, block: u64 },
     #[error("the orphan list is not in the state that LSN {lsn} was prepared over")]
     OrphanListChanged { lsn: u64 },
-    #[error("inode {0} was opened after a change that frees it was prepared, and still committed")]
+    #[error("inode {0} was opened after a change that frees it was prepared, and still is")]
     OpenedSince(u64),
+    #[error("an operation in the scope failed, so what it staged may be incomplete")]
+    StepFailed,
     #[error("a preparation of {blocks} journaled blocks exceeds the limit of {limit}")]
     TooLarge { blocks: u64, limit: u64 },
     #[error("invalid publication data: {0}")]
@@ -233,12 +265,24 @@ pub enum PublicationError {
 pub struct PublicationScope {
     op: RequestOp,
     scope: RequestScope,
+    failed: bool,
 }
 
 impl PublicationScope {
-    /// The scope to pass to [`FsOps`] operations.
-    pub const fn request(&mut self) -> &mut RequestScope {
-        &mut self.scope
+    /// Run one operation of the request, such as an [`FsOps`] mutation, in the
+    /// scope it is given.
+    ///
+    /// An operation that fails may leave some of its writes behind, and only
+    /// the scope as a whole can be undone. So after any error the scope can no
+    /// longer be prepared. Where an error is an answer, as from a lookup of a
+    /// name that may be missing, `operation` has to return it as a value.
+    pub fn stage<T, E>(
+        &mut self,
+        operation: impl FnOnce(&mut RequestScope) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let result = operation(&mut self.scope);
+        self.failed |= result.is_err();
+        result
     }
 }
 
@@ -247,6 +291,8 @@ struct Pending {
     /// The server generation in the record: this one, or a predecessor's
     /// during replay.
     server_generation: u64,
+    /// A commit was offered for it, so it can no longer be aborted.
+    committed: bool,
     prepared: PreparedCommit,
     /// Staged counters, orphan changes and cache effects. Its transaction is
     /// `prepared`.
@@ -408,14 +454,6 @@ impl OpenFs {
             .as_ref()
             .ok_or(PublicationError::NotOpen)?
             .check_live()?;
-        self.begin_staged_scope(cx, op)
-    }
-
-    fn begin_staged_scope(
-        &self,
-        cx: &Cx,
-        op: RequestOp,
-    ) -> Result<PublicationScope, PublicationError> {
         if !Self::request_op_is_gated_mutation(op) {
             return Err(FfsError::RequestRejected {
                 errno: libc::EINVAL,
@@ -425,7 +463,12 @@ impl OpenFs {
         }
         let mut scope = <Self as FsOps>::begin_request_scope(self, cx, op)?;
         scope.mark_composite();
-        Ok(PublicationScope { op, scope })
+        scope.decided_outside = true;
+        Ok(PublicationScope {
+            op,
+            scope,
+            failed: false,
+        })
     }
 
     /// End a scope without preparing it. Nothing staged in it remains.
@@ -456,8 +499,16 @@ impl OpenFs {
         key: PublicationKey,
         payload: &[u8],
     ) -> Result<FrozenPreparation, PublicationError> {
-        let PublicationScope { op, mut scope } = scope;
-        let prepared = self.prepare_staged_scope(cx, &mut scope, key, payload);
+        let PublicationScope {
+            op,
+            mut scope,
+            failed,
+        } = scope;
+        let prepared = if failed {
+            Err(PublicationError::StepFailed)
+        } else {
+            self.prepare_staged_scope(cx, &mut scope, key, payload)
+        };
         // The transaction, if preparation took it, is no longer in the scope.
         // What ends here is its snapshot and its place in the mutation gate.
         let ended = <Self as FsOps>::end_request_scope(self, cx, op, scope);
@@ -471,7 +522,7 @@ impl OpenFs {
             Ok(())
         });
         if let Err(error) = durable {
-            self.discard_publication(key)?;
+            self.discard_publication(cx, key)?;
             return Err(error.into());
         }
         Ok(frozen)
@@ -502,6 +553,7 @@ impl OpenFs {
         let mut pending = Pending {
             digest: [0; 32],
             server_generation,
+            committed: false,
             prepared,
             effects,
         };
@@ -598,8 +650,7 @@ impl OpenFs {
         if let Some(reads) = scope.ssi_reads.take() {
             reads.fold_into(&mut tx);
         }
-        let ssi = scope.isolation_mode == MvccIsolationMode::Serializable
-            || self.mvcc_store.is_ssi_enabled();
+        let ssi = scope.validates_reads(&self.mvcc_store);
         let prepared = match self.mvcc_store.prepare_commit(tx, ssi) {
             Ok(prepared) => prepared,
             Err((error, tx)) => {
@@ -709,18 +760,28 @@ impl OpenFs {
         }
     }
 
-    /// Drop a preparation that the kernel aborted.
-    pub fn discard_publication(&self, key: PublicationKey) -> Result<(), PublicationError> {
+    /// Drop a preparation that the kernel aborted. It is refused if a commit
+    /// of the same preparation was offered before, applied or not: a request
+    /// has one outcome.
+    pub fn discard_publication(
+        &self,
+        cx: &Cx,
+        key: PublicationKey,
+    ) -> Result<(), PublicationError> {
         let pending = {
             let mut publications = self.publications.lock();
             let state = publications.as_mut().ok_or(PublicationError::NotOpen)?;
             state.check_live()?;
-            state
-                .pending
-                .remove(&key)
-                .ok_or(PublicationError::Unknown(key))?
+            match state.pending.entry(key) {
+                Entry::Vacant(_) => return Err(PublicationError::Unknown(key)),
+                Entry::Occupied(pending) if pending.get().committed => {
+                    return Err(PublicationError::Committed(key));
+                }
+                Entry::Occupied(pending) => pending.remove(),
+            }
         };
         self.release_preparation(pending);
+        self.reclaim_closed_orphans(cx);
         Ok(())
     }
 
@@ -728,8 +789,9 @@ impl OpenFs {
     ///
     /// Decisions apply in LSN order. One that comes early is refused with
     /// [`PublicationError::OutOfOrder`] and stays prepared; offer it again
-    /// after its predecessors. Cancelling `cx` has no effect: the outcome is
-    /// already fixed.
+    /// after its predecessors. The same holds for
+    /// [`PublicationError::OpenedSince`]: offer it again after the last close.
+    /// Cancelling `cx` has no effect: the outcome is already fixed.
     ///
     /// If the change cannot be applied the mount is fenced: it refuses every
     /// further mutation, and the kernel has to recover it from the journal and
@@ -739,29 +801,42 @@ impl OpenFs {
         cx: &Cx,
         decision: &CommittedDecision,
     ) -> Result<CommitSeq, PublicationError> {
+        let seq = self.apply_decided(cx, decision)?;
+        self.reclaim_closed_orphans(cx);
+        Ok(seq)
+    }
+
+    fn apply_decided(
+        &self,
+        cx: &Cx,
+        decision: &CommittedDecision,
+    ) -> Result<CommitSeq, PublicationError> {
         let (seq, txn_id, blocks) = {
             // The gate first: a journal boundary waits for it, and must never
             // find a publication that waits for the boundary.
-            let _gate = self.publication_guard(true)?;
+            let gate = self.publication_guard(true);
             let mut publications = self.publications.lock();
             let state = publications.as_mut().ok_or(PublicationError::NotOpen)?;
             state.check_live()?;
             let pending = state
                 .pending
-                .get(&decision.key)
+                .get_mut(&decision.key)
                 .ok_or(PublicationError::Unknown(decision.key))?;
             if pending.digest != decision.staging_digest {
                 return Err(PublicationError::DigestMismatch(decision.key));
             }
+            // From here on an abort would contradict it, also if it is early.
+            pending.committed |= decision.lsn > state.applied.lsn;
             if Some(decision.lsn) != state.applied.lsn.checked_add(1) {
                 return Err(PublicationError::OutOfOrder {
                     applied: state.applied.lsn,
                     lsn: decision.lsn,
                 });
             }
-            let Some(pending) = state.pending.remove(&decision.key) else {
-                return Err(PublicationError::Unknown(decision.key));
-            };
+            if let Err(error) = &gate {
+                // This mount lost its write authority. The decision stands.
+                return Err(self.fence(state, decision.lsn, error));
+            }
             let txn_id = pending.prepared.txn_id();
             let blocks: Vec<BlockNumber> = if self.repair_flush_lifecycle.is_some() {
                 let written = pending.prepared.writes().iter().map(|(block, _)| *block);
@@ -769,8 +844,9 @@ impl OpenFs {
             } else {
                 Vec::new()
             };
-            match self.publish_decided(state, pending, decision) {
+            match self.publish_decided(state, decision) {
                 Ok(seq) => (seq, txn_id, blocks),
+                Err(error @ PublicationError::OpenedSince(_)) => return Err(error),
                 Err(error) => return Err(self.fence(state, decision.lsn, &error)),
             }
         };
@@ -781,24 +857,48 @@ impl OpenFs {
         Ok(seq)
     }
 
+    /// On [`PublicationError::OpenedSince`] nothing has changed, and the
+    /// preparation is still there.
     fn publish_decided(
         &self,
         state: &mut PublicationState,
-        pending: Pending,
         decision: &CommittedDecision,
     ) -> Result<CommitSeq, PublicationError> {
+        // Name caches filled between the operation and now describe the state
+        // before it.
+        let _namespace = self.begin_namespace_mutation();
+        clear_readdir_snapshot(&self.readdir_snapshot);
+        self.mvcc_store
+            .ensure_extent_read_cache(&self.file_data_extent_cache);
+        let mut alloc = self.require_alloc_state()?.write();
+        let unknown = PublicationError::Unknown(decision.key);
+        let pending = state.pending.get(&decision.key).ok_or(unknown)?;
+        // Publishing would hand out the blocks of a file that is being read.
+        let reclaimed = &pending.effects.ext4_staged.reclaimed_inodes;
+        if let Some(ino) = reclaimed
+            .iter()
+            .find(|ino| self.ext4_open_handle_count(InodeNumber(**ino)) > 0)
+        {
+            return Err(PublicationError::OpenedSince(*ino));
+        }
         let applied = PublicationWatermark {
             lsn: decision.lsn,
             decision_digest: decision.digest(&state.config.lineage, pending.server_generation),
             server_generation: state.config.server_generation,
         };
         let image = state.stamped_block(self, &applied)?;
-        let moved_head = pending.moves_orphan_head();
+        let unknown = PublicationError::Unknown(decision.key);
+        let pending = state.pending.remove(&decision.key).ok_or(unknown)?;
+        if pending.moves_orphan_head() {
+            // The allocation lock now protects the head that the hold did.
+            self.ext4_orphan_head_held.store(false, Ordering::Release);
+        }
         let Pending {
             prepared,
             mut effects,
             ..
         } = pending;
+        let orphaned = effects.ext4_staged.pending_orphans_add.clone();
         let carrier = InodeNumber(state.inode.number);
         effects.ext4_staged.xattr_invalidate_inodes.push(carrier);
         let written: Vec<BlockNumber> = prepared
@@ -807,26 +907,6 @@ impl OpenFs {
             .map(|(block, _)| *block)
             .chain(std::iter::once(state.block))
             .collect();
-
-        // Name caches filled between the operation and now describe the state
-        // before it.
-        let _namespace = self.begin_namespace_mutation();
-        clear_readdir_snapshot(&self.readdir_snapshot);
-        self.mvcc_store
-            .ensure_extent_read_cache(&self.file_data_extent_cache);
-        let mut alloc = self.require_alloc_state()?.write();
-        if moved_head {
-            // The allocation lock now protects the head that the hold did.
-            self.ext4_orphan_head_held.store(false, Ordering::Release);
-        }
-        // Publishing would hand out the blocks of a file that is being read.
-        let reclaimed = &effects.ext4_staged.reclaimed_inodes;
-        if let Some(ino) = reclaimed
-            .iter()
-            .find(|ino| self.ext4_open_handle_count(InodeNumber(**ino)) > 0)
-        {
-            return Err(PublicationError::OpenedSince(*ino));
-        }
         let stamp = (state.block, image.clone());
         let seq = self.publish_ext4_scope_effects_locked(&mut effects, &mut alloc, |effects| {
             self.publish_with_ordered_tracking(effects, &written, |_| {
@@ -836,6 +916,8 @@ impl OpenFs {
                     .map_err(|(error, _)| RequestScope::commit_error(txn_id, &error))
             })
         })?;
+        // Whoever closed one of these before now was told that it is not ours.
+        self.ext4_reclaims_due.lock().extend(orphaned);
         drop(alloc);
         clear_readdir_snapshot(&self.readdir_snapshot);
         state.image = image;
@@ -845,13 +927,37 @@ impl OpenFs {
         Ok(seq)
     }
 
+    /// Reclaim the unlinked files whose last close may have passed without
+    /// doing it: before the unlink was applied, or while a preparation held a
+    /// block that reclaiming has to change.
+    ///
+    /// Never during a replay. Reclaiming rewrites blocks that a later record
+    /// may stand on.
+    fn reclaim_closed_orphans(&self, cx: &Cx) {
+        let due = self.ext4_reclaims_due.lock().clone();
+        for ino in due.into_iter().map(InodeNumber) {
+            if self.ext4_open_handle_count(ino) > 0 {
+                continue;
+            }
+            // After a failure it is still due, for a later verdict.
+            if let Err(error) = self.ext4_reclaim_orphan(cx, ino, true) {
+                debug!(
+                    target: "ffs::publication",
+                    ino = ino.0,
+                    error = %error,
+                    "unlinked_inode_waits_for_a_later_verdict"
+                );
+            }
+        }
+    }
+
     /// A committed publication could not be applied. It stays committed, so
     /// this mount can no longer show the truth.
     fn fence(
         &self,
         state: &mut PublicationState,
         lsn: u64,
-        cause: &PublicationError,
+        cause: &impl std::fmt::Display,
     ) -> PublicationError {
         error!(
             target: "ffs::publication",
@@ -926,7 +1032,7 @@ impl OpenFs {
             }
             return Err(cause);
         }
-        let seq = self.apply_publication(cx, decision)?;
+        let seq = self.apply_decided(cx, decision)?;
         // The record carries no parsed inodes, so extent caches go entirely.
         self.extent_cache.invalidate_all();
         self.invalidate_all_ext4_write_extent_snapshots();
@@ -1007,6 +1113,7 @@ impl OpenFs {
         Ok(Pending {
             digest: decision.staging_digest,
             server_generation: frozen.server_generation,
+            committed: true,
             prepared,
             effects,
         })
@@ -1027,7 +1134,10 @@ impl OpenFs {
             usize::try_from(self.block_size())
                 .map_err(|_| PublicationError::Corrupt("block size"))?,
         )?;
-        let PublicationScope { op, mut scope } = self.begin_staged_scope(cx, RequestOp::Create)?;
+        // No kernel knows of this change, so the scope commits by itself.
+        let op = RequestOp::Create;
+        let mut scope = <Self as FsOps>::begin_request_scope(self, cx, op)?;
+        scope.mark_composite();
         let created = (|| {
             let ino = <Self as FsOps>::create(
                 self,

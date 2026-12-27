@@ -2138,9 +2138,10 @@ impl FsOps for OpenFs {
     fn finalize_unlinked_inode(
         &self,
         cx: &Cx,
-        _scope: &mut RequestScope,
+        scope: &mut RequestScope,
         ino: InodeNumber,
     ) -> ffs_error::Result<bool> {
+        scope.refuse_in_publication("reclaiming an unlinked inode")?;
         // Validate semantic-view freshness up front, then drop the guard before
         // entering the per-branch mutation gates so lock ordering stays strictly
         // `mutation_gate` -> `btrfs_semantic_view` -> `btrfs_alloc_state`.
@@ -2743,11 +2744,12 @@ impl FsOps for OpenFs {
     fn trim_range(
         &self,
         cx: &Cx,
-        _scope: &mut RequestScope,
+        scope: &mut RequestScope,
         start: u64,
         len: u64,
         min_len: u64,
     ) -> ffs_error::Result<u64> {
+        scope.refuse_in_publication("a trim")?;
         let _view = self.btrfs_semantic_view_guard()?;
         // Reject exactly the ranges the kernel rejects, so fstrim(8)
         // fails where it fails on ext4/btrfs (xfstests generic/260, 288).
@@ -3303,6 +3305,9 @@ impl FsOps for OpenFs {
         scope: &mut RequestScope,
         label: &[u8],
     ) -> ffs_error::Result<()> {
+        // Every durability boundary rewrites the superblock beside MVCC, so a
+        // record that names its content could not be replayed.
+        scope.refuse_in_publication("a new label")?;
         let mutation = self.mutation_gate_guard_with_pressure(cx);
         let view = self.btrfs_semantic_view_guard()?;
         if !self.is_writable() {
@@ -3464,7 +3469,8 @@ impl FsOps for OpenFs {
         }
     }
 
-    fn sync_fs(&self, cx: &Cx, _scope: &mut RequestScope) -> ffs_error::Result<()> {
+    fn sync_fs(&self, cx: &Cx, scope: &mut RequestScope) -> ffs_error::Result<()> {
+        scope.refuse_in_publication("a sync")?;
         cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
         if !self.is_writable() {
             return Err(FfsError::ReadOnly);
@@ -5829,11 +5835,12 @@ impl FsOps for OpenFs {
     fn fsync(
         &self,
         cx: &Cx,
-        _scope: &mut RequestScope,
+        scope: &mut RequestScope,
         ino: InodeNumber,
         _fh: u64,
         datasync: bool,
     ) -> ffs_error::Result<()> {
+        scope.refuse_in_publication("a sync")?;
         let _view = self.btrfs_semantic_view_guard()?;
         match &self.flavor {
             FsFlavor::Ext4(_) => self.ext4_sync_with_logging(
@@ -5856,11 +5863,12 @@ impl FsOps for OpenFs {
     fn fsyncdir(
         &self,
         cx: &Cx,
-        _scope: &mut RequestScope,
+        scope: &mut RequestScope,
         ino: InodeNumber,
         _fh: u64,
         datasync: bool,
     ) -> ffs_error::Result<()> {
+        scope.refuse_in_publication("a sync")?;
         let _view = self.btrfs_semantic_view_guard()?;
         match &self.flavor {
             FsFlavor::Ext4(_) => self.ext4_sync_with_logging(
@@ -5959,6 +5967,7 @@ impl FsOps for OpenFs {
             ext4_ordered_data_blocks: Vec::new(),
             ext4_had_block_frees: false,
             ext4_accounting_active: false,
+            decided_outside: false,
         })
     }
 
@@ -6119,6 +6128,7 @@ impl FsOps for OpenFs {
         cx: &Cx,
         scope: &mut RequestScope,
     ) -> ffs_error::Result<CommitSeq> {
+        scope.refuse_in_publication("a commit")?;
         if scope.requires_read_validation() {
             cx.checkpoint().map_err(|_| FfsError::Cancelled)?;
             // Read validation writes no filesystem blocks and must remain
