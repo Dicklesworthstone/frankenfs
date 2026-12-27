@@ -11038,6 +11038,11 @@ impl OpenFs {
                             ino.0, logical_end_u64
                         ))
                     })?;
+                    let meta_before = Self::ext4_count_extent_tree_meta_blocks_via_dev(
+                        cx,
+                        &block_dev,
+                        &root_bytes,
+                    )?;
                     let freed = ffs_extent::truncate_extents(
                         cx,
                         &block_dev,
@@ -11050,6 +11055,11 @@ impl OpenFs {
                             ino: u32::try_from(ino.0).unwrap_or(u32::MAX),
                             generation: inode.generation,
                         },
+                    )?;
+                    let meta_after = Self::ext4_count_extent_tree_meta_blocks_via_dev(
+                        cx,
+                        &block_dev,
+                        &root_bytes,
                     )?;
                     self.extent_cache.invalidate_range(
                         extent_ns,
@@ -11075,6 +11085,13 @@ impl OpenFs {
                         inode.blocks,
                         ino,
                         -(i128::from(freed_sectors)),
+                    )?;
+                    Self::ext4_apply_extent_meta_delta(
+                        &mut inode,
+                        ino,
+                        meta_before,
+                        meta_after,
+                        u64::from(alloc.geo.block_size / EXT4_SECTOR_SIZE),
                     )?;
                 } else {
                     // Legacy indirect-block-mapped truncate-orphan: free the
@@ -13810,6 +13827,16 @@ impl OpenFs {
                     inode.blocks,
                     ino,
                     -(i128::from(freed_sectors)),
+                )?;
+                // A cut inside an extent of a full root gives it a tree block.
+                let meta_after =
+                    Self::ext4_count_extent_tree_meta_blocks_via_dev(cx, &block_dev, &root_bytes)?;
+                Self::ext4_apply_extent_meta_delta(
+                    &mut inode,
+                    ino,
+                    0,
+                    meta_after,
+                    u64::from(alloc.geo.block_size / EXT4_SECTOR_SIZE),
                 )?;
                 any_freed = true;
             }
@@ -43215,7 +43242,7 @@ impl OpenFs {
                         )
                     })?;
                     let mut root_bytes = Self::extent_root(&inode);
-                    let freed =
+                    let (freed, meta_before, meta_after) =
                         Self::with_ext4_block_counts(self, scope, &mut alloc, |scope, alloc| {
                             let Ext4AllocState {
                                 geo,
@@ -43238,7 +43265,12 @@ impl OpenFs {
                             } else {
                                 &block_dev
                             };
-                            ffs_extent::truncate_extents(
+                            let meta_before = Self::ext4_count_extent_tree_meta_blocks_via_dev(
+                                cx,
+                                dev,
+                                &root_bytes,
+                            )?;
+                            let freed = ffs_extent::truncate_extents(
                                 cx,
                                 dev,
                                 &mut root_bytes,
@@ -43250,7 +43282,13 @@ impl OpenFs {
                                     ino: u32::try_from(ino.0).unwrap_or(u32::MAX),
                                     generation: inode.generation,
                                 },
-                            )
+                            )?;
+                            let meta_after = Self::ext4_count_extent_tree_meta_blocks_via_dev(
+                                cx,
+                                dev,
+                                &root_bytes,
+                            )?;
+                            Ok((freed, meta_before, meta_after))
                         })?;
                     // A truncate-down frees blocks the allocator may recycle into
                     // any logical offset of this or another inode (bd-5911f). With
@@ -43292,6 +43330,13 @@ impl OpenFs {
                         inode.blocks,
                         ino,
                         -(i128::from(freed_sectors)),
+                    )?;
+                    Self::ext4_apply_extent_meta_delta(
+                        &mut inode,
+                        ino,
+                        meta_before,
+                        meta_after,
+                        u64::from(block_size / EXT4_SECTOR_SIZE),
                     )?;
 
                     // Zero the tail of the partial block to prevent data leakage,
@@ -67423,6 +67468,23 @@ mod tests {
         assert!(orphan_list.inodes.is_empty());
     }
 
+    /// The tree block goes with the last extent, and `i_blocks` with both.
+    #[test]
+    fn open_fs_recovers_a_truncated_ext4_orphan_with_a_tree_block() {
+        const INODE_12: usize = 4 * 4096 + 11 * 256;
+        let mut image = build_ext4_image_with_orphan_chain(&[12]);
+        set_test_ext4_state(&mut image, EXT4_VALID_FS | EXT4_ORPHAN_FS);
+        image[INODE_12 + 0x04..INODE_12 + 0x08].fill(0); // size
+
+        let dev = TestDevice::from_vec(image);
+        let cx = Cx::for_testing();
+        let fs = OpenFs::from_device(&cx, Box::new(dev), &OpenOptions::default()).unwrap();
+
+        let inode = fs.read_inode(&cx, InodeNumber(12)).unwrap();
+        assert_eq!((inode.links_count, inode.size, inode.blocks), (1, 0, 0));
+        assert!(fs.read_ext4_orphan_list(&cx).unwrap().inodes.is_empty());
+    }
+
     /// bd-plamw: `ext4_allocated_blocks_in_range` must report exactly the
     /// allocated bits of the queried range, so repair refuses tails that hold
     /// data and accepts free ones.
@@ -70207,6 +70269,11 @@ mod tests {
         for &ino in chain {
             let bit = (ino - 1) as usize;
             image[ibm + bit / 8] |= 1 << (bit % 8);
+        }
+        // Inode 11 owns its data block, inode 12 also a tree block.
+        for (ino, sectors) in [(11, 8_u32), (12, 16)] {
+            let blocks = test_inode_offset(ino) + 0x1C;
+            image[blocks..blocks + 4].copy_from_slice(&sectors.to_le_bytes());
         }
         image
     }
@@ -131658,6 +131725,55 @@ pub(crate) mod scrub;\n";
             clean,
             "e2fsck must accept the image after a fast-commit del_range punch+free:\n{output}"
         );
+    }
+
+    /// A cut inside an extent of a full root moves the mapping into tree
+    /// blocks, and `i_blocks` counts those as well.
+    #[test]
+    fn fast_commit_del_range_inside_a_full_root_counts_its_tree_blocks() {
+        let Some((fs, dev, _tmp, image)) = open_ext4_mke2fs(8, false) else {
+            return; // e2fsprogs unavailable
+        };
+        let cx = Cx::for_testing();
+        let bs = u64::from(fs.ext4_superblock().expect("sb").block_size);
+        let ino = fs
+            .create(&cx, InodeNumber(2), OsStr::new("full.dat"), 0o644, 0, 0)
+            .expect("create")
+            .ino;
+        for (block, count) in [(0, 3), (10, 1), (20, 1), (30, 1)] {
+            let data = vec![0x5A_u8; usize::try_from(count * bs).unwrap()];
+            fs.write(&cx, ino, block * bs, &data).expect("write");
+        }
+        fs.flush_mvcc_to_device(&cx).expect("flush");
+        let recovered = TestDevice::from_vec(dev.snapshot_bytes());
+        let fs = OpenFs::from_device(&cx, Box::new(recovered.clone()), &OpenOptions::default())
+            .expect("reopen");
+        let header = |fs: &OpenFs| {
+            let root = OpenFs::extent_root(&fs.read_inode(&cx, ino).expect("read"));
+            let word = |at: usize| u16::from_le_bytes([root[at], root[at + 1]]);
+            (word(2), word(4), word(6))
+        };
+        assert_eq!(
+            header(&fs),
+            (4, 4, 0),
+            "entries, room and depth of the root"
+        );
+
+        let cut = ffs_journal::FcDelRange {
+            ino: u32::try_from(ino.0).expect("ino fits u32"),
+            logical_block: 1,
+            len: 1,
+        };
+        let ops = [ffs_journal::FcOperation::DelRange(cut)];
+        fs.apply_fast_commit_operations(&cx, &ops, true)
+            .expect("apply");
+        assert_eq!(header(&fs).2, 1, "depth of the root");
+        fs.flush_mvcc_to_device(&cx).expect("flush after replay");
+        std::fs::write(&image, recovered.snapshot_bytes()).expect("write recovered image");
+        let Some((clean, output)) = run_e2fsck(&image) else {
+            return; // e2fsck unavailable
+        };
+        assert!(clean, "{output}");
     }
 
     /// bd-6nwjx: applying a fast-commit InodeUpdate at recovery must leave the
