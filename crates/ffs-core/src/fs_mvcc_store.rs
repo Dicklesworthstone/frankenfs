@@ -206,29 +206,21 @@ impl FsMvccStore {
     {
         let extent_cache = self.extent_cache();
         let write_blocks: Vec<BlockNumber> = txn.write_set().keys().copied().collect();
+        // Taken only after the caller's journal write, so this commit keeps the
+        // cache open while it waits for its own. A commit without a hook takes
+        // its fence before the shard locks and may wait there for the journal
+        // write of another one. That costs cache fills, nothing else.
+        let mut fence = None;
         match self {
             Self::Sharded { store, .. } => {
                 let ssi = self.is_ssi_enabled();
                 let res = store.commit_with_durability_hook(txn, ssi, |resolved| {
                     let out = on_durable(resolved)?;
-                    if !write_blocks.is_empty()
-                        && let Some(cache) = extent_cache
-                    {
-                        cache.invalidate_blocks(&write_blocks);
-                    }
+                    fence = extent_cache.map(|cache| cache.fence_writes(&write_blocks));
                     Ok(out)
                 });
-                match res {
-                    Ok((seq, val)) => {
-                        if !write_blocks.is_empty()
-                            && let Some(cache) = extent_cache
-                        {
-                            cache.invalidate_blocks(&write_blocks);
-                        }
-                        Ok((seq, val))
-                    }
-                    Err((err, _txn)) => Err(err),
-                }
+                drop(fence);
+                res.map_err(|(err, _txn)| err)
             }
             Self::Single { lock, .. } => {
                 let mut guard = lock.write();
@@ -239,11 +231,7 @@ impl FsMvccStore {
                     .resolved_writes_for_commit(&txn)
                     .map_err(CommitHookError::Commit)?;
                 let val = on_durable(&writes).map_err(CommitHookError::Hook)?;
-                if !write_blocks.is_empty()
-                    && let Some(cache) = extent_cache
-                {
-                    cache.invalidate_blocks(&write_blocks);
-                }
+                fence = extent_cache.map(|cache| cache.fence_writes(&write_blocks));
                 let seq = if self.is_ssi_enabled() {
                     guard.commit_ssi(txn).map_err(CommitHookError::Commit)?
                 } else {
@@ -251,12 +239,8 @@ impl FsMvccStore {
                         .commit_fcw_prechecked(txn)
                         .map_err(CommitHookError::Commit)?
                 };
-                if !write_blocks.is_empty()
-                    && let Some(cache) = extent_cache
-                {
-                    cache.invalidate_blocks(&write_blocks);
-                }
                 drop(guard);
+                drop(fence);
                 Ok((seq, val))
             }
         }
@@ -371,22 +355,13 @@ impl FsMvccStore {
         } else {
             smallvec::SmallVec::new()
         };
-        if let Some(cache) = self.extent_cache()
-            && !staged_blocks.is_empty()
-        {
-            cache.invalidate_blocks(&staged_blocks);
-        }
-        let res = match self {
+        let _fence = self
+            .extent_cache()
+            .map(|cache| cache.fence_writes(&staged_blocks));
+        match self {
             Self::Single { lock, .. } => lock.write().commit(txn),
             Self::Sharded { store, .. } => store.commit(txn).map_err(|(error, _txn)| error),
-        };
-        if res.is_ok()
-            && let Some(cache) = self.extent_cache()
-            && !staged_blocks.is_empty()
-        {
-            cache.invalidate_blocks(&staged_blocks);
         }
-        res
     }
 
     pub(super) fn commit_ssi(&self, txn: Transaction) -> Result<CommitSeq, CommitError> {
@@ -395,22 +370,13 @@ impl FsMvccStore {
         } else {
             smallvec::SmallVec::new()
         };
-        if let Some(cache) = self.extent_cache()
-            && !staged_blocks.is_empty()
-        {
-            cache.invalidate_blocks(&staged_blocks);
-        }
-        let res = match self {
+        let _fence = self
+            .extent_cache()
+            .map(|cache| cache.fence_writes(&staged_blocks));
+        match self {
             Self::Single { lock, .. } => lock.write().commit_ssi(txn),
             Self::Sharded { store, .. } => store.commit_ssi(txn).map_err(|(error, _txn)| error),
-        };
-        if res.is_ok()
-            && let Some(cache) = self.extent_cache()
-            && !staged_blocks.is_empty()
-        {
-            cache.invalidate_blocks(&staged_blocks);
         }
-        res
     }
 
     /// Validate `txn` and fix its block images while its outcome is decided
@@ -443,16 +409,8 @@ impl FsMvccStore {
         let Self::Sharded { store, .. } = self else {
             return Err((Self::prepared_unsupported(), prepared));
         };
-        // Both sides, as for an ordinary commit: a reader may fill the cache
-        // from the device between the first pass and the new versions.
-        if let Some(cache) = self.extent_cache() {
-            cache.invalidate_blocks(&blocks);
-        }
-        let seq = store.publish_prepared(prepared, Some(stamp))?;
-        if let Some(cache) = self.extent_cache() {
-            cache.invalidate_blocks(&blocks);
-        }
-        Ok(seq)
+        let _fence = self.extent_cache().map(|cache| cache.fence_writes(&blocks));
+        store.publish_prepared(prepared, Some(stamp))
     }
 
     pub(super) fn discard_prepared(&self, prepared: PreparedCommit) {

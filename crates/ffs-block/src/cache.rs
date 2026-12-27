@@ -4406,6 +4406,8 @@ struct ExtentCacheShard {
     budget_bytes: usize,
     ghost_cap: usize,
     invalidation_epoch: u64,
+    /// Blocks of this shard under an [`ExtentWriteFence`].
+    fenced_blocks: usize,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -4438,6 +4440,7 @@ impl ExtentCacheShard {
             budget_bytes,
             ghost_cap,
             invalidation_epoch: 1,
+            fenced_blocks: 0,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -4733,6 +4736,30 @@ pub struct ShardedExtentReadCache {
     capacity_bytes: usize,
 }
 
+/// A write in progress, from before its new versions become visible until after.
+///
+/// Clearing the blocks once is not enough. A reader with an older view may fill
+/// the cache with the old bytes right up to the moment the new versions become
+/// visible, and the next reader, whose view is newer, would then be served the
+/// old bytes of this block beside the new bytes of another one.
+#[must_use = "the fence ends when it is dropped"]
+#[derive(Debug)]
+pub struct ExtentWriteFence<'a> {
+    cache: &'a ShardedExtentReadCache,
+    blocks: &'a [BlockNumber],
+}
+
+impl Drop for ExtentWriteFence<'_> {
+    fn drop(&mut self) {
+        // A fill that began behind the fence may have read the old bytes, so the
+        // epoch moves once more.
+        for &block in self.blocks {
+            self.cache
+                .clear_block_and_count(block, |fenced| fenced.saturating_sub(1));
+        }
+    }
+}
+
 impl ShardedExtentReadCache {
     /// Minimum per-shard byte budget so each shard holds at least 8 full
     /// 32-block (128 KiB) tiles and S3-FIFO has genuine Small+Main headroom
@@ -4939,12 +4966,13 @@ impl ShardedExtentReadCache {
 
             {
                 let mut shard = self.shards[shard_idx].lock();
-                let epoch_valid = miss_epochs.is_none_or(|epochs| {
-                    epochs
-                        .iter()
-                        .any(|e| e.shard_idx == shard_idx && e.epoch == shard.invalidation_epoch)
+                let still_current = miss_epochs.is_none_or(|epochs| {
+                    shard.fenced_blocks == 0
+                        && epochs.iter().any(|e| {
+                            e.shard_idx == shard_idx && e.epoch == shard.invalidation_epoch
+                        })
                 });
-                if epoch_valid {
+                if still_current {
                     shard.insert_tile_slice(
                         tile_id,
                         block_size,
@@ -4988,13 +5016,25 @@ impl ShardedExtentReadCache {
         }
     }
 
-    pub fn invalidate_blocks(&self, blocks: &[BlockNumber]) {
-        if self.capacity_bytes == 0 || blocks.is_empty() {
-            return;
-        }
+    /// Clear `blocks` and refuse every miss fill of their shards until the fence
+    /// is dropped. A writer holds it while it makes new versions visible.
+    pub fn fence_writes<'a>(&'a self, blocks: &'a [BlockNumber]) -> ExtentWriteFence<'a> {
         for &block in blocks {
-            self.invalidate_block_range(block, 1);
+            self.clear_block_and_count(block, |fenced| fenced.saturating_add(1));
         }
+        ExtentWriteFence {
+            cache: self,
+            blocks,
+        }
+    }
+
+    fn clear_block_and_count(&self, block: BlockNumber, count: impl FnOnce(usize) -> usize) {
+        let tile_blocks_u64 = EXTENT_CACHE_TILE_BLOCKS as u64;
+        let tile_id = block.0 / tile_blocks_u64;
+        let slot = u8::try_from(block.0 % tile_blocks_u64).unwrap_or(0);
+        let mut shard = self.shards[self.shard_index(tile_id)].lock();
+        shard.invalidate_tile_slots(tile_id, slot, slot + 1);
+        shard.fenced_blocks = count(shard.fenced_blocks);
     }
 
     pub fn clear(&self) {
@@ -5296,6 +5336,54 @@ mod extent_read_cache_tests {
             !cache.copy_into(BlockNumber(31), bs, &mut single),
             "stale miss fill after concurrent invalidation must be rejected"
         );
+    }
+
+    /// A commit becomes visible somewhere between the two ends of its fence. No
+    /// fill that may hold the old bytes can be in the cache at that moment.
+    #[test]
+    fn a_fence_refuses_every_fill_that_could_be_older_than_the_write() {
+        let bs = 4096_usize;
+        let cache = ShardedExtentReadCache::new(1024 * 1024);
+        let (old, new) = (vec![1_u8; bs], vec![2_u8; bs]);
+        let (block, other) = (BlockNumber(5), BlockNumber(6));
+        let mut bytes = vec![0_u8; bs];
+        let mut miss = |block| {
+            cache
+                .copy_or_miss_epochs(block, bs, &mut bytes)
+                .expect_err("not cached")
+        };
+
+        let before = miss(block);
+        let first = cache.fence_writes(std::slice::from_ref(&block));
+        let within = miss(block);
+        cache.insert_range(block, bs, &old, &before);
+        let _ = miss(block);
+        cache.insert_range(block, bs, &old, &within);
+        let _ = miss(block);
+
+        // Two writes to one shard: the end of one leaves the other's fence.
+        let both = [block, other];
+        let second = cache.fence_writes(&both);
+        drop(first);
+        let between = miss(block);
+        cache.insert_range(block, bs, &old, &between);
+        let _ = miss(block);
+        drop(second);
+
+        for stale in [&before, &within, &between] {
+            cache.insert_range(block, bs, &old, stale);
+            let _ = miss(block);
+        }
+        let after = miss(block);
+        cache.insert_range(block, bs, &new, &after);
+        assert!(cache.copy_into(block, bs, &mut bytes));
+        assert_eq!(bytes, new);
+
+        // The other blocks of a tile stay served.
+        let fence = cache.fence_writes(std::slice::from_ref(&other));
+        assert!(cache.copy_into(block, bs, &mut bytes));
+        drop(fence);
+        assert!(cache.copy_into(block, bs, &mut bytes));
     }
 
     proptest! {
